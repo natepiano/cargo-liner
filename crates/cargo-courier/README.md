@@ -47,6 +47,8 @@ An option name has no short form: `--tex` is not `--text`.
 With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
+A `--to` address of `user`, `uds:` or `worker:` is refused.
+A value that is the name of an option of the command needs the form `--summary=--urgent`. Only `--text` takes such a value as the next word.
 
 ## `status`
 
@@ -60,7 +62,15 @@ Each other option of `send.py` is refused, and the refusal names the option.
 | The delivery failed | `FAILED` | `failed` |
 | No proof exists | `PENDING` | `unknown` |
 
-`PENDING` includes a message that the mailbox does not know, a mailbox that is damaged and a machine that did not answer.
+`PENDING` proves nothing about the message. These are examples of its causes:
+
+- The mailbox does not know the message, or it is damaged.
+- The other machine did not answer.
+- The recipient is unknown, or the address names more than one.
+- The sender has no known name, or its conversation is not known. `--from` gives a name.
+- The routing index is absent or does not fit the staff record.
+
+An address that the program does not deliver to, such as `user`, gives `REFUSED`.
 
 ## `receive`
 
@@ -68,21 +78,46 @@ Each other option of `send.py` is refused, and the refusal names the option.
 The request comes from the standard input: one line of JSON and then the text of the message. No command line holds the text.
 The command first prints the line `cargo-courier receive 1`. The sender sends nothing before it reads this line.
 Then the command stores the message or reads its result, and prints one line of JSON.
+When the routing index is absent or does not fit the staff record, the command builds it again. This writes the index file beside the staff record.
+The build ends at the time limit of the request. Its bytes count in `bytes_read` of the reply, but the read limit does not refuse them.
 The same request two times stores one message.
-Both machines need the same `courier.settings.version`, and their clocks can differ by `courier.clock.skew_seconds` at most.
+A sender that repeats a request must give it the kind `retry`. The kind `new` is only for a message that no earlier request stored.
+The answer to a `retry` request is `kept`, a stored result, `in_progress`, `no_record` or `unknown` with a reason.
+A question for the result never gives `kept` or `in_progress`.
+The answer to a `retry` request never says that the message was refused or failed because of the repeated request itself.
+A header that the command cannot read gives `unknown`.
+The sender can reduce the time and the read limit of a request. It cannot increase them above the settings of the receiver.
+To store a message, both machines need the same `courier.settings.version`, and their clocks can differ by `courier.clock.skew_seconds` at most. A question for the result needs neither.
 A login shell that prints text for a command without a terminal stops each request.
 
 ## Routing index
 
 `staff-index build` reads the staff record and replaces its index in one step.
 `--staff <path>` names the record. The default is `$STAFF_FILE`, or `~/.local/state/staff/staff.json`.
-`--out <path>` names the index. The default is `staff.index.json` in the folder of the record.
-A row that cannot be read stops the build, and the old index stays.
+`--out <path>` names the index. The default is `staff.index.json` in the folder of the record. A path that is the staff record itself is a usage error.
+A row that cannot be read stops the build, and the old index stays. So does a record with a `schema` other than 2 or with more than 16,777,216 bytes. A record without `schema` is accepted.
 A record that changes during the build starts it again. After three tries the build stops, and the old index stays.
+Two builds do not replace an index at the same time, and an index never replaces the index of a newer record.
 
 `staff-index lookup <address>` prints the recipient of an address and the bytes that it read, as one JSON line.
 It reads the index in the folder of the record and writes nothing.
-An address that names no recipient or more than one gives `REFUSED`.
+
+| Address | Recipient |
+| --- | --- |
+| `<name>` | The staff member with this current or former name, in upper or lower case |
+| `staff:<id>` | The staff member with this ID |
+| `session:<id>` | The Claude conversation with this ID |
+| `codex:<id>` | The Codex conversation with this ID |
+
+`machine` is the machine in the staff record.
+A conversation that no staff member has can be on another machine or absent. Its line has `assumed_machine` in place of `machine`.
+Each of these addresses gives `REFUSED`:
+
+- An address that names no staff member or more than one.
+- The address of a worker.
+- A staff member whose row gives no agent family or no known machine.
+- An address of a form that the program does not deliver to, such as `user`.
+
 An index that is absent or does not fit the record gives `FAILED`.
 
 ## Claude Courier
@@ -96,6 +131,7 @@ With no `XDG_RUNTIME_DIR`, it is `run` in the state folder `$XDG_STATE_HOME/carg
 
 `listen --session <ID> --generation <number>` waits for the requests to the Courier.
 The Courier starts it as a child process and reads its output.
+Its standard input must be a pipe or a socket that the Courier holds open. The command refuses another input, because only a pipe or a socket shows the end of the Courier.
 `--session` is the conversation of the Courier. `--generation` is the `delivery_generation` in its staff row.
 The command prints one line for each request:
 
@@ -105,6 +141,7 @@ The command prints one line for each request:
 
 It accepts a request only from a process that runs the same program.
 Only one process can listen for one generation.
+At its start, the command removes the sockets of each sender that a signal ended. A folder that it cannot remove does not stop it.
 The command ends when the other end of its standard input closes, and then removes its files.
 
 ### `hook-check`
@@ -113,9 +150,33 @@ The command ends when the other end of its standard input closes, and then remov
 A `SendMessage` call to the socket of a request needs the approval of the sender.
 The sender approves one call with the exact text and address, from the Courier only.
 The command prints the decision `allow` or `deny` in the form that Claude reads.
-An input with a repeated key is always denied.
+An input with a repeated key, above 18,907,136 bytes or with more than 128 levels is always denied.
 Each other input goes to the `--otherwise` program without a change. The command gives the output and the exit code of that program.
 With no `--otherwise`, the command prints nothing and returns 0.
+
+A failure of the check itself returns 2, and stderr gives the reason and another way to send the text. Claude stops the tool call at this status.
+Examples are an absent home folder and an `--otherwise` program that does not start.
+
+This entry in the Claude settings starts the check:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "SendMessage",
+        "hooks": [
+          { "type": "command", "command": "cargo-courier hook-check", "timeout": 10 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+The check decides about a request in 5 seconds or less. Keep the time limit of the hook above this time.
+Claude lets the tool call run when the hook reaches its time limit, when a signal ends the hook and when the program is absent.
+The Courier then gets no approval from the check, and the sender refuses the request.
 
 ## Results
 
@@ -140,6 +201,8 @@ SEND_ACTION: <one sentence>
 ```
 
 Each other command returns 0 for success, 2 for a usage error or a refusal, and 3 for a failure.
+When the result line cannot be written, `REFUSED` and `FAILED` keep their exit codes. Each other result returns 5, because the caller does not know it.
+Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `status` prints `PENDING`.
 
 ## Settings
 
@@ -149,3 +212,10 @@ A setting that is absent or not valid takes its default, and the command names i
 `courier.route.claude` and `courier.route.codex` are `off` by default.
 `zone` in `user_zone.conf` names the time zone of the `Sent:` line in a message, for example `Europe/Paris`.
 A zone that is absent or not valid gives UTC.
+The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
+A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
+
+## Memory of a helper
+
+The memory of a helper is the memory that one idle `listen` process adds to the machine.
+On Linux it is `Pss` in `/proc/<pid>/smaps_rollup`. On macOS it is the physical footprint of the process.

@@ -2,9 +2,9 @@
 
 use std::time::Duration;
 
-use super::rule::Decimal;
 use super::rule::Limits;
 use super::rule::ListOrder;
+use super::rule::Minutes;
 use super::rule::Route;
 use super::rule::Seconds;
 use super::rule::SecondsList;
@@ -52,6 +52,8 @@ pub(super) const URGENT_TOTAL: Seconds = Seconds {
 };
 
 // files
+/// The characters around a name and a value that are no part of them.
+pub(super) const BLANKS: [char; 2] = [' ', '\t'];
 pub(super) const CODEX_DAEMON_FILE: &str = "codex_daemon.conf";
 /// The largest settings file that the reader accepts.
 pub(super) const FILE_BYTES: usize = 64 * 1024;
@@ -110,12 +112,12 @@ pub(super) const MAILBOX_URGENT_MESSAGES: Whole = Whole {
     limits:  Limits::from(1),
     default: 8,
 };
-pub(super) const PRODUCER_QUIET: Decimal = Decimal {
+pub(super) const PRODUCER_QUIET: Minutes = Minutes {
     key:     "producer_batch_minutes",
     limits:  SHORTEST,
     default: 15.0,
 };
-pub(super) const SESSION_QUIET: Decimal = Decimal {
+pub(super) const SESSION_QUIET: Minutes = Minutes {
     key:     "session_batch_minutes",
     limits:  SHORTEST,
     default: 15.0,
@@ -167,6 +169,8 @@ pub(super) const SETTINGS_VERSION: Whole = Whole {
 };
 
 // receipts
+/// The receipt checks that one attempt must have room for.
+pub(super) const RECEIPT_CHECKS_IN_ATTEMPT: u64 = 3;
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
     limits:  Limits::from(1),

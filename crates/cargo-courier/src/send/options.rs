@@ -94,12 +94,6 @@ impl SendOptions {
     }
 }
 
-fn refused_option(read_arguments: &ReadArguments) -> Option<&'static str> {
-    REFUSED_OPTIONS.iter().map(|(name, _)| *name).find(|name| {
-        read_arguments.flag(name) == Flag::Present || read_arguments.values(name).next().is_some()
-    })
-}
-
 impl TryFrom<&ReadArguments> for BodySource {
     type Error = OptionError;
 
@@ -111,6 +105,12 @@ impl TryFrom<&ReadArguments> for BodySource {
             (None, Some(path)) => Ok(Self::File(PathBuf::from(path))),
         }
     }
+}
+
+fn refused_option(read_arguments: &ReadArguments) -> Option<&'static str> {
+    REFUSED_OPTIONS.iter().map(|(name, _)| *name).find(|name| {
+        read_arguments.flag(name) == Flag::Present || read_arguments.values(name).next().is_some()
+    })
 }
 
 #[cfg(test)]

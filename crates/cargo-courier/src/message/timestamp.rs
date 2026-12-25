@@ -60,11 +60,6 @@ impl From<jiff::Timestamp> for Timestamp {
     }
 }
 
-/// The text is not an RFC 3339 time in UTC.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("`{0}` is not an RFC 3339 time with `Z`")]
-pub(crate) struct TimestampError(String);
-
 impl TryFrom<&str> for Timestamp {
     type Error = TimestampError;
 
@@ -89,6 +84,11 @@ impl Display for Timestamp {
         write!(formatter, "{:.6}", self.0)
     }
 }
+
+/// The text is not an RFC 3339 time in UTC.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`{0}` is not an RFC 3339 time with `Z`")]
+pub(crate) struct TimestampError(String);
 
 #[cfg(test)]
 #[allow(

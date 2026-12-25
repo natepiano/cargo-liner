@@ -1,15 +1,16 @@
 //! The `listen` command, which gives each wake of a sender to the Courier.
 
 use std::fs;
-use std::fs::File;
-use std::fs::TryLockError;
 use std::io;
 use std::io::Error;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Result as IoResult;
 use std::io::Write;
 use std::num::NonZeroU64;
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::process::ExitCode;
@@ -17,16 +18,20 @@ use std::process::ExitCode;
 use rustix::event;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
+use rustix::fs::FileType;
+use rustix::io as system_io;
 use rustix::io::Errno;
 use serde::Serialize;
 use serde_json::Error as SerdeError;
 
 use super::constants::ENDPOINT_FILE;
+use super::constants::ENDPOINT_FILES;
 use super::constants::GENERATION_OPTION;
 use super::constants::LISTEN_OPTIONS;
 use super::constants::NEW_ENDPOINT_FILE;
 use super::constants::PROTOCOL_VERSION;
 use super::constants::SESSION_OPTION;
+use super::constants::UNUSED_INPUT_BYTES;
 use super::constants::WAKE_LIMITS;
 use super::constants::WAKE_READ_BYTES;
 use super::constants::WAKE_SOCKET;
@@ -34,6 +39,8 @@ use super::constants::WAKE_TIMEOUT;
 use super::endpoint;
 use super::endpoint::Endpoint;
 use super::endpoint::Wake;
+use super::held_folder::HeldFolder;
+use super::held_folder::HoldError;
 use super::peer::PeerError;
 use super::peer::Program;
 use super::request::SendFolder;
@@ -44,6 +51,7 @@ use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
@@ -77,16 +85,6 @@ struct ListenOptions {
     generation: NonZeroU64,
 }
 
-#[derive(Debug, thiserror::Error)]
-enum OptionError {
-    #[error(transparent)]
-    Argument(#[from] ArgumentError),
-    #[error(transparent)]
-    Session(#[from] IdentityError),
-    #[error("`{0}` is not a delivery generation")]
-    Generation(String),
-}
-
 impl ListenOptions {
     fn read(arguments: &Arguments) -> Result<Self, OptionError> {
         let read = arguments.read(&LISTEN_OPTIONS)?;
@@ -102,11 +100,25 @@ impl ListenOptions {
 }
 
 #[derive(Debug, thiserror::Error)]
+enum OptionError {
+    #[error(transparent)]
+    Argument(#[from] ArgumentError),
+    #[error(transparent)]
+    Session(#[from] IdentityError),
+    #[error("`{0}` is not a delivery generation")]
+    Generation(String),
+}
+
+#[derive(Debug, thiserror::Error)]
 enum ListenError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error(transparent)]
     Process(#[from] ProcessError),
+    #[error(
+        "the standard input is not a pipe or a socket, so it cannot show the end of the Courier"
+    )]
+    Input,
     #[error("another process listens for this generation")]
     Held,
     #[error("the endpoint of the Courier: {0}")]
@@ -115,9 +127,18 @@ enum ListenError {
     Form(#[from] SerdeError),
 }
 
+impl From<HoldError> for ListenError {
+    fn from(error: HoldError) -> Self {
+        match error {
+            HoldError::Held => Self::Held,
+            HoldError::Io(error) => error.into(),
+        }
+    }
+}
+
 /// Why a connection gives no line to the Courier.
 #[derive(Debug, thiserror::Error)]
-enum WakeError {
+enum ReceiveError {
     #[error(transparent)]
     Peer(#[from] PeerError),
     #[error(transparent)]
@@ -136,12 +157,11 @@ struct OpenRequest {
     request_socket: PathBuf,
 }
 
-/// The endpoint of one generation. The lock on its folder permits one process, and the drop
+/// The endpoint of one generation. Its folder permits one process, and the drop of the folder
 /// removes the files of this generation only.
 struct CourierListener {
     run_root:   PathBuf,
-    folder:     PathBuf,
-    lock:       File,
+    folder:     HeldFolder,
     listener:   UnixListener,
     generation: NonZeroU64,
     program:    Program,
@@ -149,26 +169,33 @@ struct CourierListener {
 
 impl CourierListener {
     fn start(options: ListenOptions) -> Result<Self, ListenError> {
+        let input = rustix::fs::fstat(io::stdin()).map_err(Error::from)?;
+        if !matches!(
+            FileType::from_raw_mode(input.st_mode),
+            FileType::Fifo | FileType::Socket
+        ) {
+            return Err(ListenError::Input);
+        }
         let program = Program::current()?;
         let run_root = constants::run_root()?;
-        let folder = endpoint::folder(&run_root, options.generation);
-        stream::create_folder(&folder)?;
-        let lock = File::open(&folder)?;
-        lock.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => ListenError::Held,
-            TryLockError::Error(error) => error.into(),
-        })?;
-        remove_files(&folder);
-        let wake_socket = folder.join(WAKE_SOCKET);
+        let folder = HeldFolder::take(
+            &endpoint::folder(&run_root, options.generation),
+            &ENDPOINT_FILES,
+        )?;
+        let wake_socket = folder.path().join(WAKE_SOCKET);
         let listener = Self {
             listener: stream::listen(&wake_socket)?,
             run_root,
             folder,
-            lock,
             generation: options.generation,
             program,
         };
         listener.publish(options.session, wake_socket)?;
+        if let Err(error) = SendFolder::remove_left(&listener.run_root) {
+            cli::print_error(format_args!(
+                "{PROGRAM} listen: the folder of a sender that ended stays: {error}"
+            ));
+        }
         Ok(listener)
     }
 
@@ -183,81 +210,99 @@ impl CourierListener {
             start: system_process::process_start(pid, &mut budget)?,
             wake_socket,
         })?;
-        let new = self.folder.join(NEW_ENDPOINT_FILE);
+        let new = self.folder.path().join(NEW_ENDPOINT_FILE);
         fs::write(&new, endpoint)?;
-        fs::rename(new, self.folder.join(ENDPOINT_FILE))?;
+        fs::rename(new, self.folder.path().join(ENDPOINT_FILE))?;
         Ok(())
     }
 
     /// Blocks until a sender connects or the Courier process ends. It has no timer.
     fn serve(&self) -> Result<(), ListenError> {
         let input = io::stdin();
-        let mut events = PollFlags::HUP;
         loop {
             let mut sockets = [
                 PollFd::new(&self.listener, PollFlags::IN),
-                PollFd::new(&input, events),
+                PollFd::new(&input, PollFlags::IN),
             ];
-            // An input with no other end, for example `/dev/null`, is not polled again.
-            let sockets = if events.is_empty() {
-                &mut sockets[..1]
-            } else {
-                &mut sockets[..]
-            };
-            match event::poll(sockets, None) {
+            match event::poll(&mut sockets, None) {
                 Ok(_) => {},
                 Err(Errno::INTR) => continue,
                 Err(error) => return Err(Error::from(error).into()),
             }
-            if let Some(input) = sockets.get(1).map(PollFd::revents) {
-                if input.contains(PollFlags::HUP) {
-                    return Ok(());
-                }
-                if !input.is_empty() {
-                    events = PollFlags::empty();
-                }
+            if !sockets[1].revents().is_empty() && has_ended(&input)? {
+                return Ok(());
             }
             if let Some(stream) = stream::accept(&self.listener)? {
-                match self.receive(&stream) {
+                match self.receive(&stream, &input) {
                     Ok(request) => print(&request)?,
-                    Err(error) => eprintln!("{PROGRAM} listen: {error}"),
+                    Err(error) => {
+                        cli::print_error(format_args!("{PROGRAM} listen: {error}"));
+                    },
                 }
             }
         }
     }
 
-    fn receive(&self, stream: &UnixStream) -> Result<OpenRequest, WakeError> {
+    fn receive(&self, stream: &UnixStream, input: &impl AsFd) -> Result<OpenRequest, ReceiveError> {
         let mut budget = wake_budget();
         self.program.require(stream)?;
-        let timed = TimedStream::new(stream, budget.deadline);
-        let text = bounded::read_capped(timed, WAKE_LIMITS.bytes, &mut budget)?;
+        let reader = WakeReader {
+            stream,
+            input,
+            deadline: budget.deadline,
+        };
+        let text = bounded::read_capped(reader, WAKE_LIMITS.bytes, &mut budget)?;
         let wake: Wake = json_shape::parse(&text, WAKE_LIMITS)?;
         if wake.version != PROTOCOL_VERSION || wake.generation != self.generation {
-            return Err(WakeError::OtherCourier);
+            return Err(ReceiveError::OtherCourier);
         }
         SendFolder::around(&self.run_root, &wake.request_socket)
             .filter(|folder| folder.request_socket() == wake.request_socket)
-            .ok_or(WakeError::NoRequest)?;
+            .ok_or(ReceiveError::NoRequest)?;
         Ok(OpenRequest {
             request_socket: wake.request_socket,
         })
     }
 }
 
-impl Drop for CourierListener {
-    fn drop(&mut self) {
-        remove_files(&self.folder);
-        // The folder stays when it holds a file of another program.
-        let _ = fs::remove_dir(&self.folder);
-        let _ = self.lock.unlock();
+/// The bytes of one wake. The end of `input` ends the wait for them. A sender that stopped before
+/// its wake then does not keep the folder from the next `listen` process.
+struct WakeReader<'wake, Input> {
+    stream:   &'wake UnixStream,
+    input:    &'wake Input,
+    deadline: Deadline,
+}
+
+impl<Input: AsFd> Read for WakeReader<'_, Input> {
+    fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
+        loop {
+            let mut sockets = [
+                PollFd::new(self.stream, PollFlags::IN),
+                PollFd::new(self.input, PollFlags::IN),
+            ];
+            stream::wait(&mut sockets, &self.deadline)?;
+            let [stream_ready, input_ready] = sockets.map(|socket| !socket.revents().is_empty());
+            if input_ready && has_ended(self.input)? {
+                return Err(Error::new(
+                    ErrorKind::BrokenPipe,
+                    "the Courier ended before the wake arrived",
+                ));
+            }
+            if stream_ready {
+                return TimedStream::new(self.stream, self.deadline).read(buffer);
+            }
+        }
     }
 }
 
-/// Removes the files of a `listen` process that ended. The caller has the lock of `folder`.
-fn remove_files(folder: &Path) {
-    for name in [ENDPOINT_FILE, NEW_ENDPOINT_FILE, WAKE_SOCKET] {
-        // An absent file is the usual case, and the next use of the path shows another error.
-        let _ = fs::remove_file(folder.join(name));
+/// Reads the part of `input` that is ready and discards it. Data that stays there makes each
+/// `poll` return at once, and the end of the input is behind it.
+fn has_ended(input: &impl AsFd) -> IoResult<bool> {
+    match system_io::read(input, &mut [0; UNUSED_INPUT_BYTES]) {
+        Ok(count) => Ok(count == 0),
+        Err(Errno::CONNRESET) => Ok(true),
+        Err(Errno::INTR | Errno::AGAIN) => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -273,5 +318,53 @@ fn wake_budget() -> Budget {
     Budget {
         reads:    ReadAllowance::new(WAKE_READ_BYTES),
         deadline: Deadline::after(WAKE_TIMEOUT),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    use super::WakeReader;
+    use crate::budget::tests;
+
+    const WAKE: &[u8] = b"wake";
+
+    #[test]
+    fn the_end_of_the_input_ends_the_wait_for_a_silent_sender() {
+        let (_sender, stream) = UnixStream::pair().unwrap();
+        let (courier, input) = UnixStream::pair().unwrap();
+        drop(courier);
+        let mut reader = WakeReader {
+            stream:   &stream,
+            input:    &input,
+            deadline: tests::ample().deadline,
+        };
+        let error = reader.read(&mut [0; WAKE.len()]).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn data_in_the_input_does_not_end_a_wake() {
+        let (mut sender, stream) = UnixStream::pair().unwrap();
+        let (mut courier, input) = UnixStream::pair().unwrap();
+        courier.write_all(b"text").unwrap();
+        sender.write_all(WAKE).unwrap();
+        drop(sender);
+        let mut reader = WakeReader {
+            stream:   &stream,
+            input:    &input,
+            deadline: tests::ample().deadline,
+        };
+        let mut wake = Vec::new();
+        reader.read_to_end(&mut wake).unwrap();
+        assert_eq!(wake, WAKE);
     }
 }

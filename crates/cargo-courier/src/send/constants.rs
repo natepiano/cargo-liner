@@ -16,7 +16,7 @@ pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (HUMAN, OptionForm::Flag),
     (MACHINE, OptionForm::Value),
     (SUMMARY, OptionForm::Value),
-    (TEXT, OptionForm::Value),
+    (TEXT, OptionForm::Text),
     (TIMEOUT, OptionForm::Value),
     (TO, OptionForm::Value),
     (URGENT, OptionForm::Flag),

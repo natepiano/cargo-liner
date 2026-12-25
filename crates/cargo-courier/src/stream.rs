@@ -10,6 +10,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::path::PathBuf;
 
 use rustix::event;
 use rustix::event::PollFd;
@@ -25,6 +26,7 @@ use rustix::net::SocketType;
 
 use crate::budget::Deadline;
 use crate::constants::PRIVATE_FOLDER_MODE;
+use crate::constants::SOCKET_PATH_BYTES;
 
 /// Limits each transfer of a nonblocking socket to the time that the attempt still has.
 ///
@@ -73,6 +75,11 @@ impl Write for TimedStream<'_> {
     fn flush(&mut self) -> IoResult<()> { Ok(()) }
 }
 
+/// The system has a fixed length for the address of a local socket.
+#[derive(Debug, thiserror::Error)]
+#[error("the socket path `{}` has more than {} bytes", .0.display(), SOCKET_PATH_BYTES - 1)]
+struct SocketPathError(PathBuf);
+
 /// Waits until one of `sockets` is ready. A signal can end the wait early.
 pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
     match event::poll(sockets, Some(&time_left(deadline)?)) {
@@ -84,6 +91,7 @@ pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<
 /// Connects without a wait. `UnixStream::connect` has no time limit, and it waits while the queue
 /// of the listener is full.
 pub(crate) fn connect(path: &Path) -> IoResult<UnixStream> {
+    require_short(path)?;
     let address = SocketAddrUnix::new(path)?;
     let socket = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     io::fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
@@ -102,6 +110,7 @@ pub(crate) fn create_folder(folder: &Path) -> IoResult<()> {
 }
 
 pub(crate) fn listen(path: &Path) -> IoResult<UnixListener> {
+    require_short(path)?;
     let listener = UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -126,9 +135,56 @@ pub(crate) fn accept(listener: &UnixListener) -> IoResult<Option<UnixStream>> {
     }
 }
 
+/// The error of the system names neither the path nor the limit.
+fn require_short(path: &Path) -> IoResult<()> {
+    if path.as_os_str().len() < SOCKET_PATH_BYTES {
+        Ok(())
+    } else {
+        Err(Error::new(
+            ErrorKind::InvalidFilename,
+            SocketPathError(path.to_owned()),
+        ))
+    }
+}
+
 fn time_left(deadline: &Deadline) -> IoResult<Timespec> {
     let time_left = deadline
         .remaining()
         .map_err(|error| Error::new(ErrorKind::TimedOut, error))?;
     Timespec::try_from(time_left).map_err(Error::other)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::io::ErrorKind;
+    use std::path::Path;
+
+    use super::SOCKET_PATH_BYTES;
+    use super::connect;
+    use super::listen;
+
+    #[test]
+    fn a_path_that_is_too_long_is_named_with_its_limit() {
+        let path = "a".repeat(SOCKET_PATH_BYTES);
+        let errors = [
+            connect(Path::new(&path)).unwrap_err(),
+            listen(Path::new(&path)).unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(error.kind(), ErrorKind::InvalidFilename);
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the socket path `{path}` has more than {} bytes",
+                    SOCKET_PATH_BYTES - 1
+                )
+            );
+        }
+        let error = connect(Path::new(&path[1..])).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+    }
 }

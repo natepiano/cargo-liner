@@ -17,6 +17,7 @@ use super::constants::DESCENT_STEPS;
 use super::constants::ENDPOINT_FILE;
 use super::constants::ENDPOINT_LIMITS;
 use super::constants::PROTOCOL_VERSION;
+use super::held_folder::HeldFolder;
 use super::peer::PeerError;
 use crate::bounded;
 use crate::bounded::ReadError;
@@ -44,39 +45,6 @@ pub(super) struct Endpoint {
     pub(super) wake_socket: PathBuf,
 }
 
-/// Why the duty holder has no usable endpoint.
-#[derive(Debug, thiserror::Error)]
-pub(super) enum EndpointError {
-    #[error("the Courier has no endpoint for its generation")]
-    Absent,
-    #[error("the endpoint of the Courier is not readable")]
-    Read(#[from] ReadError),
-    #[error("the endpoint of the Courier has an unknown form")]
-    Form(#[from] JsonError),
-    #[error("the endpoint is not the one of the duty holder")]
-    OtherCourier,
-    #[error(transparent)]
-    Peer(#[from] PeerError),
-}
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum WakeError {
-    #[error("write the wake")]
-    Form(#[from] SerdeError),
-    #[error("the Courier does not accept the wake")]
-    Read(#[from] ReadError),
-}
-
-/// The call that names an open request. It carries no message text.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Wake {
-    #[serde(rename = "v")]
-    pub(super) version:        u64,
-    pub(super) generation:     NonZeroU64,
-    pub(super) request_socket: PathBuf,
-}
-
 impl Endpoint {
     /// Reads the endpoint of `holder` and requires that its Courier process runs.
     pub(super) fn of_holder(
@@ -96,6 +64,16 @@ impl Endpoint {
         }
         endpoint.require_live(budget)?;
         Ok(endpoint)
+    }
+
+    /// Requires that a `listen` process of this generation runs. The file of a `listen` that a
+    /// signal ended stays while the Courier runs, but its lock on the folder does not.
+    pub(super) fn require_listener(&self, run_root: &Path) -> Result<(), EndpointError> {
+        if HeldFolder::is_held(&folder(run_root, self.generation)).map_err(ReadError::Io)? {
+            Ok(())
+        } else {
+            Err(EndpointError::NoListener)
+        }
     }
 
     pub(super) fn require_live(&self, budget: &mut Budget) -> Result<(), PeerError> {
@@ -140,6 +118,41 @@ impl Endpoint {
         bounded::read_capped(timed, 0, budget)?;
         Ok(())
     }
+}
+
+/// Why the duty holder has no usable endpoint.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum EndpointError {
+    #[error("the Courier has no endpoint for its generation")]
+    Absent,
+    #[error("the endpoint of the Courier is not readable")]
+    Read(#[from] ReadError),
+    #[error("the endpoint of the Courier has an unknown form")]
+    Form(#[from] JsonError),
+    #[error("the endpoint is not the one of the duty holder")]
+    OtherCourier,
+    #[error("no `listen` process runs for the generation of the Courier")]
+    NoListener,
+    #[error(transparent)]
+    Peer(#[from] PeerError),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WakeError {
+    #[error("write the wake")]
+    Form(#[from] SerdeError),
+    #[error("the Courier does not accept the wake")]
+    Read(#[from] ReadError),
+}
+
+/// The call that names an open request. It carries no message text.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Wake {
+    #[serde(rename = "v")]
+    pub(super) version:        u64,
+    pub(super) generation:     NonZeroU64,
+    pub(super) request_socket: PathBuf,
 }
 
 /// The folder of the Courier with this `generation`.

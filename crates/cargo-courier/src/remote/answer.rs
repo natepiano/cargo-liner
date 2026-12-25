@@ -16,6 +16,7 @@ use crate::outcome::HandoffWait;
 pub(crate) enum Answer {
     /// The mailbox stored the message now.
     Kept {
+        /// What the message waits for. It is absent for a message that goes at once.
         wait: Option<HandoffWait>,
     },
     /// The repeat rule held this copy.
@@ -113,7 +114,58 @@ pub(super) fn detail(error: impl Into<Error>) -> String {
 #[cfg(test)]
 mod tests {
     use super::Answer;
+    use crate::identity::DeliveryId;
     use crate::mailbox::AdmitRefusal;
+    use crate::mailbox::MailboxError;
+    use crate::mailbox::StoredResult;
+    use crate::message::Timestamp;
+
+    #[test]
+    fn each_stored_result_has_its_answer() {
+        let at = Timestamp::now();
+        let delivery = DeliveryId::new();
+        for (result, answer) in [
+            (StoredResult::Saved, Answer::Saved),
+            (StoredResult::Claimed { delivery }, Answer::Claimed),
+            (StoredResult::Confirmed { at }, Answer::Confirmed),
+            (
+                StoredResult::Failed { at },
+                Answer::Failed {
+                    detail: format!("the delivery failed at {at}"),
+                },
+            ),
+            (StoredResult::Unknown, Answer::NoRecord),
+        ] {
+            assert_eq!(Answer::from(result), answer);
+        }
+    }
+
+    #[test]
+    fn each_refusal_has_its_answer() {
+        for refusal in [
+            AdmitRefusal::RoutineFull,
+            AdmitRefusal::UrgentReserveFull,
+            AdmitRefusal::ReceiptPageFull,
+            AdmitRefusal::IdReused,
+            AdmitRefusal::Expired,
+            AdmitRefusal::ClockSkew,
+            AdmitRefusal::StaleGeneration,
+        ] {
+            let detail = refusal.to_string();
+            assert_eq!(Answer::from(refusal), Answer::Refused { detail });
+        }
+        for refusal in [
+            AdmitRefusal::Inconsistent,
+            AdmitRefusal::Storage(MailboxError::ScheduleMissing),
+        ] {
+            let detail = refusal.to_string();
+            assert_eq!(Answer::from(refusal), Answer::Failed { detail });
+        }
+        let held = AdmitRefusal::RepeatHeld { copy: 3 };
+        let detail = held.to_string();
+        assert_eq!(Answer::from(held), Answer::Held { detail });
+        assert_eq!(Answer::from(AdmitRefusal::InProgress), Answer::InProgress);
+    }
 
     #[test]
     fn an_unsettled_admission_is_unknown_and_not_a_failure() {

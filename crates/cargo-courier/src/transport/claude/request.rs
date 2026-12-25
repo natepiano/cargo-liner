@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Error;
+use std::io::Result as IoResult;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -20,49 +21,76 @@ use super::constants::NOT_FOUND;
 use super::constants::OK;
 use super::constants::POST_VERIFY;
 use super::constants::PROTOCOL_VERSION;
+use super::constants::REQUEST_FILES;
 use super::constants::REQUEST_SOCKET;
-use super::constants::SEND_FOLDER;
 use super::constants::SUMMARY_CHARACTERS;
 use super::constants::UDS_PREFIX;
 use super::constants::VERIFY_LIMITS;
+use super::courier_end::CourierEnd;
+use super::courier_end::WaitError;
 use super::endpoint::Endpoint;
+use super::held_folder::HeldFolder;
+use super::held_folder::HoldError;
 use super::http;
-use super::http::HttpError;
 use super::http::HttpMessage;
+use super::http::IncomingMessage;
+use super::http::ParsedMessage;
 use super::peer::PeerError;
 use super::peer::Program;
 use crate::bounded::json_shape;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::NativeId;
 use crate::process;
 use crate::process::ProcessError;
 use crate::stream;
+use crate::stream::TimedStream;
 use crate::transport::Submission;
 
-/// The folder with the two sockets of one request.
+/// The path of the folder with the two sockets of one request. The path is short, because the
+/// system limits the path of a socket.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SendFolder(PathBuf);
 
 impl SendFolder {
     pub(super) fn new(run_root: &Path, delivery: DeliveryId) -> Self {
-        Self(run_root.join(SEND_FOLDER).join(delivery.to_string()))
+        Self(run_root.join(delivery.compact()))
     }
 
     /// The folder that can hold `socket`. The caller compares the path of the socket.
     pub(super) fn around(run_root: &Path, socket: &Path) -> Option<Self> {
         let name = socket.parent()?.file_name()?.to_str()?;
-        DeliveryId::try_from(name)
-            .ok()
-            .map(|delivery| Self::new(run_root, delivery))
+        DeliveryId::from_compact(name).map(|delivery| Self::new(run_root, delivery))
     }
 
-    /// Whether `address` is a socket below the folder of the requests.
+    /// Removes the folder of each sender that ended without its own removal. A folder that stays
+    /// does not stop the removal of the others, and the last error is the result.
+    pub(super) fn remove_left(run_root: &Path) -> Result<(), Error> {
+        let mut result = Ok(());
+        for entry in fs::read_dir(run_root)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(delivery) = name.to_str().and_then(DeliveryId::from_compact) else {
+                continue;
+            };
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let folder = Self::new(run_root, delivery);
+            if let Err(HoldError::Io(error)) = HeldFolder::remove_left(folder.0, &REQUEST_FILES) {
+                result = Err(error);
+            }
+        }
+        result
+    }
+
+    /// Whether `address` is a path below the folder of the sockets.
     pub(super) fn covers(run_root: &Path, address: &str) -> bool {
         address
             .strip_prefix(UDS_PREFIX)
-            .is_some_and(|path| Path::new(path).starts_with(run_root.join(SEND_FOLDER)))
+            .is_some_and(|path| Path::new(path).starts_with(run_root))
     }
 
     /// The folder of the request with this address.
@@ -112,11 +140,16 @@ struct RequestBody<'request> {
     summary:  String,
 }
 
-/// Something that the sender gives one time.
+/// The state of a thing that the sender gives one time: the text of the request or the approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Single {
     Open,
     Used,
+}
+
+impl Single {
+    /// Gives the state before this use.
+    const fn take(&mut self) -> Self { std::mem::replace(self, Self::Used) }
 }
 
 /// The process that calls the sender.
@@ -126,34 +159,59 @@ enum Caller {
     HookCheck,
 }
 
+/// A call whose message can still be incomplete.
+struct Call {
+    stream:  UnixStream,
+    caller:  Caller,
+    message: IncomingMessage,
+}
+
+/// An accepted connection of a permitted caller.
+enum Connection {
+    Call(Call),
+    /// The Courier delivers the request on this connection.
+    Delivery(UnixStream),
+}
+
+impl Connection {
+    const fn stream(&self) -> &UnixStream {
+        match self {
+            Self::Call(call) => &call.stream,
+            Self::Delivery(stream) => stream,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(super) enum RequestError {
     #[error(transparent)]
     Process(#[from] ProcessError),
+    #[error("another sender holds the folder of this request")]
+    Held,
     #[error("the sockets of the request")]
     Io(#[from] Error),
 }
 
-/// Why a call gets no reply.
-#[derive(Debug, thiserror::Error)]
-enum CallError {
-    #[error(transparent)]
-    Peer(#[from] PeerError),
-    #[error(transparent)]
-    Http(#[from] HttpError),
-    #[error("write the reply")]
-    Form(#[from] SerdeError),
-    #[error("write the reply")]
-    Io(#[from] Error),
+impl From<HoldError> for RequestError {
+    fn from(error: HoldError) -> Self {
+        match error {
+            HoldError::Held => Self::Held,
+            HoldError::Io(error) => error.into(),
+        }
+    }
 }
 
-/// One request that exists only in the memory of the sender. The drop removes its sockets.
+/// One request that exists only in the memory of the sender.
 pub(super) struct PendingRequest<'request> {
     folder:        SendFolder,
+    /// The drop removes the sockets.
+    _held:         HeldFolder,
     /// Answers `GET /request` and `POST /verify`.
     calls:         UnixListener,
     /// Takes the native request of the Courier.
     deliveries:    UnixListener,
+    /// The accepted connections that gave no complete message yet.
+    waiting:       Vec<Connection>,
     courier:       &'request Endpoint,
     program:       Program,
     submission:    &'request Submission,
@@ -170,17 +228,9 @@ impl<'request> PendingRequest<'request> {
     ) -> Result<Self, RequestError> {
         let program = Program::current()?;
         let folder = SendFolder::new(run_root, submission.delivery);
-        stream::create_folder(&folder.0)?;
-        let sockets = stream::listen(&folder.request_socket()).and_then(|calls| {
-            stream::listen(&folder.deliver_socket()).map(|deliveries| (calls, deliveries))
-        });
-        let (calls, deliveries) = match sockets {
-            Ok(sockets) => sockets,
-            Err(error) => {
-                remove(&folder);
-                return Err(error.into());
-            },
-        };
+        let held = HeldFolder::take(&folder.0, &REQUEST_FILES)?;
+        let calls = stream::listen(&folder.request_socket())?;
+        let deliveries = stream::listen(&folder.deliver_socket())?;
         Ok(Self {
             approved_call: ToolCallFacts {
                 session:       courier.session.clone(),
@@ -189,8 +239,10 @@ impl<'request> PendingRequest<'request> {
                 message_bytes: submission.text.len(),
             },
             folder,
+            _held: held,
             calls,
             deliveries,
+            waiting: Vec::new(),
             courier,
             program,
             submission,
@@ -201,23 +253,12 @@ impl<'request> PendingRequest<'request> {
 
     pub(super) fn socket(&self) -> PathBuf { self.folder.request_socket() }
 
-    /// Answers the calls until the Courier connects to deliver the request. A connection of
-    /// another process is closed.
-    pub(super) fn serve(&mut self, budget: &mut Budget) -> Result<UnixStream, Error> {
+    /// Answers the calls until the Courier starts to deliver the request. A connection that sends
+    /// nothing does not stop another one, and the end of the Courier ends the wait.
+    pub(super) fn serve(&mut self, budget: &mut Budget) -> Result<UnixStream, WaitError> {
+        let end = CourierEnd::watch(self.courier, budget)?;
         loop {
-            stream::wait(
-                &mut [
-                    PollFd::new(&self.calls, PollFlags::IN),
-                    PollFd::new(&self.deliveries, PollFlags::IN),
-                ],
-                &budget.deadline,
-            )?;
-            if let Some(stream) = stream::accept(&self.calls)? {
-                // A call that fails gets no reply, and the request stays open for the next call.
-                let _ = self.answer(&stream, budget);
-            } else if let Some(stream) = stream::accept(&self.deliveries)?
-                && matches!(self.caller(&stream, budget), Ok(Caller::Courier))
-            {
+            if let Some(stream) = self.next_delivery(&end, budget)? {
                 return Ok(stream);
             }
         }
@@ -226,10 +267,76 @@ impl<'request> PendingRequest<'request> {
     /// Whether a hook check got the one approval.
     pub(super) fn is_approved(&self) -> bool { self.approval == Single::Used }
 
-    fn answer(&mut self, stream: &UnixStream, budget: &mut Budget) -> Result<(), CallError> {
-        let caller = self.caller(stream, budget)?;
-        let message = HttpMessage::read(stream, budget)?;
-        let (status, body) = match (caller, message.start_line.as_str()) {
+    /// Waits one time and does the work of one connection. It gives a delivery that has bytes or
+    /// that closed.
+    fn next_delivery(
+        &mut self,
+        end: &CourierEnd,
+        budget: &mut Budget,
+    ) -> Result<Option<UnixStream>, WaitError> {
+        let mut sockets = vec![
+            PollFd::new(&self.calls, PollFlags::IN),
+            PollFd::new(&self.deliveries, PollFlags::IN),
+        ];
+        let listeners = sockets.len();
+        sockets.extend(
+            self.waiting
+                .iter()
+                .map(|connection| PollFd::new(connection.stream(), PollFlags::IN)),
+        );
+        end.wait(&mut sockets, budget)?;
+        let ready = sockets
+            .iter()
+            .skip(listeners)
+            .position(|socket| !socket.revents().is_empty());
+        if let Some(index) = ready {
+            let connection = self.waiting.remove(index);
+            return Ok(self.advance(connection, budget));
+        }
+        self.accept(budget)?;
+        Ok(None)
+    }
+
+    /// Accepts one connection of each socket. A connection of another process is closed.
+    fn accept(&mut self, budget: &mut Budget) -> IoResult<()> {
+        if let Some(stream) = stream::accept(&self.calls)?
+            && let Ok(caller) = self.caller(&stream, budget)
+        {
+            self.waiting.push(Connection::Call(Call {
+                stream,
+                caller,
+                message: IncomingMessage::default(),
+            }));
+        }
+        if let Some(stream) = stream::accept(&self.deliveries)?
+            && matches!(self.caller(&stream, budget), Ok(Caller::Courier))
+        {
+            self.waiting.push(Connection::Delivery(stream));
+        }
+        Ok(())
+    }
+
+    /// Reads the part of a call that arrived and answers a complete call. A delivery is the result.
+    fn advance(&mut self, connection: Connection, budget: &mut Budget) -> Option<UnixStream> {
+        let mut call = match connection {
+            Connection::Call(call) => call,
+            Connection::Delivery(stream) => return Some(stream),
+        };
+        let timed = TimedStream::new(&call.stream, budget.deadline);
+        match call.message.read_from(timed, &mut budget.reads) {
+            Ok(ParsedMessage::Incomplete) => self.waiting.push(Connection::Call(call)),
+            Ok(ParsedMessage::Complete(message)) => {
+                // A failed write concerns only this call.
+                let _ = self.answer(&call, &message, budget.deadline);
+            },
+            // A call that fails gets no reply, and the request stays open for the next call.
+            Err(_) => {},
+        }
+        None
+    }
+
+    fn answer(&mut self, call: &Call, message: &HttpMessage, deadline: Deadline) -> IoResult<()> {
+        let (status, body) = match (call.caller, message.start_line.as_str()) {
             (Caller::Courier, GET_REQUEST) => match self.body.take() {
                 Single::Open => (OK, self.body()?),
                 Single::Used => (CONFLICT, Vec::new()),
@@ -239,7 +346,7 @@ impl<'request> PendingRequest<'request> {
             },
             _ => (NOT_FOUND, Vec::new()),
         };
-        Ok(http::write(stream, status, &body, budget.deadline)?)
+        http::write(&call.stream, status, &body, deadline)
     }
 
     fn body(&self) -> Result<Vec<u8>, SerdeError> {
@@ -284,30 +391,23 @@ impl<'request> PendingRequest<'request> {
     }
 }
 
-impl Drop for PendingRequest<'_> {
-    fn drop(&mut self) { remove(&self.folder); }
-}
-
-impl Single {
-    /// Gives the state before this use.
-    const fn take(&mut self) -> Self { std::mem::replace(self, Self::Used) }
-}
-
-/// A folder that stays holds two sockets with no listener and no text.
-fn remove(folder: &SendFolder) { let _ = fs::remove_dir_all(&folder.0); }
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::fs;
+    use std::io::Read;
     use std::io::Write;
+    use std::num::NonZeroU64;
+    use std::os::unix::fs as unix_fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process as unix_process;
     use std::path::Path;
     use std::path::PathBuf;
-    use std::process::Child;
     use std::process::Command;
     use std::process::Stdio;
     use std::time::Duration;
@@ -317,34 +417,57 @@ mod tests {
     use tempfile::TempDir;
 
     use super::CONFLICT;
+    use super::CourierEnd;
     use super::DELIVER_SOCKET;
     use super::Decision;
     use super::Endpoint;
     use super::GET_REQUEST;
-    use super::HttpError;
     use super::HttpMessage;
     use super::NOT_FOUND;
     use super::OK;
     use super::POST_VERIFY;
+    use super::PROTOCOL_VERSION;
+    use super::PeerError;
     use super::PendingRequest;
     use super::REQUEST_SOCKET;
-    use super::SEND_FOLDER;
+    use super::RequestError;
     use super::SendFolder;
     use super::UDS_PREFIX;
+    use super::WaitError;
     use super::http;
+    use crate::budget::Budget;
     use crate::budget::Deadline;
+    use crate::budget::ReadAllowance;
     use crate::budget::tests;
+    use crate::constants::MACOS_SOCKET_PATH_BYTES;
     use crate::constants::PRIVATE_FOLDER_MODE;
+    use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::DeliveryId;
     use crate::identity::NativeId;
     use crate::process;
     use crate::process::Pid;
+    use crate::shared_fixture;
     use crate::stream;
     use crate::transport::Submission;
     use crate::transport::claude::constants::CONTENT_LENGTH;
     use crate::transport::claude::constants::MESSAGE_BYTES;
-    use crate::transport::claude::route_tests;
+    use crate::transport::claude::constants::WAKE_SOCKET;
+    use crate::transport::claude::endpoint;
+    use crate::transport::claude::fixture;
+    use crate::transport::claude::fixture::OwnedChild;
+    use crate::transport::claude::fixture::Peer;
+    use crate::transport::claude::http::HttpError;
 
+    const FIRST_BYTE: &[u8; 1] = b"a";
+    const FIRST_LINE: &str = "first line";
+    /// The folder of the sockets of a macOS user with a long name.
+    const MACOS_RUN_ROOT: &str = "/Users/long-name-of/.local/state/cargo-courier/run";
+    /// The bytes that stay free in each socket path on macOS.
+    const MACOS_SPARE_BYTES: usize = 16;
+    /// The name of a file or a folder that is not from a sender.
+    const OTHER_NAME: &str = "other";
+    const RUN_ROOT: &str = "/run/courier";
+    const SESSION: &str = "session:c-1";
     const TEXT: &str = "first line\nsecond line";
 
     /// A request for a Courier with the process `pid`.
@@ -358,15 +481,15 @@ mod tests {
         fn new(pid: u32) -> Self {
             let pid = Pid::from(pid);
             Self {
-                folder:     route_tests::short_folder(),
+                folder:     fixture::short_folder(),
                 courier:    Endpoint {
                     generation: 4.try_into().unwrap(),
-                    session: NativeId::try_from("session:c-1").unwrap(),
+                    session: NativeId::try_from(SESSION).unwrap(),
                     pid,
                     start: process::process_start(pid, &mut tests::ample()).unwrap(),
                     wake_socket: PathBuf::new(),
                 },
-                submission: route_tests::submission(TEXT),
+                submission: fixture::submission(TEXT),
             }
         }
 
@@ -382,16 +505,23 @@ mod tests {
 
         /// The approved call with the values of `changes`.
         fn facts(&self, changes: &Value) -> Vec<u8> {
-            let mut facts = json!({
-                "session": "session:c-1",
+            let facts = json!({
+                "session": SESSION,
                 "to": SendFolder::new(self.folder.path(), self.submission.delivery).address(),
                 "message_sha256": self.submission.checksum,
                 "message_bytes": TEXT.len(),
             });
-            for (key, value) in changes.as_object().unwrap() {
-                facts[key] = value.clone();
-            }
-            facts.to_string().into_bytes()
+            shared_fixture::changed(facts, changes)
+                .to_string()
+                .into_bytes()
+        }
+    }
+
+    /// Does the work of each accepted call.
+    fn finish_calls(request: &mut PendingRequest<'_>, budget: &mut Budget) {
+        while !request.waiting.is_empty() {
+            let connection = request.waiting.remove(0);
+            assert!(request.advance(connection, budget).is_none());
         }
     }
 
@@ -410,13 +540,20 @@ mod tests {
             })
             .collect();
         for _ in calls {
-            let call = stream::accept(&request.calls).unwrap().unwrap();
-            let _ = request.answer(&call, &mut budget);
+            request.accept(&mut budget).unwrap();
         }
+        finish_calls(request, &mut budget);
         callers
             .iter()
             .map(|caller| HttpMessage::read(caller, &mut budget))
             .collect()
+    }
+
+    /// Connects as the Courier and sends the first byte of a delivery.
+    fn start_delivery(request: &PendingRequest<'_>) -> UnixStream {
+        let mut stream = stream::connect(&request.folder.deliver_socket()).unwrap();
+        stream.write_all(FIRST_BYTE).unwrap();
+        stream
     }
 
     fn decision(answer: Result<HttpMessage, HttpError>) -> Decision {
@@ -446,7 +583,7 @@ mod tests {
         for changes in [
             json!({ "session": "session:c-2" }),
             json!({ "to": SendFolder::new(fixture.folder.path(), DeliveryId::new()).address() }),
-            json!({ "message_sha256": route_tests::submission("other").checksum }),
+            json!({ "message_sha256": fixture::submission("other").checksum }),
             json!({ "message_bytes": TEXT.len() + 1 }),
             json!({ "message_bytes": null }),
             json!({ "other": 1 }),
@@ -476,11 +613,11 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&first.body).unwrap(),
             json!({
-                "v": 1,
+                "v": PROTOCOL_VERSION,
                 "delivery": fixture.submission.delivery.to_string(),
                 "to": folder.address(),
                 "message": TEXT,
-                "summary": "first line",
+                "summary": FIRST_LINE,
             })
         );
         assert_eq!(answers.next().unwrap().start_line, CONFLICT);
@@ -507,42 +644,41 @@ mod tests {
     fn a_large_call_gets_no_answer() {
         let fixture = Fixture::called_by_hook_check();
         let mut request = fixture.open();
-        let head = format!(
-            "{POST_VERIFY}\r\n{CONTENT_LENGTH}: {}\r\n\r\n",
-            MESSAGE_BYTES + 1
-        );
-        let mut caller = stream::connect(&request.socket()).unwrap();
-        caller.write_all(head.as_bytes()).unwrap();
-        let call = stream::accept(&request.calls).unwrap().unwrap();
+        // The approved call has spaces after it. Its body is in the limit, but not with its head.
+        let mut facts = fixture.facts(&json!({}));
+        facts.resize(MESSAGE_BYTES, b' ');
+        let mut call =
+            format!("{POST_VERIFY}\r\n{CONTENT_LENGTH}: {MESSAGE_BYTES}\r\n\r\n").into_bytes();
+        call.extend(facts);
+        let caller = UnixStream::connect(request.socket()).unwrap();
+        let caller = Peer::start(caller, move |mut stream| {
+            let mut reply = Vec::new();
+            // The sender can close the connection before the end of the call.
+            let _ = stream.write_all(&call);
+            let _ = stream.read_to_end(&mut reply);
+            reply
+        });
         let mut budget = tests::ample();
-        assert!(request.answer(&call, &mut budget).is_err());
-        drop(call);
-        assert!(HttpMessage::read(&caller, &mut budget).is_err());
+        request.accept(&mut budget).unwrap();
+        finish_calls(&mut request, &mut budget);
+        assert_eq!(caller.join(), b"");
         assert!(!request.is_approved());
     }
 
-    /// A process that is not a parent of this one. The drop ends its input and so the process.
-    struct Stranger(Child);
-
-    impl Stranger {
-        fn start() -> Self {
-            Self(
-                Command::new("cat")
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
-                    .spawn()
-                    .unwrap(),
-            )
-        }
-    }
-
-    impl Drop for Stranger {
-        fn drop(&mut self) { let _ = self.0.wait(); }
+    /// A process that is not a parent of this one.
+    fn stranger() -> OwnedChild {
+        OwnedChild(
+            Command::new("cat")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
     }
 
     #[test]
     fn a_process_of_another_courier_gets_no_answer() {
-        let stranger = Stranger::start();
+        let stranger = stranger();
         let other = Fixture::new(stranger.0.id());
         let mut replaced = Fixture::called_by_courier();
         replaced.courier.start = serde_json::from_value(json!("1")).unwrap();
@@ -560,14 +696,76 @@ mod tests {
         let hook_check = Fixture::called_by_hook_check();
         let mut request = hook_check.open();
         let _caller = stream::connect(&request.folder.deliver_socket()).unwrap();
-        let mut budget = tests::ample();
-        budget.deadline = Deadline::after(Duration::from_millis(100));
-        assert!(request.serve(&mut budget).is_err());
+        request.accept(&mut tests::ample()).unwrap();
+        assert!(request.waiting.is_empty());
 
         let courier = Fixture::called_by_courier();
         let mut request = courier.open();
-        let _caller = stream::connect(&request.folder.deliver_socket()).unwrap();
+        let _caller = start_delivery(&request);
         assert!(request.serve(&mut tests::ample()).is_ok());
+    }
+
+    #[test]
+    fn the_end_of_the_budget_is_not_the_end_of_the_courier() {
+        let fixture = Fixture::called_by_courier();
+        let mut request = fixture.open();
+        let end = CourierEnd::watch(&fixture.courier, &mut tests::ample()).unwrap();
+        let mut late = tests::ample();
+        late.deadline = Deadline::after(Duration::ZERO);
+        assert!(matches!(
+            request.next_delivery(&end, &mut late),
+            Err(WaitError::Io(_))
+        ));
+        assert!(matches!(request.serve(&mut late), Err(WaitError::Io(_))));
+
+        // The wait starts, or the deadline passes before it. The result is the same.
+        let mut short = tests::ample();
+        short.deadline = Deadline::after(2 * SHUTDOWN_HEADROOM);
+        assert!(matches!(request.serve(&mut short), Err(WaitError::Io(_))));
+
+        let mut without_reads = tests::ample();
+        without_reads.reads = ReadAllowance::new(0);
+        assert!(matches!(
+            request.serve(&mut without_reads),
+            Err(WaitError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn a_connection_that_sends_nothing_does_not_stop_another() {
+        let fixture = Fixture::called_by_courier();
+        let mut request = fixture.open();
+        let mut budget = tests::ample();
+        let _silent_call = stream::connect(&request.socket()).unwrap();
+        let _silent_delivery = stream::connect(&request.folder.deliver_socket()).unwrap();
+        let caller = stream::connect(&request.socket()).unwrap();
+        http::write(&caller, GET_REQUEST, b"", budget.deadline).unwrap();
+        let _delivery = start_delivery(&request);
+
+        let mut served = request.serve(&mut budget).unwrap();
+        let mut byte = [0];
+        served.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, FIRST_BYTE);
+        let answer = HttpMessage::read(&caller, &mut budget).unwrap();
+        assert_eq!(answer.start_line, OK);
+    }
+
+    #[test]
+    fn the_end_of_the_courier_ends_the_wait() {
+        let stranger = stranger();
+        let fixture = Fixture::new(stranger.0.id());
+        let mut request = fixture.open();
+        let mut budget = tests::ample();
+        let end = CourierEnd::watch(&fixture.courier, &mut budget).unwrap();
+        drop(stranger);
+        assert!(matches!(
+            request.next_delivery(&end, &mut budget),
+            Err(WaitError::Courier(PeerError::NoCourier))
+        ));
+        assert!(matches!(
+            request.serve(&mut budget),
+            Err(WaitError::Courier(PeerError::NoCourier))
+        ));
     }
 
     #[test]
@@ -582,16 +780,100 @@ mod tests {
     }
 
     #[test]
+    fn a_second_sender_does_not_stop_the_first() {
+        let fixture = Fixture::called_by_courier();
+        let mut request = fixture.open();
+        let second =
+            PendingRequest::open(fixture.folder.path(), &fixture.courier, &fixture.submission);
+        assert!(matches!(second, Err(RequestError::Held)));
+        let answer = answers(&mut request, &[(GET_REQUEST, b"")]).remove(0);
+        assert_eq!(answer.unwrap().start_line, OK);
+        let _caller = start_delivery(&request);
+        assert!(request.serve(&mut tests::ample()).is_ok());
+    }
+
+    #[test]
+    fn the_folder_of_a_sender_that_ended_is_used_again() {
+        let fixture = Fixture::called_by_courier();
+        let folder = SendFolder::new(fixture.folder.path(), fixture.submission.delivery);
+        fs::create_dir(&folder.0).unwrap();
+        for socket in [folder.request_socket(), folder.deliver_socket()] {
+            drop(UnixListener::bind(socket).unwrap());
+        }
+        let mut request = fixture.open();
+        let answer = answers(&mut request, &[(GET_REQUEST, b"")]).remove(0);
+        assert_eq!(answer.unwrap().start_line, OK);
+    }
+
+    #[test]
+    fn only_the_folders_of_ended_senders_are_removed() {
+        let fixture = Fixture::called_by_courier();
+        let run_root = fixture.folder.path();
+        let request = fixture.open();
+        let new_folder = || {
+            let folder = SendFolder::new(run_root, DeliveryId::new());
+            fs::create_dir(&folder.0).unwrap();
+            folder
+        };
+        let left = new_folder();
+        for socket in [left.request_socket(), left.deliver_socket()] {
+            drop(UnixListener::bind(socket).unwrap());
+        }
+        let empty = new_folder();
+        let other_file = new_folder().0.join(OTHER_NAME);
+        fs::write(&other_file, "").unwrap();
+        let other_folder = run_root.join(OTHER_NAME);
+        fs::create_dir(&other_folder).unwrap();
+        let linked_file = other_folder.join(REQUEST_SOCKET);
+        fs::write(&linked_file, "").unwrap();
+        let link = SendFolder::new(run_root, DeliveryId::new());
+        unix_fs::symlink(&other_folder, &link.0).unwrap();
+
+        SendFolder::remove_left(run_root).unwrap();
+        assert!(!left.0.exists());
+        assert!(!empty.0.exists());
+        for path in [
+            &request.folder.request_socket(),
+            &request.folder.deliver_socket(),
+            &other_file,
+            &linked_file,
+            &link.0,
+        ] {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn each_socket_path_has_spare_bytes_on_macos() {
+        let run_root = Path::new(MACOS_RUN_ROOT);
+        let folder = SendFolder::new(run_root, DeliveryId::new());
+        for path in [
+            folder.request_socket(),
+            folder.deliver_socket(),
+            endpoint::folder(run_root, NonZeroU64::MAX).join(WAKE_SOCKET),
+        ] {
+            let bytes = path.as_os_str().len();
+            assert!(
+                bytes + MACOS_SPARE_BYTES <= MACOS_SOCKET_PATH_BYTES,
+                "{} has {bytes} bytes",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
     fn only_the_exact_address_names_a_request() {
-        let root = Path::new("/run/courier");
-        let folder = SendFolder::new(root, DeliveryId::new());
+        let root = Path::new(RUN_ROOT);
+        let delivery = DeliveryId::new();
+        let folder = SendFolder::new(root, delivery);
         let address = folder.address();
         assert_eq!(SendFolder::at_address(root, &address), Some(folder));
         for address in [
-            address.replace(DELIVER_SOCKET, REQUEST_SOCKET),
-            address.replace(SEND_FOLDER, "other"),
-            address.replace("/send/", "/send/../send/"),
-            format!("{UDS_PREFIX}/run/courier/send/one/{DELIVER_SOCKET}"),
+            address.replace(&format!("/{DELIVER_SOCKET}"), &format!("/{REQUEST_SOCKET}")),
+            address.replace(RUN_ROOT, "/run/other"),
+            address.replace(RUN_ROOT, &format!("{RUN_ROOT}/../courier")),
+            format!("{UDS_PREFIX}{RUN_ROOT}/{delivery}/{DELIVER_SOCKET}"),
+            format!("{UDS_PREFIX}{RUN_ROOT}/one/{DELIVER_SOCKET}"),
         ] {
             assert_eq!(SendFolder::at_address(root, &address), None, "{address}");
         }

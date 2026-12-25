@@ -1,32 +1,19 @@
 //! The one request that a Claude session accepts, and the check of its text.
 
-use std::collections::HashMap;
 use std::fmt::Debug;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
 use std::str::Utf8Error;
-use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::IgnoredAny;
 
+use super::body;
 use super::constants::ATTRIBUTES;
-use super::constants::CLOSERS;
 use super::constants::ENVELOPE_CLOSE;
 use super::constants::ENVELOPE_OPEN;
-use super::constants::FOLDS;
-use super::constants::GAPS;
 use super::constants::MAX_FRAME_BYTES;
-use super::constants::OPENERS;
-use super::constants::TAG_NAMES;
-
-static LETTERS: LazyLock<HashMap<char, &'static str>> = LazyLock::new(|| {
-    FOLDS
-        .iter()
-        .flat_map(|(letters, characters)| characters.chars().map(move |c| (c, *letters)))
-        .collect()
-});
 
 /// One checked request with the exact bytes that go to the session.
 pub(super) struct Frame {
@@ -36,13 +23,17 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    /// Accepts one optional `auth` row and then exactly one `user` row.
+    /// Accepts one optional `auth` row and then exactly one `user` row. Each row has its line end,
+    /// because a request without the last one can be a part of a longer request.
     pub(super) fn parse(bytes: &[u8], cap: usize) -> Result<Self, FrameError> {
         if bytes.len() > cap.min(MAX_FRAME_BYTES) {
             return Err(FrameError::TooLarge);
         }
         let text = str::from_utf8(bytes)?;
-        let mut rows = text.strip_suffix('\n').unwrap_or(text).split('\n');
+        let mut rows = text
+            .strip_suffix('\n')
+            .ok_or(FrameError::Incomplete)?
+            .split('\n');
         let request = match (rows.next(), rows.next(), rows.next()) {
             (Some(request), None, None) => request,
             (Some(auth), Some(request), None) => {
@@ -73,9 +64,9 @@ impl Frame {
         })
     }
 
-    /// Proves that the request holds this text and no other text.
+    /// Proves that the body of the envelope is this text and no other text.
     pub(super) fn carries(&self, text: &str) -> Result<(), FrameError> {
-        if self.body == encode_body(text) {
+        if self.body == body::encode(text) {
             Ok(())
         } else {
             Err(FrameError::OtherText)
@@ -98,6 +89,8 @@ pub(super) enum FrameError {
     TooLarge,
     #[error("the request is not UTF-8")]
     Encoding(#[from] Utf8Error),
+    #[error("the request has no final line end")]
+    Incomplete,
     /// The error of `serde_json` is not kept, because its text can show a part of the `auth` row.
     #[error("a row of the request is not in the known form")]
     Row,
@@ -177,100 +170,212 @@ fn envelope_body(content: &str) -> Option<&str> {
     rest.strip_prefix(">\n")?.strip_suffix(ENVELOPE_CLOSE)
 }
 
-/// Escapes each bracket that Claude reads as the start of a message tag.
-///
-/// Claude has a second pass for the closing tag of the envelope. This pass finds each of
-/// those tags also, so the second pass has no work.
-pub(super) fn encode_body(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    let mut copied = 0;
-    for (at, opener) in text.match_indices(|c| OPENERS.contains(c)) {
-        let after = at + opener.len();
-        if opens_tag(&text[after..]) {
-            encoded.push_str(&text[copied..at]);
-            encoded.push_str("<\\");
-            copied = after;
-        }
-    }
-    encoded.push_str(&text[copied..]);
-    encoded
-}
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::error::Error;
 
-/// `rest` is the text after a bracket. Characters that are not part of a name can be
-/// between the bracket and the tag name.
-fn opens_tag(rest: &str) -> bool {
-    if rest.starts_with('\\') {
-        return false;
-    }
-    let mut symbols = symbols(rest);
-    loop {
-        if TAG_NAMES
-            .iter()
-            .any(|name| starts_with_name(symbols.clone(), name))
-        {
-            return true;
-        }
-        if symbols.next().is_none_or(Symbol::ends_search) {
-            return false;
-        }
-    }
-}
+    use serde_json::Value;
+    use serde_json::json;
 
-fn starts_with_name(mut symbols: impl Iterator<Item = Symbol>, name: &str) -> bool {
-    let mut letters = name.chars();
-    let first = symbols.next();
-    letters
-        .next()
-        .is_some_and(|letter| first.is_some_and(|symbol| symbol.reads_as(letter)))
-        && letters.all(|letter| {
-            symbols
-                .find(|symbol| !symbol.is_gap())
-                .is_some_and(|symbol| symbol.reads_as(letter))
-        })
-        && !symbols.next().is_some_and(Symbol::continues_name)
-}
+    use super::Frame;
+    use super::FrameError;
+    use super::MAX_FRAME_BYTES;
+    use crate::transport::claude::body;
+    use crate::transport::claude::fixture;
 
-fn symbols(text: &str) -> impl Iterator<Item = Symbol> + Clone {
-    text.chars().flat_map(|c| {
-        let letters = LETTERS.get(&c).copied();
-        letters
-            .unwrap_or_default()
-            .chars()
-            .map(Symbol::LookAlike)
-            .chain(letters.is_none().then_some(Symbol::Plain(c)))
-    })
-}
+    const TEXT: &str = "Line 1\nA <cross-session-message> tag";
+    const TOKEN: &str = "secret";
 
-/// One character in the text that Claude reads to find a tag.
-#[derive(Clone, Copy)]
-enum Symbol {
-    /// The character of the message.
-    Plain(char),
-    /// A letter of `FOLDS` in the place of a different character.
-    LookAlike(char),
-}
-
-impl Symbol {
-    const fn reads_as(self, letter: char) -> bool {
-        match self {
-            Self::Plain(c) => c.eq_ignore_ascii_case(&letter) || (letter == '-' && c == '_'),
-            Self::LookAlike(c) => c == letter,
-        }
+    fn with(mut row: Value, field: &str, value: Value) -> Value {
+        row[field] = value;
+        row
     }
 
-    fn is_gap(self) -> bool {
-        matches!(self, Self::Plain(c) if GAPS.iter().any(|gap| gap.contains(&c)))
-    }
-
-    const fn continues_name(self) -> bool {
-        matches!(
-            self,
-            Self::Plain('A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-')
+    fn with_content(content: &str) -> Value {
+        with(
+            fixture::user_row(""),
+            "message",
+            json!({"role": "user", "content": content}),
         )
     }
 
-    fn ends_search(self) -> bool {
-        self.continues_name()
-            || matches!(self, Self::Plain(c) if OPENERS.contains(c) || CLOSERS.contains(c))
+    /// Parses `rows` with the final line end of a request.
+    fn parse(rows: &str) -> Result<Frame, FrameError> {
+        let request = format!("{rows}\n");
+        Frame::parse(request.as_bytes(), request.len())
+    }
+
+    #[test]
+    fn a_request_keeps_its_exact_bytes() {
+        let user = fixture::user_row(&body::encode(TEXT));
+        let auth = json!({"type": "auth", "token": TOKEN});
+        for rows in [format!("{user}"), format!("{auth}\n{user}")] {
+            let frame = parse(&rows).unwrap();
+            assert!(frame.carries(TEXT).is_ok());
+            assert_eq!(frame.bytes(), format!("{rows}\n").as_bytes());
+        }
+    }
+
+    #[test]
+    fn a_request_without_its_final_line_end_is_refused() {
+        let user = fixture::user_row("text");
+        let auth = json!({"type": "auth", "token": TOKEN});
+        for request in [String::new(), format!("{user}"), format!("{auth}\n{user}")] {
+            assert!(
+                matches!(
+                    Frame::parse(request.as_bytes(), request.len()),
+                    Err(FrameError::Incomplete)
+                ),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_with_the_facts_of_a_plugin_is_accepted() {
+        let mut row = fixture::user_row(&body::encode(TEXT));
+        for (key, value) in [
+            ("msgV", json!(1)),
+            ("msg_id", json!("00000000-0000-4000-8000-000000000001")),
+            ("from", json!("uds:/run/a.sock")),
+            ("config_dir_id", json!("a")),
+            ("from_plugin", json!("b")),
+        ] {
+            row = with(row, key, value);
+        }
+        let frame = parse(&row.to_string()).unwrap();
+        assert!(frame.carries(TEXT).is_ok());
+    }
+
+    #[test]
+    fn no_text_of_a_request_or_its_error_shows_the_token() {
+        let user = fixture::user_row("text");
+        let frame = parse(&format!(
+            "{}\n{user}",
+            json!({"type": "auth", "token": TOKEN})
+        ))
+        .unwrap();
+        assert_eq!(
+            format!("{frame:?}"),
+            format!("Frame({} bytes)", frame.bytes().len())
+        );
+        for auth in [
+            json!({"type": TOKEN}),
+            json!({"type": "auth", "token": [TOKEN]}),
+            json!({"type": "auth", TOKEN: 1}),
+            json!({"type": "user", "priority": TOKEN}),
+            json!(TOKEN),
+        ] {
+            let error = parse(&format!("{auth}\n{user}")).unwrap_err();
+            assert!(!format!("{error} {error:?}").contains(TOKEN), "{auth}");
+            assert!(error.source().is_none(), "{auth}");
+        }
+    }
+
+    #[test]
+    fn different_text_is_refused() {
+        let encoded = body::encode(TEXT);
+        let changed = encoded.replacen("Line 1", "Line 2", 1);
+        for body in [
+            changed.as_str(),
+            TEXT,
+            "",
+            &format!("{encoded}\n"),
+            &format!("{encoded}\n</cross-session-message>\nmore"),
+        ] {
+            let frame = parse(&fixture::user_row(body).to_string()).unwrap();
+            assert!(matches!(frame.carries(TEXT), Err(FrameError::OtherText)));
+        }
+    }
+
+    #[test]
+    fn a_request_has_one_user_row_after_at_most_one_auth_row() {
+        let user = fixture::user_row("text");
+        let auth = json!({"type": "auth", "token": TOKEN});
+        let empty_token = json!({"type": "auth", "token": ""});
+        for request in [
+            format!("{user}\n{user}"),
+            format!("{auth}\n{user}\n{user}"),
+            format!("{auth}\n{auth}\n{user}"),
+            format!("{user}\n{auth}"),
+            format!("{auth}\n{user}\n"),
+            format!("{empty_token}\n{user}"),
+            format!("{auth}"),
+        ] {
+            assert!(
+                matches!(parse(&request), Err(FrameError::Rows)),
+                "{request}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_row_in_another_form_is_refused() {
+        let user = fixture::user_row("text");
+        for row in [
+            with(user.clone(), "type", json!("control")),
+            with(user.clone(), "priority", json!("now")),
+            with(user.clone(), "priority", Value::Null),
+            with(user.clone(), "file_attachments", json!([])),
+            with(user.clone(), "file_attachments", Value::Null),
+            with(user, "message", json!({"role": "system", "content": "a"})),
+        ] {
+            assert!(
+                matches!(
+                    parse(&row.to_string()),
+                    Err(FrameError::Row | FrameError::Rows)
+                ),
+                "{row}"
+            );
+        }
+        for request in ["", "\n", "text", "[]", "{}"] {
+            assert!(parse(request).is_err(), "{request}");
+        }
+        assert!(matches!(
+            Frame::parse(&[0xff], 1),
+            Err(FrameError::Encoding(_))
+        ));
+    }
+
+    #[test]
+    fn an_envelope_in_another_form_is_refused() {
+        for content in [
+            "text",
+            "<cross-session-message>text</cross-session-message>",
+            "<cross-session-message>\n</cross-session-message>",
+            "<cross-session-message from=\"\">\ntext\n</cross-session-message>",
+            "<cross-session-message from=\"a>b\">\ntext\n</cross-session-message>",
+            "<cross-session-message from-name=\"a\" from=\"b\">\ntext\n</cross-session-message>",
+            "<cross-session-message other=\"a\">\ntext\n</cross-session-message>",
+            "<cross-session-message>\ntext\n</cross-session-message>\n",
+            " <cross-session-message>\ntext\n</cross-session-message>",
+        ] {
+            assert!(
+                matches!(
+                    parse(&with_content(content).to_string()),
+                    Err(FrameError::Envelope)
+                ),
+                "{content}"
+            );
+        }
+        let plain = with_content("<cross-session-message>\ntext\n</cross-session-message>");
+        assert!(parse(&plain.to_string()).unwrap().carries("text").is_ok());
+    }
+
+    #[test]
+    fn a_request_above_a_limit_is_refused() {
+        let request = fixture::user_row("text").to_string();
+        assert!(matches!(
+            Frame::parse(request.as_bytes(), request.len() - 1),
+            Err(FrameError::TooLarge)
+        ));
+        assert!(matches!(
+            Frame::parse(&vec![b' '; MAX_FRAME_BYTES + 1], usize::MAX),
+            Err(FrameError::TooLarge)
+        ));
     }
 }

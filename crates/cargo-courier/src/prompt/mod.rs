@@ -1,10 +1,18 @@
 //! The `prompt` command and its three parts.
 
 mod codex;
+mod constants;
 mod record;
 
 use std::ffi::OsStr;
 use std::process::ExitCode;
+
+use constants::HOLD;
+use constants::HOLD_COMMAND;
+use constants::RECORD;
+use constants::RECORD_COMMAND;
+use constants::SETTLE;
+use constants::SETTLE_COMMAND;
 
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
@@ -12,9 +20,11 @@ use crate::config::Settings;
 pub(crate) fn run(mut arguments: Arguments, settings: &Settings) -> ExitCode {
     let word = arguments.take_word();
     match word.as_deref().and_then(OsStr::to_str) {
-        Some("record") => record::run(arguments.renamed("prompt record"), settings),
-        Some("hold") => codex::run_hold(arguments.renamed("prompt hold"), settings),
-        Some("settle") => codex::run_settle(arguments.renamed("prompt settle"), settings),
-        _ => arguments.usage_error("the next word must be `record`, `hold` or `settle`"),
+        Some(RECORD) => record::run(arguments.renamed(RECORD_COMMAND), settings),
+        Some(HOLD) => codex::run_hold(arguments.renamed(HOLD_COMMAND), settings),
+        Some(SETTLE) => codex::run_settle(arguments.renamed(SETTLE_COMMAND), settings),
+        _ => arguments.usage_error(format_args!(
+            "the next word must be `{RECORD}`, `{HOLD}` or `{SETTLE}`"
+        )),
     }
 }

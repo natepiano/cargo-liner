@@ -3,43 +3,36 @@
 mod body;
 mod constants;
 mod options;
+mod refusal;
 
-use std::fmt::Display;
 use std::process::ExitCode;
 
 use body::BodyError;
-use options::OptionError;
 use options::SendOptions;
+pub(crate) use refusal::run_without_settings;
 
-use crate::address::AddressError;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
-use crate::cli;
 use crate::cli::arguments::Arguments;
-use crate::cli::recipient_options::RecipientError;
 use crate::config::Settings;
 use crate::constants::LONGEST_DEADLINE;
 use crate::constants::PROGRAM;
-use crate::outcome::Outcome;
-use crate::outcome::Report;
 
 pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
     let options = match SendOptions::read(&arguments) {
         Ok(options) => options,
-        Err(
-            error @ (OptionError::NotHandled(_)
-            | OptionError::Recipient(RecipientError::Address(AddressError::NotDelivered(_)))),
-        ) => return refuse(error),
-        Err(error) => return arguments.usage_error(error),
+        Err(error) => return refusal::reject(arguments, error),
     };
     // The caller can take its time to write the body, so only the size has a limit here.
     let mut budget = Budget::for_attempt(settings, settings.new_attempt(LONGEST_DEADLINE));
     match options.body.read(settings.body_bytes, &mut budget) {
-        Ok(_) => refuse(format!("{PROGRAM} send cannot deliver yet")),
-        Err(error @ BodyError::TooLarge { .. }) => refuse(error),
+        Ok(_) => refusal::refuse(format!("{PROGRAM} send cannot deliver yet")),
+        Err(error @ BodyError::TooLarge { .. }) => refusal::refuse(error),
+        // The caller can do nothing about this error, so it is no usage error.
+        Err(BodyError::Unreadable {
+            error: ReadError::Allowance(_),
+            ..
+        }) => refusal::refuse("`courier.attempt.read_bytes` is too small for the message"),
         Err(error) => arguments.usage_error(error),
     }
-}
-
-fn refuse(detail: impl Display) -> ExitCode {
-    cli::print(&Report::new(Outcome::Refused, detail.to_string()))
 }

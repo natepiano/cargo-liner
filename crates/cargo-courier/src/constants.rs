@@ -7,8 +7,12 @@ use std::time::Duration;
 use crate::cli::arguments::OptionForm;
 
 // address
-/// The prefixes of a conversation address. `NativeId` reads each one.
-pub(crate) const CONVERSATION_PREFIXES: [&str; 2] = ["codex:", "session:"];
+/// The first word in the text of a Claude conversation.
+pub(crate) const CLAUDE_CONVERSATION: &str = "session";
+/// The first word in the text of a Codex conversation.
+pub(crate) const CODEX_CONVERSATION: &str = "codex";
+/// The mark between the first word and the ID in the address of a conversation.
+pub(crate) const CONVERSATION_MARK: char = ':';
 /// The prefixes of the addresses that the crate does not deliver to.
 pub(crate) const OTHER_PREFIXES: [&str; 2] = ["uds:", "worker:"];
 pub(crate) const STAFF_PREFIX: &str = "staff:";
@@ -28,6 +32,8 @@ pub(crate) const FAILURE_STATUS: u8 = 3;
 pub(crate) const HELP_OPTION: &str = "--help";
 pub(crate) const OPTION_PREFIX: char = '-';
 pub(crate) const PROGRAM: &str = "cargo-courier";
+/// The command that `ssh` starts on another machine.
+pub(crate) const RECEIVE: &str = "receive";
 pub(crate) const USAGE_STATUS: u8 = 2;
 pub(crate) const VERSION_OPTION: &str = "--version";
 
@@ -62,9 +68,23 @@ const HOME_SESSIONS: &str = ".claude/sessions";
 const HOME_SETTINGS: &str = ".claude/config";
 const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
 const HOME_STATE: &str = ".local/state";
+/// The bytes of the address of a local socket on macOS, which has the shorter one.
+pub(crate) const MACOS_SOCKET_PATH_BYTES: usize = 104;
 /// The mode of each folder that the crate creates.
 pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
 const RUN_FOLDER: &str = "run";
+/// The bytes of the address of a local socket. The last one is a zero byte.
+pub(crate) const SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") {
+    MACOS_SOCKET_PATH_BYTES
+} else {
+    108
+};
+
+// text
+/// Each character that a reader can take as a line break.
+pub(crate) const LINE_BREAKS: [char; 10] = [
+    '\r', '\n', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}', '\u{2029}',
+];
 
 // variables
 const HOME: &str = "HOME";
@@ -80,7 +100,12 @@ const ZONE_FOLDER: &str = "TZDIR";
 pub(crate) const ZONE_FILE_BYTES: usize = 65_536;
 /// The folders of the zone database. `TZDIR` comes before them.
 const ZONE_FOLDERS: [&str; 2] = ["/etc/zoneinfo", "/usr/share/zoneinfo"];
+/// The labels of the rule in a zone file: the standard time and the summer time.
+pub(crate) const ZONE_RULE_LABELS: usize = 2;
 pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
+/// The bytes of the shortest transition in a zone file: a time of 4 bytes and the index of its
+/// label.
+pub(crate) const ZONE_TRANSITION_BYTES: usize = 5;
 
 /// No variable names the home folder.
 #[derive(Debug, thiserror::Error)]
@@ -100,13 +125,13 @@ pub(crate) fn settings_directory() -> Result<PathBuf, HomeError> {
 
 /// The folder that holds the mailboxes and other lasting state.
 pub(crate) fn state_root() -> Result<PathBuf, HomeError> {
-    let state_home = path_variable(STATE_HOME).map_or_else(|| in_home(HOME_STATE), Ok)?;
+    let state_home = absolute_path_variable(STATE_HOME).map_or_else(|| in_home(HOME_STATE), Ok)?;
     Ok(state_home.join(PROGRAM))
 }
 
 /// The folder of the sockets. It is inside the state root where no runtime folder exists.
 pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
-    path_variable(RUNTIME_DIRECTORY).map_or_else(
+    absolute_path_variable(RUNTIME_DIRECTORY).map_or_else(
         || Ok(state_root()?.join(RUN_FOLDER)),
         |runtime| Ok(runtime.join(PROGRAM)),
     )
@@ -129,6 +154,11 @@ fn in_home(path: &str) -> Result<PathBuf, HomeError> {
     path_variable(HOME)
         .map(|home| home.join(path))
         .ok_or(HomeError)
+}
+
+/// A folder of the XDG rules, which tell a program to ignore a relative path.
+fn absolute_path_variable(name: &str) -> Option<PathBuf> {
+    path_variable(name).filter(|path| path.is_absolute())
 }
 
 fn path_variable(name: &str) -> Option<PathBuf> {
