@@ -280,14 +280,16 @@ pub(super) fn reserve(
     let lock = mailbox.lock(budget)?;
     let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
     let version = schedule.version;
-    if now.since(message.sent_at) > settings.receipts.keep {
+    // A stored message has its result also when its time is too old for a new message.
+    if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
+        return Ok(Reserved::AlreadyStored(result));
+    }
+    // The receipt can be gone at the end of this time, so the end is too late.
+    if now.since(message.sent_at) >= settings.receipts.keep {
         return Err(AdmitRefusal::Expired);
     }
     if message.sent_at.since(now) > settings.clock_skew {
         return Err(AdmitRefusal::ClockSkew);
-    }
-    if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
-        return Ok(Reserved::AlreadyStored(result));
     }
     match earlier_writer(mailbox, &schedule, message.id, budget)? {
         EarlierWriter::Absent => {},

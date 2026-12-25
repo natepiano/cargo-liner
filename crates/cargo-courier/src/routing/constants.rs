@@ -6,7 +6,7 @@ use crate::bounded::json_shape::ShapeLimits;
 use crate::cli::arguments::OptionForm;
 
 // command line
-pub(super) const BUILD: &str = "build";
+pub(crate) const BUILD: &str = "build";
 pub(super) const BUILD_COMMAND: &str = "staff-index build";
 pub(super) const BUILD_OPTIONS: [(&str, OptionForm); 2] = [
     (OUT_OPTION, OptionForm::Value),
@@ -54,7 +54,7 @@ pub(super) const SPLIT_BYTES: usize = BLOCK_BYTES / 2;
 
 // sender
 /// The variable with the ID of the Codex conversation that started the command.
-pub(super) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
+pub(crate) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 
 // staff record
 pub(super) const CLAUDE_DELIVERY: &str = "claude-delivery";

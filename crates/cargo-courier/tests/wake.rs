@@ -4,9 +4,15 @@
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/recorders.rs"]
+mod recorders;
 #[path = "support/request.rs"]
 mod request;
+#[path = "support/request_replies.rs"]
+mod request_replies;
 mod support;
+#[path = "support/temporary_machine.rs"]
+mod temporary_machine;
 
 use std::array;
 use std::collections::BTreeMap;
@@ -30,6 +36,7 @@ use request::time;
 use serde_json::Value;
 use serde_json::json;
 use support::courier;
+use temporary_machine::TemporaryMachine;
 
 const INDEX: &str = "index.json";
 const LOCK: &str = ".lock";
@@ -44,8 +51,8 @@ const SCHEDULE: &str = "schedule.json";
 const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
 
 /// The machine of builder. It records each call of the service manager and starts no timer.
-fn machine() -> io::Result<Machine> {
-    let machine = Machine::new(THERE, PROGRAM)?;
+fn machine() -> io::Result<TemporaryMachine> {
+    let machine = TemporaryMachine::new(THERE, PROGRAM)?;
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         machine.add_recorder(program, "")?;
     }

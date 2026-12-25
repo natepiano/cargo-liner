@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 #[test]
 fn the_process_returns_the_code_of_its_header() -> io::Result<()> {
-    let output = courier(&["measure"], b"")?;
+    let output = courier(&["review"], b"")?;
     assert!(output.stdout.starts_with(b"REFUSED: "), "{output:?}");
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     Ok(())
@@ -21,7 +21,7 @@ fn the_process_returns_the_code_of_its_header() -> io::Result<()> {
 #[test]
 fn an_output_that_nobody_reads_gives_an_exit_code() -> io::Result<()> {
     for (words, code) in [
-        ("measure", 2),
+        ("review", 2),
         (
             "status --id 01900000-0000-7000-8000-00000000000a --to builder",
             5,

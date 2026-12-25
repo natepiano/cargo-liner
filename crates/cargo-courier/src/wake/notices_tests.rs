@@ -344,11 +344,13 @@ fn not_live() -> ScriptedTransport<'static> {
 #[test]
 fn a_delivery_without_proof_gives_one_notice_to_each_sender_and_one_alert() {
     let stopped = [ReceiptCheck::Stopped(StopReason::Truncated); 8];
+    let queued = [ReceiptCheck::QueuedThenStopped(StopReason::Truncated); 8];
     let uncertain = "is uncertain. Do not send it again. The mailbox keeps the message.";
     let cause = " Last check: the record of the conversation is shorter than before.";
-    let cases: [(&[SubmitResult], &[ReceiptCheck], String); 3] = [
+    let cases: [(&[SubmitResult], &[ReceiptCheck], String); 4] = [
         (&[], &[], uncertain.to_owned()),
         (&[], &stopped, format!("{uncertain}{cause}")),
+        (&[], &queued, format!("{uncertain}{cause}")),
         (&[REFUSED], &[], "failed after 1 tries: ".to_owned()),
     ];
     for (submits, checks, state) in cases {

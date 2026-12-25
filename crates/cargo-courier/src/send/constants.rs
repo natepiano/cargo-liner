@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::cli::arguments::OptionForm;
 use crate::constants::FROM;
 use crate::constants::HERE;
+use crate::constants::ID;
 use crate::constants::MACHINE;
 use crate::constants::TO;
 
@@ -23,6 +24,7 @@ pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (FROM, OptionForm::Value),
     (HERE, OptionForm::Flag),
     (HUMAN, OptionForm::Flag),
+    (ID, OptionForm::Value),
     (MACHINE, OptionForm::Value),
     (SUMMARY, OptionForm::Value),
     (TEXT, OptionForm::Text),
@@ -34,9 +36,9 @@ pub(super) const HUMAN: &str = "--human";
 /// The `--file` value that names the standard input.
 pub(super) const STANDARD_INPUT: &str = "-";
 pub(super) const SUMMARY: &str = "--summary";
-pub(super) const TEXT: &str = "--text";
+pub(crate) const TEXT: &str = "--text";
 pub(super) const TIMEOUT: &str = "--timeout";
-pub(super) const URGENT: &str = "--urgent";
+pub(crate) const URGENT: &str = "--urgent";
 
 // refused options
 /// Each option of `send.py` that `send` knows and refuses.

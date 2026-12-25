@@ -91,6 +91,7 @@
 - Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
 - Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
 - Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
+- Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
 - Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
 - Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file. When its folder holds an unknown entry, it keeps all its files and `wake` names the path.
@@ -98,6 +99,12 @@
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
 - Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
 - Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.
+- Add `send --id`, which gives a message its ID. A repeat of the same command then prints the stored result and stores no second copy. It does not protect direct mail.
+- Refuse a `session:` or `codex:` address whose ID is no lower-case UUID, in `send`, `status`, `staff-index lookup` and `receive`.
+- Give a stored result also when the message is older than its receipt can be.
+- Give `delivery_failed` with its time in the reply of `receive` for a stored message whose delivery failed. `failed` now says only that the request stored nothing.
+- Say for a `submitted` direct message that the session can end before it reads the message.
+- Show the memory of `listen` in swap in its own column of the report of `measure`.
 - Send one notice to the sender of stored mail, and one alert to the owner, when a delivery is `failed` or `uncertain`. The alert goes to the holder of the duty in `courier.alert.duty`. A part that was sent is not sent again while another part is open.
 - Send one alert to the owner for a damaged message file, a full routine mailbox, a damaged receipt page and a `wake` that used its processor time while no work moved.
 - Send one notice to each sender whose due mail waits 15 minutes. The notice names the cause, for example a recipient that is not live, a read limit or the send limit.

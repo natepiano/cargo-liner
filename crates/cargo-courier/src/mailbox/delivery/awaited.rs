@@ -271,7 +271,9 @@ impl DeliveryContext<'_> {
             return Ok(Delivered::Submitted);
         }
         let last_check = match found {
-            ReceiptCheck::Stopped(reason) => LastCheck::Stopped(Cause::new(reason)),
+            ReceiptCheck::Stopped(reason) | ReceiptCheck::QueuedThenStopped(reason) => {
+                LastCheck::Stopped(Cause::new(reason))
+            },
             ReceiptCheck::Confirmed | ReceiptCheck::Queued | ReceiptCheck::NotFound => {
                 LastCheck::NoStop
             },

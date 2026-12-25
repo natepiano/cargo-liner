@@ -11,6 +11,7 @@ use jiff::RoundMode;
 use jiff::TimestampRound;
 use jiff::Unit;
 
+use crate::identity::MessageId;
 use crate::identity::serde_through_text;
 use crate::zone::Zone;
 
@@ -62,6 +63,13 @@ impl Timestamp {
     }
 }
 
+impl From<MessageId> for Timestamp {
+    /// The time at which the ID was made.
+    fn from(id: MessageId) -> Self {
+        Self(jiff::Timestamp::UNIX_EPOCH).plus(Duration::from_millis(id.milliseconds()))
+    }
+}
+
 impl From<jiff::Timestamp> for Timestamp {
     fn from(time: jiff::Timestamp) -> Self {
         let whole_microsecond = TimestampRound::new()
@@ -109,6 +117,7 @@ pub(crate) struct TimestampError(String);
 mod tests {
     use std::time::Duration;
 
+    use super::MessageId;
     use super::Timestamp;
     use super::Zone;
 
@@ -140,6 +149,24 @@ mod tests {
         }
         let now = Timestamp::now();
         assert_eq!(Timestamp::try_from(now.to_string().as_str()), Ok(now));
+    }
+
+    #[test]
+    fn the_time_of_a_message_id_has_its_milliseconds() {
+        for (id, time) in [
+            (
+                "017f22e2-79b1-7cc3-98c4-dc0c0c07398f",
+                "2022-02-22T19:22:22.001000Z",
+            ),
+            // The latest time of an ID is after the latest time that the crate can hold.
+            (
+                "ffffffff-ffff-7fff-bfff-ffffffffffff",
+                "9999-12-30T22:00:00.999999Z",
+            ),
+        ] {
+            let id = MessageId::try_from(id).unwrap();
+            assert_eq!(Timestamp::from(id).to_string(), time);
+        }
     }
 
     #[test]

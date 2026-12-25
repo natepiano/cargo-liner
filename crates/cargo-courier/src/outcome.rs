@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::constants::SEND_ID;
+use crate::constants::SEND_STATE;
 use crate::identity::MessageId;
 
 /// The result of a send or a status request. Each header and exit code is a fixed contract.
@@ -30,7 +32,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const fn header(self) -> &'static str {
+    pub(crate) const fn header(self) -> &'static str {
         match self {
             Self::Sent => "SENT",
             Self::Kept => "KEPT",
@@ -41,7 +43,7 @@ impl Outcome {
         }
     }
 
-    const fn exit_code(self) -> u8 {
+    pub(crate) const fn exit_code(self) -> u8 {
         match self {
             Self::Sent | Self::Kept => 0,
             Self::Refused => 2,
@@ -162,10 +164,10 @@ impl Report {
             writeln!(out, "SEND_HANDOFF: {handoff}")?;
         }
         if let Some(id) = &self.id {
-            writeln!(out, "SEND_ID: {id}")?;
+            writeln!(out, "{SEND_ID}: {id}")?;
         }
         if let Some(state) = self.state {
-            writeln!(out, "SEND_STATE: {state}")?;
+            writeln!(out, "{SEND_STATE}: {state}")?;
         }
         if let Some(action) = &self.action {
             writeln!(out, "SEND_ACTION: {}", one_line(action))?;

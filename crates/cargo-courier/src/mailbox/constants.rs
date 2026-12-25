@@ -40,17 +40,17 @@ pub(super) const LOG_FILE_NAME: &str = "courier";
 pub(super) const LOG_FILE_SUFFIX: &str = ".jsonl";
 pub(super) const RECORD_SUFFIX: &str = ".json";
 pub(super) const REPEAT_FILE: &str = "repeat.json";
-pub(super) const SCHEDULE_FILE: &str = "schedule.json";
+pub(crate) const SCHEDULE_FILE: &str = "schedule.json";
 pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
 
 // folders
 /// The folder of the items that gave no message. The owner of the mailbox removes them.
 pub(super) const DAMAGED_FOLDER: &str = "damaged";
-pub(super) const DELIVERY_FOLDER: &str = "delivery";
+pub(crate) const DELIVERY_FOLDER: &str = "delivery";
 /// The folder of the log in the state root.
 pub(super) const LOG_FOLDER: &str = "log";
 /// The folder of all mailboxes in the state root.
-pub(super) const MAILBOXES_FOLDER: &str = "mailboxes";
+pub(crate) const MAILBOXES_FOLDER: &str = "mailboxes";
 pub(super) const PENDING_FOLDER: &str = "pending";
 /// The folder of the receipt pages, and the first part of a position of the cleanup in them.
 pub(super) const RECEIPTS_FOLDER: &str = "receipts";

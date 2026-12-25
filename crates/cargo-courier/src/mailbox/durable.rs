@@ -136,7 +136,7 @@ pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
         .map_err(DurableError::at(path))
 }
 
-pub(super) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
+pub(crate) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
 
 /// The time when the age of the file `path` is `keep`. An absent file has none.
 pub(super) fn expiry(path: &Path, keep: Duration) -> Result<Option<Timestamp>, DurableError> {

@@ -191,7 +191,8 @@ pub(super) fn transcript_end(
 /// Looks for the input of `text` in the records after `cursor`, and moves `cursor` after the
 /// records that do not confirm it. `cursor` stays before the record that confirms the input, so a
 /// repeated check also gives `ReceiptCheck::Confirmed`. It moves after the record of the input
-/// queue, so the caller keeps the answer `ReceiptCheck::Queued`.
+/// queue, so the caller keeps the answer `ReceiptCheck::Queued`. A stop after that record gives
+/// `ReceiptCheck::QueuedThenStopped`.
 pub(super) fn check(
     cursor: &mut Cursor,
     session: &str,
@@ -250,11 +251,15 @@ pub(super) fn check(
             Err(TailStop::Compressed) => StopReason::Compressed,
             Err(TailStop::Io(_)) => StopReason::Unreadable,
         };
-        return if found == ReceiptCheck::Queued {
-            found
-        } else {
-            ReceiptCheck::Stopped(reason)
-        };
+        return stopped(found, reason);
+    }
+}
+
+/// The answer of a check that found `found` and then stopped for `reason`.
+pub(super) const fn stopped(found: ReceiptCheck, reason: StopReason) -> ReceiptCheck {
+    match found {
+        ReceiptCheck::Queued => ReceiptCheck::QueuedThenStopped(reason),
+        _ => ReceiptCheck::Stopped(reason),
     }
 }
 

@@ -127,6 +127,7 @@ mod tests {
     use super::holder;
     use crate::routing::fixture;
     use crate::routing::fixture::SECOND_ID;
+    use crate::routing::fixture::SESSION;
     use crate::routing::fixture::STAFF_ID;
     use crate::shared_fixture::SERVER;
 
@@ -142,13 +143,13 @@ mod tests {
     fn a_duty_has_one_holder_with_its_session_and_generation() {
         let claude = hold_duty(Duty::ClaudeDelivery, &[fixture::row(&json!({}))]).unwrap();
         assert_eq!(claude.staff_id.to_string(), STAFF_ID);
-        assert_eq!(claude.session.to_string(), "session:c-1");
+        assert_eq!(claude.session.to_string(), format!("session:{SESSION}"));
         assert_eq!(claude.machine, fixture::machine(SERVER));
         assert_eq!(claude.generation.get(), 4);
 
         let codex = fixture::row(&json!({ "family": "codex" }));
         let codex = hold_duty(Duty::CodexDelivery, &[codex]).unwrap();
-        assert_eq!(codex.session.to_string(), "codex:c-1");
+        assert_eq!(codex.session.to_string(), format!("codex:{SESSION}"));
     }
 
     #[test]

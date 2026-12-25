@@ -1,19 +1,17 @@
 //! Two machines on this host, with a connection between them.
 
-use std::collections::BTreeMap;
-use std::fs;
 use std::io;
-use std::path::Path;
-use std::path::PathBuf;
 use std::process::Child;
 use std::process::ChildStdin;
 use std::process::ChildStdout;
 use std::process::Stdio;
-use std::time::SystemTime;
 
 use super::machine::HERE;
 use super::machine::Machine;
 use super::machine::THERE;
+use super::temporary_machine::TemporaryMachine;
+use super::tree;
+use super::tree::Tree;
 
 /// The name of the program that connects to the other machine.
 pub(crate) const SSH: &str = "ssh";
@@ -27,10 +25,6 @@ pub(crate) enum Connection {
     /// It gives the first line and loses the reply after it.
     LosesReply,
 }
-
-/// The content and the time of the last change of each file and folder below a folder. The content
-/// of a folder is empty.
-pub(crate) type Tree = BTreeMap<PathBuf, (Vec<u8>, SystemTime)>;
 
 /// A running program. The drop ends it.
 pub(crate) struct Running {
@@ -64,16 +58,15 @@ impl Machine {
 
     /// Each file and folder of the state, the settings and the staff record.
     pub(crate) fn tree(&self) -> io::Result<Tree> {
-        let mut tree = Tree::new();
-        add_entries(self.root(), &mut tree)?;
+        let mut tree = tree::below(self.root())?;
         tree.remove(&self.log(SSH));
         Ok(tree)
     }
 }
 
 pub(crate) struct TwoMachines {
-    pub(crate) here:  Machine,
-    pub(crate) there: Machine,
+    pub(crate) here:  TemporaryMachine,
+    pub(crate) there: TemporaryMachine,
 }
 
 impl TwoMachines {
@@ -89,8 +82,8 @@ impl TwoMachines {
 
     pub(crate) fn without_index(connection: Connection, program: &str) -> io::Result<Self> {
         let machines = Self {
-            here:  Machine::new(HERE, program)?,
-            there: Machine::new(THERE, program)?,
+            here:  TemporaryMachine::new(HERE, program)?,
+            there: TemporaryMachine::new(THERE, program)?,
         };
         machines
             .here
@@ -121,21 +114,4 @@ fn ssh(machines: &TwoMachines, connection: Connection) -> String {
         },
     };
     format!("while [ \"$1\" != -- ]; do shift; done\nshift\n{variables}{start}")
-}
-
-fn add_entries(folder: &Path, tree: &mut Tree) -> io::Result<()> {
-    for entry in fs::read_dir(folder)? {
-        let path = entry?.path();
-        let metadata = path.symlink_metadata()?;
-        let content = if metadata.is_dir() {
-            add_entries(&path, tree)?;
-            Vec::new()
-        } else if metadata.is_file() {
-            fs::read(&path)?
-        } else {
-            continue;
-        };
-        tree.insert(path, (content, metadata.modified()?));
-    }
-    Ok(())
 }

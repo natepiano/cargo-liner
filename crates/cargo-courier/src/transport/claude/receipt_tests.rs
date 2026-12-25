@@ -335,10 +335,10 @@ fn a_check_continues_where_the_last_one_used_its_bytes() {
             format!("{others}{IDLE}"),
             ReceiptCheck::Stopped(StopReason::Allowance),
         ),
-        // The stop does not hide the queue row before it.
+        // The stop does not hide the queue row before it, and the row does not hide the stop.
         (
             format!("{queue}{others}{read_record}"),
-            ReceiptCheck::Queued,
+            ReceiptCheck::QueuedThenStopped(StopReason::Allowance),
         ),
     ] {
         let fixture = Fixture::new(EARLIER);
@@ -347,6 +347,30 @@ fn a_check_continues_where_the_last_one_used_its_bytes() {
         for expected in [first, ReceiptCheck::Confirmed] {
             let mut budget = fixture::budget(bytes);
             assert_eq!(check(&mut cursor, &mut budget), expected);
+        }
+    }
+}
+
+#[test]
+fn a_stop_after_the_queue_row_gives_both_facts() {
+    for reason in [
+        StopReason::Replaced,
+        StopReason::Truncated,
+        StopReason::PositionLost,
+        StopReason::Compressed,
+        StopReason::OversizedRecord,
+        StopReason::Allowance,
+        StopReason::Deadline,
+        StopReason::Unreadable,
+    ] {
+        for (found, expected) in [
+            (
+                ReceiptCheck::Queued,
+                ReceiptCheck::QueuedThenStopped(reason),
+            ),
+            (ReceiptCheck::NotFound, ReceiptCheck::Stopped(reason)),
+        ] {
+            assert_eq!(receipt::stopped(found, reason), expected);
         }
     }
 }

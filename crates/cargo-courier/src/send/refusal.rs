@@ -20,14 +20,15 @@ pub(crate) fn run_without_settings(arguments: Arguments, error: impl Display) ->
     }
 }
 
-/// An option or a recipient that `send` knows and does not act on gives a result line. Each other
-/// error is a usage error.
+/// An option or a recipient that `send` knows and does not act on gives a result line, and so does
+/// an ID that a program made in another form. Each other error is a usage error.
 pub(super) fn reject(arguments: Arguments, error: OptionError) -> ExitCode {
     match error {
         OptionError::NotHandled(_)
-        | OptionError::Recipient(RecipientError::Address(AddressError::NotDelivered(_))) => {
-            refuse(error)
-        },
+        | OptionError::Id(_)
+        | OptionError::Recipient(RecipientError::Address(
+            AddressError::NoConversation(_) | AddressError::NotDelivered(_),
+        )) => refuse(error),
         error => arguments.usage_error(error),
     }
 }
