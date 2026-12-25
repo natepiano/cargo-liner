@@ -26,7 +26,7 @@ pub(crate) fn start_wake(
     };
     let armed = timers.arm(&request, settings, &budget.deadline)?;
     let lock = mailbox.lock(budget)?;
-    let (mut schedule, _) = mailbox.read(&lock, budget)?;
+    let (mut schedule, _) = Mailbox::read(&lock, budget)?;
     let version = schedule.version;
     let unused = schedule.keep_later_wake(armed);
     schedule.commit(&lock, version, budget)?;
@@ -45,7 +45,7 @@ pub(crate) fn wake_again(
 ) -> Result<(), MailboxError> {
     let schedule = {
         let lock = mailbox.lock(budget)?;
-        let (schedule, _) = mailbox.read(&lock, budget)?;
+        let (schedule, _) = Mailbox::read(&lock, budget)?;
         let version = schedule.version;
         schedule.commit(&lock, version, budget)?
     };

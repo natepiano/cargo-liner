@@ -61,11 +61,7 @@ impl PendingError {
 impl TemporaryMessage {
     /// Gives the file its name in `pending/`.
     pub(super) fn publish(self, lock: &MailboxLock) -> Result<(), PendingError> {
-        Ok(durable::publish(
-            lock,
-            &self.path,
-            &path(lock.folder(), self.id),
-        )?)
+        Ok(durable::publish(lock, &self.path, &file_name(self.id))?)
     }
 
     /// The size of the disk blocks of the file.
@@ -133,18 +129,18 @@ pub(super) fn allocated_bytes(folder: &Path, id: MessageId) -> Result<u64, Pendi
     Ok(durable::allocated_bytes(&path(folder, id))?)
 }
 
-/// Removes the files of the messages `ids`, and gives the size of their disk blocks. The receipt of
-/// each message is durable before this call.
+/// Removes the files of the messages `ids`, and gives the size of their disk blocks. Before this
+/// call, each message has a durable receipt, or its sender got no result.
 pub(super) fn remove(lock: &MailboxLock, ids: &[MessageId]) -> Result<u64, PendingError> {
-    let paths: Vec<_> = ids.iter().map(|id| path(lock.folder(), *id)).collect();
-    Ok(durable::remove(lock, &paths)?)
+    let files: Vec<_> = ids.iter().copied().map(file_name).collect();
+    Ok(durable::remove(lock, &files)?)
 }
 
 /// The checksum of the body.
 pub(super) fn checksum(message: &StoredMessage) -> Checksum { Checksum::of(&message.body) }
 
-fn path(folder: &Path, id: MessageId) -> PathBuf {
-    folder
-        .join(PENDING_FOLDER)
-        .join(format!("{id}{RECORD_SUFFIX}"))
-}
+/// The path of the final file of message `id`.
+pub(super) fn path(folder: &Path, id: MessageId) -> PathBuf { folder.join(file_name(id)) }
+
+/// The file of message `id` in the folder of the mailbox.
+fn file_name(id: MessageId) -> String { format!("{PENDING_FOLDER}/{id}{RECORD_SUFFIX}") }

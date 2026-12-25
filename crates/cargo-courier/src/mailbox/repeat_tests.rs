@@ -1,16 +1,26 @@
 //! Scenarios of the count of repeated texts.
 
+use std::array;
 use std::fs;
+use std::fs::Permissions;
+use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
+use super::constants::REPEAT_COPIES;
 use super::constants::REPEAT_ENTRY_BYTES;
 use super::constants::REPEAT_FILE;
+use super::constants::REPEAT_TEXTS;
 use super::fixture;
 use super::fixture::Fixture;
 use super::lock::MailboxLock;
 use super::repeat;
 use super::repeat::RepeatDecision;
+use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::config::Settings;
+use crate::constants::PRIVATE_FOLDER_MODE;
+use crate::identity::Checksum;
 use crate::message::Protection;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
@@ -92,6 +102,166 @@ fn one_message_is_counted_one_time() {
 }
 
 #[test]
+fn each_counted_message_keeps_its_decision() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let copies: [_; REPEAT_COPIES] = array::from_fn(|_| fixture::message("text"));
+    let decisions = [
+        RepeatDecision::Pass,
+        RepeatDecision::Pass,
+        RepeatDecision::Hold { copy: 3 },
+        RepeatDecision::Hold { copy: 4 },
+    ];
+    // The second round has the same messages again.
+    for round in 1..=2 {
+        for (copy, decision) in copies.iter().zip(decisions) {
+            let again = count(&lock, copy, start(), settings);
+            assert_eq!(again, decision, "round {round}");
+        }
+    }
+    let new = count(&lock, &fixture::message("text"), start(), settings);
+    assert_eq!(new, RepeatDecision::Hold { copy: 5 });
+}
+
+#[test]
+fn a_copy_from_the_future_is_outside_the_window() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let permitted = settings.clock_skew;
+    let second = Duration::from_secs(1);
+    for (body, ahead, decision) in [
+        ("permitted", permitted, RepeatDecision::Hold { copy: 3 }),
+        ("later", permitted + second, RepeatDecision::Pass),
+    ] {
+        for _ in 0..2 {
+            let ahead = start().plus(ahead);
+            let first = count(&lock, &fixture::message(body), ahead, settings);
+            assert_eq!(first, RepeatDecision::Pass);
+        }
+        let now = count(&lock, &fixture::message(body), start(), settings);
+        assert_eq!(now, decision, "{body}");
+    }
+}
+
+#[test]
+fn a_damaged_record_is_replaced_and_stops_no_mail() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let path = mailbox.folder.join(REPEAT_FILE);
+    let damaged = "{";
+    fs::write(&path, damaged).unwrap();
+    // A budget that is used up says nothing about the content.
+    let late = Budget {
+        deadline: Deadline::after(Duration::ZERO),
+        ..fixture::budget()
+    };
+    let small = Budget {
+        reads: ReadAllowance::new(0),
+        ..fixture::budget()
+    };
+    for mut budget in [late, small] {
+        let text = fixture::message("text");
+        let protection = Protection::Normal;
+        let refused = repeat::count(&lock, &text, protection, start(), settings, &mut budget);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), damaged);
+    }
+
+    for decision in [
+        RepeatDecision::Pass,
+        RepeatDecision::Pass,
+        RepeatDecision::Hold { copy: 3 },
+    ] {
+        let copy = fixture::message("text");
+        assert_eq!(count(&lock, &copy, start(), settings), decision);
+    }
+}
+
+#[test]
+fn a_count_that_cannot_be_flushed_still_gives_its_decision() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let copy = fixture::message("text");
+    // The folder takes the new name of the record. Its flush fails, because nothing can open it.
+    let folder = mailbox.folder.clone();
+    fixture::at_next_flush(move || {
+        fs::set_permissions(folder, Permissions::from_mode(0o300)).unwrap();
+    });
+    let decision = count(&lock, &copy, start(), settings);
+    fs::set_permissions(&mailbox.folder, Permissions::from_mode(PRIVATE_FOLDER_MODE)).unwrap();
+    assert_eq!(decision, RepeatDecision::Pass);
+    let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
+    assert_eq!(record["entries"][0]["count"], 1);
+}
+
+#[test]
+fn a_record_that_cannot_be_stored_stops_no_mail() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let path = mailbox.folder.join(REPEAT_FILE);
+    fs::create_dir(&path).unwrap();
+    for _ in 0..settings.repeats.count {
+        let decision = count(&lock, &fixture::message("text"), start(), settings);
+        assert_eq!(decision, RepeatDecision::Pass);
+    }
+    assert!(path.is_dir());
+}
+
+#[test]
+fn a_message_that_is_taken_back_is_no_copy_of_any_text() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let message = fixture::message("text");
+    let mut other_text = message.clone();
+    "other".clone_into(&mut other_text.body);
+    for counted in [&fixture::message("text"), &message, &other_text] {
+        let decision = count(&lock, counted, start(), settings);
+        assert_eq!(decision, RepeatDecision::Pass);
+    }
+    repeat::take_back(&lock, message.id, settings);
+    let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
+    let entries = record["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["count"], 1);
+}
+
+#[test]
+fn a_smaller_setting_leaves_the_record_readable() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    for _ in 0..2 {
+        count(&lock, &fixture::message("text"), start(), settings);
+    }
+    // The setting was larger when the other texts came. The newest text is the last one.
+    let mut record = fixture::stored(&mailbox.folder, REPEAT_FILE);
+    let entries = record["entries"].as_array_mut().unwrap();
+    let newest = entries.pop().unwrap();
+    for number in 1..REPEAT_TEXTS {
+        let mut other = newest.clone();
+        other["fingerprint"] = Checksum::of(number.to_string()).to_string().into();
+        entries.push(other);
+    }
+    entries.push(newest);
+    fs::write(mailbox.folder.join(REPEAT_FILE), record.to_string()).unwrap();
+    let third = count(&lock, &fixture::message("text"), start(), settings);
+    assert_eq!(third, RepeatDecision::Hold { copy: 3 });
+}
+
+#[test]
 fn a_damaged_copy_number_holds_the_text() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
@@ -104,7 +274,11 @@ fn a_damaged_copy_number_holds_the_text() {
     let decision = count(&lock, &fixture::message("text"), start(), settings);
     assert_eq!(decision, RepeatDecision::Hold { copy: u64::MAX });
 
-    // This entry has the largest count, and it fits its share with the comma after it.
+    // With each copy that an entry can name, this is the largest one. It fits its share with the
+    // comma after it.
+    for _ in 0..REPEAT_COPIES {
+        count(&lock, &fixture::message("text"), start(), settings);
+    }
     let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
     let largest = record["entries"][0].to_string();
     assert!(largest.len() < REPEAT_ENTRY_BYTES);
@@ -135,6 +309,6 @@ fn the_oldest_text_leaves_a_full_record() {
             decision
         );
         let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
-        assert!(record["entries"].as_array().unwrap().len() <= 2);
+        assert!(record["entries"].as_array().unwrap().len() as u64 <= settings.repeats.keys);
     }
 }

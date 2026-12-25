@@ -3,6 +3,7 @@
 use std::array;
 use std::env;
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::process;
 use std::process::Command;
@@ -24,6 +25,8 @@ use super::admission::Reserved;
 use super::admission::StoreProgress;
 use super::constants::INDEX_FILE;
 use super::constants::PENDING_FOLDER;
+use super::constants::RECORD_SUFFIX;
+use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
 use super::constants::TEMPORARY_FOLDER;
 use super::delivery_tests;
@@ -34,15 +37,21 @@ use super::fixture::Fixture;
 use super::fixture::FlushMode;
 use super::fixture::STARTS;
 use super::index::Index;
+use super::pending;
+use super::recovery;
+use super::recovery::RecoveryStep;
 use super::result::StoredResult;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
+use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
+use crate::mailbox;
 use crate::message::Hold;
 use crate::message::Protection;
 use crate::message::QuietPeriod;
@@ -55,10 +64,14 @@ use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
 
+/// Enough for the small records of one admission.
+const FEW_BYTES: u64 = 100_000;
 const MESSAGE_FILE: &str = "message.json";
 const COPIES_FOLDER: &str = "copies";
 const COPY_VARIABLE: &str = "COURIER_TEST_COPY_FOLDER";
 const COPY_TEST: &str = "mailbox::admission_tests::copy_an_admission_for_the_other_test";
+const REMOTE_TEST: &str = "mailbox::admission_tests::admit_without_programs_for_the_other_test";
+const REMOTE_VARIABLE: &str = "COURIER_TEST_REMOTE_FOLDER";
 const STATE_FOLDER: &str = "state";
 
 /// A mailbox with its own service manager.
@@ -108,14 +121,14 @@ impl Scene {
     fn state(&self) -> (Schedule, Index) {
         let budget = &mut fixture::budget();
         let lock = self.mailbox.lock(budget).unwrap();
-        self.mailbox.read(&lock, budget).unwrap()
+        Mailbox::read(&lock, budget).unwrap()
     }
 
     /// Changes the stored schedule as another writer does.
     fn change(&self, change: impl FnOnce(&mut Schedule)) {
         let budget = &mut fixture::budget();
         let lock = self.mailbox.lock(budget).unwrap();
-        let (mut schedule, _) = self.mailbox.read(&lock, budget).unwrap();
+        let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
         let version = schedule.version;
         change(&mut schedule);
         schedule.commit(&lock, version, budget).unwrap();
@@ -198,7 +211,7 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
     assert_eq!(index.entries.len(), 1);
     assert_eq!(index.entries[0].id, id);
     let file = scene.files(PENDING_FOLDER);
-    assert_eq!(file, [format!("{id}.json")]);
+    assert_eq!(file, [format!("{id}{RECORD_SUFFIX}")]);
     assert_eq!(scene.files(TEMPORARY_FOLDER), [""; 0]);
     let folder = scene.mailbox.folder.join(PENDING_FOLDER);
     assert_eq!(fixture::stored(&folder, &file[0]), json!(request.message));
@@ -295,6 +308,39 @@ fn a_failed_wake_leaves_the_mailbox_as_it_was() {
     ));
     other_machine.assert_empty();
     assert_eq!(other_machine.calls(), [""; 0]);
+}
+
+/// The process of `a_machine_without_timers_needs_no_timer_program`. Without the variable of that
+/// test it does nothing.
+#[test]
+fn admit_without_programs_for_the_other_test() {
+    let Some(folder) = env::var_os(REMOTE_VARIABLE) else {
+        return;
+    };
+    let mut settings = fixture::settings(Path::new(&folder));
+    settings.machines.this = None;
+    let request = request(fixture::message("body"));
+    let refusal = mailbox::admit(&request, start(), &settings, &mut fixture::budget());
+    assert!(
+        matches!(
+            refusal,
+            Err(AdmitRefusal::WakeFailed(TimerError::RemoteNotBuilt))
+        ),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_machine_without_timers_needs_no_timer_program() {
+    let folder = fixture::folder();
+    // This process can find the programs. The other one has no `PATH` and no state folder.
+    let other = Command::new(env::current_exe().unwrap())
+        .args(["--exact", REMOTE_TEST])
+        .env_clear()
+        .env(REMOTE_VARIABLE, folder.path())
+        .output()
+        .unwrap();
+    assert!(other.status.success(), "{other:?}");
 }
 
 #[test]
@@ -521,10 +567,273 @@ fn the_third_copy_of_a_text_is_held() {
 }
 
 #[test]
-fn a_full_receipt_page_refuses_its_message() {
+fn a_held_copy_starts_the_window_again() {
+    let scene = Scene::new();
+    let window = scene.fixture.settings.repeats.window;
+    let almost = window.checked_sub(Duration::from_secs(1)).unwrap();
+    let copy = |now| scene.admit(&request(fixture::message("body")), now);
+    let second = start().plus(Duration::from_secs(1));
+    for now in [start(), second] {
+        copy(now).unwrap();
+    }
+    // The fourth copy is outside the window of the second one.
+    let third = second.plus(almost);
+    let fourth = third.plus(almost);
+    for (number, now) in [(3, third), (4, fourth)] {
+        let refusal = copy(now).unwrap_err();
+        assert!(
+            matches!(refusal, AdmitRefusal::RepeatHeld { copy } if copy == number),
+            "{refusal}"
+        );
+    }
+}
+
+/// Refuses all copies of one text before the copy that the repeat rule holds. Each one has the
+/// refusal of `is_expected`.
+fn refuse_copies(
+    scene: &Scene,
+    admit: impl Fn(&AdmitRequest) -> Result<Admitted, AdmitRefusal>,
+    is_expected: impl Fn(&AdmitRefusal) -> bool,
+) {
+    for copy in 1..scene.fixture.settings.repeats.count {
+        let refusal = admit(&request(fixture::message("refused"))).unwrap_err();
+        assert!(is_expected(&refusal), "copy {copy}: {refusal}");
+    }
+}
+
+/// Stores one more copy after `refuse_copies`. It is the first copy, because a refused message is
+/// no copy.
+fn assert_next_is_first_copy(scene: &Scene) {
+    let result = scene.admit(&request(fixture::message("refused")), start());
+    assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    let newest = record["entries"].as_array().unwrap().last().unwrap();
+    assert_eq!(newest["count"], 1);
+}
+
+/// Leaves the reservation and the counted copy of a writer that stopped, and gives its request.
+fn stop_a_counted_writer(scene: &Scene) -> AdmitRequest {
+    let request = request(fixture::message("refused"));
+    let reserved = admission::reserve(
+        &scene.mailbox,
+        &request,
+        start(),
+        &scene.timers,
+        &scene.fixture.settings,
+        &mut fixture::budget(),
+    );
+    assert!(matches!(reserved, Ok(Reserved::Place(_))));
+    scene.change(|schedule| {
+        for held in &mut schedule.reservations {
+            held.writer.start = delivery_tests::other_start();
+        }
+    });
+    request
+}
+
+/// Checks that recovery ends the reservations of stopped writers and takes their copies back.
+/// `leave` makes what each writer leaves in the place of its final file.
+fn assert_stopped_writers_leave_no_copy(leave: impl Fn(&Path)) {
+    let scene = Scene::new();
+    let settings = &scene.fixture.settings;
+    for _ in 1..settings.repeats.count {
+        let request = stop_a_counted_writer(&scene);
+        leave(&pending::path(&scene.mailbox.folder, request.message.id));
+    }
+    let terms = Terms {
+        settings,
+        now: start(),
+        quiet: Duration::ZERO,
+    };
+    let recovered = recovery::recover(&scene.mailbox, terms, 8, &mut fixture::budget());
+    assert_eq!(recovered.unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state().0.reservations, []);
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_of_a_stopped_writer_is_no_copy() { assert_stopped_writers_leave_no_copy(|_| ()); }
+
+#[test]
+fn a_message_whose_published_file_is_lost_is_no_copy() {
+    assert_stopped_writers_leave_no_copy(|published| fs::write(published, "{}").unwrap());
+}
+
+/// Checks that the refusal of a full mailbox takes back the copy of a stopped writer. `leave` makes
+/// what the writer leaves in the place of its final file.
+fn assert_full_mailbox_leaves_no_copy(leave: impl Fn(&Path)) {
     let mut scene = Scene::new();
-    scene.fixture.settings.receipts.pages = 1;
-    scene.fixture.settings.receipts.page_entries = 1;
+    let request = stop_a_counted_writer(&scene);
+    leave(&pending::path(&scene.mailbox.folder, request.message.id));
+    // The commit of the notice also stores the end of the reservation.
+    let room = mem::take(&mut scene.fixture.settings.mailbox.routine.messages);
+    let refusal = scene.admit(&request, start()).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::RoutineFull), "{refusal}");
+    assert_eq!(scene.state().0.reservations, []);
+    scene.fixture.settings.mailbox.routine.messages = room;
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_of_a_stopped_writer_that_a_full_mailbox_refuses_is_no_copy() {
+    assert_full_mailbox_leaves_no_copy(|_| ());
+}
+
+#[test]
+fn a_lost_message_that_a_full_mailbox_refuses_is_no_copy() {
+    assert_full_mailbox_leaves_no_copy(|published| fs::write(published, "{}").unwrap());
+}
+
+#[test]
+fn a_lost_message_keeps_its_number_after_later_copies() {
+    let scene = Scene::new();
+    let first = stop_a_counted_writer(&scene);
+    let limit = scene.fixture.settings.repeats.count;
+    let copy = || scene.admit(&request(fixture::message("refused")), start());
+    for _ in 2..limit {
+        copy().unwrap();
+    }
+    let refusal = copy().unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::RepeatHeld { copy } if copy == limit),
+        "{refusal}"
+    );
+    let published = pending::path(&scene.mailbox.folder, first.message.id);
+    fs::write(published, "{}").unwrap();
+    // A new number would be the number of a held copy.
+    let result = scene.admit(&first, start());
+    assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
+}
+
+#[test]
+fn a_repeat_record_that_cannot_be_stored_refuses_no_message() {
+    let scene = Scene::new();
+    fs::create_dir(scene.mailbox.folder.join(REPEAT_FILE)).unwrap();
+    let result = scene.admit(&request(fixture::message("body")), start());
+    assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
+}
+
+#[test]
+fn a_message_with_no_wake_is_no_copy() {
+    let scene = Scene::with_systemd_run(FAILS);
+    refuse_copies(
+        &scene,
+        |copy| scene.admit(copy, start()),
+        |refusal| matches!(refusal, AdmitRefusal::WakeFailed(_)),
+    );
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_with_no_room_is_no_copy() {
+    let scene = Scene::new();
+    let messages = scene.fixture.settings.mailbox.routine.messages;
+    scene.change(|schedule| schedule.counts.routine.messages = messages);
+    refuse_copies(
+        &scene,
+        |copy| scene.admit(copy, start()),
+        |refusal| matches!(refusal, AdmitRefusal::RoutineFull),
+    );
+    scene.change(|schedule| schedule.counts.routine.messages = 0);
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_with_no_receipt_place_is_no_copy() {
+    let mut fixture = Fixture::new();
+    fixture.settings.receipts.pages = 1;
+    fixture.settings.receipts.page_entries = 1;
+    let mut scene = Scene::of(fixture, STARTS);
+    scene
+        .admit(&request(fixture::message("first")), start())
+        .unwrap();
+    refuse_copies(
+        &scene,
+        |copy| scene.admit(copy, start()),
+        |refusal| matches!(refusal, AdmitRefusal::ReceiptPageFull),
+    );
+    scene.fixture.settings.receipts.page_entries = 2;
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_of_a_writer_that_lost_the_mailbox_is_no_copy() {
+    // Each run adds a digit to the generation.
+    let scene = scene_that_changes(&format!(
+        "sed 's/\"writer_generation\":/&1/' {SCHEDULE_FILE} > changed && mv changed {SCHEDULE_FILE}"
+    ));
+    refuse_copies(
+        &scene,
+        |copy| scene.admit(copy, start()),
+        |refusal| matches!(refusal, AdmitRefusal::StaleGeneration),
+    );
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_whose_file_cannot_be_published_is_no_copy() {
+    let scene = scene_that_changes(&format!("rm -rf {PENDING_FOLDER}"));
+    refuse_copies(
+        &scene,
+        |copy| scene.admit(copy, start()),
+        |refusal| matches!(refusal, AdmitRefusal::Storage(_)),
+    );
+    fs::create_dir(scene.mailbox.folder.join(PENDING_FOLDER)).unwrap();
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
+/// Checks that a message is no copy when `change` damages the index before the publication. The
+/// admission can read `FEW_BYTES`. The index is whole again at the start of each run.
+fn assert_no_copy_after(change: &str) {
+    let scene = scene_that_changes(change);
+    let path = scene.mailbox.folder.join(INDEX_FILE);
+    let index = fs::read(&path).unwrap();
+    refuse_copies(
+        &scene,
+        |copy| {
+            fs::write(&path, &index).unwrap();
+            let budget = &mut Budget {
+                reads: ReadAllowance::new(FEW_BYTES),
+                ..fixture::budget()
+            };
+            let settings = &scene.fixture.settings;
+            admission::admit(
+                &scene.mailbox,
+                copy,
+                start(),
+                &scene.timers,
+                settings,
+                budget,
+            )
+        },
+        |refusal| matches!(refusal, AdmitRefusal::Storage(_)),
+    );
+    fs::write(&path, &index).unwrap();
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
+#[test]
+fn a_message_in_a_mailbox_that_cannot_be_read_is_no_copy() {
+    assert_no_copy_after(&format!("rm {INDEX_FILE}"));
+}
+
+#[test]
+fn a_message_that_used_its_reads_is_no_copy() {
+    // The withdrawal has a budget of its own, so it can read these spaces.
+    let spaces = 2 * FEW_BYTES;
+    assert_no_copy_after(&format!("printf '%{spaces}s' '' >> {INDEX_FILE}"));
+}
+
+#[test]
+fn a_full_receipt_page_refuses_its_message() {
+    let mut fixture = Fixture::new();
+    fixture.settings.receipts.pages = 1;
+    fixture.settings.receipts.page_entries = 1;
+    let scene = Scene::of(fixture, STARTS);
     scene
         .admit(&request(fixture::message("first")), start())
         .unwrap();
@@ -646,7 +955,7 @@ fn a_wake_stays_while_a_reservation_needs_its_pass() {
     let scene = Scene::new();
     let pending = scene.mailbox.folder.join(PENDING_FOLDER);
     let first = request(fixture::message("first"));
-    let published = pending.join(format!("{}.json", first.message.id));
+    let published = pending::path(&scene.mailbox.folder, first.message.id);
     fs::write(&published, "{}").unwrap();
     let refusal = scene.admit(&first, start()).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
@@ -678,7 +987,9 @@ fn scene_that_changes(change: &str) -> Scene {
 #[test]
 fn a_stop_after_the_publication_began_is_no_failure() {
     // The index is stored and the schedule is not, so nothing can take the message back.
-    let scene = scene_that_changes("mkdir tmp/schedule.json.$PPID.tmp");
+    let scene = scene_that_changes(&format!(
+        "mkdir {TEMPORARY_FOLDER}/{SCHEDULE_FILE}.$PPID.tmp"
+    ));
     let request = request(fixture::message("body"));
     let refusal = scene.admit(&request, start()).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
@@ -689,7 +1000,7 @@ fn a_stop_after_the_publication_began_is_no_failure() {
 
 #[test]
 fn a_stop_before_the_publication_gives_the_first_refusal() {
-    let scene = scene_that_changes("rm index.json");
+    let scene = scene_that_changes(&format!("rm {INDEX_FILE}"));
     let refusal = scene
         .admit(&request(fixture::message("body")), start())
         .unwrap_err();
@@ -703,11 +1014,33 @@ fn a_file_that_cannot_be_completed_stays_unsettled() {
     let request = request(fixture::message("body"));
     let id = request.message.id;
     scene.stop_a_writer(id, Duration::ZERO);
-    let pending = scene.mailbox.folder.join(PENDING_FOLDER);
-    fs::write(pending.join(format!("{id}.json")), "{}").unwrap();
+    let published = pending::path(&scene.mailbox.folder, id);
+    fs::write(&published, "{}").unwrap();
+    fixture::make_unreadable(&published);
     let refusal = scene.admit(&request, start()).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
+    assert!(published.exists());
     assert_eq!(scene.state().0.reservations.len(), 1);
+}
+
+#[test]
+fn a_damaged_file_of_a_stopped_writer_makes_room_for_its_message() {
+    let scene = Scene::new();
+    let request = request(fixture::message("body"));
+    let id = request.message.id;
+    scene.stop_a_writer(id, Duration::ZERO);
+    let published = pending::path(&scene.mailbox.folder, id);
+    fs::write(&published, "{}").unwrap();
+    assert!(matches!(
+        scene.admit(&request, start()),
+        Ok(Admitted::Stored { .. })
+    ));
+    let bytes = pending::to_bytes(&request.message).unwrap();
+    assert_eq!(fs::read(published).unwrap(), bytes);
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations, []);
+    assert_eq!(schedule.counts.routine.messages, 1);
+    assert_eq!(index.entries.len(), 1);
 }
 
 /// One admission with each flush of the program. It prints the time of an admission on this

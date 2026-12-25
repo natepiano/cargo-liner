@@ -10,15 +10,19 @@ use super::claim::NextAttempt;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
 use super::index::EntryState;
-use super::lock::MailboxLock;
+use super::index::Index;
 use super::pending;
+use super::repeat;
 use super::schedule;
 use super::schedule::NoticeCondition;
 use super::schedule::Schedule;
 use super::schedule::Usage;
 use super::settlement::Books;
+use super::settlement::PublishedFile;
 use super::settlement::Terms;
 use crate::budget::Budget;
+use crate::cli;
+use crate::constants::PROGRAM;
 use crate::identity::DeliveryId;
 use crate::identity::Priority;
 use crate::process::Liveness;
@@ -65,7 +69,7 @@ pub(crate) fn recover(
 ) -> Result<RecoveryStep, MailboxError> {
     let lock = mailbox.lock(budget)?;
     let schedule = Schedule::read(&mailbox.folder, budget)?;
-    let index = mailbox.index(budget).map_err(MailboxError::Index)?;
+    let index = Index::read(&mailbox.folder, budget).map_err(MailboxError::Index)?;
     if index.version < schedule.index_version {
         // The index is always the first file of a change, so no stopped writer leaves this state.
         return Err(MailboxError::Inconsistent {
@@ -85,7 +89,7 @@ pub(crate) fn recover(
         step = books.repair_claims(&mut repairs, budget)?;
     }
     if repairs.done > 0 || index_is_newer {
-        books.recount(&lock, budget)?;
+        books.recount(budget)?;
         books.commit(budget)?;
     } else {
         books.set_claim_deadlines(budget)?;
@@ -176,13 +180,21 @@ impl Books<'_> {
                 return Ok(RecoveryStep::More);
             }
             if published {
-                self.complete_publication(reservation.id, budget)?;
+                match self.complete_publication(reservation.id, budget)? {
+                    PublishedFile::Complete => continue,
+                    PublishedFile::Lost(cause) => cli::print_error(format_args!(
+                        "{PROGRAM}: a stored message is lost: {:#}",
+                        anyhow::Error::from(cause)
+                    )),
+                }
             } else {
                 self.schedule
                     .release_reservation(reservation.id, &self.index, self.terms.quiet);
                 // The writer can have left a temporary file.
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
+            // The message did not enter, so it is no copy of its text.
+            repeat::take_back(self.lock, reservation.id, self.terms.settings);
         }
         Ok(RecoveryStep::Clean)
     }
@@ -254,13 +266,13 @@ impl Books<'_> {
     }
 
     /// Counts the files again, because the counts of a stopped change can differ from them.
-    fn recount(&mut self, lock: &MailboxLock, budget: &Budget) -> Result<(), MailboxError> {
+    fn recount(&mut self, budget: &Budget) -> Result<(), MailboxError> {
         let (mut routine, mut urgent) = (Usage::default(), Usage::default());
         let mut allocated_bytes = 0_u64;
         let mut after = None;
         loop {
             let step = capacity::rebuild(
-                lock,
+                self.lock,
                 &self.schedule,
                 &self.index,
                 RECOUNT_FILES,

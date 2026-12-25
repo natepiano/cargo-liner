@@ -114,6 +114,7 @@ After `courier.wake.cpu_seconds` of processor time, the command begins no more w
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
+A message whose file is absent or damaged ends as `failed`, and the other mail goes. If its sender does not know that it was stored, the command removes it from the records and names it on stderr.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
 A route that refuses a delivery is no failure. Its cause goes to stderr, and the mail stays.
 
@@ -237,6 +238,10 @@ The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_rep
 The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
+A changed `courier.receipt.pages` applies to new mailboxes only.
+A receipt page holds at most 256 receipts, also when `courier.receipt.page_entries` is larger.
+A mailbox holds at most 512 messages of both priorities, also when the settings permit more.
+Routine mail leaves the places of `courier.mailbox.urgent_messages` free. A value of 512 or more leaves no place for routine mail.
 `zone` in `user_zone.conf` names the time zone of the `Sent:` line in a message, for example `Europe/Paris`.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.

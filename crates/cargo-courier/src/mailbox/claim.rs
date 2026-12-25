@@ -4,15 +4,12 @@ use std::fs;
 use std::io::Error as IoError;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Error;
 
 use super::Mailbox;
-use super::constants::CLAIM_MESSAGE_BYTES;
-use super::constants::CLAIM_MESSAGE_VALUES;
+use super::constants::CLAIM_LIMITS;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::durable;
@@ -21,6 +18,7 @@ use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
 use super::schedule::Writer;
+use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::RemainingBudget;
 use crate::identity::Checksum;
@@ -137,8 +135,8 @@ pub(crate) enum ClaimError {
     NotWaiting(MessageId),
     #[error("the owner of a claim is not known")]
     Process(#[from] ProcessError),
-    #[error("the claim has no JSON form")]
-    Form(#[from] Error),
+    #[error("the claim has no JSON form in its limits")]
+    Form(#[from] JsonError),
     #[error(transparent)]
     Durable(#[from] DurableError),
 }
@@ -237,8 +235,12 @@ impl StoredClaim {
     }
 
     pub(super) fn save(&self, lock: &MailboxLock) -> Result<(), ClaimError> {
-        let path = path(lock.folder(), self.facts().delivery);
-        Ok(durable::replace(lock, &path, &serde_json::to_vec(self)?)?)
+        let json = record::to_bytes(self, CLAIM_LIMITS)?;
+        Ok(durable::replace(
+            lock,
+            &file_name(self.facts().delivery),
+            &json,
+        )?)
     }
 
     pub(super) fn read(
@@ -246,9 +248,8 @@ impl StoredClaim {
         delivery: DeliveryId,
         budget: &mut Budget,
     ) -> Result<Self, ClaimError> {
-        let limits =
-            record::list_limits(mailbox.entries, CLAIM_MESSAGE_BYTES, CLAIM_MESSAGE_VALUES);
-        let claim: Self = record::read(&path(&mailbox.folder, delivery), limits, budget)
+        let path = mailbox.folder.join(file_name(delivery));
+        let claim: Self = record::read(&path, CLAIM_LIMITS, budget)
             .map_err(|error| ClaimError::Record(delivery, error))?;
         let found = claim.facts().delivery;
         if found != delivery {
@@ -419,16 +420,12 @@ pub(super) fn list(folder: &Path) -> Result<Vec<DeliveryId>, ClaimError> {
 
 /// Removes the files of claims that ended.
 pub(super) fn remove(lock: &MailboxLock, deliveries: &[DeliveryId]) -> Result<(), ClaimError> {
-    let paths: Vec<_> = deliveries
-        .iter()
-        .map(|delivery| path(lock.folder(), *delivery))
-        .collect();
-    durable::remove(lock, &paths)?;
+    let files: Vec<_> = deliveries.iter().copied().map(file_name).collect();
+    durable::remove(lock, &files)?;
     Ok(())
 }
 
-fn path(folder: &Path, delivery: DeliveryId) -> PathBuf {
-    folder
-        .join(DELIVERY_FOLDER)
-        .join(format!("{delivery}{RECORD_SUFFIX}"))
+/// The file of claim `delivery` in the folder of the mailbox.
+fn file_name(delivery: DeliveryId) -> String {
+    format!("{DELIVERY_FOLDER}/{delivery}{RECORD_SUFFIX}")
 }

@@ -75,7 +75,7 @@ struct WaitingEntry {
 
 impl Slots {
     /// Opens the slots of the state root.
-    pub(crate) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
+    pub(super) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
 
     pub(crate) fn open_in(root: &Path) -> Result<Self, SlotError> {
         let folder = root.join(SLOTS_FOLDER);
@@ -124,7 +124,7 @@ impl Slots {
         let mut waiting = self.waiting(budget)?;
         if waiting.entries.len() < WAITING_ENTRIES && !waiting.entries.contains(&entry) {
             waiting.entries.push(entry);
-            self.store(&lock, &waiting)?;
+            Self::store(&lock, &waiting)?;
         }
         Ok(())
     }
@@ -164,7 +164,7 @@ impl Slots {
             return Ok(None);
         };
         let entry = waiting.entries.remove(position);
-        self.store(&lock, &waiting)?;
+        Self::store(&lock, &waiting)?;
         Ok(Some(entry.mailbox))
     }
 
@@ -185,11 +185,10 @@ impl Slots {
         }
     }
 
-    fn store(&self, lock: &MailboxLock, waiting: &WaitingRecord) -> Result<(), SlotError> {
-        let path = self.folder.join(WAITING_FILE);
+    fn store(lock: &MailboxLock, waiting: &WaitingRecord) -> Result<(), SlotError> {
         Ok(durable::replace(
             lock,
-            &path,
+            WAITING_FILE,
             &serde_json::to_vec(waiting)?,
         )?)
     }

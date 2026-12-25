@@ -1,12 +1,12 @@
 //! The schedule of a mailbox: its version, deadlines, reservations and counts.
 
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::process;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Error;
 
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
@@ -20,6 +20,7 @@ use super::receipts::PageNumber;
 use super::record;
 use super::record::RecordError;
 use crate::bounded::json_shape;
+use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -34,35 +35,33 @@ use crate::process::liveness;
 use crate::process::process_start;
 use crate::wake::timer::ArmedWake;
 
-/// The one record that decides when a mailbox has work.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Schedule {
-    layout:                       u64,
-    /// It grows by one on each commit.
-    pub(crate) version:           u64,
-    /// The version of the index that belongs to this schedule. Another version in `index.json`
-    /// shows that a writer stopped between the two files.
-    pub(super) index_version:     u64,
-    /// The transfer of a recipient changes it. It has no link to the staff record.
-    pub(super) writer_generation: u64,
-    /// The start of the interval that collects routine mail. It is absent with no routine mail.
-    pub(super) batch_start:       Option<Timestamp>,
-    pub(super) last_user_prompt:  Option<Timestamp>,
-    pub(super) prompt_holds:      Vec<PromptHold>,
-    pub(super) deadlines:         Deadlines,
-    pub(crate) wake:              Option<ArmedWake>,
-    pub(crate) reservations:      Vec<Reservation>,
-    pub(super) counts:            Counts,
-    /// The last file that the cleanup inspected. It is absent after a complete cleanup.
-    pub(super) cleanup_position:  Option<String>,
-    pub(super) notices:           Vec<Notice>,
-}
-
 /// The part of the schedule that a program with an older layout can read.
 #[derive(Deserialize)]
 struct LayoutRecord {
     layout: u64,
+}
+
+/// How far the cleanup inspected the files. The file form is `null` or the name of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<String>", into = "Option<String>")]
+pub(super) enum CleanupPosition {
+    /// It inspected each file.
+    Complete,
+    /// It inspected the files up to this one.
+    After(String),
+}
+
+impl From<Option<String>> for CleanupPosition {
+    fn from(file: Option<String>) -> Self { file.map_or(Self::Complete, Self::After) }
+}
+
+impl From<CleanupPosition> for Option<String> {
+    fn from(position: CleanupPosition) -> Self {
+        match position {
+            CleanupPosition::Complete => None,
+            CleanupPosition::After(file) => Some(file),
+        }
+    }
 }
 
 /// A prompt of a Codex conversation that can be input of this program.
@@ -128,7 +127,7 @@ pub(super) struct Counts {
     pub(super) routine:         Usage,
     pub(super) urgent:          Usage,
     pub(super) receipts:        ReceiptUsage,
-    /// The disk blocks of each file of the mailbox.
+    /// The disk blocks of the message files in `pending/`.
     pub(super) allocated_bytes: u64,
 }
 
@@ -212,25 +211,54 @@ pub(crate) enum ScheduleError {
     Superseded { held: u64, stored: u64 },
     #[error("the schedule cannot be read")]
     Record(#[from] RecordError),
-    #[error("the schedule has no JSON form")]
-    Form(#[from] Error),
+    #[error("the new content of `{file}` passes its limits")]
+    Limit {
+        file:   &'static str,
+        source: JsonError,
+    },
+    #[error("the schedule has the last version, and no version comes after it")]
+    LastVersion,
     #[error(transparent)]
     Durable(#[from] DurableError),
 }
 
-/// Keeps the earlier one of a deadline and `at`.
-pub(super) fn keep_earliest(deadline: &mut Option<Timestamp>, at: Timestamp) {
-    *deadline = Some(deadline.map_or(at, |stored| stored.min(at)));
+/// The one record that decides when a mailbox has work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Schedule {
+    layout:                       u64,
+    /// It grows by one on each commit.
+    pub(crate) version:           u64,
+    /// The version of the index that belongs to this schedule. Another version in `index.json`
+    /// shows that a writer stopped between the two files.
+    pub(super) index_version:     u64,
+    /// The transfer of a recipient changes it. It has no link to the staff record.
+    pub(super) writer_generation: u64,
+    /// The number of receipt pages of each group. The page of a message comes from it, so it stays
+    /// the same for the life of the mailbox.
+    pub(super) receipt_pages:     NonZeroU64,
+    /// The start of the interval that collects routine mail. It is absent with no routine mail.
+    pub(super) batch_start:       Option<Timestamp>,
+    pub(super) last_user_prompt:  Option<Timestamp>,
+    pub(super) prompt_holds:      Vec<PromptHold>,
+    pub(super) deadlines:         Deadlines,
+    pub(crate) wake:              Option<ArmedWake>,
+    pub(crate) reservations:      Vec<Reservation>,
+    pub(super) counts:            Counts,
+    pub(super) cleanup_position:  CleanupPosition,
+    pub(super) notices:           Vec<Notice>,
 }
 
 impl Schedule {
-    /// The schedule of a mailbox with no mail and an index of version `index_version`.
-    pub(super) fn first(index_version: u64) -> Self {
+    /// The schedule of a mailbox with no mail, an index of version `index_version` and
+    /// `receipt_pages` pages in each group of receipts.
+    pub(super) fn first(index_version: u64, receipt_pages: NonZeroU64) -> Self {
         Self {
             layout: LAYOUT,
             version: index_version,
             index_version,
             writer_generation: 1,
+            receipt_pages,
             batch_start: None,
             last_user_prompt: None,
             prompt_holds: Vec::new(),
@@ -238,16 +266,18 @@ impl Schedule {
             wake: None,
             reservations: Vec::new(),
             counts: Counts::default(),
-            cleanup_position: None,
+            cleanup_position: CleanupPosition::Complete,
             notices: Vec::new(),
         }
     }
 
     pub(super) fn read(folder: &Path, budget: &mut Budget) -> Result<Self, ScheduleError> {
         let bytes = record::read_bytes(&folder.join(SCHEDULE_FILE), SCHEDULE_LIMITS, budget)?;
-        // A newer layout can have other fields, so its number comes first.
-        let LayoutRecord { layout } =
-            json_shape::parse(&bytes, SCHEDULE_LIMITS).map_err(RecordError::from)?;
+        // A newer layout can have other fields and a larger shape, so its number comes first and
+        // has only the limit of the bytes.
+        let LayoutRecord { layout } = serde_json::from_slice(&bytes)
+            .map_err(JsonError::from)
+            .map_err(RecordError::from)?;
         if layout > LAYOUT {
             return Err(ScheduleError::NewerLayout(layout));
         }
@@ -419,7 +449,7 @@ impl Schedule {
         budget: &mut Budget,
     ) -> Result<Self, ScheduleError> {
         Self::check(lock, read_version, budget)?;
-        self.store(lock, read_version + 1)
+        self.store(lock, next_version(read_version)?)
     }
 
     /// Stores a change of the index and of the schedule that began from `read_version`.
@@ -431,18 +461,21 @@ impl Schedule {
         budget: &mut Budget,
     ) -> Result<(Self, Index), ScheduleError> {
         Self::check(lock, read_version, budget)?;
-        let version = read_version + 1;
+        let version = next_version(read_version)?;
         index.version = version;
-        durable::replace(
-            lock,
-            &lock.folder().join(INDEX_FILE),
-            &serde_json::to_vec(&index)?,
-        )?;
         let schedule = Self {
+            version,
             index_version: version,
             ..self
-        }
-        .store(lock, version)?;
+        };
+        // Both forms must pass their limits before the first file changes.
+        let index_json = index.to_bytes().map_err(|source| ScheduleError::Limit {
+            file: INDEX_FILE,
+            source,
+        })?;
+        let schedule_json = schedule.to_bytes()?;
+        durable::replace(lock, INDEX_FILE, &index_json)?;
+        durable::replace(lock, SCHEDULE_FILE, &schedule_json)?;
         Ok((schedule, index))
     }
 
@@ -465,11 +498,24 @@ impl Schedule {
     /// Writes the schedule with `version`.
     pub(super) fn store(self, lock: &MailboxLock, version: u64) -> Result<Self, ScheduleError> {
         let schedule = Self { version, ..self };
-        durable::replace(
-            lock,
-            &lock.folder().join(SCHEDULE_FILE),
-            &serde_json::to_vec(&schedule)?,
-        )?;
+        durable::replace(lock, SCHEDULE_FILE, &schedule.to_bytes()?)?;
         Ok(schedule)
     }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        record::to_bytes(self, SCHEDULE_LIMITS).map_err(|source| ScheduleError::Limit {
+            file: SCHEDULE_FILE,
+            source,
+        })
+    }
+}
+
+/// Keeps the earlier one of a deadline and `at`.
+pub(super) fn keep_earliest(deadline: &mut Option<Timestamp>, at: Timestamp) {
+    *deadline = Some(deadline.map_or(at, |stored| stored.min(at)));
+}
+
+/// The version of the commit after `version`.
+pub(super) fn next_version(version: u64) -> Result<u64, ScheduleError> {
+    version.checked_add(1).ok_or(ScheduleError::LastVersion)
 }

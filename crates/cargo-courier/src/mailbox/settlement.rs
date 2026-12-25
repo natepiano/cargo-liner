@@ -23,12 +23,14 @@ use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
 use super::claim::UncertainClaim;
+use super::constants::SETTLEMENT_TIME;
 use super::delivery::Selection;
 use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::pending;
+use super::pending::PendingError;
 use super::receipts;
 use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptResult;
@@ -37,6 +39,8 @@ use super::schedule::NoticeCondition;
 use super::schedule::Schedule;
 use super::schedule::Writer;
 use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
@@ -86,16 +90,28 @@ impl From<&ClaimFacts> for AttemptKind {
 /// When the mail of a claim that was not submitted can go again.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum GiveBack {
-    /// A retry also waits for the delay of the attempt before it.
-    NotBefore(Timestamp),
-    /// The route refused. A retry waits for the repair interval.
+    /// The mail cannot go now. A retry goes at this time.
+    At(Timestamp),
+    /// An error stopped the attempt. A retry waits again for the delay of the attempt before it.
+    Failed,
+    /// No route takes the mail. A retry waits for the repair interval.
     RouteRefused,
+}
+
+/// What the file of a published message gave to its repair.
+#[derive(Debug)]
+pub(super) enum PublishedFile {
+    /// The index has the message now.
+    Complete,
+    /// The file gave no message. The message, its file and its reservation are gone. A folder in
+    /// the place of the file stays.
+    Lost(PendingError),
 }
 
 /// The records of a mailbox under its lock. A commit stores them.
 pub(crate) struct Books<'a> {
     pub(super) mailbox:  &'a Mailbox,
-    lock:                &'a MailboxLock,
+    pub(super) lock:     &'a MailboxLock,
     pub(crate) terms:    Terms<'a>,
     /// The version of the stored schedule.
     version:             u64,
@@ -112,7 +128,12 @@ impl<'a> Books<'a> {
         terms: Terms<'a>,
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
-        Ok(Self::new(mailbox, lock, terms, mailbox.read(lock, budget)?))
+        Ok(Self::new(
+            mailbox,
+            lock,
+            terms,
+            Mailbox::read(lock, budget)?,
+        ))
     }
 
     pub(super) fn new(
@@ -148,10 +169,11 @@ impl<'a> Books<'a> {
 
     /// Keeps the stored wake for all work that these records have. The wake gets the version of the
     /// next commit, so a wake of an earlier version cannot replace it.
-    pub(crate) const fn keep_wake(&mut self) {
+    pub(crate) fn keep_wake(&mut self) -> Result<(), MailboxError> {
         if let Some(wake) = &mut self.schedule.wake {
-            wake.version = self.version + 1;
+            wake.version = schedule::next_version(self.version)?;
         }
+        Ok(())
     }
 
     /// Puts the selected messages in one new claim of this process.
@@ -208,6 +230,48 @@ impl<'a> Books<'a> {
         Ok(claim)
     }
 
+    /// Takes the messages `lost`, whose files give no message, out of a claim. Each one gets a
+    /// rejected claim of its own and stays for a person. It gives no claim when no message is left.
+    pub(super) fn set_aside(
+        &mut self,
+        claim: PreparedClaim,
+        lost: &[MessageId],
+        budget: &mut Budget,
+    ) -> Result<Option<PreparedClaim>, MailboxError> {
+        claim.require_owner(self.mailbox, budget)?;
+        let mut facts = claim.facts;
+        let delivery = facts.delivery;
+        facts.messages.retain(|id| !lost.contains(id));
+        for id in lost {
+            // After a stop, a claim can still name a message that has its own claim already.
+            let held = self
+                .index
+                .find(*id)
+                .is_some_and(|entry| entry.state == EntryState::Claimed(delivery));
+            if held {
+                let rejected = RejectedClaim {
+                    facts:        ClaimFacts {
+                        delivery: DeliveryId::new(),
+                        messages: vec![*id],
+                        ..facts.clone()
+                    },
+                    next_attempt: NextAttempt::Never,
+                };
+                self.save(rejected.clone())?;
+                self.settle_rejection(&rejected, budget)?;
+            }
+        }
+        if facts.messages.is_empty() {
+            self.schedule
+                .restore_delivery(&self.index, self.terms.quiet);
+            self.ended.push(delivery);
+            return Ok(None);
+        }
+        let claim = PreparedClaim { facts };
+        self.save(claim.clone())?;
+        Ok(Some(claim))
+    }
+
     /// Gives back the mail of a claim that this process did not submit.
     pub(super) fn give_back(
         mut self,
@@ -223,10 +287,11 @@ impl<'a> Books<'a> {
             return Err(ClaimError::NotOwner(delivery).into());
         }
         let due = match give_back {
-            GiveBack::NotBefore(due) => {
+            GiveBack::At(due) => due,
+            GiveBack::Failed => {
                 match earlier_attempt(&claim.facts).map(|attempt| self.next_attempt(attempt)) {
-                    Some(NextAttempt::At(retry_at)) => retry_at.max(due),
-                    Some(NextAttempt::Never) | None => due,
+                    Some(NextAttempt::At(retry_at)) => retry_at,
+                    Some(NextAttempt::Never) | None => self.terms.now,
                 }
             },
             GiveBack::RouteRefused => self.repair_time(),
@@ -315,7 +380,7 @@ impl<'a> Books<'a> {
     pub(super) fn reject(
         &mut self,
         facts: ClaimFacts,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), MailboxError> {
         let claim = RejectedClaim {
             next_attempt: self.next_attempt(facts.attempt),
@@ -330,12 +395,18 @@ impl<'a> Books<'a> {
     pub(super) fn settle_rejection(
         &mut self,
         claim: &RejectedClaim,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), MailboxError> {
         let delivery = claim.facts.delivery;
         self.schedule
             .clear_notice(NoticeCondition::Uncertain { delivery });
         if claim.next_attempt == NextAttempt::Never {
+            // The messages can come from an earlier claim. After a stop, the index names that one.
+            for entry in &mut self.index.entries {
+                if claim.facts.messages.contains(&entry.id) {
+                    entry.state = EntryState::Claimed(delivery);
+                }
+            }
             self.record_receipts(&claim.facts, ReceiptResult::Failed, budget)?;
             self.schedule
                 .request_notice(NoticeCondition::Failed { delivery }, self.terms.now);
@@ -357,7 +428,7 @@ impl<'a> Books<'a> {
     pub(super) fn complete(
         &mut self,
         facts: ClaimFacts,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), MailboxError> {
         let claim = ConfirmedClaim { facts };
         self.save(claim.clone())?;
@@ -388,14 +459,25 @@ impl<'a> Books<'a> {
         Ok(())
     }
 
-    /// Gives a published message its index entry. Its reservation has its room already.
+    /// Gives a published message its index entry. Its reservation has its room already. A message
+    /// whose file gives nothing goes away, because no later pass can deliver it. Its sender got
+    /// `Unsettled` or no result, so the caller must tell the loss or store the message again.
     pub(super) fn complete_publication(
         &mut self,
         id: MessageId,
         budget: &mut Budget,
-    ) -> Result<(), MailboxError> {
+    ) -> Result<PublishedFile, MailboxError> {
         let folder = &self.mailbox.folder;
-        let message = pending::read(folder, id, budget)?;
+        let message = match pending::read(folder, id, budget) {
+            Err(error) if error.is_lost() => {
+                // The counts have no disk blocks of a message that never entered.
+                pending::remove(self.lock, &[id])?;
+                self.schedule
+                    .release_reservation(id, &self.index, self.terms.quiet);
+                return Ok(PublishedFile::Lost(error));
+            },
+            message => message?,
+        };
         let reservation = self
             .schedule
             .take_reservation(id)
@@ -405,7 +487,7 @@ impl<'a> Books<'a> {
         self.index
             .entries
             .push(IndexEntry::pending(&message, reservation.bytes));
-        Ok(())
+        Ok(PublishedFile::Complete)
     }
 
     /// Adds the receipts of the messages that the index still has.
@@ -413,7 +495,7 @@ impl<'a> Books<'a> {
         &mut self,
         facts: &ClaimFacts,
         result: ReceiptResult,
-        budget: &mut Budget,
+        budget: &Budget,
     ) -> Result<(), MailboxError> {
         let Terms { settings, now, .. } = self.terms;
         let entries: Vec<_> = facts
@@ -425,7 +507,8 @@ impl<'a> Books<'a> {
                 ReceiptEntry::new(entry, recipient, facts.delivery, result, now, settings)
             })
             .collect();
-        receipts::record(self.lock, &entries, settings, budget)?;
+        let pages = self.schedule.receipt_pages;
+        receipts::record(self.lock, &entries, pages, budget.deadline)?;
         // A stop before the commit leaves receipts that no count has, so the number of new IDs is
         // not the change of the count.
         self.count_receipts(entries.len() as u64);
@@ -541,6 +624,15 @@ impl Sent {
             done => offsets.get(done).copied().unwrap_or_default(),
         };
         self.submitted_at.plus(wait)
+    }
+}
+
+/// The budget for a change of the records after an attempt. An attempt that used its own budget
+/// does not take this one away.
+pub(super) fn budget(settings: &Settings) -> Budget {
+    Budget {
+        reads:    ReadAllowance::new(settings.delivery.read_bytes),
+        deadline: Deadline::after(SETTLEMENT_TIME),
     }
 }
 

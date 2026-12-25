@@ -40,6 +40,7 @@ use crate::mailbox::delivery;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
 use crate::mailbox::delivery::DeliveryError;
+use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery::Selection;
@@ -51,6 +52,7 @@ use crate::mailbox::settlement::Terms;
 use crate::message::Timestamp;
 use crate::routing;
 use crate::routing::RoutingError;
+use crate::routing::Scope;
 use crate::transport;
 use crate::transport::RouteError;
 use crate::transport::Transport;
@@ -136,7 +138,7 @@ impl Pass<'_> {
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
             return Ok(());
         }
-        let mut due = self.due_work(recipient, budget)?;
+        let mut due = self.due_work(recipient, &mut attempt_budget(self.settings))?;
         let mut undone = Vec::new();
         let mut advance = PassAdvance::Stuck;
         let mut result = Ok(());
@@ -215,7 +217,11 @@ impl Pass<'_> {
                 (delivery::retry(&context, delivery, budget), priority)
             },
             Work::Deliver(priority) => {
-                let Some(selection) = self.select(priority, recipient, budget)? else {
+                // The delivery reads the records again under its own lock, so this read is not a
+                // part of its budget.
+                let selected =
+                    self.select(priority, recipient, &mut attempt_budget(self.settings))?;
+                let Some(selection) = selected else {
                     return Ok(Progress::Waits);
                 };
                 (delivery::deliver(&context, &selection, budget), priority)
@@ -257,11 +263,15 @@ impl Pass<'_> {
 
     /// Leaves one wake for the first work that remains, also for work that came during the pass.
     /// The hold can change during the pass, so the facts about the recipient are read again under
-    /// the lock. After an error there, the facts `start` remain and the stored wake stays. That
-    /// read has its own budget, so it leaves the time and the bytes for the wake.
+    /// the lock. After an error there, the facts `start` remain and the stored wake stays. Each
+    /// read of the recipient has its own budget, so it leaves the time and the bytes for the wake.
     fn leave_wake(&self, start: &RecipientFacts, undone: &[Work]) -> Result<(), PassError> {
+        // This read can build the staff index, so it is before the lock. The facts can change until
+        // the lock, so only the second read decides.
+        let _ = (self.read_recipient)(IndexBuild::Allowed, &mut attempt_budget(self.settings));
         let lock = self.mailbox.lock(&attempt_budget(self.settings))?;
-        let present = (self.read_recipient)(&mut attempt_budget(self.settings));
+        let present =
+            (self.read_recipient)(IndexBuild::Forbidden, &mut attempt_budget(self.settings));
         let budget = &mut attempt_budget(self.settings);
         let recipient = present.as_ref().unwrap_or(start);
         let mut books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
@@ -289,7 +299,7 @@ impl Pass<'_> {
             None
         };
         if uncovered.is_none() {
-            books.keep_wake();
+            books.keep_wake()?;
         }
         let version = if uncovered.is_some() || books.schedule != before {
             books.commit_schedule(budget)?.version
@@ -349,7 +359,7 @@ fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(),
     let Some(mailbox) = Mailbox::existing(&root, id, settings, budget)? else {
         return Ok(());
     };
-    let timers = Timers::from_path()?;
+    let timers = Timers::from_path(settings.machines.timer_place())?;
     let address = match id {
         MailboxId::Staff(id) => Address::Staff(id.clone()),
         MailboxId::Conversation(native_id) => Address::Conversation(native_id.clone()),
@@ -364,11 +374,20 @@ fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(),
         Err(RouteError::Off(_)) => PassRoute::Off,
         Err(error) => return Err(error.into()),
     };
+    let read_recipient = |index_build, budget: &mut Budget| {
+        let recipient = match index_build {
+            IndexBuild::Allowed => routing::resolve_here(&address, settings, budget),
+            IndexBuild::Forbidden => {
+                routing::resolve_recipient(&address, &Scope::Here, settings, budget)
+            },
+        };
+        recipient.map(RecipientFacts::from)
+    };
     Pass {
         root: &root,
         mailbox: &mailbox,
         route,
-        read_recipient: &|budget| Ok(routing::resolve_here(&address, settings, budget)?.into()),
+        read_recipient: &read_recipient,
         slots: &Slots::open()?,
         timers: &timers,
         used_unit: version

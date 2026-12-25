@@ -21,7 +21,6 @@ use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
 use super::claim::UncertainClaim;
-use super::constants::SETTLEMENT_TIME;
 use super::lock::LockedFile;
 use super::lock::MailboxLock;
 use super::pending;
@@ -29,6 +28,7 @@ use super::pending::PendingError;
 use super::record::RecordError;
 use super::schedule::Schedule;
 use super::schedule::Writer;
+use super::settlement;
 use super::settlement::AttemptKind;
 use super::settlement::Books;
 use super::settlement::GiveBack;
@@ -84,9 +84,18 @@ impl From<Recipient> for RecipientFacts {
     }
 }
 
+/// Whether a read of the recipient can build a staff index that is absent or stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexBuild {
+    /// The build can wait for the build of another process, so the caller holds no lock.
+    Allowed,
+    /// The read gives `RoutingError::NoIndex` or `RoutingError::StaleIndex`.
+    Forbidden,
+}
+
 /// Reads the facts about the recipient again at each call.
 pub(crate) type ReadRecipient<'a> =
-    dyn Fn(&mut Budget) -> Result<RecipientFacts, RoutingError> + 'a;
+    dyn Fn(IndexBuild, &mut Budget) -> Result<RecipientFacts, RoutingError> + 'a;
 
 /// Whether a delivery held a slot. When it did, a waiting mailbox can use that slot after it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +189,8 @@ struct Ready {
 enum Preparation {
     Ready(Box<Ready>),
     Refused(RouteError),
+    /// No file of the claim gives a message, so the claim ended.
+    Unreadable,
 }
 
 /// How far the attempt came inside `Transport::submit`.
@@ -293,8 +304,12 @@ impl DeliveryContext<'_> {
         }
     }
 
-    fn recipient(&self, budget: &mut Budget) -> Result<RecipientFacts, DeliveryError> {
-        (self.read_recipient)(budget).map_err(DeliveryError::Recipient)
+    fn recipient(
+        &self,
+        index_build: IndexBuild,
+        budget: &mut Budget,
+    ) -> Result<RecipientFacts, DeliveryError> {
+        (self.read_recipient)(index_build, budget).map_err(DeliveryError::Recipient)
     }
 
     fn books<'b>(
@@ -336,14 +351,13 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// The budget for the records of the mailbox. A transport that used the whole attempt does not
-    /// take it away.
-    fn settlement_budget(&self) -> Budget { self.record_budget(Deadline::after(SETTLEMENT_TIME)) }
+    /// The budget for the records of the mailbox.
+    fn settlement_budget(&self) -> Budget { settlement::budget(self.settings) }
 
-    const fn record_budget(&self, deadline: Deadline) -> Budget {
+    fn record_budget(&self, deadline: Deadline) -> Budget {
         Budget {
-            reads: ReadAllowance::new(self.settings.delivery.read_bytes),
             deadline,
+            ..self.settlement_budget()
         }
     }
 
@@ -357,9 +371,10 @@ impl DeliveryContext<'_> {
                 self.give_back(delivery, GiveBack::RouteRefused, quiet, generation)?;
                 return Ok(Delivered::RouteRefused(refusal));
             },
+            Ok(Preparation::Unreadable) => return Ok(Delivered::Rejected),
             Err(error) => {
                 // A claim that stays is the claim of a process that stopped.
-                let _ = self.give_back(delivery, GiveBack::NotBefore(self.now), quiet, generation);
+                let _ = self.give_back(delivery, GiveBack::Failed, quiet, generation);
                 return Err(error);
             },
         };
@@ -373,7 +388,7 @@ impl DeliveryContext<'_> {
         match (stage.into_inner(), result) {
             (Stage::Held, _) => Ok(Delivered::Postponed),
             (Stage::Failed(error), _) => {
-                let _ = self.give_back(delivery, GiveBack::NotBefore(self.now), quiet, generation);
+                let _ = self.give_back(delivery, GiveBack::Failed, quiet, generation);
                 Err(error)
             },
             (Stage::Waiting(ready), SubmitResult::Rejected(_)) => {
@@ -407,14 +422,22 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// Builds the text and proves the route. A batch that is too large loses its newest messages.
+    /// Builds the text and proves the route. A message whose file gives nothing leaves the claim,
+    /// and a batch that is too large loses its newest messages.
     fn prepare(
         &self,
         mut attempt: Attempt,
         budget: &mut Budget,
     ) -> Result<Preparation, DeliveryError> {
         let settings = self.settings;
-        let mut messages = self.bodies(&attempt.claim.facts, budget)?;
+        let mut messages = Vec::new();
+        let mut lost = Vec::new();
+        for id in &attempt.claim.facts.messages {
+            match pending::read(&self.mailbox.folder, *id, budget) {
+                Err(error) if error.is_lost() => lost.push(*id),
+                message => messages.push(message?),
+            }
+        }
         let mut kept = messages.len();
         // The text of a retry had its size at the first attempt.
         while kept > 1
@@ -423,11 +446,22 @@ impl DeliveryContext<'_> {
         {
             kept -= 1;
         }
-        if kept < messages.len() {
-            messages.truncate(kept);
+        if kept < messages.len() || !lost.is_empty() {
+            // The transport needs the reads of the attempt.
+            let budget = &mut self.record_budget(budget.deadline);
             let lock = self.mailbox.lock(budget)?;
             let mut books = self.held_books(&lock, attempt.quiet, attempt.generation, budget)?;
-            attempt.claim = books.shrink(attempt.claim, kept, budget)?;
+            if !lost.is_empty() {
+                let Some(claim) = books.set_aside(attempt.claim, &lost, budget)? else {
+                    books.commit(budget)?;
+                    return Ok(Preparation::Unreadable);
+                };
+                attempt.claim = claim;
+            }
+            if kept < messages.len() {
+                messages.truncate(kept);
+                attempt.claim = books.shrink(attempt.claim, kept, budget)?;
+            }
             books.commit(budget)?;
         }
         let delivery = attempt.claim.facts.delivery;
@@ -510,7 +544,8 @@ impl DeliveryContext<'_> {
         answer
     }
 
-    /// Checks the recipient again under the lock, and stores the claim as `submitting`.
+    /// Checks the recipient again under the lock, and stores the claim as `submitting`. Each
+    /// admission waits for this lock, so the check builds no staff index.
     fn begin(
         &self,
         ready: Ready,
@@ -518,28 +553,42 @@ impl DeliveryContext<'_> {
         deadline: Deadline,
     ) -> Result<Stage, DeliveryError> {
         let Ready {
-            attempt: Attempt {
-                claim, generation, ..
-            },
+            attempt:
+                Attempt {
+                    claim,
+                    quiet,
+                    generation,
+                },
             submission,
             route,
         } = ready;
         // The transport holds the budget of the attempt.
         let budget = &mut self.record_budget(deadline);
         let lock = self.mailbox.lock(budget)?;
-        let recipient = self.recipient(budget)?;
+        let recipient = match self.recipient(IndexBuild::Forbidden, budget) {
+            Err(DeliveryError::Recipient(RoutingError::NoIndex | RoutingError::StaleIndex)) => {
+                let books = self.held_books(&lock, quiet, generation, budget)?;
+                // The next pass builds the index.
+                books.give_back(claim.facts.delivery, GiveBack::At(self.now), budget)?;
+                return Ok(Stage::Held);
+            },
+            recipient => recipient?,
+        };
         let quiet = recipient.quiet.into();
         let books = self.held_books(&lock, quiet, generation, budget)?;
         let facts = &claim.facts;
-        let held = if recipient.destination.as_ref() == Some(&facts.destination) {
-            let work = (facts.priority, facts.into());
-            self.held_until(&books.schedule, work, recipient.hold, quiet)
-        } else {
-            // The next pass finds the new conversation.
-            Some(self.now)
+        let work = (facts.priority, facts.into());
+        let held_until = self.held_until(&books.schedule, work, recipient.hold, quiet);
+        let give_back = match (held_until, recipient.destination) {
+            (Some(due), _) => Some(GiveBack::At(due)),
+            (None, None) => Some(GiveBack::RouteRefused),
+            (None, Some(destination)) => {
+                // The next pass uses the new conversation.
+                (destination != facts.destination).then_some(GiveBack::At(self.now))
+            },
         };
-        if let Some(due) = held {
-            books.give_back(facts.delivery, GiveBack::NotBefore(due), budget)?;
+        if let Some(give_back) = give_back {
+            books.give_back(facts.delivery, give_back, budget)?;
             return Ok(Stage::Held);
         }
         let sent = self.sent(&submission, route, remaining);
@@ -717,7 +766,7 @@ pub(crate) fn deliver(
     let Some(slot) = context.take_slot(selection.priority, budget)? else {
         return Ok(Delivered::SlotBusy);
     };
-    let recipient = context.recipient(budget)?;
+    let recipient = context.recipient(IndexBuild::Allowed, budget)?;
     let quiet = recipient.quiet.into();
     let attempt = {
         let lock = context.mailbox.lock(budget)?;
@@ -762,7 +811,7 @@ pub(crate) fn retry(
     let Some(slot) = context.take_slot(rejected.facts.priority, budget)? else {
         return Ok(Delivered::SlotBusy);
     };
-    let recipient = context.recipient(budget)?;
+    let recipient = context.recipient(IndexBuild::Allowed, budget)?;
     let quiet = recipient.quiet.into();
     let attempt = {
         let lock = context.mailbox.lock(budget)?;
