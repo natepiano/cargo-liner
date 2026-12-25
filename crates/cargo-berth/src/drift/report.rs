@@ -773,7 +773,8 @@ mod tests {
         rendered_stop_causes(
             drift_envelope(report)
                 .with_alerts(alerts)
-                .post_tool_use_rendering(),
+                .post_tool_use_rendering()
+                .expect("the report should have no undecided incursion"),
         )
     }
 

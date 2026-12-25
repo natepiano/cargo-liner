@@ -75,7 +75,7 @@ impl<'range> OwnLine<'range> {
         let commits = git::first_parent_commit_paths(repository_root, start, tip, &[self.target])?;
         if commits
             .first()
-            .is_none_or(|commit| commit.first_parent.is_none())
+            .is_none_or(|commit| commit.first_parent().is_none())
             || commit_off_line(repository_root, start, &commits)?.is_some()
         {
             return Ok(HashMap::new());
@@ -99,7 +99,7 @@ pub(super) fn commit_off_line<'commits>(
     let Some(first) = commits.first() else {
         return Ok(None);
     };
-    let Some(base) = &first.first_parent else {
+    let Some(base) = first.first_parent() else {
         return Ok(None);
     };
     Ok((!git::checkpoint_ancestry(repository_root, start, base)?).then_some(first))

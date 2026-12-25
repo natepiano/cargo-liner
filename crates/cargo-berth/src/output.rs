@@ -467,21 +467,26 @@ pub(crate) enum PostToolUseRendering {
         detail:  String,
         effect:  FeedbackEffect,
     },
-    /// What the response carries is decided by the live state of the reported incursions.
-    ///
-    /// A drift answer alone cannot say whether an incursion it observed still needs an
-    /// answer, because the incident may already have been resolved. The engine reconciles
-    /// again and renders against that live state before it states anything.
-    FeedbackDecidedByLiveIncursionState,
 }
+
+/// The live state of the reported incursions decides what the response carries, and it is not
+/// known.
+///
+/// A drift answer alone cannot say whether an incursion it observed still needs an
+/// answer, because the incident may already have been resolved. The engine reconciles
+/// again and renders against that live state before it states anything.
+#[derive(Debug)]
+pub(crate) struct UndecidedIncursions;
 
 /// Which incursions of a drift response its rendering states.
 enum IncursionStatements<'answer> {
     /// The incidents of these reservations decide which incursions are still outstanding.
     DecidedBy {
         reservations:    &'answer RetainedReservationSet,
-        /// The incursions that the reader of the answer was told. The rendering adds those that it
-        /// states.
+        /// The reported incidents that are still outstanding.
+        outstanding:     HashSet<IncursionIncidentId>,
+        /// The incursions that the reader of the answer was told, and each reported incursion of
+        /// `outstanding`. The rendering adds only the earlier incidents that it states.
         told_incursions: &'answer mut ToldIncursions,
     },
     /// The hook could not read the current incidents, so the hook of the next Bash call states
@@ -4818,16 +4823,16 @@ impl OutputEnvelope {
 
     fn refresh_post_tool_use_presentation(&mut self) {
         match self.primary_post_tool_use_rendering() {
-            PostToolUseRendering::NoFeedback => {
+            Ok(PostToolUseRendering::NoFeedback) => {
                 self.presentation = EnvelopePresentation::nothing_to_show();
             },
-            PostToolUseRendering::Feedback {
+            Ok(PostToolUseRendering::Feedback {
                 summary, detail, ..
-            } => {
+            }) => {
                 self.presentation
                     .replace_with(presentation::engine_message_block(&summary, &detail));
             },
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
+            Err(UndecidedIncursions) => {
                 self.presentation = match &self.payload.facts {
                     OutputFacts::Drift(DriftOutcome::Checked(report)) => {
                         drift_non_incursion_presentation(report, &self.payload.alerts)
@@ -4905,13 +4910,16 @@ impl OutputEnvelope {
     }
 
     /// Render an installed-engine `PostToolUse` result without reparsing its serialized envelope.
-    pub(crate) fn post_tool_use_rendering(&self) -> PostToolUseRendering {
-        self.with_maintenance_rendering(self.primary_post_tool_use_rendering())
+    pub(crate) fn post_tool_use_rendering(
+        &self,
+    ) -> Result<PostToolUseRendering, UndecidedIncursions> {
+        self.primary_post_tool_use_rendering()
+            .map(|rendering| self.with_maintenance_rendering(rendering))
     }
 
-    fn primary_post_tool_use_rendering(&self) -> PostToolUseRendering {
-        match &self.payload.facts {
-            OutputFacts::Drift(DriftOutcome::Checked(report)) => self.post_tool_use_drift_rendering(report),
+    fn primary_post_tool_use_rendering(&self) -> Result<PostToolUseRendering, UndecidedIncursions> {
+        let rendering = match &self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(report)) => self.post_tool_use_drift_rendering(report)?,
             OutputFacts::Drift(DriftOutcome::NotChecked { .. }) => PostToolUseRendering::NoFeedback,
             OutputFacts::ReplayFailure(failure) => {
                 let summary = match self.verb {
@@ -4992,7 +5000,8 @@ impl OutputEnvelope {
                 detail:  self.message.clone(),
                 effect:  FeedbackEffect::Notice,
             },
-        }
+        };
+        Ok(rendering)
     }
 
     fn with_maintenance_rendering(&self, rendering: PostToolUseRendering) -> PostToolUseRendering {
@@ -5022,9 +5031,6 @@ impl OutputEnvelope {
                 summary,
                 detail: format!("{detail}\n{notice}"),
                 effect,
-            },
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
-                PostToolUseRendering::FeedbackDecidedByLiveIncursionState
             },
         }
     }
@@ -5074,17 +5080,21 @@ impl OutputEnvelope {
         &self,
         reservations: &RetainedReservationSet,
         told_incursions: &mut ToldIncursions,
-    ) -> PostToolUseRendering {
+    ) -> Result<PostToolUseRendering, UndecidedIncursions> {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
-            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
+            return Err(UndecidedIncursions);
         };
-        self.with_maintenance_rendering(self.drift_effects_rendering(
-            report,
-            IncursionStatements::DecidedBy {
-                reservations,
-                told_incursions,
-            },
-        ))
+        let outstanding = tell_reported_incursions(report, reservations, told_incursions)?;
+        Ok(
+            self.with_maintenance_rendering(self.drift_effects_rendering(
+                report,
+                IncursionStatements::DecidedBy {
+                    reservations,
+                    outstanding,
+                    told_incursions,
+                },
+            )),
+        )
     }
 
     /// Render everything a drift response states except its incursions, when the hook cannot read
@@ -5101,7 +5111,7 @@ impl OutputEnvelope {
     fn drift_effects_rendering(
         &self,
         report: &DriftReport,
-        mut incursion_statements: IncursionStatements<'_>,
+        incursion_statements: IncursionStatements<'_>,
     ) -> PostToolUseRendering {
         let mut feedback_lines = FeedbackLines::default();
         append_live_path_attribution_rendering(&report.path_attribution, &mut feedback_lines);
@@ -5119,43 +5129,20 @@ impl OutputEnvelope {
             };
             for effect in effects.as_slice() {
                 match effect {
-                    DriftEffect::Incursion {
-                        incident_id,
-                        foreign_reservation_ids,
-                        paths,
-                        commits,
-                    } => {
-                        let IncursionStatements::DecidedBy {
-                            reservations,
+                    DriftEffect::Incursion { incident_id, .. } => {
+                        // Two effects can name one incident with other paths or holders, so the
+                        // facts select the line and not the incident id.
+                        if let IncursionStatements::DecidedBy {
+                            outstanding,
                             told_incursions,
-                        } = &mut incursion_statements
-                        else {
-                            continue;
-                        };
-                        let Some(incident) = reservations
-                            .incursion_incidents()
-                            .find(|incident| incident.id() == *incident_id)
-                        else {
-                            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
-                        };
-                        if !matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
-                            continue;
+                            ..
+                        } = &incursion_statements
+                            && outstanding.contains(incident_id)
+                            && let Some(incursion) = incursion_facts(*reservation_id, effect)
+                            && let Some(line) = told_incursions.line_of(&incursion)
+                        {
+                            feedback_lines.state(effect.fact_effect(), line.to_owned());
                         }
-                        let incursion = ToldIncursion {
-                            reservation_id: *reservation_id,
-                            incident_id:    *incident_id,
-                            paths:          paths.clone(),
-                            holders:        foreign_reservation_ids.clone(),
-                        };
-                        // A commit of a stated incident is no new fact. `FeedbackLines` gets the
-                        // told line again, so `HookReader::tell_once` finds
-                        // `UntoldDetail::NothingNew` in it.
-                        let line = told_incursions.line_of(&incursion).map_or_else(
-                            || incursion.line(&render_incursion_commits(commits)),
-                            str::to_owned,
-                        );
-                        told_incursions.insert(line.clone(), incursion);
-                        feedback_lines.state(effect.fact_effect(), line);
                     },
                     DriftEffect::Widened { added_scopes } => {
                         feedback_lines.state(
@@ -5181,6 +5168,7 @@ impl OutputEnvelope {
         if let IncursionStatements::DecidedBy {
             reservations,
             told_incursions,
+            ..
         } = incursion_statements
         {
             for block in untold_incursion_blocks(report, reservations, told_incursions) {
@@ -5191,11 +5179,14 @@ impl OutputEnvelope {
         post_tool_use_feedback(stop_causes, &messages, &self.payload.alerts)
     }
 
-    fn post_tool_use_drift_rendering(&self, report: &DriftReport) -> PostToolUseRendering {
+    fn post_tool_use_drift_rendering(
+        &self,
+        report: &DriftReport,
+    ) -> Result<PostToolUseRendering, UndecidedIncursions> {
         if report.results.iter().any(|result| {
             result.has_effect(|effect| matches!(effect, DriftEffect::Incursion { .. }))
         }) {
-            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
+            return Err(UndecidedIncursions);
         }
         let observed_effect = ObservedDriftEffect::from(report.results.as_slice());
         let condition = DriftCondition::observed(&report.path_attribution, observed_effect);
@@ -5233,12 +5224,84 @@ impl OutputEnvelope {
                 vec![format!("{}{}", condition.label(), self.message)]
             },
         };
-        post_tool_use_feedback(
+        Ok(post_tool_use_feedback(
             report.stop_causes_beside_incursion_effects(),
             &messages,
             &self.payload.alerts,
-        )
+        ))
     }
+}
+
+/// The facts of the incursion that `effect` of `reservation_id` reports, or `None` for another
+/// effect.
+fn incursion_facts(reservation_id: ReservationId, effect: &DriftEffect) -> Option<ToldIncursion> {
+    match effect {
+        DriftEffect::Incursion {
+            incident_id,
+            foreign_reservation_ids,
+            paths,
+            ..
+        } => Some(ToldIncursion {
+            reservation_id,
+            incident_id: *incident_id,
+            paths: paths.clone(),
+            holders: foreign_reservation_ids.clone(),
+        }),
+        DriftEffect::Widened { .. }
+        | DriftEffect::Narrowed { .. }
+        | DriftEffect::Collision { .. } => None,
+    }
+}
+
+/// Add the line and the facts of each outstanding incursion of `report` to `told_incursions`, in
+/// the order of the report. Return the incidents of these incursions.
+///
+/// The incursions stay undecided when `reservations` has no record of one of these incidents. The
+/// facts of the incursions before it then stay in `told_incursions`.
+fn tell_reported_incursions(
+    report: &DriftReport,
+    reservations: &RetainedReservationSet,
+    told_incursions: &mut ToldIncursions,
+) -> Result<HashSet<IncursionIncidentId>, UndecidedIncursions> {
+    let mut outstanding = HashSet::new();
+    for result in &report.results {
+        let ReservationDriftResult::Changed {
+            reservation_id,
+            effects,
+        } = result
+        else {
+            continue;
+        };
+        for effect in effects.as_slice() {
+            let DriftEffect::Incursion {
+                incident_id,
+                commits,
+                ..
+            } = effect
+            else {
+                continue;
+            };
+            let incident = reservations
+                .incursion_incidents()
+                .find(|incident| incident.id() == *incident_id)
+                .ok_or(UndecidedIncursions)?;
+            if !matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
+                continue;
+            }
+            let Some(incursion) = incursion_facts(*reservation_id, effect) else {
+                continue;
+            };
+            // A commit of a stated incident is no new fact. `FeedbackLines` gets the told line
+            // again, so `HookReader::tell_once` finds `UntoldDetail::NothingNew` in it.
+            let line = told_incursions.line_of(&incursion).map_or_else(
+                || incursion.line(&render_incursion_commits(commits)),
+                str::to_owned,
+            );
+            told_incursions.insert(line, incursion);
+            outstanding.insert(*incident_id);
+        }
+    }
+    Ok(outstanding)
 }
 
 /// State each open incident of the worktree of `report` that the report does not name and that the
@@ -6968,6 +7031,7 @@ mod tests {
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
     use super::ToldIncursions;
+    use super::UndecidedIncursions;
     use super::assert_release_answer;
     use super::untold_incursion_blocks;
     use crate::config::ConfigError;
@@ -7001,7 +7065,6 @@ mod tests {
     use crate::presentation::EnvelopePresentation;
     use crate::reservation::LifecycleTransitionError;
     use crate::reservation::ReservationReplayError;
-    use crate::told_incursion::ToldIncursions;
 
     const CLAIM_HEAD: &str = "1111111111111111111111111111111111111111";
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
@@ -7067,7 +7130,7 @@ mod tests {
 
         assert!(matches!(
             output.post_tool_use_rendering(),
-            PostToolUseRendering::NoFeedback
+            Ok(PostToolUseRendering::NoFeedback)
         ));
         assert!(matches!(
             output.post_tool_use_rendering_without_live_incursions(),
@@ -7089,13 +7152,13 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (output, released) = drift_after_two_releases(&json!([]))?;
 
-        assert_states_each_release(
-            output.post_tool_use_rendering_with_live_incursions(
+        let rendering = output
+            .post_tool_use_rendering_with_live_incursions(
                 &RetainedReservationSet::default(),
                 &mut ToldIncursions::default(),
-            ),
-            released,
-        )
+            )
+            .map_err(|UndecidedIncursions| "the hook should decide the incursions")?;
+        assert_states_each_release(rendering, released)
     }
 
     /// The hook then states only what drift recorded, and no later call finds the releases again.
@@ -7119,12 +7182,46 @@ mod tests {
                 &RetainedReservationSet::default(),
                 &mut ToldIncursions::default(),
             ),
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState
+            Err(UndecidedIncursions)
         ));
         assert_states_each_release(
             output.post_tool_use_rendering_without_live_incursions(),
             released,
         )
+    }
+
+    /// The hook keeps the facts of the lines that the reader already has. Thus the next call does
+    /// not state such an incident again.
+    #[test]
+    fn an_absent_incident_keeps_the_facts_of_the_incidents_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reservation_id = ReservationId::new();
+        let [present, absent] = [(); 2].map(|()| IncursionIncidentId::new());
+        let effects = [present, absent].map(|incident_id| {
+            json!({
+                "kind": "incursion",
+                "incident_id": incident_id,
+                "foreign_reservation_ids": [ReservationId::new()],
+                "paths": ["path-0.rs"],
+                "commits": []
+            })
+        });
+        let (output, _) = drift_after_two_releases(&json!([{
+            "status": "changed",
+            "reservation_id": reservation_id,
+            "effects": effects
+        }]))?;
+        let mut told_incursions = ToldIncursions::default();
+
+        let rendering = output.post_tool_use_rendering_with_live_incursions(
+            &reservations_with_open_incidents(reservation_id, &[present])?,
+            &mut told_incursions,
+        );
+
+        assert!(matches!(rendering, Err(UndecidedIncursions)));
+        assert!(told_incursions.names_incident(present));
+        assert!(!told_incursions.names_incident(absent));
+        Ok(())
     }
 
     /// The retained state after `reservation_id` recorded the open incidents `incident_ids`.
@@ -7218,6 +7315,8 @@ mod tests {
             .split_last()
             .ok_or("the answer should state the incidents")?;
         assert_states_each_incident(stated);
+        // The literal value fixes the documented limit of 5 earlier incidents on purpose.
+        assert_eq!(stated.len(), 5, "{stated:?}");
         assert!(others.contains("has 1 more open incidents"), "{others}");
         Ok(())
     }

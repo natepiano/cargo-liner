@@ -42,7 +42,7 @@ impl OlderClaimWork {
             commits: Vec::new(),
         };
         for finding in unowned_paths {
-            let id = finding.protecting_claim?;
+            let id = finding.protecting_claim()?;
             let index = if let Some(index) = work.claims.iter().position(|claim| claim.id == id) {
                 index
             } else {

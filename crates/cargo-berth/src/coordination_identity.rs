@@ -1651,6 +1651,8 @@ mod tests {
             .to_string();
 
             assert!(message.ends_with(&line), "{message}");
+            // The literal value fixes the documented limit of 20 changed files on purpose.
+            assert_eq!(message.matches("\"many/").count(), 20, "{message}");
         }
     }
 

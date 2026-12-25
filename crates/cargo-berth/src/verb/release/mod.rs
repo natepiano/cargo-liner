@@ -552,9 +552,10 @@ fn checkpoint_ownership_output(
     };
     let mut findings = Vec::with_capacity(unowned_paths.len() + foreign_work.len());
     for finding in unowned_paths {
+        let check = finding.check();
         let Some(command) = checkpoint_recovery_command(
             reservation_id,
-            finding.check,
+            check,
             &finding.path,
             &finding.commit,
             recovery,
@@ -576,7 +577,7 @@ fn checkpoint_ownership_output(
         findings.push(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
             path: finding.path,
             commit: finding.commit,
-            check: finding.check,
+            check,
             command,
         }));
     }
@@ -2858,7 +2859,7 @@ fn fmt_checkpoint_refusal(
                     finding.commit,
                 )?;
                 if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
-                    finding.check
+                    finding.check()
                 {
                     write!(
                         formatter,

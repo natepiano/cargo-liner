@@ -8,6 +8,7 @@ use crate::coordination_identity;
 use crate::git;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
+use crate::git::CommitPathCheck;
 use crate::git::ReservationCheckpointCommits;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -138,7 +139,7 @@ fn shared_commit_recovery(
         return CheckpointRecovery::Standard;
     };
     let plan = if foreign_work.is_empty() {
-        let mut owners = unowned_paths.iter().filter_map(|path| match path.check {
+        let mut owners = unowned_paths.iter().filter_map(|path| match path.check() {
             CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } => {
                 Some(reservation_id)
             },
@@ -164,7 +165,7 @@ fn shared_commit_recovery(
             || unowned_paths.iter().any(|path| {
                 path.commit != commits.protected_tip
                     || !matches!(
-                        path.check,
+                        path.check(),
                         CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
                     )
             })
@@ -210,8 +211,8 @@ fn replay(
         return CheckpointRecovery::Review;
     };
     if commit.id != *tip
-        || commit.first_parent.as_ref() != Some(base)
-        || commit.check != CheckpointOwnershipCheck::OrdinaryCommit
+        || commit.first_parent() != Some(base)
+        || commit.check() != CommitPathCheck::OrdinaryCommit
         || commit.paths.is_empty()
     {
         return CheckpointRecovery::Review;

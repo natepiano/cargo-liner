@@ -138,5 +138,10 @@ mod tests {
         assert!(quiet_note.is_current(written_at + NOTE_LIFETIME));
         assert!(!quiet_note.is_current(written_at + NOTE_LIFETIME + Duration::from_nanos(1)));
         assert!(!quiet_note.is_current(written_at - Duration::from_nanos(1)));
+
+        // The literal value fixes the documented limit of 5 minutes on purpose.
+        let documented_end = written_at + Duration::from_mins(5);
+        assert!(quiet_note.is_current(documented_end));
+        assert!(!quiet_note.is_current(documented_end + Duration::from_nanos(1)));
     }
 }

@@ -81,6 +81,7 @@ pub(crate) use paths::CheckpointOwnershipCheck;
 pub(crate) use paths::CheckpointPathOwnership;
 pub(crate) use paths::CheckpointRangeIntersection;
 pub(crate) use paths::CheckpointRefusal;
+pub(crate) use paths::CommitPathCheck;
 pub(crate) use paths::CommitPaths;
 pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;

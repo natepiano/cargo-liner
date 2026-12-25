@@ -74,7 +74,7 @@ The report lists individual worktree failures in `report.failures`.
 | `EnrolledWorktree { reservation_id, worktree_root, branch }` | same | One per new reservation |
 | `EnrollmentOverlap { first_reservation_id, second_reservation_id, shared_scopes, sequence_commands: [String; 2] }` | same | Commands are `cargo berth sequence <a> <b> --why 'Order enrolled work'` in both orders |
 | `WorktreeEnrollmentFailure { worktree_root, reason, diagnostic }` | same | Wire labels come from `WorktreeEnrollmentFailureReason::as_str`: `operation_in_progress`, `no_merge_base`, `git_failure`, `unavailable`, `record_too_large`, `reservation_limit_reached` |
-| `ClaimSource::Enrolled` (wire `{"kind":"enrolled"}`) | `ledger/journal.rs` | Permanent marker of an enrolled claim |
+| `ClaimSource::Enrolled` (wire `{"kind":"enrolled"}`) | `ledger/journal/mod.rs` | Permanent marker of an enrolled claim |
 | `ConflictAuthorization::Enrollment { overlaps: AuthorizedOverlapSet }` | `answer/conflict_authorization.rs` | Binds each counterpart and the shared scopes recorded at enrollment; has no blocker or reason field |
 | `OverlapAuthorizationReason::enrollment()` | `answer/request.rs`, text in `answer/constants.rs` (`ENROLLMENT_AUTHORIZATION_REASON`) | Engine-written reason on enrollment deferrals; the wording is not a contract |
 | `edge::DeferralOrigin { UserAnswer, Enrollment }` | `edge/mod.rs` | Stored on `DeferredOverlap` and `IntegrationDeferralConstraint.origin` |
