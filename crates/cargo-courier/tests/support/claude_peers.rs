@@ -121,6 +121,8 @@ pub(crate) enum Recording {
     /// It adds the message to its transcript.
     Written,
     Missing,
+    /// It empties its transcript, so no later check can find the message.
+    TranscriptEmptied,
 }
 
 /// The two conversations with the `listen` process of the Courier. The drop ends that process.
@@ -195,7 +197,9 @@ impl<'a> ClaudePeers<'a> {
         match recording {
             Recording::Written => self.record(&envelope)?,
             Recording::Missing => {},
+            Recording::TranscriptEmptied => fs::write(self.scene.transcript(), "")?,
         }
+        // `send` waits for this reply, so the transcript has its last state before a check.
         sender.write_all(REPLY.as_bytes())?;
         drop(sender);
         let mut reply = String::new();
