@@ -54,9 +54,10 @@ pub(super) const INDEX_ENTRY_VALUES: usize = 9;
 /// The limits of the index. No setting changes them, so a changed setting never hides the mail.
 pub(super) const INDEX_LIMITS: ShapeLimits =
     record::list_limits(MAILBOX_MESSAGES, INDEX_ENTRY_BYTES, INDEX_ENTRY_VALUES);
-/// The messages of both priorities that a mailbox can hold, also when a setting permits more. The
-/// index and the schedule have room for the longest form of each one.
-pub(super) const MAILBOX_MESSAGES: usize = 512;
+/// The messages of both priorities that a mailbox can hold. The index and the schedule have room
+/// for the longest form of each one. `courier.mailbox.routine_messages` and
+/// `courier.mailbox.urgent_messages` permit no larger sum.
+pub(crate) const MAILBOX_MESSAGES: usize = 512;
 /// A stored message. The largest body is 16 KiB, and JSON can write one byte as six.
 pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  131_072,
@@ -66,8 +67,8 @@ pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
 /// The largest share of one entry in a receipt page.
 pub(super) const RECEIPT_ENTRY_BYTES: usize = 512;
 pub(super) const RECEIPT_ENTRY_VALUES: usize = 11;
-/// The receipts that a page can hold, also when a setting permits more.
-pub(super) const RECEIPT_PAGE_ENTRIES: usize = 256;
+/// The receipts that a page can hold. `courier.receipt.page_entries` permits no larger count.
+pub(crate) const RECEIPT_PAGE_ENTRIES: usize = 256;
 /// The limits of a receipt page. No setting changes them, so a changed setting never hides a
 /// receipt.
 pub(super) const RECEIPT_PAGE_LIMITS: ShapeLimits = record::list_limits(
@@ -85,8 +86,8 @@ pub(super) const REPEAT_ENTRY_VALUES: usize = 16;
 /// The limits of the repeat record. No setting changes them, so a changed setting never hides it.
 pub(super) const REPEAT_LIMITS: ShapeLimits =
     record::list_limits(REPEAT_TEXTS, REPEAT_ENTRY_BYTES, REPEAT_ENTRY_VALUES);
-/// The texts that the repeat record can hold, also when a setting permits more.
-pub(super) const REPEAT_TEXTS: usize = 512;
+/// The texts that the repeat record can hold. `max_keys` permits no larger count.
+pub(crate) const REPEAT_TEXTS: usize = 512;
 /// The schedule, and a file with a list of entries without those entries. The first number of each
 /// sum is the room of the other fields of the schedule.
 pub(super) const SCHEDULE_LIMITS: ShapeLimits = ShapeLimits {

@@ -11,6 +11,9 @@ use super::rule::SecondsList;
 use super::rule::Text;
 use super::rule::Whole;
 use crate::constants::PROGRAM;
+use crate::mailbox::MAILBOX_MESSAGES;
+use crate::mailbox::RECEIPT_PAGE_ENTRIES as LARGEST_RECEIPT_PAGE_ENTRIES;
+use crate::mailbox::REPEAT_TEXTS;
 use crate::transport::claude;
 
 // codex daemon
@@ -85,14 +88,16 @@ pub(super) const BATCH_BYTES: Whole = Whole {
 };
 pub(super) const BATCH_MESSAGES: Whole = Whole {
     key:     "courier.batch.messages",
-    limits:  Limits::from(1),
-    default: 32,
+    limits:  Limits::between(1, LARGEST_BATCH_MESSAGES),
+    default: LARGEST_BATCH_MESSAGES,
 };
 pub(super) const BODY_BYTES: Whole = Whole {
     key:     "courier.message.body_bytes",
     limits:  Limits::between(1, 16_384),
     default: 16_384,
 };
+/// The messages of the largest group that a delivery can have.
+pub(super) const LARGEST_BATCH_MESSAGES: u64 = 32;
 pub(super) const MAILBOX_ROUTINE_BYTES: Whole = Whole {
     key:     "courier.mailbox.routine_bytes",
     limits:  Limits::from(1),
@@ -100,7 +105,7 @@ pub(super) const MAILBOX_ROUTINE_BYTES: Whole = Whole {
 };
 pub(super) const MAILBOX_ROUTINE_MESSAGES: Whole = Whole {
     key:     "courier.mailbox.routine_messages",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, MAILBOX_MESSAGES as u64),
     default: 256,
 };
 pub(super) const MAILBOX_URGENT_BYTES: Whole = Whole {
@@ -110,7 +115,7 @@ pub(super) const MAILBOX_URGENT_BYTES: Whole = Whole {
 };
 pub(super) const MAILBOX_URGENT_MESSAGES: Whole = Whole {
     key:     "courier.mailbox.urgent_messages",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, MAILBOX_MESSAGES as u64),
     default: 8,
 };
 pub(super) const PRODUCER_QUIET: Minutes = Minutes {
@@ -203,7 +208,7 @@ pub(super) const RECEIPT_PAGE_BYTES: Whole = Whole {
 };
 pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
     key:     "courier.receipt.page_entries",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, LARGEST_RECEIPT_PAGE_ENTRIES as u64),
     default: 64,
 };
 
@@ -220,7 +225,7 @@ pub(super) const REPEAT_COUNT: Whole = Whole {
 };
 pub(super) const REPEAT_KEYS: Whole = Whole {
     key:     "max_keys",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, REPEAT_TEXTS as u64),
     default: 256,
 };
 pub(super) const REPEAT_WINDOW_SECONDS: Whole = Whole {
