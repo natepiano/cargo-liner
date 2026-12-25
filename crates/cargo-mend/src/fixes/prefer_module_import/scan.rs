@@ -240,6 +240,18 @@ pub(crate) fn scan_selection(
     for package_root in &selection.package_roots {
         let source_root = package_root.join(SOURCE_DIR_SRC);
         let module_map = sources.module_map(&source_root);
+        // The library of the package is an external crate for its other targets. A file can belong
+        // to more than one target, so the name counts in each file.
+        let external_crates = selection
+            .package_at(package_root)
+            .map_or_default(|package| {
+                package
+                    .dependency_names
+                    .iter()
+                    .cloned()
+                    .chain(package.library_name())
+                    .collect::<BTreeSet<_>>()
+            });
         for path in ModuleImports::source_files(sources, package_root) {
             let (findings, fixes) = scan_file(
                 selection.analysis_root.as_path(),
@@ -249,6 +261,7 @@ pub(crate) fn scan_selection(
                 },
                 &path,
                 &module_map,
+                &external_crates,
             )?;
             all_findings.extend(findings);
             all_fixes.extend(fixes);
@@ -271,6 +284,7 @@ fn scan_file(
     crate_sources: CrateSources<'_>,
     path: &Path,
     module_map: &ModuleMap,
+    external_crates: &BTreeSet<String>,
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
     if crate_sources.sources.is_included(path) {
         return Ok((Vec::new(), Vec::new()));
@@ -300,14 +314,15 @@ fn scan_file(
     }
 
     let mut imports = ModuleImports::from_syntax(syntax, indexed, &current_module_path)?
-        .with_included_text(crate_sources.sources.included_text(path));
+        .with_included_text(crate_sources.sources.included_text(path))
+        .with_external_crates(external_crates.clone());
 
     let mut module_to_functions = fixable_function_candidates(
         &FileScope {
             file_context: &file_context,
             syntax,
             module_map,
-            sources: crate_sources.sources,
+            crate_sources,
             current_module_path: &current_module_path,
             imports: &imports,
         },
@@ -412,13 +427,13 @@ fn collect_imported_names(
 }
 
 /// What the candidate drops read about the scanned file.
-struct FileScope<'a> {
-    file_context:        &'a ScanFileContext<'a>,
-    syntax:              &'a File,
-    module_map:          &'a ModuleMap,
-    sources:             &'a ParsedSources,
-    current_module_path: &'a [String],
-    imports:             &'a ModuleImports,
+pub(super) struct FileScope<'a> {
+    file_context:                   &'a ScanFileContext<'a>,
+    pub(super) syntax:              &'a File,
+    pub(super) module_map:          &'a ModuleMap,
+    pub(super) crate_sources:       CrateSources<'a>,
+    pub(super) current_module_path: &'a [String],
+    pub(super) imports:             &'a ModuleImports,
 }
 
 /// The function import candidates grouped by module, without those whose
@@ -440,11 +455,9 @@ fn fixable_function_candidates(
     )?;
 
     descendant_imports::drop_candidates_reached_by_descendants(
-        scope.syntax,
-        scope.module_map,
-        scope.sources,
-        scope.current_module_path,
+        scope,
         &mut module_to_functions,
+        inline_candidates,
     );
 
     // `drop_candidates_colliding_with_each_other` runs after the other filters so they can remove
@@ -548,6 +561,7 @@ fn drop_candidates_colliding_with_each_other(
 /// resolve to the wrong module (E0425). A glob import in that scope can also
 /// bring in the name: when the file uses the name outside the paths that the
 /// fix rewrites, `use <module>;` would hide the glob's binding there (E0425).
+/// The same rule applies to an external crate with that name.
 /// Leave such imports untouched rather than emit an unfixable finding.
 ///
 /// A fix for one module rewrites every candidate path to that module, so each
@@ -821,6 +835,7 @@ mod tests {
     use std::cmp::Reverse;
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
+    use std::path::Path;
 
     use anyhow::Context;
     use proc_macro2::LineColumn;
@@ -833,6 +848,35 @@ mod tests {
     use crate::fixes::imports::ImportSource;
     use crate::fixes::imports::ModuleImports;
     use crate::rust_syntax::ParsedSources;
+    use crate::selection::CARGO_TARGET_KIND_BIN;
+    use crate::selection::Selection;
+
+    /// `first` and `second` each have a module `tools`. `first` also has a function `tools`.
+    const MODULES_WITH_A_FUNCTION: &str = "\
+        mod first { pub mod tools { pub fn run() {} pub fn help() {} } pub fn tools() {} }\n\
+        mod second { pub mod helpers { pub fn run() {} } pub mod tools { pub fn help() {} } }\n";
+    /// The function `tools` of the file is in scope next to the import in the block.
+    const BLOCK_IMPORT_NEAR_A_FUNCTION: &str = "\
+        fn tools() {}\n\
+        fn check() { use crate::first::tools::run; run(); tools(); }\n";
+    const REWRITTEN_BLOCK_IMPORT_NEAR_A_FUNCTION: &str = "\
+        fn tools() {}\n\
+        fn check() { use crate::first::tools; tools::run(); tools(); }\n";
+    /// An external crate with the module name, from a dependency or the library of the package.
+    const EXTERNAL_CRATE: &str = "tools";
+    const FIRST_FILE: (&str, &str) = (
+        "src/first.rs",
+        "pub mod tools { pub fn run() {} pub fn help() {} }\n",
+    );
+    const FIRST_FILE_WITH_A_FUNCTION: (&str, &str) = (
+        "src/first.rs",
+        "pub mod tools { pub fn run() {} pub fn help() {} }\npub fn tools() {}\n",
+    );
+    const SECOND_FILE: (&str, &str) = ("src/second.rs", "pub mod tools { pub fn help() {} }\n");
+    const OWN_FILE: (&str, &str) = ("src/own.rs", "pub fn tools() {}\n");
+    /// The file that holds the import in a fixture of `rewrite_user_file`.
+    const USER_FILE: &str = "src/user.rs";
+    const CHILD_FILE: &str = "src/user/child.rs";
 
     #[test]
     fn module_import_keeps_test_binding_reached_through_super() -> anyhow::Result<()> {
@@ -909,6 +953,7 @@ mod tests {
                 },
                 &path,
                 &module_map,
+                &BTreeSet::new(),
             )?;
             if pass == 1 {
                 assert!(findings.is_empty(), "the second scan must keep the binding");
@@ -945,6 +990,7 @@ mod tests {
             },
             &path,
             &module_map,
+            &BTreeSet::new(),
         )?;
         crate::fixes::imports::apply_fixes(&fixes.try_into()?)?;
         let rewritten = std::fs::read_to_string(path)?;
@@ -964,8 +1010,15 @@ mod tests {
     }
 
     fn assert_scopes_rewritten(cases: &[(&str, &str)]) -> anyhow::Result<()> {
-        let modules = "mod first { pub mod tools { pub fn run() {} pub fn other() {} } }\n\
-                       mod second { pub mod helpers { pub fn run() {} } pub mod tools {} }\n";
+        assert_scopes_rewritten_below(
+            "mod first { pub mod tools { pub fn run() {} pub fn other() {} } }\n\
+             mod second { pub mod helpers { pub fn run() {} } pub mod tools {} }\n",
+            cases,
+        )
+    }
+
+    /// Each case has the text after `modules` and the expected text of the rewrite.
+    fn assert_scopes_rewritten_below(modules: &str, cases: &[(&str, &str)]) -> anyhow::Result<()> {
         for (scopes, expected) in cases {
             assert_eq!(
                 rewrite_fixture(&format!("{modules}{scopes}"))?,
@@ -973,6 +1026,38 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    fn library_selection(root: &Path) -> Selection {
+        fixture_analysis::fixture_selection(root, &["src/lib.rs"])
+    }
+
+    fn selection_with_tools(root: &Path) -> Selection {
+        let mut selection = library_selection(root);
+        for package in &mut selection.packages {
+            package.dependency_names.insert(EXTERNAL_CRATE.to_string());
+        }
+        selection
+    }
+
+    /// Writes `files` in a package, applies the fixes of `scan_selection`, and returns the text
+    /// of `USER_FILE`. That file does not declare `tools`, so each `tools` in it is a use.
+    fn rewrite_user_file(
+        files: &[(&str, &str)],
+        select: impl FnOnce(&Path) -> Selection,
+    ) -> anyhow::Result<String> {
+        let dir = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(dir.path())?;
+        for (file, text) in files {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().context("source directory")?)?;
+            std::fs::write(path, text)?;
+        }
+        let selection = select(&root);
+        let sources = ParsedSources::for_selection(&selection);
+        let scan = super::scan_selection(&selection, &sources)?;
+        crate::fixes::imports::apply_fixes(&scan.fixes)?;
+        Ok(std::fs::read_to_string(root.join(USER_FILE))?)
     }
 
     /// The top-level import collides with `second::tools`, so it stays with its call. The
@@ -1565,6 +1650,610 @@ mod tests {
         )])
     }
 
+    /// An import of `first::tools` in the block also binds the function `first::tools`, so
+    /// `tools()` would call that function.
+    #[test]
+    fn block_import_does_not_hide_a_function_of_the_file() -> anyhow::Result<()> {
+        assert_scopes_rewritten_below(
+            MODULES_WITH_A_FUNCTION,
+            &[(BLOCK_IMPORT_NEAR_A_FUNCTION, BLOCK_IMPORT_NEAR_A_FUNCTION)],
+        )
+    }
+
+    /// `tools()` would call the function `first::tools`, not the parameter.
+    #[test]
+    fn block_import_does_not_hide_a_parameter() -> anyhow::Result<()> {
+        let scopes = "fn check(tools: fn()) { use crate::first::tools::run; tools(); }\n";
+        assert_scopes_rewritten_below(MODULES_WITH_A_FUNCTION, &[(scopes, scopes)])
+    }
+
+    /// The import and the function would both give the file a value `tools` (E0255).
+    #[test]
+    fn module_import_does_not_repeat_the_name_of_a_function() -> anyhow::Result<()> {
+        let scopes = "use crate::first::tools::run;\n\
+                      fn tools() {}\n\
+                      fn check() { run(); }\n";
+        assert_scopes_rewritten_below(MODULES_WITH_A_FUNCTION, &[(scopes, scopes)])
+    }
+
+    /// The new import of the file would repeat the name of the function (E0255).
+    #[test]
+    fn inline_call_keeps_its_path_near_a_function_with_the_module_name() -> anyhow::Result<()> {
+        let scopes = "fn tools() {}\n\
+                      fn check() { crate::first::tools::run(); }\n";
+        assert_scopes_rewritten_below(MODULES_WITH_A_FUNCTION, &[(scopes, scopes)])
+    }
+
+    /// `first` gets the function `tools` from a group of a `pub use`.
+    #[test]
+    fn block_import_stays_when_a_grouped_reexport_supplies_its_module_name() -> anyhow::Result<()> {
+        assert_scopes_rewritten_below(
+            "mod other { pub fn help() {} pub fn tools() {} }\n\
+             mod first { pub mod tools { pub fn run() {} } pub use crate::other::{help, tools}; }\n",
+            &[(BLOCK_IMPORT_NEAR_A_FUNCTION, BLOCK_IMPORT_NEAR_A_FUNCTION)],
+        )
+    }
+
+    /// `first` gets the function `tools` from the glob of `other`.
+    #[test]
+    fn block_import_stays_when_a_glob_of_the_parent_supplies_its_module_name() -> anyhow::Result<()>
+    {
+        assert_scopes_rewritten_below(
+            "mod other { pub fn tools() {} }\n\
+             mod first { pub mod tools { pub fn run() {} } pub use crate::other::*; }\n",
+            &[(BLOCK_IMPORT_NEAR_A_FUNCTION, BLOCK_IMPORT_NEAR_A_FUNCTION)],
+        )
+    }
+
+    /// The crate sources do not show which names the macro call and the glob give to `first`.
+    #[test]
+    fn block_import_stays_when_its_parent_can_supply_an_unknown_name() -> anyhow::Result<()> {
+        for modules in [
+            "macro_rules! make { ($name:ident) => { pub fn $name() {} }; }\n\
+             mod first { pub mod tools { pub fn run() {} } make!(tools); }\n",
+            "mod first { pub mod tools { pub fn run() {} } pub use std::fmt::*; }\n",
+        ] {
+            assert_scopes_rewritten_below(
+                modules,
+                &[(BLOCK_IMPORT_NEAR_A_FUNCTION, BLOCK_IMPORT_NEAR_A_FUNCTION)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The import that the rewrite removes is the only value `tools` of the file.
+    #[test]
+    fn import_changes_when_the_function_has_the_name_of_its_module() -> anyhow::Result<()> {
+        assert_scopes_rewritten_below(
+            "mod first { pub mod tools { pub fn tools() {} } pub use tools::tools; }\n",
+            &[(
+                "use crate::first::tools::tools;\nfn check() { tools(); }\n",
+                "use crate::first::tools;\nfn check() { tools::tools(); }\n",
+            )],
+        )
+    }
+
+    /// `first` has no value `tools`, so the import and the function use different namespaces.
+    #[test]
+    fn import_changes_near_a_function_when_the_module_name_is_only_a_module() -> anyhow::Result<()>
+    {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn tools() {}\n\
+             fn check() { run(); tools(); }\n",
+            "use crate::first::tools;\n\
+             fn tools() {}\n\
+             fn check() { tools::run(); tools(); }\n",
+        )])
+    }
+
+    /// The first glob supplies no `tools`. The second glob is private, so the import does not bind
+    /// the function that it supplies.
+    #[test]
+    fn import_changes_when_no_glob_of_the_parent_supplies_its_module_name() -> anyhow::Result<()> {
+        for modules in [
+            "mod other { pub fn help() {} }\n\
+             mod first { pub mod tools { pub fn run() {} } pub use crate::other::*; }\n",
+            "mod other { pub fn tools() {} }\n\
+             mod first { pub mod tools { pub fn run() {} } use crate::other::*; }\n",
+        ] {
+            assert_scopes_rewritten_below(
+                modules,
+                &[(
+                    BLOCK_IMPORT_NEAR_A_FUNCTION,
+                    REWRITTEN_BLOCK_IMPORT_NEAR_A_FUNCTION,
+                )],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `tools()` in the child calls `own::tools`. A new import of `first::tools` would hide the
+    /// glob, and the child would call the function `first::tools`.
+    #[test]
+    fn import_stays_when_a_glob_of_the_file_supplies_a_function_to_a_child_file()
+    -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use crate::own::*;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod own;\nmod user;\n"),
+                FIRST_FILE_WITH_A_FUNCTION,
+                OWN_FILE,
+                (USER_FILE, user),
+                (CHILD_FILE, "use super::*;\nfn other() { tools(); }\n"),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// The child names the glob binding of the file by path, without a glob of its own.
+    #[test]
+    fn import_stays_when_a_child_file_names_a_glob_binding_by_path() -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use crate::own::*;\n\
+                    use crate::second::*;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        for (first, child) in [
+            (
+                FIRST_FILE_WITH_A_FUNCTION,
+                "fn other() { super::tools(); }\n",
+            ),
+            (
+                FIRST_FILE_WITH_A_FUNCTION,
+                "use super::tools;\nfn other() { tools(); }\n",
+            ),
+            (FIRST_FILE, "fn other() { super::tools::help(); }\n"),
+        ] {
+            let rewritten = rewrite_user_file(
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod first;\nmod own;\nmod second;\nmod user;\n",
+                    ),
+                    first,
+                    OWN_FILE,
+                    SECOND_FILE,
+                    (USER_FILE, user),
+                    (CHILD_FILE, child),
+                ],
+                library_selection,
+            )?;
+            assert_eq!(rewritten, user, "{child}");
+        }
+        Ok(())
+    }
+
+    /// `tools()` in the child calls the function of `src/lib.rs` through two globs.
+    #[test]
+    fn import_stays_when_a_super_glob_of_the_file_supplies_a_function_to_a_child_file()
+    -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use super::*;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\nfn tools() {}\n"),
+                FIRST_FILE_WITH_A_FUNCTION,
+                (USER_FILE, user),
+                (CHILD_FILE, "use super::*;\nfn other() { tools(); }\n"),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// `tools()` in the child calls its own function, and `first` supplies no value `tools`.
+    #[test]
+    fn import_changes_near_an_unknown_glob_when_its_parent_supplies_no_value() -> anyhow::Result<()>
+    {
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (
+                    USER_FILE,
+                    "mod child;\n\
+                     use std::fmt::*;\n\
+                     use crate::first::tools::run;\n\
+                     fn check() { run(); }\n",
+                ),
+                (
+                    CHILD_FILE,
+                    "use super::*;\nfn tools() {}\nfn other() { tools(); }\n",
+                ),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(
+            rewritten,
+            "mod child;\n\
+             use std::fmt::*;\n\
+             use crate::first::tools;\n\
+             fn check() { tools::run(); }\n"
+        );
+        Ok(())
+    }
+
+    /// The call `tools()` is in the file with the glob, so `ModuleImports::collides` finds it.
+    #[test]
+    fn import_stays_when_a_glob_of_the_file_supplies_a_function_that_the_file_calls()
+    -> anyhow::Result<()> {
+        for glob in ["use crate::own::*;", "use super::*;"] {
+            let user = format!(
+                "{glob}\nuse crate::first::tools::run;\nfn check() {{ run(); tools(); }}\n"
+            );
+            let rewritten = rewrite_user_file(
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod first;\nmod own;\nmod user;\nfn tools() {}\n",
+                    ),
+                    FIRST_FILE_WITH_A_FUNCTION,
+                    OWN_FILE,
+                    (USER_FILE, user.as_str()),
+                ],
+                library_selection,
+            )?;
+            assert_eq!(rewritten, user);
+        }
+        Ok(())
+    }
+
+    /// The `let` in the guard binds `run` in the first arm. The second arm uses the import.
+    #[test]
+    fn match_guard_binding_hides_an_import_in_its_arm() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn check(value: Option<fn()>) { match Some(value) { \
+             Some(value) if let Some(run) = value => run(), _ => run() } }\n",
+            "use crate::first::tools;\n\
+             fn check(value: Option<fn()>) { match Some(value) { \
+             Some(value) if let Some(run) = value => run(), _ => tools::run() } }\n",
+        )])
+    }
+
+    /// Both globs of `inner` would supply a module `tools` (E0659).
+    #[test]
+    fn import_stays_when_two_globs_of_a_child_supply_its_module_name() -> anyhow::Result<()> {
+        let scopes = "use crate::first::tools::run;\n\
+                      mod inner { use super::*; use crate::second::*; fn check() { run(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The call names `real::tools` through a re-export, and both globs supply that module.
+    #[test]
+    fn inline_call_is_shortened_when_two_globs_of_a_child_supply_its_module() -> anyhow::Result<()>
+    {
+        assert_scopes_rewritten_below(
+            "mod real { pub mod tools { pub fn run() {} } }\n\
+             mod facade { pub mod helpers {} pub use crate::real::tools; }\n",
+            &[(
+                "use crate::facade::helpers;\n\
+                 fn check() { crate::facade::tools::run(); }\n\
+                 mod inner { use super::*; use crate::facade::*; }\n",
+                "use crate::facade::helpers;\n\
+                 use crate::facade::tools;\n\
+                 fn check() { tools::run(); }\n\
+                 mod inner { use super::*; use crate::facade::*; }\n",
+            )],
+        )
+    }
+
+    /// The new import of the file would make `tools::help()` in `inner` ambiguous (E0659).
+    #[test]
+    fn inline_call_keeps_its_path_when_two_globs_of_a_child_supply_its_module_name()
+    -> anyhow::Result<()> {
+        let scopes = "fn check() { crate::first::tools::run(); }\n\
+                      mod inner { use super::*; use crate::second::*; \
+                      fn other() { tools::help(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The new import also binds the function `first::tools`, so `tools()` in `inner` would be
+    /// ambiguous (E0659).
+    #[test]
+    fn import_stays_when_a_second_glob_of_a_child_supplies_a_function() -> anyhow::Result<()> {
+        let scopes = "mod own { pub fn tools() {} }\n\
+                      use crate::first::tools::run;\n\
+                      fn check() { run(); }\n\
+                      mod inner { use super::*; use crate::own::*; fn other() { tools(); } }\n";
+        assert_scopes_rewritten_below(MODULES_WITH_A_FUNCTION, &[(scopes, scopes)])
+    }
+
+    /// The two globs are in `child`, and only its child module uses the name (E0659).
+    #[test]
+    fn import_stays_when_a_grandchild_file_uses_two_globs_of_a_child_file() -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod second;\nmod user;\n"),
+                FIRST_FILE,
+                SECOND_FILE,
+                (USER_FILE, user),
+                (
+                    CHILD_FILE,
+                    "mod grandchild;\nuse super::*;\nuse crate::second::*;\n",
+                ),
+                (
+                    "src/user/child/grandchild.rs",
+                    "use super::*;\nfn other() { tools::help(); }\n",
+                ),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// A glob also supplies the modules of a grouped or glob `pub use`.
+    #[test]
+    fn import_stays_when_a_glob_supplies_a_reexported_module_to_a_child_file() -> anyhow::Result<()>
+    {
+        let user = "mod child;\n\
+                    use crate::second::*;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        for second in [
+            "pub use crate::real::{helpers, tools};\n",
+            "pub use crate::real::*;\n",
+        ] {
+            let rewritten = rewrite_user_file(
+                &[
+                    (
+                        "src/lib.rs",
+                        "mod first;\nmod real;\nmod second;\nmod user;\n",
+                    ),
+                    FIRST_FILE,
+                    (
+                        "src/real.rs",
+                        "pub mod helpers {}\npub mod tools { pub fn help() {} }\n",
+                    ),
+                    ("src/second.rs", second),
+                    (USER_FILE, user),
+                    (CHILD_FILE, "use super::*;\nfn other() { tools::help(); }\n"),
+                ],
+                library_selection,
+            )?;
+            assert_eq!(rewritten, user, "{second}");
+        }
+        Ok(())
+    }
+
+    /// The new import would make `tools::help()` in the child file ambiguous (E0659).
+    #[test]
+    fn import_stays_when_two_globs_of_a_child_file_supply_its_module_name() -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod second;\nmod user;\n"),
+                FIRST_FILE,
+                SECOND_FILE,
+                (USER_FILE, user),
+                (
+                    CHILD_FILE,
+                    "use super::*;\nuse crate::second::*;\nfn other() { tools::help(); }\n",
+                ),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// `tools::help()` in the child calls `second::tools::help`. A new import of `first::tools`
+    /// would hide the glob of the file, and the child would call `first::tools::help`.
+    #[test]
+    fn import_stays_when_a_glob_of_the_file_supplies_a_module_to_a_child_file() -> anyhow::Result<()>
+    {
+        let user = "mod child;\n\
+                    use crate::second::*;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod second;\nmod user;\n"),
+                FIRST_FILE,
+                SECOND_FILE,
+                (USER_FILE, user),
+                (CHILD_FILE, "use super::*;\nfn other() { tools::help(); }\n"),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// In the first case, the second glob is unknown. In the second case, it supplies the same
+    /// module as the new import.
+    #[test]
+    fn import_changes_when_the_second_glob_has_no_different_module() -> anyhow::Result<()> {
+        for glob in ["use std::fmt::*;", "use crate::first::*;"] {
+            let scopes = format!(
+                "use crate::first::tools::run;\n\
+                 mod inner {{ use super::*; {glob} fn check() {{ run(); }} }}\n"
+            );
+            let expected = format!(
+                "use crate::first::tools;\n\
+                 mod inner {{ use super::*; {glob} fn check() {{ tools::run(); }} }}\n"
+            );
+            assert_scopes_rewritten(&[(scopes.as_str(), expected.as_str())]).context(glob)?;
+        }
+        Ok(())
+    }
+
+    /// `tools::help()` calls the external crate. A new import would hide the crate.
+    #[test]
+    fn import_does_not_hide_an_external_crate() -> anyhow::Result<()> {
+        let user = "use crate::first::tools::run;\nfn check() { run(); tools::help(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (USER_FILE, user),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// The import that a shorter call needs would hide the external crate.
+    #[test]
+    fn inline_call_does_not_hide_an_external_crate() -> anyhow::Result<()> {
+        let user = "fn check() { crate::first::tools::run(); tools::help(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (USER_FILE, user),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// Each package has the crate `core` without a dependency.
+    #[test]
+    fn import_does_not_hide_the_core_crate() -> anyhow::Result<()> {
+        let user = "use crate::first::core::run;\nfn check() { run(); core::mem::drop(1); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                ("src/first.rs", "pub mod core { pub fn run() {} }\n"),
+                (USER_FILE, user),
+            ],
+            library_selection,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// The glob of the child file would bring in the new import, which hides the external crate.
+    #[test]
+    fn import_does_not_hide_an_external_crate_in_a_child_file() -> anyhow::Result<()> {
+        let user = "mod child;\n\
+                    use crate::first::tools::run;\n\
+                    fn check() { run(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (USER_FILE, user),
+                (CHILD_FILE, "use super::*;\nfn other() { tools::help(); }\n"),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// The file already imports the module, so the child uses it and not the external crate.
+    #[test]
+    fn import_joins_the_same_module_that_a_child_file_uses() -> anyhow::Result<()> {
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (
+                    USER_FILE,
+                    "mod child;\n\
+                     use crate::first::tools::run;\n\
+                     use crate::first::tools;\n\
+                     fn check() { run(); }\n",
+                ),
+                (CHILD_FILE, "use super::*;\nfn other() { tools::help(); }\n"),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(
+            rewritten,
+            "mod child;\nuse crate::first::tools;\nfn check() { tools::run(); }\n"
+        );
+        Ok(())
+    }
+
+    /// The library of a package is an external crate for its binary.
+    #[test]
+    fn import_does_not_hide_the_library_of_its_package() -> anyhow::Result<()> {
+        let user = "use crate::first::tools::run;\nfn check() { run(); tools::help(); }\n";
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "pub fn help() {}\n"),
+                ("src/main.rs", "mod first;\nmod user;\nfn main() {}\n"),
+                FIRST_FILE,
+                (USER_FILE, user),
+            ],
+            |root| {
+                let mut selection =
+                    fixture_analysis::fixture_selection(root, &["src/lib.rs", "src/main.rs"]);
+                let targets = &mut selection.packages[0].targets;
+                targets[0].name = EXTERNAL_CRATE.to_string();
+                targets[1].kind = vec![CARGO_TARGET_KIND_BIN.to_string()];
+                targets[1].crate_types = vec![CARGO_TARGET_KIND_BIN.to_string()];
+                selection
+            },
+        )?;
+        assert_eq!(rewritten, user);
+        Ok(())
+    }
+
+    /// A dependency with the name of the module does not stop the change alone.
+    #[test]
+    fn import_changes_when_the_file_does_not_use_the_external_crate() -> anyhow::Result<()> {
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (
+                    USER_FILE,
+                    "use crate::first::tools::run;\nfn check() { run(); }\n",
+                ),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(
+            rewritten,
+            "use crate::first::tools;\nfn check() { tools::run(); }\n"
+        );
+        Ok(())
+    }
+
+    /// The module import of the file already hides the external crate.
+    #[test]
+    fn import_joins_the_same_module_near_an_external_crate() -> anyhow::Result<()> {
+        let rewritten = rewrite_user_file(
+            &[
+                ("src/lib.rs", "mod first;\nmod user;\n"),
+                FIRST_FILE,
+                (
+                    USER_FILE,
+                    "use crate::first::tools::run;\n\
+                     use crate::first::tools;\n\
+                     fn check() { run(); tools::help(); }\n",
+                ),
+            ],
+            selection_with_tools,
+        )?;
+        assert_eq!(
+            rewritten,
+            "use crate::first::tools;\nfn check() { tools::run(); tools::help(); }\n"
+        );
+        Ok(())
+    }
+
     fn assert_field_import_preserved(body: &str) -> anyhow::Result<()> {
         let text = format!(
             "mod helpers {{ pub fn device() -> u8 {{ 1 }} }}\n\
@@ -1630,6 +2319,7 @@ mod tests {
             },
             &path,
             &module_map,
+            &BTreeSet::new(),
         )?;
         crate::fixes::imports::apply_fixes(&fixes.try_into()?)?;
         let rewritten = std::fs::read_to_string(path)?;
@@ -1737,6 +2427,7 @@ fn collect(identity: u64) {
             },
             &path,
             &module_map,
+            &BTreeSet::new(),
         )?;
         assert_eq!(findings.len(), 1);
         crate::fixes::imports::apply_fixes(&fixes.try_into()?)?;
@@ -1789,8 +2480,13 @@ fn collect(identity: u64) {
                     .all(|site| site.conditional_attributes.render("") == gate)
             );
             let before = ImportSource::construction_count();
-            let (findings, fixes) =
-                super::scan_file(dir.path(), crate_sources, &path, &module_map)?;
+            let (findings, fixes) = super::scan_file(
+                dir.path(),
+                crate_sources,
+                &path,
+                &module_map,
+                &BTreeSet::new(),
+            )?;
             assert_eq!(ImportSource::construction_count() - before, 1);
             assert!(!findings.is_empty());
             assert!(!fixes.is_empty());
@@ -1825,6 +2521,7 @@ fn collect(identity: u64) {
             },
             &path,
             &module_map,
+            &BTreeSet::new(),
         )?;
         assert!(findings.is_empty());
         assert!(fixes.is_empty());
@@ -1980,6 +2677,7 @@ fn collect(identity: u64) {
             },
             &path,
             &module_map,
+            &BTreeSet::new(),
         )?;
         assert_eq!(ImportSource::construction_count() - before, 1);
         assert_eq!(findings.len(), 2);
@@ -2002,6 +2700,7 @@ fn collect(identity: u64) {
                 },
                 &physical,
                 &module_map,
+                &BTreeSet::new(),
             )?;
             assert_eq!(linked_findings.len(), 2);
             for finding in linked_findings {

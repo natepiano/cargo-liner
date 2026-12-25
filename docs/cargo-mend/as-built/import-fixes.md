@@ -103,6 +103,9 @@ Three fixes therefore write no child path in a block when a binding can hide its
   `BlockBindings` comes from `fixes/inline_path_qualified_type/block_bindings.rs`.
   A glob or a statement macro such as `println!` can bind each name.
 
+An import in a function body that depends on a name of another such import moves to the file top one pass later.
+A chain of three such imports can therefore need a second `mend --fix`.
+
 ## Protected uses and configuration gates
 
 `fixes/prefer_module_import/scan.rs` preserves imports whose uses cannot accept a qualified replacement.
@@ -121,7 +124,7 @@ All imports and references of a name stay in the file when one reference of an i
 
 - A nearer binding, or a second binding in the same scope, has a `cfg` gate.
 - A block has a glob that the lookup does not follow. Only `use Choice::*` with an enum `Choice` of the same file does not count.
-- A glob of a block, such as `use super::*`, leads to an enclosing module that has such a glob. In all other lookups, the glob of a module does not count.
+- A glob of a block, such as `use super::*`, leads to an enclosing module that has such a glob. In all other lookups, the glob of a module does not count. `descendant_imports.rs` checks the globs of a module that gets a new import.
 - The crate sources do not show what a nearer import names.
 
 One import stays with its calls when the rewrite would write `tools` and `tools` can be a different module, a type or an unknown import.
@@ -130,12 +133,35 @@ Other imports of the same function name can still change with all their own call
 `reaches_module` looks outward from each call and from the import itself, through the blocks to the enclosing module.
 It also reads the modules that a glob such as `use super::*` reaches.
 An import with no call therefore also stays when its new name would hide a different module.
-A call with a full path becomes `tools::run()` only when `reaches_module` proves the module at that call.
-`ReferenceCollector::short_calls` holds these calls. The other calls keep their full path.
+A call with a full path becomes `tools::run()` only when `reaches_module` proves the module at that call and the file scope can import the module.
+`ReferenceCollector::importable_modules` holds these modules, and `ReferenceCollector::short_calls` holds these calls. The other calls keep their full path.
+
+`use super::tools;` also binds a function or other value `tools` that the parent module has.
+`ReferenceCollector::can_import_module` therefore refuses the import when both conditions are true:
+
+- The scope already has a value `tools`, other than the import that the rewrite removes.
+- `can_supply_value` in `item_search.rs` answers `true` for the parent module.
+
+`can_supply_value` answers `false` only when it proves that the module supplies no such value.
+It reads each item, import and glob in each `cfg` build. It answers `true` for an item macro and for the glob of an external crate.
+
+`ModuleImports::collides` also refuses the import when `tools` is an external crate and the file uses that name outside the rewritten paths.
+The external crates are `core`, `std`, the dependencies, and the library of the package.
+`dependency_name` in `selection/metadata.rs` reads the `[lib] name` of a workspace dependency only. Another dependency has the name of its package.
+
+A `let` in a match guard is in scope in the rest of the guard and in the body of the arm.
 
 The same scopes identify shorthand bindings.
 `descendant_imports.rs` records named imports, globs, qualified paths, and supported macro-token paths below the parent.
 A child using `super::name` therefore keeps the parent binding it needs.
+`Descendants::conflict_with_module` also refuses a module import that changes the meaning of its name in a child:
+
+- The child has a glob of the parent and a second glob. The second glob supplies a different module or value of that name, so the name is ambiguous (E0659).
+- A child file uses the name for an external crate, or for a module or a value from a glob of the parent. The new import hides that name.
+
+`supplies_other_module` in `item_search.rs` finds these modules, also through a grouped or glob `pub use`.
+An import of the same module that each build already has changes nothing, so it stops this check.
+
 The macro-token walker treats ambiguous field uses conservatively.
 
 `fixes/prefer_module_import/support.rs::function_definition` returns `FunctionDefinition::Defined` or `NotDefined`.

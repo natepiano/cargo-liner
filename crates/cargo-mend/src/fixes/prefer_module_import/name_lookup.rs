@@ -285,6 +285,17 @@ impl LexicalScopes {
         })
     }
 
+    /// Whether the lookup reaches a value `name` other than the import at `own_import`, which the
+    /// rewrite removes.
+    pub(super) fn binds_value(&self, name: &str, own_import: Option<LineColumn>) -> bool {
+        self.lookup(name, Namespace::Value)
+            .into_iter()
+            .any(|binding| match binding {
+                NameBinding::FunctionImport(start) => Some(*start) != own_import,
+                _ => true,
+            })
+    }
+
     /// Goes outward until each build has a binding of `name`, or until the enclosing module.
     pub(super) fn lookup(&self, name: &str, namespace: Namespace) -> Vec<&NameBinding> {
         let mut name_lookup = NameLookup {

@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
+use cargo_metadata::Dependency;
 use cargo_metadata::Metadata;
 use cargo_metadata::MetadataCommand;
 use cargo_metadata::Package;
@@ -14,6 +15,7 @@ use cargo_metadata::Target;
 use serde::Serialize;
 use serde::Serializer;
 
+use super::constants::CARGO_LIBRARY_TARGET_KINDS;
 use crate::compiler::CARGO_FLAG_ALL_TARGETS;
 use crate::compiler::CARGO_FLAG_EXCLUDE;
 use crate::compiler::CARGO_FLAG_MANIFEST_PATH;
@@ -40,6 +42,14 @@ pub(crate) struct Selection {
     pub packages:         Vec<PackageMetadata>,
 }
 
+impl Selection {
+    pub(crate) fn package_at(&self, package_root: &Path) -> Option<&PackageMetadata> {
+        self.packages
+            .iter()
+            .find(|package| package.root == package_root)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CargoCheckPlan {
     pub manifest_path:    PathBuf,
@@ -55,7 +65,15 @@ pub(crate) struct PackageMetadata {
     pub manifest_path:    PathBuf,
     pub root:             PathBuf,
     pub targets:          Vec<TargetMetadata>,
+    /// The names that source code gives the dependencies.
     pub dependency_names: BTreeSet<String>,
+}
+
+impl PackageMetadata {
+    /// The name that source code gives the library of this package.
+    pub(crate) fn library_name(&self) -> Option<String> {
+        self.targets.iter().find_map(TargetMetadata::library_name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +109,15 @@ pub(crate) struct TargetMetadata {
     pub doc:               TargetSupport,
     pub doctest:           TargetSupport,
     pub test:              TargetSupport,
+}
+
+impl TargetMetadata {
+    fn library_name(&self) -> Option<String> {
+        self.kind
+            .iter()
+            .any(|kind| CARGO_LIBRARY_TARGET_KINDS.contains(&kind.as_str()))
+            .then(|| crate_name(&self.name))
+    }
 }
 
 enum SelectionManifest<'a> {
@@ -184,7 +211,7 @@ fn selection_from_metadata(manifest_path: PathBuf, metadata: &Metadata) -> Resul
         .collect::<Result<Vec<_>>>()?;
     let packages = selected_packages
         .into_iter()
-        .map(package_metadata_from_cargo)
+        .map(|package| package_metadata_from_cargo(package, metadata))
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Selection {
@@ -255,7 +282,7 @@ fn package_root_from_metadata(package: &Package) -> Result<PathBuf> {
         .with_context(|| format!("failed to canonicalize {}", package_root.display()))
 }
 
-fn package_metadata_from_cargo(package: &Package) -> Result<PackageMetadata> {
+fn package_metadata_from_cargo(package: &Package, metadata: &Metadata) -> Result<PackageMetadata> {
     Ok(PackageMetadata {
         id:               package.id.to_string(),
         manifest_path:    package.manifest_path.clone().into_std_path_buf(),
@@ -268,16 +295,37 @@ fn package_metadata_from_cargo(package: &Package) -> Result<PackageMetadata> {
         dependency_names: package
             .dependencies
             .iter()
-            .map(|dependency| {
-                dependency
-                    .rename
-                    .as_deref()
-                    .unwrap_or(&dependency.name)
-                    .replace('-', "_")
-            })
+            .map(|dependency| dependency_name(dependency, metadata))
             .collect(),
     })
 }
+
+/// The name that source code gives `dependency`. `metadata` lists the targets of workspace packages
+/// only, so another dependency gets its package name, also when its library has a different name.
+fn dependency_name(dependency: &Dependency, metadata: &Metadata) -> String {
+    if let Some(rename) = &dependency.rename {
+        return crate_name(rename);
+    }
+    dependency
+        .path
+        .as_deref()
+        .and_then(|path| {
+            metadata
+                .packages
+                .iter()
+                .find(|package| package.manifest_path.parent() == Some(path))
+        })
+        .and_then(|package| {
+            package
+                .targets
+                .iter()
+                .find_map(|target| target_metadata_from_cargo(target).library_name())
+        })
+        .unwrap_or_else(|| crate_name(&dependency.name))
+}
+
+/// The spelling of a package or library name in source code.
+fn crate_name(name: &str) -> String { name.replace('-', "_") }
 
 fn target_metadata_from_cargo(target: &Target) -> TargetMetadata {
     TargetMetadata {
@@ -624,5 +672,50 @@ mod tests {
         assert_eq!(member.packages.len(), 1);
         assert_eq!(member.analysis_root, member.manifest_dir);
         assert_eq!(member.packages[0].root, member.manifest_dir);
+    }
+
+    /// Source code names a dependency by its library, not by its package.
+    #[test]
+    fn workspace_dependency_has_the_name_of_its_library() {
+        let temp = tempdir().unwrap_or_else(|error| panic!("create fixture: {error}"));
+        for member in ["app", "tools_package"] {
+            fs::create_dir_all(temp.path().join(member).join("src"))
+                .unwrap_or_else(|error| panic!("create source directory: {error}"));
+            fs::write(temp.path().join(member).join("src/lib.rs"), "")
+                .unwrap_or_else(|error| panic!("write source: {error}"));
+        }
+        for (manifest, text) in [
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"tools_package\"]\nresolver = \"3\"\n",
+            ),
+            (
+                "app/Cargo.toml",
+                concat!(
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                    "[dependencies]\ntools_package = { path = \"../tools_package\" }\n",
+                ),
+            ),
+            (
+                "tools_package/Cargo.toml",
+                concat!(
+                    "[package]\nname = \"tools_package\"\nversion = \"0.1.0\"\n",
+                    "edition = \"2024\"\n[lib]\nname = \"tools\"\n",
+                ),
+            ),
+        ] {
+            fs::write(temp.path().join(manifest), text)
+                .unwrap_or_else(|error| panic!("write manifest: {error}"));
+        }
+
+        let selection = resolve_cargo_selection(Some(temp.path()))
+            .unwrap_or_else(|error| panic!("resolve workspace: {error}"));
+
+        let app = selection
+            .packages
+            .iter()
+            .find(|package| package.root.ends_with("app"))
+            .unwrap_or_else(|| panic!("find the package app"));
+        assert_eq!(app.dependency_names, BTreeSet::from(["tools".to_string()]));
     }
 }
