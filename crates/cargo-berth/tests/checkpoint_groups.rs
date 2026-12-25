@@ -17,6 +17,7 @@ use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
 use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
@@ -343,6 +344,64 @@ fn a_release_stops_before_a_later_commit_of_only_the_sibling() {
     commit_sibling_work(root);
 
     assert_protected_tip(root, &first, CLAIM_SESSION, &shared_commit);
+}
+
+/// The target has the protected tip, but the reservation stays open for a later change of its file.
+/// The next commit also changes a file that no claim holds.
+#[test]
+fn a_second_release_after_the_landing_names_the_later_work_that_it_does_not_protect() {
+    const UNPROTECTED: &str = "does not protect the later changes";
+
+    let repository = phase_repository();
+    let root = repository.path();
+    let [_, second] =
+        [SEPARATE_CLAIMS[0], SEPARATE_CLAIMS[1]].map(|selected| claim(root, selected));
+    let landed = commit_file(root, SECOND_FILE);
+    assert_protected_tip(root, &second, BUILDER_SESSION, &landed);
+    GIT.run_without_hooks(root, ["branch", "--force", "main", &landed]);
+    let release_message = || {
+        open_release_response(root, &second, BUILDER_SESSION)["message"]
+            .as_str()
+            .expect("read the release message")
+            .to_owned()
+    };
+
+    fs::write(root.join(SECOND_FILE), "// Later work.\n").expect("write the file");
+    let message = release_message();
+    assert!(!message.contains(UNPROTECTED), "{message}");
+
+    let later = commit_files(
+        root,
+        &[
+            (SECOND_FILE, "// Later work.\n"),
+            (THIRD_FILE, "// Work of no claim.\n"),
+        ],
+        "Later work",
+    );
+    let message = release_message();
+    let notice = format!(
+        "Reservation {second} {UNPROTECTED} of these files: {SECOND_FILE}, {THIRD_FILE}. The integration target already has the work of protected tip {landed}, so this tip does not move to later commits. No other open reservation protects all these changes. To protect them, run `cargo-berth claim --head {landed} --path {SECOND_FILE} --path {THIRD_FILE}`."
+    );
+    assert!(message.contains(&notice), "{message}");
+
+    let claimed = berth(
+        root,
+        &[
+            "claim",
+            "--head",
+            &landed,
+            "--path",
+            SECOND_FILE,
+            "--path",
+            THIRD_FILE,
+            "--json",
+        ],
+        PAINTER_SESSION,
+    );
+    assert_success(&claimed);
+    assert_protected_tip(root, &claim_id(&claimed), PAINTER_SESSION, &later);
+    let message = release_message();
+    assert!(!message.contains(UNPROTECTED), "{message}");
 }
 
 /// Each of three claims with one start holds a file of the commit.
@@ -1006,7 +1065,7 @@ fn assert_merge_without_files_stops_the_release(root: &Path, id: &str) {
     assert_eq!(
         refused_release_message(root, id, CLAIM_SESSION),
         format!(
-            "Cannot select a claim boundary from {merge} for reservation {id}: the merge changes no file, so its files do not show its owner. The reservation remains active. Remove the merge from your branch, for example with `git rebase --onto`. Run `cargo-berth release {id}`.",
+            "Cannot select a claim boundary from {merge} for reservation {id}: the merge changes no file, so its files do not show its owner. The reservation remains active. Land the merged branch on the integration target with a merge commit or a fast-forward. If it cannot land, first run `git branch <name> <commit>` for each merged commit, because a rewrite can remove its last ref. Then remove the merge from your branch, for example with `git rebase --onto`. Run `cargo-berth release {id}`.",
             merge = head_commit(root),
         )
     );

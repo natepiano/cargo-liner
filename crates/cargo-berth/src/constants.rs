@@ -25,6 +25,9 @@ pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
     "cargo-berth detected drift that requires an immediate stop.";
 
 // kept work
+/// The first step of each message that asks for a rewrite of commits that can have no kept ref.
+pub(crate) const KEEP_HEAD_STEP: &str =
+    "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit.";
 /// The `--why` value of each `release --keep-work` command that a refusal proposes.
 pub(crate) const KEEP_WORK_REASON: &str = "Keep the saved work";
 /// File in the ledger directory with the judgments and the messages of the kept commits.

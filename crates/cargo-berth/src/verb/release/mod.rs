@@ -22,6 +22,7 @@ use removed_holder::removed_holder_operation;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
+use crate::constants::KEEP_HEAD_STEP;
 use crate::constants::KEEP_WORK_REASON;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
@@ -111,6 +112,9 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::reservation::phase_boundary::LaterCheckpoint;
+use crate::reservation::phase_boundary::LaterCommits;
+use crate::reservation::phase_boundary::ProtectedTipState;
+use crate::reservation::phase_boundary::ProvedCheckpoint;
 use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
@@ -573,9 +577,9 @@ fn evidence_step_action(
         Some(CheckpointEvidenceStep::ClaimBoundary) => {
             Some("Verify the claim boundaries and separate the commits by owner.")
         },
-        Some(CheckpointEvidenceStep::MergeWithoutFiles) => {
-            Some("Remove the merge from your branch, for example with `git rebase --onto`.")
-        },
+        Some(CheckpointEvidenceStep::MergeWithoutFiles) => Some(
+            "Land the merged branch on the integration target with a merge commit or a fast-forward. If it cannot land, first run `git branch <name> <commit>` for each merged commit, because a rewrite can remove its last ref. Then remove the merge from your branch, for example with `git rebase --onto`.",
+        ),
         Some(CheckpointEvidenceStep::TargetBranch) => {
             Some("Restore the target branch and verify that it contains the claim branch.")
         },
@@ -591,7 +595,7 @@ fn evidence_step_action(
         Some(CheckpointEvidenceStep::PhaseLine) => {
             let _ = write!(
                 message,
-                " Put your own commits directly on the start commit, for example with `git rebase --onto`. Then run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
+                " {KEEP_HEAD_STEP} Then put your own commits directly on the start commit, for example with `git rebase --onto`. Run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
             );
             None
         },
@@ -1836,23 +1840,34 @@ impl SecondCheckpoint {
     };
 }
 
-/// Whether the evidence for `protected_tip` permits a later checkpoint.
+/// Read from the evidence whether a second release can move `protected_tip`.
 ///
 /// A protected tip at the start of the claim has no work, so its place on the target proves
-/// nothing about the later commits.
-fn later_work_can_be_unprotected(
+/// nothing about the later commits. Such a tip is `ProtectedTipState::Movable`, unless
+/// `materialized_status` is already `Integrated`. Return `None` when Git gives no answer, or when
+/// `materialized_status` is `Integrated` and the evidence is not.
+fn protected_tip_state(
     reservation: &Reservation,
     protected_tip: &ProtectedReservationTip,
     evidence: &IntegrationEvidenceStatus,
-) -> bool {
+    materialized_status: &IntegrationEvidenceStatus,
+) -> Option<ProtectedTipState> {
+    let recorded_as_landed = matches!(
+        materialized_status,
+        IntegrationEvidenceStatus::Integrated { .. }
+    );
     match evidence {
-        IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten => {
-            true
+        IntegrationEvidenceStatus::Integrated { .. }
+            if recorded_as_landed || protected_tip.as_ref() != reservation.checkpoint_start() =>
+        {
+            Some(ProtectedTipState::Landed)
         },
-        IntegrationEvidenceStatus::Integrated { .. } => {
-            protected_tip.as_ref() == reservation.checkpoint_start()
+        IntegrationEvidenceStatus::ObjectUnknown => None,
+        IntegrationEvidenceStatus::Integrated { .. }
+        | IntegrationEvidenceStatus::NotIntegrated
+        | IntegrationEvidenceStatus::TrunkRewritten => {
+            (!recorded_as_landed).then_some(ProtectedTipState::Movable)
         },
-        IntegrationEvidenceStatus::ObjectUnknown => false,
     }
 }
 
@@ -1864,15 +1879,14 @@ fn resnapshot_operation(
     evidence: &IntegrationEvidenceStatus,
     materialized_status: &IntegrationEvidenceStatus,
 ) -> SecondCheckpoint {
-    if release_repository_context.holder_worktree == HolderWorktree::Different
-        || !later_work_can_be_unprotected(reservation, protected_tip, evidence)
-        || matches!(
-            materialized_status,
-            IntegrationEvidenceStatus::Integrated { .. }
-        )
-    {
+    if release_repository_context.holder_worktree == HolderWorktree::Different {
         return SecondCheckpoint::UNCHANGED;
     }
+    let Some(tip_state) =
+        protected_tip_state(reservation, protected_tip, evidence, materialized_status)
+    else {
+        return SecondCheckpoint::UNCHANGED;
+    };
     let repository = release_repository_context.repository;
     let Ok(head) = repository.head_object_id() else {
         return SecondCheckpoint::UNCHANGED;
@@ -1883,7 +1897,7 @@ fn resnapshot_operation(
     }
     match git::reachability(repository.repository_root(), protected_tip.as_ref(), head) {
         Ok(Reachability::Ancestor) => {},
-        Ok(Reachability::NotAncestor) => {
+        Ok(Reachability::NotAncestor) if tip_state == ProtectedTipState::Movable => {
             return separate_head_checkpoint(
                 release_repository_context,
                 reservation,
@@ -1892,16 +1906,21 @@ fn resnapshot_operation(
                 current_trunk,
             );
         },
-        Ok(Reachability::ObjectUnknown) | Err(_) => return SecondCheckpoint::UNCHANGED,
+        Ok(Reachability::NotAncestor | Reachability::ObjectUnknown) | Err(_) => {
+            return SecondCheckpoint::UNCHANGED;
+        },
     }
     let reservations = release_repository_context.reservations;
     let later = reservation::phase_boundary::later_checkpoint(
         repository,
         reservations,
         reservation,
-        protected_tip.as_ref(),
-        head,
-        current_trunk,
+        LaterCommits {
+            protected_tip: protected_tip.as_ref(),
+            head,
+            target: current_trunk,
+            tip_state,
+        },
         release_repository_context.repository_trunk,
     )
     .and_then(|later| {
@@ -1915,29 +1934,44 @@ fn resnapshot_operation(
         }
         Ok(later)
     });
-    let checkpoint = match later {
-        Ok(LaterCheckpoint::Moves(checkpoint)) => checkpoint,
-        Ok(LaterCheckpoint::Stays { unprotected_files }) => {
-            return SecondCheckpoint::Kept {
-                notices: kept_tip::unprotected_file_notices(
-                    &unprotected_files,
-                    reservation_id,
-                    protected_tip,
-                ),
-            };
+    match later {
+        Ok(LaterCheckpoint::Moves(checkpoint)) => {
+            SecondCheckpoint::Moved(Box::new(moved_checkpoint_operation(
+                release_repository_context,
+                reservation,
+                checkpoint,
+                current_trunk,
+            )))
         },
-        Err(refusal) => {
-            return SecondCheckpoint::Kept {
-                notices: vec![kept_tip::refusal_notice(
-                    &refusal,
-                    reservation_id,
-                    protected_tip,
-                )],
-            };
+        Ok(LaterCheckpoint::Stays { unprotected_files }) => SecondCheckpoint::Kept {
+            notices: kept_tip::unprotected_file_notices(
+                &unprotected_files,
+                reservation_id,
+                protected_tip,
+                tip_state,
+            ),
         },
-    };
+        Err(refusal) => SecondCheckpoint::Kept {
+            notices: vec![kept_tip::refusal_notice(
+                &refusal,
+                reservation_id,
+                protected_tip,
+            )],
+        },
+    }
+}
+
+/// Record `checkpoint` as the new protected work of an outstanding reservation.
+fn moved_checkpoint_operation(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    checkpoint: ProvedCheckpoint,
+    current_trunk: &GitObjectId,
+) -> ReleaseAppend {
+    let reservation_id = reservation.id();
     let accepted_files = checkpoint.accepted_files();
-    let widen = checkpoint.widen_for_unheld_files(reservations, reservation);
+    let widen =
+        checkpoint.widen_for_unheld_files(release_repository_context.reservations, reservation);
     let replacement_tip = ProtectedReservationTip::from(checkpoint.tip);
     let mut append = ReleaseAppend::new(
         JournalOperation::Resnapshot {
@@ -1963,7 +1997,7 @@ fn resnapshot_operation(
         replacement_tip,
     );
     append.prerequisites.extend(widen);
-    SecondCheckpoint::Moved(Box::new(append))
+    append
 }
 
 /// Keep the protected tip when `head` does not contain it. A notice names `head` when it has

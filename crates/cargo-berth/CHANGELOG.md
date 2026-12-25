@@ -228,7 +228,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Each read of a journal that a different command replaces stops after 32 attempts. Before, two limits were nested, so some commands could try 1024 times (List 6282).
 
-- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor counts as the predecessor (List 6282).
+- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor on its own target counts as the predecessor. A squash or a rebase of that target on the trunk does not count, because no record names the new commits. The order can thus hold although the trunk has the work. The refusal names the step that works: merge the target of the predecessor into the successor's worktree, and land its `HEAD`. This also lands the newer commits of that target (List 6282, List 6407).
 
 - A refusal for an order between two targets names the check that failed: the predecessor, the `HEAD` of the successor's worktree, a worktree that is missing or that Berth cannot verify, or a branch. It gives `cargo-berth release <predecessor>` only for the predecessor. The board instruction names the same check. The JSON value stays `object_unknown` (List 6282).
 
@@ -498,6 +498,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that answer. The next `board` or `release` by hand gives them. A `claim` that a
   saved reservation refuses has the same status and holders as before. Its message now says
   that the proof waits, and names `cargo-berth release <id>` (List 6407).
+- A second `release` now also names unprotected later changes after the protected commit
+  landed. This applies while the reservation is still open. The message gives the
+  `cargo-berth claim` command that protects them. Before, it said nothing (List 6407).
+- When a merge without files stops a `release`, the message now first says to land the
+  merged branch with a merge commit or a fast-forward. If the branch cannot land, the
+  message says to keep a branch on each merged commit before a rewrite removes the merge
+  (List 6407).
+- The refusal for commits that do not continue from the start commit now first says to
+  keep a branch on HEAD. A rewrite can remove the last ref of a commit. The message of a
+  second `release` says the same when HEAD does not contain the protected commit
+  (List 6407).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

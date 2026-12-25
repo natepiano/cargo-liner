@@ -8,6 +8,9 @@ mod unprotected_files;
 
 pub(crate) use checkpoint::CommitProof;
 pub(crate) use checkpoint::LaterCheckpoint;
+pub(crate) use checkpoint::LaterCommits;
+pub(crate) use checkpoint::ProtectedTipState;
+pub(crate) use checkpoint::ProvedCheckpoint;
 pub(crate) use checkpoint::RewrittenCheckpoint;
 pub(crate) use checkpoint::RewrittenRange;
 pub(crate) use checkpoint::UnreservedCheckpointFile;

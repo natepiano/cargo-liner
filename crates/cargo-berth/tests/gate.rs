@@ -3379,6 +3379,68 @@ fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
     );
 }
 
+/// `main` has the work of the predecessor only as a squash that no record names. A new release at
+/// the merged `HEAD` keeps the recorded tip of the successor. The merge brings commits that the
+/// open cover claim of `integration` can own. The tip stays held. The merged `HEAD` can land, as
+/// the refusal says.
+#[test]
+fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_target() {
+    let cargo_berth_test_support::CrossTargetPair {
+        repository: repo,
+        predecessor_id,
+        successor_id,
+    } = IntegrationRepository::cross_target_pair(edges_templates::CROSS_TARGET_AFTER_PAIR);
+    let successor = repo.recorded_lane("cross-x");
+    repo.commit_file(&successor, "shared.txt", "X\n", "X work");
+    let release = || repo.run(&successor, &["release", &successor_id, "--json"]);
+    assert_reservation_open(&release());
+    let released_tip = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    repo.merge_by_commit("cross-a");
+    repo.git_without_hooks(
+        &successor,
+        &["merge", "--no-edit", "-X", "ours", "integration"],
+    );
+    let merged_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+
+    let commit_tree = |tree: &str, parents: &[&str]| {
+        let tree = format!("{tree}^{{tree}}");
+        let mut arguments = vec!["commit-tree", &tree, "-m", "landing"];
+        arguments.extend(parents.iter().flat_map(|parent| ["-p", *parent]));
+        repo.git_stdout(repo.root(), &arguments)
+    };
+    let squash = commit_tree("integration", &["main"]);
+    repo.git_without_hooks(repo.root(), &["reset", "--quiet", "--hard", &squash]);
+    set_gate_mode(repo.root(), "enforce");
+    let [tip_landing, head_landing] =
+        [&released_tip, &merged_head].map(|commit| commit_tree(commit, &[&squash, commit]));
+    let assert_tip_is_held = || {
+        let rejected = propose_trunk(repo.root(), &squash, &tip_landing);
+        let denial = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{denial}");
+        assert!(
+            denial.contains(&format!(
+                "If main gets integration only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor_id} lands on integration, merge integration into the worktree of reservation {successor_id}. Then land its `HEAD`. This also lands the newer commits of integration."
+            )),
+            "{denial}"
+        );
+    };
+
+    assert_tip_is_held();
+    assert_reservation_open(&release());
+    assert!(
+        journal_events(repo.root(), "resnapshot")
+            .iter()
+            .all(|event| event["reservation_id"] != successor_id)
+    );
+    assert_tip_is_held();
+    let admitted = propose_trunk(repo.root(), &squash, &head_landing);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+}
+
 /// The successor has no commit of its own, so its protected tip is the start of its claim. That
 /// commit is on `integration`. An update that brings it to `main` brings no work of the successor.
 #[test]

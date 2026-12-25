@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::constants::KEEP_HEAD_STEP;
 use crate::coordination_identity;
 use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointRefusal;
@@ -12,6 +13,7 @@ use crate::kept_work;
 use crate::output;
 use crate::reconcile::WaitingRewrite;
 use crate::reservation::ProtectedReservationTip;
+use crate::reservation::phase_boundary::ProtectedTipState;
 use crate::reservation::phase_boundary::UnprotectedLaterFiles;
 
 /// Name each file whose later changes have no protection, and the command that protects them.
@@ -19,15 +21,24 @@ pub(super) fn unprotected_file_notices(
     unprotected_files: &UnprotectedLaterFiles,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
+    tip_state: ProtectedTipState,
 ) -> Vec<String> {
     let UnprotectedLaterFiles {
         active_siblings,
         other_worktrees,
         unheld,
     } = unprotected_files;
+    let cause = match tip_state {
+        ProtectedTipState::Movable => format!(
+            "cargo-berth cannot prove that each commit after {protected_tip} is work of this reservation."
+        ),
+        ProtectedTipState::Landed => format!(
+            "The integration target already has the work of protected tip {protected_tip}, so this tip does not move to later commits."
+        ),
+    };
     let unprotected = |files: &[ReservationScopePath]| {
         format!(
-            "Reservation {reservation_id} does not protect the later changes of these files: {}. cargo-berth cannot prove that each commit after {protected_tip} is work of this reservation.",
+            "Reservation {reservation_id} does not protect the later changes of these files: {}. {cause}",
             output::joined_paths(files)
         )
     };
@@ -66,7 +77,7 @@ pub(super) fn separate_head_notice(
     protected_tip: &ProtectedReservationTip,
 ) -> String {
     format!(
-        "HEAD {head} does not contain protected tip {protected_tip}, so reservation {reservation_id} does not protect the commits of HEAD. If they are work of this reservation, put them directly on {protected_tip}. Then run `cargo-berth release {reservation_id}`."
+        "HEAD {head} does not contain protected tip {protected_tip}, so reservation {reservation_id} does not protect the commits of HEAD. If they are work of this reservation, do these steps. {KEEP_HEAD_STEP} Then put them directly on {protected_tip}. Run `cargo-berth release {reservation_id}`."
     )
 }
 
@@ -154,7 +165,7 @@ fn refusal_cause(
             format!("Git {version} cannot replay merges. Install Git with merge replay support.")
         },
         CheckpointRefusal::Ownership { .. } => format!(
-            "The commits after {protected_tip} can have work of another reservation. Put your own commits directly on {protected_tip}."
+            "The commits after {protected_tip} can have work of another reservation. {KEEP_HEAD_STEP} Then put your own commits directly on {protected_tip}."
         ),
     }
 }
@@ -182,11 +193,13 @@ mod tests {
 
     use super::refusal_notice;
     use super::unprotected_file_notices;
+    use crate::constants::KEEP_HEAD_STEP;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::ids::ReservationId;
     use crate::reservation::ProtectedReservationTip;
     use crate::reservation::phase_boundary::HeldLaterFiles;
+    use crate::reservation::phase_boundary::ProtectedTipState;
     use crate::reservation::phase_boundary::UnprotectedLaterFiles;
 
     const RESERVATION: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
@@ -198,7 +211,12 @@ mod tests {
         let reservation: ReservationId = RESERVATION.parse()?;
         let tip: ProtectedReservationTip = PROTECTED_TIP.parse()?;
         assert_eq!(
-            unprotected_file_notices(&UnprotectedLaterFiles::default(), reservation, &tip),
+            unprotected_file_notices(
+                &UnprotectedLaterFiles::default(),
+                reservation,
+                &tip,
+                ProtectedTipState::Movable
+            ),
             Vec::<String>::new()
         );
         let held = |file: &str| -> Result<_, Box<dyn Error>> {
@@ -218,7 +236,7 @@ mod tests {
             )
         };
         assert_eq!(
-            unprotected_file_notices(&files, reservation, &tip),
+            unprotected_file_notices(&files, reservation, &tip, ProtectedTipState::Movable),
             [
                 format!(
                     "{} Reservation {OTHER_RESERVATION} holds these files. To protect the changes, run `cargo-berth release {OTHER_RESERVATION}`.",
@@ -234,6 +252,16 @@ mod tests {
                 ),
             ]
         );
+        let later = UnprotectedLaterFiles {
+            unheld: vec!["later.rs".parse()?],
+            ..UnprotectedLaterFiles::default()
+        };
+        assert_eq!(
+            unprotected_file_notices(&later, reservation, &tip, ProtectedTipState::Landed),
+            [format!(
+                "Reservation {RESERVATION} does not protect the later changes of these files: later.rs. The integration target already has the work of protected tip {PROTECTED_TIP}, so this tip does not move to later commits. No other open reservation protects all these changes. To protect them, run `cargo-berth claim --head {PROTECTED_TIP} --path later.rs`."
+            )]
+        );
         Ok(())
     }
 
@@ -242,7 +270,7 @@ mod tests {
         let reservation: ReservationId = RESERVATION.parse()?;
         let tip: ProtectedReservationTip = PROTECTED_TIP.parse()?;
         let foreign_work = format!(
-            "The commits after {PROTECTED_TIP} can have work of another reservation. Put your own commits directly on {PROTECTED_TIP}."
+            "The commits after {PROTECTED_TIP} can have work of another reservation. {KEEP_HEAD_STEP} Then put your own commits directly on {PROTECTED_TIP}."
         );
         for (refusal, cause) in [
             (

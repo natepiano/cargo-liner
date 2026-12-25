@@ -7295,7 +7295,9 @@ mod merge_extent {
             &response,
             &[
                 &format!("HEAD {head} does not contain protected tip {tip}"),
-                &format!("put them directly on {tip}. Then run `cargo-berth release {id}`"),
+                &format!(
+                    "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put them directly on {tip}. Run `cargo-berth release {id}`"
+                ),
             ],
         );
     }
@@ -7320,6 +7322,7 @@ mod merge_extent {
             &[
                 &format!("commit {foreign} does not continue from the start commit"),
                 "early.rs",
+                "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put your own commits directly on the start commit",
                 &format!("run `cargo-berth release {id} --keep-work --why <why>`"),
                 &format!("run `cargo-berth release {id} --abandon --why <why>`"),
             ],
@@ -10883,15 +10886,37 @@ mod merge_extent {
         GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
         board(fixture.trunk());
 
-        let held = |reference: &str| {
-            GIT.stdout(
-                fixture.trunk(),
-                ["for-each-ref", "--format=%(objectname)", reference],
-            )
-        };
+        let held = |reference: &str| ref_commit(&fixture, reference);
         assert_eq!(held(&changed), own, "{change:?}");
         assert_eq!(held("refs/heads/holder"), own, "{change:?}");
         assert_eq!(held(&unchanged), "", "{change:?}");
+    }
+
+    /// The commit of `reference`, or no text when the ref does not exist.
+    fn ref_commit(fixture: &Repository, reference: &str) -> String {
+        GIT.stdout(
+            fixture.trunk(),
+            ["for-each-ref", "--format=%(objectname)", reference],
+        )
+    }
+
+    /// The target has the commit that the symbolic ref gives, so the ref can go. The branch that it
+    /// names stays.
+    #[test]
+    fn a_landing_keeps_the_branch_that_a_kept_ref_names() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint_of(&fixture, "file:first.rs", &["first.rs"]);
+        succeed(&keep_work(&fixture, &id));
+        let kept = kept_work_ref(&id);
+        let landed = head_of(&fixture.holder);
+        GIT.run(
+            fixture.trunk(),
+            ["symbolic-ref", &kept, "refs/heads/holder"],
+        );
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        assert_eq!(ref_commit(&fixture, "refs/heads/holder"), landed);
     }
 
     /// The second reservation starts on the commit of the first one and removes a part of it. The

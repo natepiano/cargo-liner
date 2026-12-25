@@ -74,11 +74,30 @@ pub(crate) struct ProvedCheckpoint {
     pub(super) path_case:        PathCase,
 }
 
+/// The commits that a second release examines.
+#[derive(Clone, Copy)]
+pub(crate) struct LaterCommits<'commit> {
+    pub(crate) protected_tip: &'commit GitObjectId,
+    pub(crate) head:          &'commit GitObjectId,
+    pub(crate) target:        &'commit GitObjectId,
+    pub(crate) tip_state:     ProtectedTipState,
+}
+
+/// Whether a second release can move the protected tip to later commits.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ProtectedTipState {
+    /// The target does not have the work of the tip, or the tip protects no work.
+    Movable,
+    /// The target has the work of the tip, so the tip stays.
+    Landed,
+}
+
 /// What a second release does with the commits after the protected checkpoint.
 pub(crate) enum LaterCheckpoint {
     /// The new checkpoint protects these commits.
     Moves(ProvedCheckpoint),
-    /// Another reservation can own one of these commits, or none of them changes a file.
+    /// The tip is `ProtectedTipState::Landed`, another reservation can own one of these commits,
+    /// or none of them changes a file.
     Stays {
         unprotected_files: UnprotectedLaterFiles,
     },
@@ -1286,19 +1305,24 @@ pub(crate) fn prove_later_claim_bounds_suffix(
 
 /// Select the checkpoint of a second release, from `protected_tip` through `head`.
 ///
-/// A commit is work of `reservation` unless a boundary shows that it can be work of another claim.
-/// A claim of another worktree that only holds a changed file does not stop the move, because it
-/// did not make the commit. A file that `reservation` does not hold is accepted only when no other
-/// claim of this worktree can own it, or when a claim with the same start holds it.
+/// A tip in `ProtectedTipState::Landed` stays. A commit is work of `reservation` unless a boundary
+/// shows that it can be work of another claim. A claim of another worktree that only holds a
+/// changed file does not stop the move, because it did not make the commit. A file that
+/// `reservation` does not hold is accepted only when no other claim of this worktree can own it, or
+/// when a claim with the same start holds it.
 pub(crate) fn later_checkpoint(
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
-    protected_tip: &GitObjectId,
-    head: &GitObjectId,
-    target: &GitObjectId,
+    later_commits: LaterCommits<'_>,
     repository_trunk: &IntegrationTarget,
 ) -> Result<LaterCheckpoint, CheckpointRefusal> {
+    let LaterCommits {
+        protected_tip,
+        head,
+        target,
+        tip_state,
+    } = later_commits;
     let history = CheckpointLandedHistory::read(repository, target, repository_trunk);
     let PhaseWork { off_line, files } =
         PhaseWork::read(repository, protected_tip, head, &history.tips())?;
@@ -1329,7 +1353,7 @@ pub(crate) fn later_checkpoint(
             path_case,
         ),
     };
-    if files.is_empty() || off_line.is_some() {
+    if tip_state == ProtectedTipState::Landed || files.is_empty() || off_line.is_some() {
         return Ok(stays());
     }
     let Some(OwnLaterWork {

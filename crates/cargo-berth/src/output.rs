@@ -6919,9 +6919,16 @@ fn unintegrated_predecessor_recovery(
     let branch = ordering_target.branch_name();
     match evidence {
         UnintegratedPredecessorEvidence::NotIntegrated => match ordering_target {
-            EdgeOrderingTarget::CrossTarget { .. } => format!(
-                "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`"
-            ),
+            EdgeOrderingTarget::CrossTarget {
+                predecessor: predecessor_target,
+                trunk,
+            } => {
+                let predecessor_target = predecessor_target.short_name();
+                format!(
+                    "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`. If {} gets {predecessor_target} only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor} lands on {predecessor_target}, merge {predecessor_target} into the worktree of reservation {subject}. Then land its `HEAD`. This also lands the newer commits of {predecessor_target}",
+                    trunk.short_name()
+                )
+            },
             EdgeOrderingTarget::RepositoryTrunk(_)
             | EdgeOrderingTarget::SharedTarget(_)
             | EdgeOrderingTarget::Unreadable(_)
