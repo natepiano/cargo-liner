@@ -149,8 +149,9 @@ fn record_released_sibling_checkpoints(
 /// Record, on each anchor, the finished work of other worktrees that the merge at `HEAD` received.
 ///
 /// A checkpoint fixes the work of its reservation, so the unit that merges that work did not write
-/// it. `entering_reservations` of the trunk gate finds the protected tip in the merge, and the gate
-/// still applies each order of that reservation.
+/// it. `entering_reservations` of the trunk gate finds the protected tip in the merge, also after a
+/// later tip replaced it. The gate still applies each order of that reservation whose predecessor
+/// is not yet on the ordering target.
 /// `PhaseStartTargetFirstParentHistories::finished_work_in_target_merge` gives the commits from
 /// the parent graph that the observation already read.
 fn record_received_finished_work(

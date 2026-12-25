@@ -72,6 +72,8 @@ pub use prepared_lock_tests::ReleasedProofHistory;
 pub use prepared_lock_tests::RetainedPredecessorHistory;
 pub use prepared_lock_tests::read_history;
 use reanchoring_templates::ABORTABLE_CHECKPOINT;
+use reanchoring_templates::ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT;
+use reanchoring_templates::ACCEPTED_FILE_CHECKPOINT;
 use reanchoring_templates::ACTIVE_BEFORE_OTHER_REBASE;
 use reanchoring_templates::APPLY_CONFLICTED_CHECKPOINT;
 use reanchoring_templates::APPLY_SIDE_BRANCH_CHECKPOINT;
@@ -99,6 +101,7 @@ use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT;
 use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING;
 use reanchoring_templates::SPLIT_OUTSTANDING_PHASE;
 use reanchoring_templates::STACKED_UPPER_CHECKPOINT;
+use reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
 use reanchoring_templates::TWO_REBASE_HISTORY;
 use reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use reanchoring_templates::UPPER_FIRST_SPLIT;
@@ -417,7 +420,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 64] {
+const fn round_two_histories() -> [LedgerTemplate; 75] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -430,6 +433,14 @@ const fn round_two_histories() -> [LedgerTemplate; 64] {
         integration_templates::LONE_PHASE_AFTER_TARGET_MERGES,
         integration_templates::DIRECTOR_AND_PHASE_ON_TARGET,
         integration_templates::DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
+        integration_templates::LONE_UNIT_WITH_PHASE_WORK,
+        integration_templates::LONE_UNIT_AFTER_FIRST_RELEASE,
+        integration_templates::LONE_UNIT_WITH_FOREIGN_FILE,
+        integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH,
+        integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT,
+        integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING,
+        integration_templates::SAVED_ON_CLAIM_BRANCH,
+        integration_templates::SAVED_ON_DETACHED_HEAD,
         integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK,
         integration_templates::GROUP_WITH_PRECLAIM_SIDE_MERGE,
         integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT,
@@ -477,6 +488,9 @@ const fn round_two_histories() -> [LedgerTemplate; 64] {
         APPLY_UNINTERRUPTED_CHECKPOINT,
         APPLY_CONFLICTED_CHECKPOINT,
         APPLY_SIDE_BRANCH_CHECKPOINT,
+        ACCEPTED_FILE_CHECKPOINT,
+        TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT,
+        ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT,
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
@@ -725,6 +739,8 @@ const GATE_SLOW_HISTORIES: &[LedgerTemplate] = &[
     gate_fixtures::BEFORE_UNINTERRUPTED_APPLY_REBASE_REANCHORS_ACTIVE_RESERVATION_ABOVE_UNRELATED_TRUNK_WORK,
     gate_fixtures::BEFORE_FORCED_CHECKPOINT_CONSUMES_ITS_PERMIT_BEFORE_ORDINARY_RECONCILIATION_SETTLES_IT,
     gate_fixtures::BEFORE_PERMIT_CONSUMPTION_WAITS_FOR_COMMITTED_AND_ABORTED_DOES_NOT_SPEND_IT,
+    gate_fixtures::RECEIVED_CHECKPOINT,
+    gate_fixtures::EMPTY_CHECKPOINT,
     gate_fixtures::BEFORE_PREPARED_GATE_SCOPED_COMPARISON,
     gate_fixtures::HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_1,
     gate_fixtures::HISTORY_POST_COMMIT_RESERVATION_CARDINALITY_TRACE_3,
@@ -819,6 +835,7 @@ const STARTING_REPOSITORIES: &[LedgerTemplate] = &[
     hook_repository::HELD_EDIT_REPOSITORY,
     hook_repository::BUSY_EDIT_REPOSITORY,
     hook_evidence_templates::PENDING_SIBLING,
+    hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES,
     hook_evidence_templates::TRANSFERRED_PLAN_HOLD,
     ledger_templates::SCRATCH_REPOSITORY,
     drift_fixtures::INITIALIZED_REPOSITORY,

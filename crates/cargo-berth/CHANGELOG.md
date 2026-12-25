@@ -401,6 +401,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The batched-attribution benchmark no longer sits in the test suite: it timed two
   hand-copied git command lines against each other with a 25ms margin and never
   ran cargo-berth at all.
+- The gate applies an integration order also to work that another branch received
+  before a second release or a rebase replaced the protected tip. Before, that
+  work could reach main ahead of its predecessor without a refusal or a warning.
+  The refusal and the warning name the replaced commit.
 
 ### Notes
 

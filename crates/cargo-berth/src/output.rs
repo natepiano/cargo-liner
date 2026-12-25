@@ -62,6 +62,7 @@ use crate::exit::BerthExit;
 use crate::feedback_effect::FactEffect;
 use crate::feedback_effect::FeedbackEffect;
 use crate::feedback_effect::StopCause;
+use crate::gate::EnteringWork;
 use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
 use crate::gate::install::ActiveManagedHookInstallation;
@@ -2608,15 +2609,20 @@ impl OutputEnvelope {
                 "an integrated response requires an integrated payload",
             );
         };
-        let policy = match gate {
-            IntegratedGateOutcome::Clear => "the ordering gate was clear",
-            IntegratedGateOutcome::Observed { .. } => {
-                "observe-only policy reported an ordering hold"
+        let (policy, violations): (_, &[IntegrationViolation]) = match gate {
+            IntegratedGateOutcome::Clear => ("the ordering gate was clear", &[]),
+            IntegratedGateOutcome::Observed { violations } => {
+                ("observe-only policy reported an ordering hold", violations)
             },
-            IntegratedGateOutcome::Forced { permit_id, .. } => {
-                let message = format!(
+            IntegratedGateOutcome::Forced {
+                permit_id,
+                observed_violations,
+                ..
+            } => {
+                let mut message = format!(
                     "Integrated reservation {reservation_id} using one-use permit {permit_id}."
                 );
+                append_replaced_tips(&mut message, observed_violations);
                 let summary = format!("cargo-berth integrated reservation {reservation_id}.");
                 let presentation = engine_result_presentation(&summary, &message);
                 return Self {
@@ -2634,7 +2640,8 @@ impl OutputEnvelope {
                 };
             },
         };
-        let message = format!("Integrated reservation {reservation_id}; {policy}.");
+        let mut message = format!("Integrated reservation {reservation_id}; {policy}.");
+        append_replaced_tips(&mut message, violations);
         let summary = format!("cargo-berth integrated reservation {reservation_id}.");
         let presentation = engine_result_presentation(&summary, &message);
         Self {
@@ -6628,6 +6635,27 @@ pub(crate) fn trunk_gate_refusal_text(
     )
 }
 
+/// The commit that makes a violation of an `EnteringWork::ReplacedTip`.
+///
+/// The reservation facts name only the current tip, which the proposed update does not hold.
+pub(crate) fn replaced_tip_text(violation: &IntegrationViolation) -> Option<String> {
+    match &violation.entering_work {
+        EnteringWork::Current => None,
+        EnteringWork::ReplacedTip(protected_tip) => Some(format!(
+            "This update brings commit {protected_tip}, an earlier protected tip of reservation {}. A later tip replaced it, but its integration order still applies.",
+            violation.reservation.reservation_id
+        )),
+    }
+}
+
+/// Add one line for each violation that a replaced tip causes.
+fn append_replaced_tips(message: &mut String, violations: &[IntegrationViolation]) {
+    for replaced_tip in violations.iter().filter_map(replaced_tip_text) {
+        message.push('\n');
+        message.push_str(&replaced_tip);
+    }
+}
+
 fn integration_blocked_message(
     reservation_id: ReservationId,
     target: &IntegrationTarget,
@@ -6647,6 +6675,7 @@ fn integration_blocked_message(
             purpose_description(&violation.reservation.purpose),
             path_listing.render(&violation.reservation.scopes),
         );
+        append_replaced_tips(&mut message, std::slice::from_ref(violation));
         for blocker in &violation.blocking_reservations {
             let _ = write!(
                 message,

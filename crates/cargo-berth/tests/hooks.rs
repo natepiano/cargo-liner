@@ -11,8 +11,11 @@ use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
+use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
 use hook_evidence_templates::STATE as HOOK_EVIDENCE_STATE;
+use hook_evidence_templates::STOP_TEXT_FILES;
+use hook_evidence_templates::STRAYING_CHECKOUT;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD_CHECKOUT;
 use hook_evidence_templates::TRANSFERRED_PLAN_HOLD_PHASE;
@@ -65,6 +68,7 @@ use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
+use hook_evidence_templates::HOLDER_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
 use hook_evidence_templates::observed_incursions;
 use hook_repository::BUSY_EDIT_FOREIGN_ID_PATH;
@@ -158,7 +162,6 @@ const CLAUDE_CODE_SESSION: &str = "claude-code-session";
 const DEFERRING_SESSION: &str = "deferring-session";
 /// The text of an incident that an earlier check recorded and did not state.
 const EARLIER_INCIDENT: &str = "An earlier check recorded it.";
-const HOLDER_SESSION: &str = "holder-session";
 const ORPHAN_SESSION_START_ENTRY: &str = "test_session_start_renders_real_orphan_recovery_actions";
 const POST_TOOL_USE_LOST_EVIDENCE_UNRESOLVABLE_ENTRY: &str =
     "test_hooks_render_both_lost_evidence_recoveries#3";
@@ -10718,7 +10721,7 @@ fn the_small_state_reports_an_unreadable_holder_worktree() -> TestResult {
 fn the_small_state_keeps_an_incursion_answered_after_its_claim_is_abandoned() -> TestResult {
     let repository = INCURSION_ANSWERED_LOST_EVIDENCE.instantiate();
     let root = repository.path();
-    let straying_root = root.join(".git/fixture-worktrees/straying");
+    let straying_root = root.join(STRAYING_CHECKOUT);
     let events = journal_events(root)?;
     let straying = events
         .iter()
@@ -11665,22 +11668,18 @@ fn an_incursion_answer_limits_the_earlier_incidents() -> TestResult {
 /// same before that text, but the second file is a new fact.
 #[test]
 fn a_file_name_with_the_stop_text_does_not_hide_a_second_incident() -> TestResult {
-    let incursion = incursion_after_bash(1)?;
-    let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
-    let entered = ["NOTES STOP.first.md", "NOTES STOP.second.md"];
-    for path in entered {
-        dirty_source(&second, path)?;
-        claim_path(&second, path, HOLDER_SESSION)?;
-    }
-    incursion.report_another_bash_call()?;
+    let repository = INCURSION_BESIDE_STOP_TEXT_FILES.instantiate();
+    let straying_root = repository.path().join(STRAYING_CHECKOUT);
+    let payload = bash_payload(&straying_root, INCURSION_SESSION);
+    run_post_tool_use(&straying_root, &payload)?;
 
-    for path in entered {
-        fs::write(incursion.straying_root.join(path), "stray work\n")?;
-        let stated = incursion.report_another_bash_call()?;
+    for path in STOP_TEXT_FILES {
+        fs::write(straying_root.join(path), "stray work\n")?;
+        let stated = run_post_tool_use(&straying_root, &payload)?;
         assert_states_an_incursion(&stated)?;
         let text = String::from_utf8_lossy(&stated.stdout);
         assert!(text.contains(&format!("entered {path}")), "{stated:?}");
-        assert_quiet_post_tool_use(&incursion.report_another_bash_call()?)?;
+        assert_quiet_post_tool_use(&run_post_tool_use(&straying_root, &payload)?)?;
     }
     Ok(())
 }

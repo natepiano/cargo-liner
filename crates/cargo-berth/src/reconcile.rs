@@ -5309,6 +5309,20 @@ impl GateReconciliation {
         })
     }
 
+    /// The newest replaced protected tip of the reservation that the update brings.
+    pub(crate) fn entering_replaced_tip(
+        &self,
+        reservation_id: ReservationId,
+        newly_reachable: &[GitObjectId],
+    ) -> Option<&ProtectedReservationTip> {
+        self.reservations
+            .reservation(reservation_id)
+            .ok()?
+            .replaced_protected_tips()
+            .iter()
+            .rfind(|tip| newly_reachable.contains(tip.as_ref()))
+    }
+
     /// Retain durable content checks while leaving actual-trunk lifecycle updates to commands.
     pub(crate) fn into_committed_hook_action(
         self,

@@ -2544,10 +2544,13 @@ fn exit_for_reference_transaction_results(results: Vec<GateResult>) -> ExitCode 
     for result in results {
         match result.decision {
             GateDecision::Observed { violations, .. } => {
-                write_reference_transaction_diagnostic(format_args!(
+                write_observe_only_diagnostic(format_args!(
                     "{}",
                     observe_only_gate_line(&result.target, violations.len())
                 ));
+                for replaced_tip in violations.iter().filter_map(output::replaced_tip_text) {
+                    write_observe_only_diagnostic(format_args!("{replaced_tip}"));
+                }
             },
             GateDecision::Blocked { violations, .. } => {
                 blocked = true;
@@ -2573,8 +2576,14 @@ fn exit_for_reference_transaction_results(results: Vec<GateResult>) -> ExitCode 
     }
 }
 
-/// The one line an observe-only gate states for an update enforcing mode would refuse.
+/// Write one line of an observe-only gate with the prefix that identifies the mode.
+fn write_observe_only_diagnostic(arguments: Arguments<'_>) {
+    write_reference_transaction_diagnostic(format_args!("cargo-berth (observe-only): {arguments}"));
+}
+
+/// The line an observe-only gate states for an update that enforcing mode would refuse.
 ///
+/// `output::replaced_tip_text` adds one line for each held reservation that a replaced tip brings.
 /// Observe-only mode permits the update, so the holds are the board's to explain; a refusal's
 /// full explanation for every held reservation restated them on each update of the target.
 fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) -> String {
@@ -2583,7 +2592,7 @@ fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) 
         count => format!("{count} entering reservations are held"),
     };
     format!(
-        "cargo-berth (observe-only): enforcing mode would refuse this update of {}, where {held}; see `cargo-berth board`.",
+        "enforcing mode would refuse this update of {}, where {held}; see `cargo-berth board`.",
         target.reference()
     )
 }

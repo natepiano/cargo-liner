@@ -459,12 +459,79 @@ enum ForeignProtectionPolicy {
 }
 
 /// Whether replay has recorded a protected tip for this reservation.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) enum RetainedProtectedTip {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RetainedProtectedTip<'reservation> {
     /// An active reservation has not checkpointed a commit.
     NotCheckpointed,
     /// The checkpoint commit remains available after release.
-    Retained(ProtectedReservationTip),
+    Retained(&'reservation ProtectedReservationTip),
+}
+
+/// The current protected tip of a reservation and the tips that it replaced.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) enum ProtectedTips {
+    /// An active reservation has not checkpointed a commit.
+    NotCheckpointed,
+    /// Replay recorded at least one protected tip.
+    Checkpointed {
+        /// The latest protected tip.
+        current:  ProtectedReservationTip,
+        /// Each earlier protected tip that holds work of the reservation, oldest first.
+        replaced: Vec<ProtectedReservationTip>,
+    },
+}
+
+impl ProtectedTips {
+    /// The latest protected tip.
+    pub(super) const fn current(&self) -> RetainedProtectedTip<'_> {
+        match self {
+            Self::NotCheckpointed => RetainedProtectedTip::NotCheckpointed,
+            Self::Checkpointed { current, .. } => RetainedProtectedTip::Retained(current),
+        }
+    }
+
+    /// The earlier protected tips, oldest first.
+    pub(super) fn replaced(&self) -> &[ProtectedReservationTip] {
+        match self {
+            Self::NotCheckpointed => &[],
+            Self::Checkpointed { replaced, .. } => replaced,
+        }
+    }
+
+    /// Make `protected_tip` the current tip and retain the tip that it replaces.
+    ///
+    /// A tip equal to `phase_start_head` holds no work of the reservation, so it is not retained.
+    pub(super) fn record(
+        &mut self,
+        protected_tip: &ProtectedReservationTip,
+        phase_start_head: &GitObjectId,
+    ) {
+        match self {
+            Self::NotCheckpointed => {
+                *self = Self::Checkpointed {
+                    current:  protected_tip.clone(),
+                    replaced: Vec::new(),
+                };
+            },
+            Self::Checkpointed { current, replaced } => {
+                if current == protected_tip {
+                    return;
+                }
+                let earlier = std::mem::replace(current, protected_tip.clone());
+                if earlier.as_ref() != phase_start_head && !replaced.contains(&earlier) {
+                    replaced.push(earlier);
+                }
+            },
+        }
+    }
+
+    /// Remove the earlier tips when the reservation ends. The gate reads only open reservations.
+    fn discard_replaced(&mut self) {
+        match self {
+            Self::NotCheckpointed => {},
+            Self::Checkpointed { replaced, .. } => *replaced = Vec::new(),
+        }
+    }
 }
 
 /// The trunk comparison point retained for the reservation's current state.
@@ -2117,7 +2184,7 @@ impl ReservationFacts {
             coordination_identity_provenance: replayed_claim.coordination_identity_provenance,
             lifecycle: ReservationLifecycle::Active,
             absent_holder_integration: HolderIntegrationRecord::NotRecorded,
-            retained_protected_tip: RetainedProtectedTip::NotCheckpointed,
+            protected_tips: ProtectedTips::NotCheckpointed,
             integration_trunk_snapshot: IntegrationTrunkSnapshot::AtClaim(
                 replayed_claim.trunk_at_claim.clone(),
             ),
@@ -2229,7 +2296,7 @@ impl ReservationFacts {
             .map_err(|error| {
                 ReservationReplayError::InvalidLifecycleTransition(reservation_id, error)
             })?;
-        reservation.retained_protected_tip = RetainedProtectedTip::Retained(protected_tip.clone());
+        reservation.record_protected_tip(protected_tip);
         reservation.integration_trunk_snapshot =
             IntegrationTrunkSnapshot::AtCheckpoint(trunk_snapshot.clone());
         reservation.integration_status = IntegrationEvidenceStatus::NotIntegrated;
@@ -2267,8 +2334,7 @@ impl ReservationFacts {
                     .map_err(|error| {
                         ReservationReplayError::InvalidLifecycleTransition(reservation_id, error)
                     })?;
-                reservation.retained_protected_tip =
-                    RetainedProtectedTip::Retained(protected_tip.clone());
+                reservation.record_protected_tip(protected_tip);
                 reservation.integration_trunk_snapshot =
                     IntegrationTrunkSnapshot::AtCheckpoint(trunk_oid.clone());
                 reservation.integration_status = IntegrationEvidenceStatus::NotIntegrated;
@@ -2376,6 +2442,7 @@ impl ReservationFacts {
             },
         }
         reservation.discard_authorizations();
+        reservation.protected_tips.discard_replaced();
         reservation.advance_revision()?;
         Ok(reservation)
     }
@@ -2983,6 +3050,7 @@ mod tests {
     use super::IntegrationEvidenceStatus;
     use super::KeyedConflictProtection;
     use super::ProtectedConflictHolder;
+    use super::ProtectedReservationTip;
     use super::Reservation;
     use super::ReservationConflict;
     use super::ReservationReplayError;
@@ -3041,6 +3109,7 @@ mod tests {
     const OTHER_RUN_RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a28";
     const PROTECTED_TIP: &str = "2222222222222222222222222222222222222222";
     const REPLACEMENT_TIP: &str = "3333333333333333333333333333333333333333";
+    const SECOND_REPLACEMENT_TIP: &str = "6666666666666666666666666666666666666666";
     const RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
     const SECOND_RUN_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20";
     const SECOND_TRUNK_OID: &str = "4444444444444444444444444444444444444444";
@@ -3445,6 +3514,85 @@ mod tests {
             let reservation = reservations.reservation(reservation_id)?;
             assert_eq!(reservation.accepted_file_scopes(), None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn replay_retains_each_replaced_protected_tip_until_release()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reservation_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let [claim, checkpoint, integrated, release, _, resnapshot] = lifecycle_events()?;
+        let mut events = vec![claim, checkpoint, resnapshot.clone(), resnapshot];
+
+        let open = RetainedReservationSet::replay(&events)?;
+        events.extend([integrated, release]);
+        let released = RetainedReservationSet::replay(&events)?;
+
+        assert_eq!(
+            open.reservation(reservation_id)?.replaced_protected_tips(),
+            [PROTECTED_TIP.parse::<ProtectedReservationTip>()?]
+        );
+        assert_eq!(
+            released
+                .reservation(reservation_id)?
+                .replaced_protected_tips(),
+            []
+        );
+        Ok(())
+    }
+
+    /// `ProtectedTips::record` compares a tip with `Reservation::phase_start_head`, not with
+    /// `Reservation::reanchored_claim_head`. No rebase writes these events today, because the
+    /// commit range of an empty checkpoint has no commit to map.
+    #[test]
+    fn replay_does_not_retain_a_rebased_empty_checkpoint() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let rewrite_of_active_claim = json!({
+            "op": "resnapshot",
+            "reservation_id": RESERVATION_ID,
+            "snapshot": {"stage": "active", "claim_snapshot": PROTECTED_TIP},
+        });
+        let empty_checkpoint = json!({
+            "op": "checkpoint",
+            "reservation_id": RESERVATION_ID,
+            "protected_tip": PROTECTED_TIP,
+            "trunk_snapshot": TRUNK_OID,
+        });
+        let rebase = json!({
+            "op": "resnapshot",
+            "reservation_id": RESERVATION_ID,
+            "snapshot": {
+                "stage": "outstanding",
+                "protected_tip": REPLACEMENT_TIP,
+                "trunk_oid": TRUNK_OID,
+                "phase_start_head": REPLACEMENT_TIP,
+            },
+        });
+        let second_release = json!({
+            "op": "resnapshot",
+            "reservation_id": RESERVATION_ID,
+            "snapshot": {
+                "stage": "outstanding",
+                "protected_tip": SECOND_REPLACEMENT_TIP,
+                "trunk_oid": TRUNK_OID,
+            },
+        });
+        let events = [
+            claim_event("presented")?,
+            journal_event(2, &rewrite_of_active_claim)?,
+            journal_event(3, &empty_checkpoint)?,
+            journal_event(4, &rebase)?,
+            journal_event(5, &second_release)?,
+        ];
+
+        let reservations = RetainedReservationSet::replay(&events)?;
+
+        assert_eq!(
+            reservations
+                .reservation(RESERVATION_ID.parse()?)?
+                .replaced_protected_tips(),
+            []
+        );
         Ok(())
     }
 
