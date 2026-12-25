@@ -38,6 +38,7 @@ use super::source_text::SourceLines;
 use super::use_tree;
 use crate::fixes::imports;
 use crate::fixes::imports::OwnedFix;
+use crate::fixes::imports::ScopeKind;
 use crate::fixes::imports::UseBinding;
 use crate::fixes::imports::UseFix;
 use crate::rust_syntax;
@@ -131,13 +132,6 @@ fn redirect_callers_in_syntax(
         outside_used:        rewriter.outside_used,
         named_owner_modules: rewriter.named_owner_modules,
     }
-}
-
-/// Whether a binding scope is a module, where name lookup stops, or a block,
-/// which sees the names of the module around it.
-enum ScopeKind {
-    Module,
-    Block,
 }
 
 /// The names the `use` items of one scope bind, each mapped to the
@@ -474,7 +468,7 @@ impl<'a> CallerRewriter<'a> {
                 let UseBinding::Named { name, path } = binding else {
                     continue;
                 };
-                let segments = split_path(&path);
+                let segments = imports::path_segments(&path);
                 let Some(absolute) = module_path::absolute_use_path(module_path, &segments) else {
                     continue;
                 };
@@ -607,7 +601,7 @@ impl<'a> CallerRewriter<'a> {
                 UseBinding::Named { path, .. } => (path, ImportLeafKind::Named),
                 UseBinding::Glob { path } => (path, ImportLeafKind::Glob),
             };
-            let segments = split_path(&path);
+            let segments = imports::path_segments(&path);
             let disposition = match kind {
                 ImportLeafKind::Glob => {
                     if let Some(module) = self.resolved(&segments)
@@ -981,8 +975,6 @@ impl<'a> CallerRewriter<'a> {
         });
     }
 }
-
-fn split_path(path: &str) -> Vec<String> { path.split("::").map(str::to_string).collect() }
 
 /// The written path and bound name of a `use` leaf, given its written path
 /// and alias.

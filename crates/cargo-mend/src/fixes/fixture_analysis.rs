@@ -203,11 +203,11 @@ fn including(_: std::time::Duration) {
                 UNRELATED_ITEM,
                 BTreeSet::from([DiagnosticCode::PreferModuleImport]),
             ),
-            // A rewrite in `inner` alone also changed the call in `including` (E0433).
+            // The included text has the name `tools`, so only `inner` can import the module.
             (
                 two_scopes,
                 "fn included() { crate::tools::other(); }\n",
-                BTreeSet::new(),
+                BTreeSet::from([DiagnosticCode::PreferModuleImport]),
             ),
             (
                 raw_name,
