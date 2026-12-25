@@ -48,7 +48,7 @@ use super::io::ErrorKind;
 use super::latest_lint_record;
 use super::paths;
 use super::project_availability;
-use super::request::ProjectAvailability;
+use super::project_availability::ProjectAvailability;
 use super::run_origin::LintRunOrigin;
 #[cfg(all(test, not(windows)))]
 use super::status;
@@ -395,7 +395,8 @@ pub(super) fn run_commands_for_project(
     child_slot: &ChildSlot,
     origin: LintRunOrigin,
 ) -> io::Result<RunAttempt> {
-    if project_availability(project_root) == ProjectAvailability::Unavailable {
+    if project_availability::project_availability(project_root) == ProjectAvailability::Unavailable
+    {
         return Ok(RunAttempt::Ended);
     }
 
@@ -547,7 +548,8 @@ fn execute_commands(
     // Both `env_probe` and `run_command` start a child process.
     // Check `project_availability` and `PauseState::project_pause` before each start.
     // A deletion or pause after scheduling must prevent both starts.
-    if project_availability(project_root) == ProjectAvailability::Unavailable {
+    if project_availability::project_availability(project_root) == ProjectAvailability::Unavailable
+    {
         return Ok(CommandsResult::ProjectRemoved);
     }
     if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {
@@ -566,7 +568,9 @@ fn execute_commands(
     }
     let mut batch = CommandBatchOutcome::AllPassed;
     for (index, command) in commands.iter().enumerate() {
-        if project_availability(project_root) == ProjectAvailability::Unavailable {
+        if project_availability::project_availability(project_root)
+            == ProjectAvailability::Unavailable
+        {
             return Ok(CommandsResult::ProjectRemoved);
         }
         if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {
@@ -608,7 +612,8 @@ fn execute_commands(
         );
         write_latest_under(context.cache_root, project_root, run)?;
     }
-    if project_availability(project_root) == ProjectAvailability::Unavailable {
+    if project_availability::project_availability(project_root) == ProjectAvailability::Unavailable
+    {
         return Ok(CommandsResult::ProjectRemoved);
     }
     if pause_state.project_pause(&AbsolutePath::from(project_root)) == ProjectPause::Paused {

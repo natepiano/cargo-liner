@@ -52,9 +52,10 @@ use super::handle::SupervisorMsg;
 use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
+use super::project_availability;
+use super::project_availability::ProjectAvailability;
 use super::publish_status;
 use super::request;
-use super::request::ProjectAvailability;
 use super::request::WatchEligibility;
 use super::run_commands_for_project;
 use super::run_origin;
@@ -453,7 +454,8 @@ impl WorkerContext {
             return LintRunSchedule::Unscheduled;
         }
         if self.stop.load(Ordering::Relaxed)
-            || request::project_availability(&self.project_root) == ProjectAvailability::Unavailable
+            || project_availability::project_availability(&self.project_root)
+                == ProjectAvailability::Unavailable
         {
             return LintRunSchedule::Unscheduled;
         }

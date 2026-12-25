@@ -157,6 +157,15 @@ impl IncludedText {
 /// `name` without its `r#` prefix.
 pub(crate) fn unraw_name(name: &str) -> &str { name.strip_prefix("r#").unwrap_or(name) }
 
+/// The path `segments` without `r#`. The file system and the module map have no `r#` in a module
+/// name.
+pub(crate) fn unraw_segments(segments: &[String]) -> Vec<String> {
+    segments
+        .iter()
+        .map(|segment| unraw_name(segment).to_owned())
+        .collect()
+}
+
 fn include_targets(parsed_source: &ParsedSource) -> syn::Result<Vec<SourceReachTarget>> {
     // Most files have no include, so the text decides before a syntax visit.
     if !parsed_source.text().contains("include") {

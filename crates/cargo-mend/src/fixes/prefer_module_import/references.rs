@@ -12,10 +12,8 @@ use syn::ExprForLoop;
 use syn::ExprIf;
 use syn::ExprWhile;
 use syn::FieldValue;
-use syn::Fields;
 use syn::File;
 use syn::FnArg;
-use syn::ForeignItem;
 use syn::GenericParam;
 use syn::Generics;
 use syn::ImplItem;
@@ -41,6 +39,7 @@ use syn::visit::Visit;
 
 use super::bare_reference;
 use super::bare_reference::BareReference;
+use super::item_search;
 use super::name_lookup::LexicalScope;
 use super::name_lookup::LexicalScopes;
 use super::name_lookup::NameBinding;
@@ -108,11 +107,14 @@ pub(super) struct ReferenceCollector<'a> {
     /// The function names whose imports and calls all stay.
     pub(super) preserved_imports: BTreeSet<String>,
     /// The starts of the `use` items that stay with their calls. The module name of the rewrite
-    /// can name a different module at the import or at one of its calls.
+    /// can name a different module at the import or at one of its calls. The new import can also
+    /// hide a value of that name.
     pub(super) kept_imports:      BTreeSet<LineColumn>,
     /// The starts of the `ImportedNames::inline_calls` whose module name reaches their module. A
     /// call that this visitor does not see is not here, so it keeps its full path.
     pub(super) short_calls:       BTreeSet<LineColumn>,
+    /// The modules of `ImportedNames::inline_calls` that the file scope can import.
+    importable_modules:           BTreeSet<Vec<String>>,
     scopes:                       LexicalScopes,
     inline_modules:               Vec<String>,
 }
@@ -133,6 +135,7 @@ impl<'a> ReferenceCollector<'a> {
             preserved_imports: BTreeSet::new(),
             kept_imports: BTreeSet::new(),
             short_calls: BTreeSet::new(),
+            importable_modules: BTreeSet::new(),
             scopes: LexicalScopes::new(),
             inline_modules: Vec::new(),
         }
@@ -238,8 +241,10 @@ impl<'a> ReferenceCollector<'a> {
         item: &Item,
         gates: &ConditionalAttributes,
     ) {
+        if let Some(ident) = item_search::value_ident(item) {
+            scope.declare(ident.to_string(), NameBinding::Local, gates);
+        }
         let (ident, binding) = match item {
-            Item::Const(item_const) => (&item_const.ident, NameBinding::Local),
             Item::Enum(item_enum) => {
                 let variants = item_enum
                     .variants
@@ -255,7 +260,6 @@ impl<'a> ReferenceCollector<'a> {
                     .map_or(&item_extern_crate.ident, |(_, rename)| rename);
                 (ident, NameBinding::Type)
             },
-            Item::Fn(item_fn) => (&item_fn.sig.ident, NameBinding::Local),
             Item::ForeignMod(foreign_mod) => {
                 self.declare_foreign_items(scope, foreign_mod, gates);
                 return;
@@ -272,17 +276,7 @@ impl<'a> ReferenceCollector<'a> {
                 };
                 (&item_mod.ident, binding)
             },
-            Item::Static(item_static) => (&item_static.ident, NameBinding::Local),
-            Item::Struct(item_struct) => {
-                match item_struct.fields {
-                    Fields::Named(_) => {},
-                    // The constructor is a value.
-                    Fields::Unnamed(_) | Fields::Unit => {
-                        scope.declare(item_struct.ident.to_string(), NameBinding::Local, gates);
-                    },
-                }
-                (&item_struct.ident, NameBinding::Type)
-            },
+            Item::Struct(item_struct) => (&item_struct.ident, NameBinding::Type),
             Item::Trait(item_trait) => (&item_trait.ident, NameBinding::Type),
             Item::TraitAlias(item_trait_alias) => (&item_trait_alias.ident, NameBinding::Type),
             Item::Type(item_type) => (&item_type.ident, NameBinding::Type),
@@ -300,10 +294,8 @@ impl<'a> ReferenceCollector<'a> {
         block_gates: &ConditionalAttributes,
     ) {
         for foreign_item in &foreign_mod.items {
-            let ident = match foreign_item {
-                ForeignItem::Fn(foreign_item_fn) => &foreign_item_fn.sig.ident,
-                ForeignItem::Static(foreign_item_static) => &foreign_item_static.ident,
-                _ => continue,
+            let Some(ident) = item_search::foreign_value_ident(foreign_item) else {
+                continue;
             };
             let mut gates = block_gates.clone();
             gates.extend(ConditionalAttributes::from_attributes(
@@ -393,6 +385,25 @@ impl<'a> ReferenceCollector<'a> {
         }
     }
 
+    /// Whether the scope at the visited node can import the module at `module_path`. The import
+    /// also binds each value with the module name that the parent module supplies. Such a value
+    /// can hide a value that this scope sees. `own_import` is the start of the import that the
+    /// rewrite replaces.
+    fn can_import_module(&self, module_path: &[String], own_import: Option<LineColumn>) -> bool {
+        module_path
+            .split_last()
+            .is_some_and(|(module_name, parent)| {
+                self.scopes.reaches_module(module_path)
+                    && (!self.scopes.binds_value(module_name, own_import)
+                        || !item_search::can_supply_value(
+                            self.crate_sources,
+                            parent,
+                            module_name,
+                            &self.module_path(),
+                        ))
+            })
+    }
+
     fn record_reference(&mut self, name: String, import_start: LineColumn, span: Span) {
         match SourceSpan::new(self.source, span.start(), span.end()) {
             Ok(location) => {
@@ -460,7 +471,10 @@ impl<'a> ReferenceCollector<'a> {
             .imported_names
             .inline_calls
             .get(&start)
-            .is_some_and(|module_path| self.scopes.reaches_module(module_path))
+            .is_some_and(|module_path| {
+                self.importable_modules.contains(module_path)
+                    && self.scopes.reaches_module(module_path)
+            })
         {
             self.short_calls.insert(start);
         }
@@ -501,13 +515,23 @@ impl Visit<'_> for ReferenceCollector<'_> {
         let (scope, glob_names) = self.item_scope(ScopeKind::Module, &node.items);
         self.scopes.active_scope = scope;
         self.record_glob_names(&glob_names);
+        self.importable_modules = self
+            .imported_names
+            .inline_calls
+            .values()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter(|module_path| self.can_import_module(module_path, None))
+            .cloned()
+            .collect();
         visit::visit_file(self, node);
     }
 
     /// An item in a block does not see the variables of the functions that enclose it. A
-    /// `macro_rules!` body does.
+    /// `macro_rules!` body does. A `use` item in the block can hide them, so `visit_item_use` also
+    /// needs them.
     fn visit_item(&mut self, item: &Item) {
-        if matches!(item, Item::Macro(_)) {
+        if matches!(item, Item::Macro(_) | Item::Use(_)) {
             visit::visit_item(self, item);
             return;
         }
@@ -553,14 +577,14 @@ impl Visit<'_> for ReferenceCollector<'_> {
     }
 
     /// The rewrite of an import binds its module name also when no call uses the import. The import
-    /// stays when that name can hide a different module.
+    /// stays when that name can hide a different module or value.
     fn visit_item_use(&mut self, item_use: &ItemUse) {
         let start = item_use.span().start();
         if self
             .imported_names
             .written_modules
             .get(&start)
-            .is_some_and(|module_path| !self.scopes.reaches_module(module_path))
+            .is_some_and(|module_path| !self.can_import_module(module_path, Some(start)))
         {
             self.kept_imports.insert(start);
         }
@@ -697,19 +721,32 @@ impl Visit<'_> for ReferenceCollector<'_> {
         self.scopes.exit();
     }
 
+    /// The names of the pattern and of each `let` in the guard are in scope in the body.
     fn visit_arm(&mut self, arm: &Arm) {
         for attribute in &arm.attrs {
             self.visit_attribute(attribute);
         }
-        self.visit_pat(&arm.pat);
+        let (pat, guard) = match &arm.pat {
+            Pat::Guard(pat_guard) => {
+                for attribute in &pat_guard.attrs {
+                    self.visit_attribute(attribute);
+                }
+                (pat_guard.pat.as_ref(), Some(pat_guard.guard.as_ref()))
+            },
+            pat => (pat, None),
+        };
+        self.visit_pat(pat);
         let mut bindings = BTreeSet::new();
-        collect_pat_bindings(&arm.pat, &mut bindings);
+        collect_pat_bindings(pat, &mut bindings);
         self.scopes.enter_with(bindings);
+        if let Some(guard) = guard {
+            self.visit_condition(guard);
+        }
         self.visit_expr(&arm.body);
         self.scopes.exit();
     }
 
-    /// The guard sees the names that its pattern binds.
+    /// The guard sees the names that its pattern binds. `visit_arm` reads the guard of a whole arm.
     fn visit_pat_guard(&mut self, pat_guard: &PatGuard) {
         for attribute in &pat_guard.attrs {
             self.visit_attribute(attribute);
@@ -718,7 +755,7 @@ impl Visit<'_> for ReferenceCollector<'_> {
         let mut bindings = BTreeSet::new();
         collect_pat_bindings(&pat_guard.pat, &mut bindings);
         self.scopes.enter_with(bindings);
-        self.visit_expr(&pat_guard.guard);
+        self.visit_condition(&pat_guard.guard);
         self.scopes.exit();
     }
 
@@ -941,6 +978,13 @@ mod tests {
             assert_import_references(body)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn match_guard_bindings_reach_the_rest_of_the_guard_and_the_body() -> anyhow::Result<()> {
+        assert_import_references(
+            "match value { Some(next) if let Some(row) = /* import */row() && ready(row) => use_row(row), _ => { /* import */row(); } }",
+        )
     }
 
     fn assert_import_references(body: &str) -> anyhow::Result<()> {
