@@ -1234,8 +1234,14 @@ A completed `release` response carries `payload.kind = "release"`.
 - `target_unread`: the target must confirm the merge, but no read of its
   upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
   `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
-- `evidence_revalidated`: the evidence changed without settling and no
-  pending paths are known. It carries `evidence` and `marker`.
+- `evidence_revalidated`: the evidence changed without settling, and the
+  merge extent names no pending path. It carries `evidence` and `marker`. When
+  the reservation is open and `evidence` is `not_integrated`, it also carries
+  `pending_paths`: the files of the reservation, reserved or accepted, that the
+  target does not have or can lack. An accepted file is a file of the checkpoint
+  that the reservation did not hold at that time. The payload omits `pending_paths` for each other
+  `evidence`, and when Git cannot compare the files. The `message` gives the
+  reason and the same files.
 - `already_settled`: the reservation already carried its disposition. It
   carries `disposition` and `evidence`. `evidence` is absent when Git cannot
   verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and

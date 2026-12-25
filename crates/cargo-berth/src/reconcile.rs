@@ -259,6 +259,13 @@ impl ReconciliationReport {
         later
     }
 
+    /// The reservations that this reconciliation ended.
+    pub(crate) fn ended(&self) -> impl Iterator<Item = ReservationId> {
+        self.settlements
+            .iter()
+            .map(|settlement| settlement.reservation_id)
+    }
+
     /// The worktree whose hooks consume this report.
     pub(crate) const fn invoking_worktree(&self) -> WorktreeId { self.invoking_worktree }
 
@@ -378,6 +385,11 @@ impl ReconciledJournalSnapshot {
 
     /// Borrow the reservation set folded from every event at the reconciled replay point.
     pub(crate) fn reservations(&self) -> &RetainedReservationSet { &self.reservations }
+
+    /// Share the reservation set with a reader that outlives this snapshot.
+    pub(crate) fn shared_reservations(&self) -> Arc<RetainedReservationSet> {
+        Arc::clone(&self.reservations)
+    }
 
     /// Whether this snapshot still has the reservation set that its caller observed.
     pub(crate) fn observed_reservations(
@@ -6594,7 +6606,8 @@ fn merged_run_integration(
     let repository_root = repository.repository_root();
     // A plan hold reserves one plan file for a worktree without an active phase. It thus ends when
     // the target has that file. Its other files need their own claims, and a file without a claim
-    // has no protection. The end of the hold changes no branch, but it removes the ref of the hold.
+    // has no protection. The end of the hold changes no branch, and it keeps a ref to each commit
+    // without a proof on the target.
     if reservation.is_plan_shrink() {
         if !plan_shrink_has_committed_work(reservation, key, repository, git_cost) {
             return None;

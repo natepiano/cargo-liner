@@ -255,6 +255,8 @@ fn a_release_waits_for_the_file_of_a_sibling_in_its_commit() {
     let response = open_release_response(root, &first, CLAIM_SESSION);
     let data = &response["payload"]["data"];
     assert_eq!(data["status"], "evidence_revalidated");
+    assert_eq!(data["evidence"]["status"], "not_integrated");
+    assert_eq!(data["pending_paths"], serde_json::json!([SECOND_FILE]));
     let message = response["message"].as_str().expect("release message");
     let missing = format!(
         "The integration target does not have these files of reservation {first}: {SECOND_FILE}. "

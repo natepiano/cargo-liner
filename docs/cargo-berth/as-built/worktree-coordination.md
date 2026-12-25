@@ -24,6 +24,8 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `journal.ndjson.compact.tmp.<uuid v7>` | Staging path for a compacted journal, file-locked by its writer and renamed over `journal.ndjson` once its replay matches the original's. A `.checkpoint` sibling holds its replay checkpoint. Compaction removes an unlocked one older than 24 hours. |
 | `journal-compaction-refused.json` | The journal file and length at which an automatic compaction failed, and why. Holds automatic compaction back until the journal grows past that length by the compaction threshold. |
 | `journal-operations.json` | The counts of the last compaction plan for each journal operation and for each rule that keeps history, for a person to read. No command reads it. |
+| `kept-work.json` | The last proof result of each kept commit, and the message state of its reservation ([Kept commits](#kept-commits)). Disposable: without it, a commit gets one more proof and an owner can get one more message. |
+| `earlier-ends-checked` | An empty file. It exists after the one pass over the reservations that an earlier version ended ([Kept commits](#kept-commits)). Without it, the next append does the pass again. The quick claim of a hook does not. A reconciliation that records nothing and finds no commit without a ref does not write it. |
 | `reservations.json` | Materialized projection of the journal. Disposable cache. |
 | `reservations.json.tmp` | Staging path for the atomic rename that publishes a projection. |
 | `replay-checkpoint.json` | Serialized replay of the journal's first bytes, so a replay decodes only the records after them. Disposable cache. |
@@ -795,11 +797,11 @@ the absent holder's work head against its recorded observation.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
-Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function. The holder can have work on its claim branch and also at HEAD. The ref then keeps one of the two commits (`MergeExtent::work_tip`). Only its own branch keeps the other commit. If the other commit is at a detached HEAD, no branch and no ref of `cargo-berth` keeps it.
+Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function. The holder can have work on its claim branch and also at HEAD. The ref then keeps one of the two commits (`MergeExtent::work_tip`). Only its own branch keeps the other commit. If the other commit is at a detached HEAD, only an earlier record of that HEAD can keep it.
 
-The ledger holds the mutation lock while it protects the new HEAD and appends the record. If Git refuses the update, the ledger stops before the append. The error names the reference and lock file and explains when to retry. After a successful append, the ledger updates replay and publishes the session mapping. It then deletes obsolete references. An interruption can leave both references. Reconciliation uses the journal to select the current reference. A lock refusal during deletion leaves the new record intact. Reconciliation reports each deferred deletion transaction once in the response or on stderr. Direct release and other deletion failures report on stderr. The next reconciliation retries the deletion.
+The ledger holds the mutation lock while it protects the new HEAD and appends the record. If Git refuses the update, the ledger stops before the append. The error names the reference and lock file and explains when to retry. After a successful append, the ledger updates replay and publishes the session mapping. It then deletes the old reference if the old commit is a direct parent of the new HEAD. The new HEAD keeps such a commit. Each other old commit keeps its reference until a proof ([Kept commits](#kept-commits)). The test reads one commit object and starts no Git process, so a hook can do it. An interruption can leave both references. Reconciliation uses the journal to select the current reference. A lock refusal during deletion leaves the new record intact. Reconciliation reports each deferred deletion transaction once in the response or on stderr. Direct release and other deletion failures report on stderr. The next reconciliation retries the deletion.
 
-A release normally removes the ref. `--keep-work` records the holder HEAD as the kept tip. The holder can leave the claim branch with committed work. The release then records the tip of that branch, but only if that tip or the integration target contains HEAD. In each other case, and after a Git error, HEAD stays the kept tip. One ref cannot protect both tips. The claim branch can have work that the kept tip does not have, or Git cannot read the branch. The message then names the branch. It tells the user to keep the branch until the integration target has that work. If the release cannot read the holder HEAD, it records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref. A Bash hook can reconcile without the finished history of other worktrees. It keeps the ref of each reservation that it did not load. Only a complete load removes those refs.
+The end of a reservation does not remove the last ref of a commit without a proof ([Kept commits](#kept-commits)). `--keep-work` records the holder HEAD as the kept tip. The holder can leave the claim branch with committed work. The release then records the tip of that branch, but only if that tip or the integration target contains HEAD. In each other case, and after a Git error, HEAD stays the kept tip. The ref of the kept tip does not protect both tips. The claim branch can have work that the kept tip does not have, or Git cannot read the branch. The message then names the branch. It tells the user to keep the branch until the integration target has that work. If the release cannot read the holder HEAD, it records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `--retire-orphan` replaces the disposition, the next reconciliation removes the ref. After `--integrated-as`, the ref stays until a proof. A Bash hook can reconcile without the finished history of other worktrees. It keeps the ref of each reservation that it did not load. Only a complete load changes those refs.
 
 Reconciliation repairs missing references for open reservations from older journals. If an old commit is missing, reconciliation continues. `SessionStart` includes the warning in its stdout response. Other callers write this warning to stderr.
 
@@ -807,7 +809,81 @@ Reconciliation repairs missing references for open reservations from older journ
 Reservation <id> cannot retain its recorded HEAD <tip> because the commit is missing. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve <id> --retire-orphan --why <why>`.
 ```
 
-The warning can repeat on each reconciliation. The edit hook skips reconciliation when the selected reservation already covers the edit. The checkpoint has its own ref at `refs/cargo-berth/reservations/<id>`. Both refs protect commits from branch deletion and `git gc --prune=now`. The `git/` module uses `std::process::Command` and `gix`.
+The warning can repeat on each reconciliation. The edit hook skips reconciliation when the selected reservation already covers the edit. The checkpoint has its own ref at `refs/cargo-berth/reservations/<id>`. When a new checkpoint replaces it, `heads/<id>/<commit>` keeps the old checkpoint until its proof, unless the old checkpoint is a direct parent of the new one. Both refs protect commits from branch deletion and `git gc --prune=now`. The `git/` module uses `std::process::Command` and `gix`.
+
+### Kept commits
+
+The rule: `cargo-berth` never removes the last ref of a commit that has no proof on the target. The exceptions are `--abandon` and `--retire-orphan`, because a person discarded the work. The limits below name what the proof cannot see. The proof of a reservation covers only its files. A branch reset, an amend or a deleted branch can thus leave a commit that only a `cargo-berth` ref holds.
+
+**End of a reservation.** Each ref below `heads/<id>/` moves to `refs/cargo-berth/kept-work/<id>/<commit>`. The recorded HEAD and the protected checkpoint also get such a ref. This includes commits from before the claim. The ledger writes the new refs before it appends the end (`RetireHeads::prepare` and `RetireHeads::prepare_operation` in `src/git/refs/recorded_heads.rs`). It deletes the old refs after the append. If Git refuses a new ref, the append does not occur, and the reservation does not end in this pass. If Git refuses only a deletion, the reservation ends and the next reconciliation deletes the ref. A ref to a commit that Git does not have stays at its place, so it does not stop the end of a reservation. The rule is the same for each end:
+
+| End | Refs |
+| --- | --- |
+| `Integrated`, `RewrittenIntegration`, `UnchangedScopes`, an absent holder, an automatic retirement, and the end of a plan shrink hold | Each commit keeps a ref until its proof. |
+| `release --keep-work` | `kept-work/<id>` has the kept tip. The other commits, with the protected checkpoint, stay below `heads/<id>/` until their proof. |
+| `--abandon` and `resolve --retire-orphan` | No ref stays, because a person discarded the work. |
+
+Git cannot hold the ref `a/b` and a ref `a/b/c` together. So one reservation never has both names: if `kept-work/<id>` exists, the other commits stay below `heads/<id>/`. Before `--keep-work` writes `kept-work/<id>`, an earlier transaction moves each ref below that name to `heads/<id>/`.
+
+**Reservations that an earlier version ended.** Such a reservation can have only `reservations/<id>`, because a different reservation depends on it. That ref goes when the last dependent reservation ends. Before it deletes such a ref, this version gives each such commit a ref below `kept-work/<id>/` or `heads/<id>/` (`keep_commits_of_earlier_ends`). The usual proof then decides. Discarded work gets no ref. A hook can work without the full history. The pass then leaves out each ended reservation that it did not load, and a later append does the pass again. The file `earlier-ends-checked` shows that this pass is complete, so a ref that a person dropped does not come back. A reconciliation that records nothing also does the pass, because it can delete a ref. It writes the file only if the pass found a commit without a ref. A commit in a hook that changes no reservation thus changes no file.
+
+**Proof.** A `board`, a `claim` or a `release` by hand judges the kept commits (`kept_work::review` in `src/kept_work.rs`). A commit has a proof if one of these conditions is true:
+
+- The target has the commit in its history.
+- The commit, and each earlier commit that the target does not have, has its own proof. A merge of such a commit changes no file of the target. As an alternative, the target or an earlier commit of its history has the same change in all files that the merge changes.
+- The recorded HEAD of the open reservation, or the kept tip of `--keep-work`, has the commit in its history, and a ref holds that HEAD or tip. After a person drops `kept-work/<id>` or moves it to a different commit, the kept tip gives no proof.
+
+The commits that the commit has and the target does not have are its range. One ref can hold them all, so the second condition judges each commit of the range (`KeptCommit::prove` in `src/kept_work.rs`). It needs no data from the journal. Commits without a reservation, or of a different reservation, thus need the same proof. If a later commit removed a part, a commit before it has no proof, and the ref stays.
+
+The proof of one commit (`commit_proof_on`) obeys these rules:
+
+- It needs a net change in each file that one of the commits up to it changed. If a later commit removed a file, or gave it back its first content, there is no proof. The proof covers all files, not only the reserved files.
+- If no commit changed a file, a merge of the commit into the target must change nothing. This is the case for a merge that takes each file from one of its parents.
+- If a merge of the commit changes a file of the target, cargo-berth merges the commit again and keeps the target lines at each conflict (`replayed_change`). A line that the target edited again stays as it is. A part that the target gave back, or never had, changes the file, so there is no proof and the ref stays. A file that the target removed or moved also gives no proof. This check comes before the search of the target history, so a missing part starts no such search.
+
+If the target history has the commit itself, a later revert does not matter, because that history keeps the commit. After the proof, the refs go.
+
+One pass judges at most `MAXIMUM_KEPT_WORK_PROOFS` (8) kept commits and gives at most 8 proofs. Each commit of a range counts as one proof. If the pass has no proof left before the end of a range, the ref stays, and the message waits. The next pass first takes the commits without a result, then those that wait longest. `kept-work.json` keeps each result and the proved commits of each reservation (`ProvedCommits`). A proved commit gets no second proof while the target history has the target commit of its proof. That history keeps the content. A rewritten target, or a different target without that commit, clears the list.
+
+A commit without a proof gets a new attempt only if the target commit or the HEAD of the reservation moved, or if Git could not read the evidence. A commit that Git does not have has no proof. Its ref stays until the same condition gives a new attempt. A hook gives no proof.
+
+**Message.** The owner gets one message for each ended reservation, and only if no branch has one of its kept commits. "A branch has it" means that a local branch or the HEAD of a worktree contains the commit. A remote branch alone is not sufficient. The message names all such commits:
+
+```text
+Reservation <id> ended, but <target> has no proof of commit <commit>. cargo-berth keeps the commit. To continue the work, run `git branch <name> <commit>`. If you do not need it, run `git update-ref -d <ref>`.
+```
+
+The message gives the full name of each ref that holds the commit, below `kept-work/<id>/` or `heads/<id>/`. A proof that Git could not finish does not stop the message.
+
+One `git rev-list` serves all kept commits of a full pass. If a branch still has the commit, the message waits until no branch has it. If a different session owned the reservation, `kept-work.json` keeps the message for that session. The next `PostToolUse` or `SessionStart` hook of that session gives the text one time and starts no Git process. A full pass by hand gives a waiting message the present names of the refs. If all the refs of a commit are gone, that pass removes the commit from the message. The command that ended the reservation also prints it. `--keep-work`, `--abandon` and `--retire-orphan` give no such message.
+
+**Cost.**
+
+- One proof of a commit that is not on the target starts approximately 10 Git processes. A commit with a part that the target does not have needs fewer. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If Git must read the history, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
+- One pass gives at most 8 proofs, so it starts approximately 100 Git processes at most. A long range after a squash thus needs several passes. All kept commits of one pass use the same 8 proofs, so a long range can wait longer if many other commits also need a proof. A landing by merge or fast-forward has none of this cost.
+- After the target moved, at most one more Git process for each reservation tells if the proved commits stay valid. It runs only if the read in process does not find the old target commit. This is the case for a rewritten target, a shallow clone or a replace ref.
+- The proofs run in `board`, `claim` and `release` by hand, after the reconciliation and before the command prints its answer. They run outside the mutation lock, so they do not make other commands wait. The lock covers only the removal of the refs and the write of `kept-work.json`. The Git hooks and `check` give no proof.
+- If no commit needs a proof and no message can be necessary, the full pass reads only the refs and `kept-work.json`. It does not read the journal again and does not take the mutation lock.
+- The full pass starts exactly one more `git rev-list` if a message can be necessary, before it takes the lock. The number of Git processes does not increase with the number of old refs, because of the proof limit. The pass reads all the refs in process.
+- Each append, except the quick claim of a hook, checks one time if the file `earlier-ends-checked` exists.
+- The one pass over earlier ends reads the refs, checks their commits and writes the new refs in one transaction. It gives no proof. A hook can do this pass. It repeats until one append loaded each ended reservation that has a ref below `reservations/`. A reconciliation that records nothing can also repeat it. It only reads if each commit has its ref.
+- A kept ref stays until its proof, or until a person drops it. Git keeps its objects for that time. An amend, or a rebase with a conflict, also gets a ref and can get a message.
+
+**Limits.**
+
+- A drop with `git update-ref` records no reason.
+- An older `cargo-berth` program still deletes the refs below `heads/` without a proof. If it ends a reservation after `earlier-ends-checked` exists, the commit can keep only `reservations/<id>`. After an older program ran, delete `earlier-ends-checked` before the dependent reservation ends. The next append then does the pass again. A ref that a person dropped can then come back.
+- If compaction removed the reservation, the repository trunk judges its commits when `kept-work.json` has no target for it. Such a commit gives no message.
+- After a squash, the target has only the last content. If a commit of the branch changed the same lines again, or removed its own draft, an earlier commit has no proof. The ref then stays. The owner gets one message after no branch has the commit, also when all the final work landed. This is common for a branch with more than one commit.
+- After a person drops `kept-work/<id>`, one other ref below `heads/<id>/` can stay after the target has its work. No commit is lost. A person can drop that ref.
+- Do not make `kept-work/<id>` a symbolic ref. A later reconciliation can then fail at each write until a person deletes the ref. If the repository needs Git for its reads, the symbolic ref counts as a ref to the last commit of the reservation. The refs of the earlier commits then go. If the branch moves later, no `cargo-berth` ref holds that last commit.
+- An undo on the target can let the ref go in three cases: in a new file, directly beside a line that the target edited again, or around a merge of the target into the branch. The content of the part is then still in the history of the target.
+- The squash of a branch with a temporary file gives no proof. The ref stays, and the owner can get one message. This is also possible for a branch that merged the target after a squash.
+- A message for a session that does not come back waits. The commands in the operations guide show its ref.
+- If the command cannot write its output, the message is lost. The ref stays.
+- `--keep-work` fails if a ref below `kept-work/<id>/` names a commit that Git does not have.
+
+[Kept commits](operations.md#kept-commits) in the operations guide gives the commands.
 
 ### Integration proof
 
@@ -1112,6 +1188,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Private reference writes suppress hooks. Git subprocesses receive the hook configuration through the environment, never through argv. In-process edits start no Git command.
 - The `reference-transaction` dispatch table fails toward invoking the binary. Anything it cannot classify is treated as actionable.
 - The ledger protects each new recorded HEAD before the append. Only deletion can wait for the next reconciliation.
+- `cargo-berth` never removes the last ref of a commit that has no proof on the target. Only `--abandon`, `--retire-orphan` or a person with a Git command can remove it. [Kept commits](#kept-commits) gives the limits.
 - Each outstanding reservation has a checkpoint ref at its protected tip. The ledger updates checkpoint refs after a successful append under the same lock. A released reservation keeps its checkpoint ref only while a nonterminal dependent needs it. For `RewrittenIntegration`, the checkpoint ref points to the witness.
 - Edge readiness is derived, never stored. `holds_successor()` remains the single decision point.
 - A readiness question about an absent snapshot entry fails closed with exit 4.

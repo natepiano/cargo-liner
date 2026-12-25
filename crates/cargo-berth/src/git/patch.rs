@@ -47,6 +47,7 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_RIGHT_COMMIT_MARK;
 use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
+use super::constants::GIT_STRATEGY_OPTION_OURS_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error::GitError;
@@ -810,6 +811,7 @@ fn target_contains_protected_scoped_change(
         target,
         scopes,
         scoped_replay_rename_detection,
+        ScopedReplayConflicts::Reported,
     )?;
     Ok(match replay {
         ProtectedChangeReplay::Contained => ScopedPatchComparison::Equivalent,
@@ -832,6 +834,15 @@ pub(super) enum ProtectedChangeReplay {
     Unavailable,
 }
 
+/// What a replay does with lines that the protected change and the target both changed.
+#[derive(Clone, Copy)]
+pub(super) enum ScopedReplayConflicts {
+    /// The replay gives `ProtectedChangeReplay::Conflict`.
+    Reported,
+    /// The replay keeps the lines of the target. A file that one side removed is still a conflict.
+    KeepTargetLines,
+}
+
 pub(super) fn replay_protected_change(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
@@ -839,6 +850,7 @@ pub(super) fn replay_protected_change(
     target: &GitObjectId,
     scopes: &ReservationScopeSet,
     scoped_replay_rename_detection: ScopedReplayRenameDetection,
+    scoped_replay_conflicts: ScopedReplayConflicts,
 ) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
     let mut replay_arguments = vec![
         GIT_MERGE_TREE_COMMAND.to_owned(),
@@ -850,6 +862,12 @@ pub(super) fn replay_protected_change(
             replay_arguments.push(GIT_STRATEGY_OPTION_NO_RENAMES_ARG.to_owned());
         },
         ScopedReplayRenameDetection::RequiredForProtectedRename => {},
+    }
+    match scoped_replay_conflicts {
+        ScopedReplayConflicts::KeepTargetLines => {
+            replay_arguments.push(GIT_STRATEGY_OPTION_OURS_ARG.to_owned());
+        },
+        ScopedReplayConflicts::Reported => {},
     }
     replay_arguments.extend([
         format!("{GIT_MERGE_BASE_ARG_PREFIX}{phase_start_head}"),

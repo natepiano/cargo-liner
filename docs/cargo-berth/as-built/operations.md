@@ -551,7 +551,10 @@ or outstanding:
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
   stays on its branch for a later phase. The branch and files stay unchanged.
-  A ref keeps one commit. If the claim branch can have other work of the
+  The ref `refs/cargo-berth/kept-work/<id>` keeps the kept tip. The protected
+  commit and each recorded commit also keep a ref until the kept tip contains
+  them or the target has them.
+  If the claim branch can have other work of the
   reservation, the message names the branch. Do not delete that branch until the
   integration target has the work.
 - `release <id> --abandon --why <text>` records `abandoned` for work that the owner
@@ -606,6 +609,27 @@ Exit 6 is the opposite: another mutation held the lock until the command's
 ten-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
+
+### Kept commits
+
+When a reservation ends, `cargo-berth` keeps a ref for each of its commits that
+has no proof on the target. If no branch has such a commit, the owner gets one
+message with the commit and the commands. A later `board`, `claim` or `release`
+by hand removes the ref after the target has the work.
+
+- List the kept commits: `git for-each-ref refs/cargo-berth/kept-work/`.
+- Get a commit back: `git branch <name> <commit>`.
+- Drop a commit: `git update-ref -d <ref>`. The message and the list give the
+  name of the ref. Git records no reason for the drop.
+
+A name without a commit, `refs/cargo-berth/kept-work/<id>`, comes from
+`release --keep-work`. The other commits of that reservation are then below
+`refs/cargo-berth/heads/<id>/`. Do not delete a ref below `heads/` of an open
+reservation. `--abandon` and `--retire-orphan` keep no ref.
+
+If Git cannot write the ref, the reservation does not end. Correct the cause that
+the message names. Then run the command again. The rules and the cost are in
+[worktree-coordination.md](worktree-coordination.md#kept-commits).
 
 ### Known limit: a write during a drift check
 

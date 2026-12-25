@@ -425,7 +425,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 80] {
+const fn round_two_histories() -> [LedgerTemplate; 81] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -448,6 +448,7 @@ const fn round_two_histories() -> [LedgerTemplate; 80] {
         integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING,
         integration_templates::SAVED_ON_CLAIM_BRANCH,
         integration_templates::SAVED_ON_DETACHED_HEAD,
+        integration_templates::UNDONE_LINE_BEFORE_CLAIM,
         integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK,
         integration_templates::GROUP_WITH_PRECLAIM_SIDE_MERGE,
         integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT,

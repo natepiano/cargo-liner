@@ -395,7 +395,10 @@ impl<'claim> PhaseGroup<'claim> {
     }
 }
 
-fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
+/// The session that `event` gives to a reservation. The last event names the present owner.
+pub(crate) fn reservation_session(
+    event: &JournalEvent,
+) -> Option<(ReservationId, &HarnessSessionId)> {
     match &event.operation {
         JournalOperation::Claim { reservation_id, .. } => {
             Some((*reservation_id, event.harness_session()?))

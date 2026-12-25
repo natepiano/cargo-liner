@@ -18,6 +18,7 @@ use super::compaction;
 use super::constants;
 use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::constants::CREATE_REPLACEMENT_JOURNAL;
+use super::constants::EARLIER_ENDS_CHECK_FILE_NAME;
 use super::constants::GATE_TARGETS_FILE_NAME;
 use super::constants::GATE_TARGETS_TEMPORARY_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_REFUSAL_FILE_NAME;
@@ -88,6 +89,7 @@ use crate::edge::OrderingGraph;
 use crate::edge::OrderingReplayRecord;
 use crate::gate_timing::GateStep;
 use crate::git;
+use crate::git::AppendedRecords;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::JournalByteOffset;
@@ -226,6 +228,16 @@ impl ValidatedJournal {
     ///
     /// See [`JournalOperation::is_coordination_record`].
     pub(crate) fn into_coordination_events(self) -> Vec<JournalEvent> { self.coordination_events }
+
+    /// Take both parts of one read.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        Vec<JournalEvent>,
+        Result<RetainedReservationSet, ReservationReplayError>,
+    ) {
+        (self.coordination_events, self.reservations)
+    }
 
     /// Take the reservation set folded from every record, or the first record replay rejected.
     pub(crate) fn into_reservations(
@@ -1127,6 +1139,17 @@ impl Ledger {
             .join(COORDINATION_RUN_MARKER_FILE_NAME)
             .try_exists()
             .unwrap_or(true)
+    }
+
+    /// Run `action` under the mutation lock, when the lock is free within `tolerance`. The action
+    /// appends no record.
+    pub(crate) fn under_mutation_lock<Output>(
+        &self,
+        tolerance: Duration,
+        action: impl FnOnce() -> Result<Output, LedgerError>,
+    ) -> Result<Output, LedgerError> {
+        let _lock = MutationLock::acquire(&self.paths.lock, tolerance)?;
+        action()
     }
 
     /// Read validated journal truth without holding the mutation lock.
@@ -2314,15 +2337,33 @@ impl LedgerTransaction {
         ReplayedLedgerState::new(&self.replay, ordering_graph)
     }
 
+    /// Repair the refs of earlier ends. An append comes before each deletion of a retention ref.
+    fn keep_commits_of_earlier_ends(&self, appended: AppendedRecords) -> Result<(), LedgerError> {
+        self.replay
+            .reservations
+            .as_ref()
+            .map_or(Ok(()), |reservations| {
+                git::keep_commits_of_earlier_ends(
+                    &self.repository_root,
+                    &self.ledger_directory.join(EARLIER_ENDS_CHECK_FILE_NAME),
+                    reservations,
+                    appended,
+                )
+            })
+    }
+
     fn append_prepared_reconciliation(
         &mut self,
         batch: PreparedReconciliationAppend,
     ) -> Result<(SessionIdentityMappingPublication, RetentionMaintenance), LedgerTransactionError>
     {
-        let reservations_after = match &batch.replay {
-            ReplayAfterAppend::Unchanged => &self.replay.reservations,
-            ReplayAfterAppend::Extended(extended) => &extended.reservations,
+        let (reservations_after, appended) = match &batch.replay {
+            ReplayAfterAppend::Unchanged => (&self.replay.reservations, AppendedRecords::Absent),
+            ReplayAfterAppend::Extended(extended) => {
+                (&extended.reservations, AppendedRecords::Present)
+            },
         };
+        self.keep_commits_of_earlier_ends(appended)?;
         let retire = match (&self.replay.reservations, reservations_after) {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
@@ -2391,6 +2432,15 @@ impl LedgerTransaction {
         )
         .map_err(journal_append_transaction_error)?;
         git::protect_claim(&self.repository_root, &event.operation)?;
+        self.keep_commits_of_earlier_ends(AppendedRecords::Present)?;
+        let retire = match &self.replay.reservations {
+            Ok(reservations) => git::RetireHeads::prepare_operation(
+                &self.repository_root,
+                &event.operation,
+                reservations,
+            )?,
+            Err(_) => git::RetireHeads::default(),
+        };
         let kept_work = match &event.operation {
             JournalOperation::Release {
                 reservation_id,
@@ -2442,12 +2492,7 @@ impl LedgerTransaction {
             .map_err(LedgerTransactionError::LedgerUnreadable)?;
         let session_mapping_publication =
             publication.publish_after_append(&self.ledger_directory, append);
-        if let JournalOperation::Release { reservation_id, .. }
-        | JournalOperation::IntegrateAbsentHolder { reservation_id, .. } = &event.operation
-            && let Ok(reservations) = &self.replay.reservations
-        {
-            git::release_recorded_heads(&self.repository_root, *reservation_id, reservations);
-        }
+        retire.finish_operation(&self.repository_root);
         Ok(JournalAppend {
             event,
             session_mapping_publication,
@@ -2867,11 +2912,13 @@ mod tests {
     use cargo_berth_test_support::fixture_git_command;
     use serde_json::Error;
     use serde_json::Value;
+    use tempfile::TempDir;
 
     use super::AutomaticCompaction;
     use super::CheckpointPolicy;
     use super::CommittedActionValidation;
     use super::CorrectableTransactionInput;
+    use super::EARLIER_ENDS_CHECK_FILE_NAME;
     use super::EngineAnswerOccasion;
     use super::FirstLoad;
     use super::Journal;
@@ -2894,6 +2941,7 @@ mod tests {
     use crate::edge::EdgeReplayError;
     use crate::edge::OrderingDeclarationError;
     use crate::git;
+    use crate::git::AppendedRecords;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
@@ -2906,6 +2954,7 @@ mod tests {
     use crate::ledger::JournalRelease;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationScope;
+    use crate::ledger::ReservationSnapshot;
     use crate::ledger::ScopeKind;
     use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
     use crate::ledger::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
@@ -3305,6 +3354,79 @@ mod tests {
             git::reference_lookup(root, &reference)?,
             ReferenceLookup::Missing
         );
+        Ok(())
+    }
+
+    /// The recorded HEAD stays at the claim, so no ref below `heads/` ever had a checkpoint. The
+    /// commits have no parent, so no later checkpoint keeps an earlier one.
+    #[test]
+    fn a_checkpoint_move_keeps_a_ref_to_the_replaced_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        test_support::claim_base(root);
+        let id = ReservationId::new();
+        let commit = |message: &str| -> Result<GitObjectId, Box<dyn std::error::Error>> {
+            let created = fixture_git_command()
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit-tree",
+                    "HEAD^{tree}",
+                    "-m",
+                    message,
+                ])
+                .current_dir(root)
+                .bounded_output()?;
+            assert!(created.status.success(), "{created:?}");
+            Ok(std::str::from_utf8(&created.stdout)?.trim().parse()?)
+        };
+        let [first, second, third] = [commit("first")?, commit("second")?, commit("third")?];
+        let move_to = |tip: &GitObjectId| JournalOperation::Resnapshot {
+            reservation_id: id,
+            snapshot:       ReservationSnapshot::Outstanding {
+                protected_tip:    tip.clone().into(),
+                trunk_oid:        first.clone(),
+                phase_start_head: None,
+                accepted_files:   Vec::new(),
+            },
+        };
+        let lookup = |tip: &GitObjectId| {
+            git::reference_lookup(root, &format!("refs/cargo-berth/heads/{id}/{tip}"))
+        };
+        Ledger::initialize(root)?;
+        let ledger = Ledger::open(root)?;
+        let append = |operation: JournalOperation| {
+            ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+                TransactionValidation::<()>::Append(Box::new(operation.clone()))
+            })
+        };
+        append(ordering_claim(root, id, TestClaimOrdering::Unordered))?;
+        append(JournalOperation::Checkpoint {
+            reservation_id: id,
+            protected_tip:  first.clone().into(),
+            trunk_snapshot: first.clone(),
+            accepted_files: Vec::new(),
+        })?;
+
+        append(move_to(&second))?;
+        assert_eq!(lookup(&first)?, ReferenceLookup::Present(first.clone()));
+
+        ledger.transact_reconciliation(
+            WorktreeId::new(),
+            CoordinationRunId::new(),
+            |_| super::ReconciliationValidation::<(), ()>::Apply {
+                operations:             vec![move_to(&third)],
+                cover_actors:           std::collections::HashMap::new(),
+                recoverable_operations: Vec::new(),
+                action:                 (),
+            },
+            |(), _, _| Ok::<_, std::io::Error>(()),
+        )?;
+        assert_eq!(lookup(&first)?, ReferenceLookup::Present(first.clone()));
+        assert_eq!(lookup(&second)?, ReferenceLookup::Present(second));
         Ok(())
     }
 
@@ -3804,9 +3926,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn an_intervening_event_on_unloaded_history_loads_it_for_the_next_attempt()
-    -> Result<(), Box<dyn std::error::Error>> {
+    /// A ledger with two ended reservations. Its first load of the journal does not hold the
+    /// returned one. The operation is an evidence revalidation of that reservation.
+    fn ledger_with_unloaded_reservation()
+    -> Result<(TempDir, Ledger, ReservationId, JournalOperation), Box<dyn std::error::Error>> {
         let repository = test_support::scratch_repository();
         Ledger::initialize(repository.path())?;
         let mut ledger = Ledger::open(repository.path())?;
@@ -3831,6 +3954,46 @@ mod tests {
             })
             .ok_or("expected an evidence revalidation")?;
         ledger.first_load = FirstLoad::Drift(BTreeSet::from([own[0].actor.worktree]));
+        Ok((repository, ledger, foreign_id, revalidation))
+    }
+
+    /// A partial set does not know how the reservation ended, so the pass gives its commit no ref
+    /// and stays necessary. An append without a record writes the marker only after a new ref.
+    #[test]
+    fn a_partial_set_leaves_the_pass_over_earlier_ends_to_a_complete_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repository, partial, id, _) = ledger_with_unloaded_reservation()?;
+        let root = repository.path();
+        let commit = test_support::claim_base(root);
+        git::write_reservation_retention_ref(root, id, &commit)?;
+        let marker = root.join(EARLIER_ENDS_CHECK_FILE_NAME);
+        let pass =
+            |ledger: &Ledger, appended| -> Result<(bool, bool), Box<dyn std::error::Error>> {
+                ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |state| {
+                    let reservations = state.reservations().expect("the records should fold");
+                    git::keep_commits_of_earlier_ends(root, &marker, reservations, appended)
+                        .expect("the pass should read and write its refs");
+                    TransactionValidation::Reject(())
+                })?;
+                let has_ref = git::held_commits(root)?
+                    .get(&id)
+                    .is_some_and(|held| held.commits().any(|held| *held == commit));
+                Ok((has_ref, marker.exists()))
+            };
+
+        assert_eq!(pass(&partial, AppendedRecords::Present)?, (false, false));
+        let complete = Ledger::open(root)?;
+        assert_eq!(pass(&complete, AppendedRecords::Absent)?, (true, true));
+        fs::remove_file(&marker)?;
+        assert_eq!(pass(&complete, AppendedRecords::Absent)?, (true, false));
+        assert_eq!(pass(&complete, AppendedRecords::Present)?, (true, true));
+        Ok(())
+    }
+
+    #[test]
+    fn an_intervening_event_on_unloaded_history_loads_it_for_the_next_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (repository, ledger, foreign_id, revalidation) = ledger_with_unloaded_reservation()?;
         let competing = Ledger::open(repository.path())?;
 
         let mut attempts = 0;

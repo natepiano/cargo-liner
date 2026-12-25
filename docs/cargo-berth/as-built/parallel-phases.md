@@ -97,7 +97,7 @@ Callers:
 
 `OutputEnvelope::release_in_state` selects the exit code from `FinishedRelease`: 0 for `EndedNow` and `AlreadyEnded`, 8 for `Open`, and 9 for `Unjudged`. `FinishedRelease` has no value for a release that failed. A reservation that ended and lost its integration evidence keeps exit code 2. `execute` gives the state `Unknown` to each failure that names no state. See [Release outcomes](json-contract.md#release-outcomes).
 
-`evidence_revalidated` is therefore the answer only when the evidence changes without settling the reservation and no pending paths are known. For `not_integrated`, its message names the protected tip and the target. It also names `integrate <id>`, `resolve <id> --integrated-as <commit>` and `release <id> --abandon --why <why>`. The `resolve` command is for work that landed in a different commit. The last command is for work that the owner dropped. It is also for work that later work replaced, when each file of the reservation is on the target with its final content.
+`evidence_revalidated` is therefore the answer only when the evidence changes without settling the reservation and the merge extent names no pending path. For `not_integrated`, the payload has `pending_paths`: the reserved or accepted files that the target does not have or can lack (`UnlandedAcceptedFiles`, over `landing_scopes`). If Git cannot compare the files, the payload omits `pending_paths`. The message of the answer names these files, the protected tip and the target. It also names `integrate <id>`, `resolve <id> --integrated-as <commit>` and `release <id> --abandon --why <why>`. The `resolve` command is for work that landed in a different commit. The last command is for work that the owner dropped. It is also for work that later work replaced, when each file of the reservation is on the target with its final content.
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)
 
@@ -110,6 +110,7 @@ Callers:
 | `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>. Integrate the pending changes. Run `cargo-berth release <id>`." |
 | `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
 | `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
+| `EvidenceRevalidated` | `evidence_revalidated` | from the evidence | for `not_integrated` only; member absent when Git cannot compare the files | the text for the evidence, plus the files that the target does not have or can lack |
 
 On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `crates/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
 
