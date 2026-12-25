@@ -12,6 +12,8 @@ mod ordering;
 mod provenance;
 mod report;
 mod selection;
+#[cfg(test)]
+pub(crate) mod test_support;
 mod unchanged_files;
 mod widening;
 mod writes;

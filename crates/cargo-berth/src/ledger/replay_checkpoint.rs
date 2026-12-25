@@ -1666,6 +1666,8 @@ mod tests {
     /// The trunks of the two revalidations after the release in the previous fold checkpoint.
     const PREVIOUS_FOLD_SECOND_TRUNK: &str = "4444444444444444444444444444444444444444";
     const PREVIOUS_FOLD_THIRD_TRUNK: &str = "5555555555555555555555555555555555555555";
+    /// The tip that replaces the checkpointed tip of the fold sequence.
+    const REPLACEMENT_TIP: &str = "3333333333333333333333333333333333333333";
 
     /// An edit replay reads the core and live parts.
     const EDIT_PARTS: usize = 2;
@@ -1851,6 +1853,53 @@ mod tests {
         assert!(CHECKPOINT_PART_DECODES.get() > before);
         assert_eq!(actual, Journal::replay_read_only(&fixture.journal_path)?);
         assert_eq!(fixture.load(&fixture.checkpoint())?, Some(saved));
+        Ok(())
+    }
+
+    #[test]
+    fn a_loaded_checkpoint_keeps_the_replaced_protected_tips() -> Result<(), Box<dyn Error>> {
+        let mut events = journal::fold_sequence_events()?;
+        let (checkpoint, reservation_id, replaced_tip) = events
+            .iter()
+            .enumerate()
+            .find_map(|(index, event)| match &event.operation {
+                JournalOperation::Checkpoint {
+                    reservation_id,
+                    protected_tip,
+                    ..
+                } => Some((index, *reservation_id, protected_tip.clone())),
+                _ => None,
+            })
+            .ok_or("expected a checkpoint")?;
+        events.truncate(checkpoint + 1);
+        let actor = events[checkpoint].actor.clone();
+        let fixture = CheckpointFixture::new()?;
+        fixture.journal.append_events(&events)?;
+        fixture.append_operation(
+            &actor,
+            serde_json::from_value(json!({
+                "op": "resnapshot",
+                "reservation_id": reservation_id,
+                "snapshot": {
+                    "stage": "outstanding",
+                    "protected_tip": REPLACEMENT_TIP,
+                    "trunk_oid": replaced_tip,
+                },
+            }))?,
+        )?;
+        fixture.write_checkpoint()?;
+
+        let loaded = fixture
+            .load(&fixture.kept_checkpoint())?
+            .ok_or("expected the checkpoint to load")?;
+
+        assert_eq!(
+            loaded
+                .reservations?
+                .reservation(reservation_id)?
+                .replaced_protected_tips(),
+            [replaced_tip]
+        );
         Ok(())
     }
 

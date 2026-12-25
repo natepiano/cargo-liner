@@ -4361,6 +4361,49 @@ fn mixed_anchor_batch_preserves_two_valid_and_one_independent_history() {
     assert_eq!(missing_result["phase_start"], unreadable.phase_start);
 }
 
+/// The hook must not hide a lost phase start behind the incursion of a sibling reservation.
+#[test]
+fn the_bash_hook_states_an_unreadable_phase_start_beside_an_incursion() {
+    let repository = initialized_repository();
+    let (_foreign_directory, foreign_root) = foreign_worktree(&repository, "lost-phase-start");
+    dirty_source(repository.path(), HELD_PATH);
+    claim(repository.path(), &format!("file:{HELD_PATH}"), FIRST_RUN);
+    let entering_id = claim(&foreign_root, "file:own.txt", SECOND_RUN);
+    let unreadable = claim_unreadable_phase_start_reservation(&foreign_root);
+    fs::write(foreign_root.join(HELD_PATH), "entered holder scope\n")
+        .expect("held path should write");
+
+    let payload = serde_json::json!({
+        "cwd": foreign_root,
+        "session_id": "lost-phase-start",
+        "tool_name": "Bash",
+        "tool_input": { "command": "true" },
+    });
+    let hook = spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        &foreign_root,
+        "post-tool-use",
+        &serde_json::to_vec(&payload).expect("payload should render"),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("the Bash hook should run");
+    assert!(hook.status.success(), "{hook:?}");
+
+    let answer = json_output(&hook);
+    let detail = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .expect("the hook should state the drift");
+    for expected in [
+        format!("INCURSION: reservation {entering_id} entered {HELD_PATH}"),
+        format!(
+            "Reservation {} could not be compared because git could not read phase-start object {}.",
+            unreadable.reservation_id, unreadable.phase_start
+        ),
+    ] {
+        assert!(detail.contains(&expected), "missing {expected}: {detail}");
+    }
+}
+
 #[test]
 fn merged_trunk_commits_do_not_raise_an_incursion() {
     let repository = initialized_repository();

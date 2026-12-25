@@ -405,6 +405,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The batched-attribution benchmark no longer sits in the test suite: it timed two
   hand-copied git command lines against each other with a 25ms margin and never
   ran cargo-berth at all.
+- The gate applies an integration order also to work that another branch received
+  before a second release or a rebase replaced the protected tip. Before, that
+  work could reach main ahead of its predecessor without a refusal or a warning.
+  The refusal and the warning name the replaced commit.
+- The `PostToolUse` hook names each reservation whose phase-start commit Git cannot
+  read. It does so also when the same drift check finds an incursion, a collision, a
+  widening or a first touch. Before, the hook left out that reservation, and nothing
+  told the session to restore the commit. Beside an incursion, the `presentation` of
+  `drift --json` now also has the collisions and these reservations.
 
 ### Notes
 

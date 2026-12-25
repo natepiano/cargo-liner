@@ -880,7 +880,7 @@
           "description": "A local branch into which reserved work integrates."
         },
         "IntegrationViolation": {
-          "description": "A violation identifies the entering reservation and every hold that blocks it.",
+          "description": "A violation identifies the entering reservation and each hold that applies to its entering work.",
           "properties": {
             "blocking_reservations": {
               "description": "The exact counterpart facts needed to identify every named blocker.",
@@ -890,7 +890,7 @@
               "type": "array"
             },
             "holds": {
-              "description": "Every edge and unresolved deferral currently holding this reservation.",
+              "description": "Each edge and unresolved deferral that applies to the entering work.",
               "items": {
                 "$ref": "#/$defs/IntegrationHold"
               },
@@ -4672,7 +4672,7 @@
           "description": "A local branch into which reserved work integrates."
         },
         "IntegrationViolation": {
-          "description": "A violation identifies the entering reservation and every hold that blocks it.",
+          "description": "A violation identifies the entering reservation and each hold that applies to its entering work.",
           "properties": {
             "blocking_reservations": {
               "description": "The exact counterpart facts needed to identify every named blocker.",
@@ -4682,7 +4682,7 @@
               "type": "array"
             },
             "holds": {
-              "description": "Every edge and unresolved deferral currently holding this reservation.",
+              "description": "Each edge and unresolved deferral that applies to the entering work.",
               "items": {
                 "$ref": "#/$defs/IntegrationHold"
               },
@@ -13603,7 +13603,7 @@
           "description": "A local branch into which reserved work integrates."
         },
         "IntegrationViolation": {
-          "description": "A violation identifies the entering reservation and every hold that blocks it.",
+          "description": "A violation identifies the entering reservation and each hold that applies to its entering work.",
           "properties": {
             "blocking_reservations": {
               "description": "The exact counterpart facts needed to identify every named blocker.",
@@ -13613,7 +13613,7 @@
               "type": "array"
             },
             "holds": {
-              "description": "Every edge and unresolved deferral currently holding this reservation.",
+              "description": "Each edge and unresolved deferral that applies to the entering work.",
               "items": {
                 "$ref": "#/$defs/IntegrationHold"
               },

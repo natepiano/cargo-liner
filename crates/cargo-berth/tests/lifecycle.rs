@@ -2567,8 +2567,12 @@ mod merge_extent {
     use super::integration_templates::GROUP_WITH_TRUNK_ONLY_RENAME;
     use super::integration_templates::GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK;
     use super::integration_templates::INSPECTORS_P17_WITH_UNLANDED_FOREIGN_WORK;
+    use super::integration_templates::LANDING_LANE;
     use super::integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT;
     use super::integration_templates::LONE_PHASE_AFTER_TARGET_MERGES;
+    use super::integration_templates::LONE_UNIT_AFTER_FIRST_RELEASE;
+    use super::integration_templates::LONE_UNIT_WITH_FOREIGN_FILE;
+    use super::integration_templates::LONE_UNIT_WITH_PHASE_WORK;
     use super::integration_templates::MERGED_TRUNK_ONLY;
     use super::integration_templates::MERGED_TRUNK_WITH_OWN_WORK;
     use super::integration_templates::MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS;
@@ -2577,9 +2581,18 @@ mod merge_extent {
     use super::integration_templates::PENDING_TRUNK_MERGE;
     use super::integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK;
     use super::integration_templates::SAME_SESSION_MIXED_WORK;
+    use super::integration_templates::SAVED_HOLDER;
+    use super::integration_templates::SAVED_ON_CLAIM_BRANCH;
+    use super::integration_templates::SAVED_ON_DETACHED_HEAD;
+    use super::integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING;
+    use super::integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT;
+    use super::integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH;
+    use super::integration_templates::SECOND_UNIT_RESERVATION_ID;
+    use super::integration_templates::SECOND_UNIT_SESSION;
     use super::integration_templates::SIBLING_PHASE_RESERVATION_ID;
     use super::integration_templates::TRUNK_CHECKPOINT_WITH_LATER_WORK;
     use super::integration_templates::TWO_OUTSTANDING_IN_ONE_CHECKOUT;
+    use super::integration_templates::berth;
 
     /// The built binary is also the only berth executable git hooks may invoke.
     const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -2602,8 +2615,6 @@ mod merge_extent {
         ("release", "--keep-work"),
         ("resolve", "--retire-orphan"),
     ];
-    /// The session of a unit that does not own the phase under test.
-    const SECOND_UNIT_SESSION: &str = "second-unit";
     const UNREAD_MAIN: &str = "Cannot read the branch main from origin.";
     /// Journal truth lives in the main checkout's common git directory.
     const JOURNAL: &str = ".git/cargo-berth/journal.ndjson";
@@ -6827,13 +6838,9 @@ mod merge_extent {
         std::thread::scope(|scope| {
             for (command, ending) in RESERVATION_ENDINGS {
                 scope.spawn(move || {
-                    let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
-                    let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
-                    let commit_id = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-                    repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
-                    let _ = repo.board();
+                    let (repo, holder, id) = phase_fixture(SECOND_UNIT_LEFT_CLAIM_BRANCH);
+                    let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+                    let commit_id = repo.git_stdout(&holder, &["rev-parse", CHECKPOINT_LANE]);
                     let end = [command, &ended, ending, "--why", "ended", "--json"];
                     succeed(&berth(&holder, &end, FIRST_RUN));
                     repo.git(&holder, &["switch", "--quiet", CHECKPOINT_LANE]);
@@ -6873,15 +6880,10 @@ mod merge_extent {
     /// The checkpoint of the ended claim is on `main`, but a later commit is not.
     #[test]
     fn first_release_refuses_a_later_commit_of_an_ended_reservation() {
-        let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
-        let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
-        let checkpoint = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        assert_reservation_open(&berth(&holder, &["release", &ended, "--json"], FIRST_RUN));
-        commit(&holder, "other.rs", "later work of the second unit\n");
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_COMMIT_AFTER_CHECKPOINT);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let checkpoint = format!("{CHECKPOINT_LANE}~1");
         let later = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-        let _ = repo.board();
         let abandon = ["release", &ended, "--abandon", "--why", "ended", "--json"];
         succeed(&berth(&holder, &abandon, FIRST_RUN));
         repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &checkpoint]);
@@ -7087,8 +7089,7 @@ mod merge_extent {
         std::thread::scope(|scope| {
             for left_out in [Some("late.rs"), None] {
                 scope.spawn(move || {
-                    let (repo, holder, id) = lone_unit_with_phase_work();
-                    open_release(&holder, &id);
+                    let (repo, holder, id) = phase_fixture(LONE_UNIT_AFTER_FIRST_RELEASE);
                     commit(&holder, "late.rs", "later work without a reservation\n");
                     assert_second_release_protects(&repo, &holder, &id, "late.rs");
                     assert_complete_landing_ends(&repo, &holder, &id, left_out);
@@ -7155,8 +7156,7 @@ mod merge_extent {
     /// reservation protects each file.
     #[test]
     fn a_second_release_names_the_holder_of_each_file_that_it_does_not_protect() {
-        let (repo, holder, id) = lone_unit_with_phase_work();
-        let _ = open_release(&holder, &id);
+        let (repo, holder, id) = phase_fixture(LONE_UNIT_AFTER_FIRST_RELEASE);
         let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         let sibling = session_claim(&holder, "file:next.rs", "unit.phase-2");
         fs::write(holder.join("phase.rs"), "later phase work\n").expect("write phase.rs");
@@ -7244,8 +7244,7 @@ mod merge_extent {
 
     #[test]
     fn a_second_release_names_a_later_file_that_it_cannot_read() {
-        let (repo, holder, id) = lone_unit_with_phase_work();
-        let _ = open_release(&holder, &id);
+        let (repo, holder, id) = phase_fixture(LONE_UNIT_AFTER_FIRST_RELEASE);
         let parent = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         commit(&holder, "phase.rs", "later phase work\n");
         let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
@@ -7266,23 +7265,20 @@ mod merge_extent {
     ///
     /// `old.rs` is on `main`. The unit has one commit, which changes `phase.rs`.
     fn lone_unit_with_phase_work() -> (IntegrationRepository, PathBuf, String) {
-        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
-        repo.git(repo.root(), &DISABLE_HOOKS);
-        commit(repo.root(), "old.rs", "old work\n");
-        let holder = repo.main_lane(CHECKPOINT_LANE);
-        let id = session_claim(&holder, "file:phase.rs", "unit.phase-1");
-        commit(&holder, "phase.rs", "phase work\n");
+        phase_fixture(LONE_UNIT_WITH_PHASE_WORK)
+    }
+
+    /// Copy `template`. Return the worktree of the phase and the reservation of the phase.
+    fn phase_fixture(template: LedgerTemplate) -> (IntegrationRepository, PathBuf, String) {
+        let (repo, id, _) = checkpoint_fixture(template);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
         (repo, holder, id)
     }
 
     /// Make a lone unit whose first release accepts `held.rs`, the file of another worktree.
     fn unit_with_a_file_of_another_worktree() -> (IntegrationRepository, PathBuf, String) {
-        let (repo, holder, id) = lone_unit_with_phase_work();
-        let other = repo.main_lane("other-holder");
-        let claimed = berth(&other, &["claim", "file:held.rs", "--json"], SECOND_RUN);
-        succeed(&claimed);
-        let other_id = claim_id(&claimed);
-        commit(&holder, "held.rs", "work on a file of another worktree\n");
+        let (repo, holder, id) = phase_fixture(LONE_UNIT_WITH_FOREIGN_FILE);
+        let other_id = recorded_id(&repo, FOREIGN_RESERVATION_ID);
         let named = format!("held.rs (held by reservation {other_id} in worktree ");
         assert_first_release_names_unreserved_files(&holder, &id, &[&named]);
         (repo, holder, id)
@@ -7393,14 +7389,9 @@ mod merge_extent {
 
     #[test]
     fn first_release_refuses_a_file_of_work_that_landed_on_another_target() {
-        let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
-        let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        let landing = repo.main_lane("landing");
-        let retarget = ["retarget", &ended, "--target", "landing", "--json"];
-        succeed(&berth(&holder, &retarget, FIRST_RUN));
-        commit(&holder, "other.rs", "work of the second unit\n");
-        assert_reservation_open(&berth(&holder, &["release", &ended, "--json"], FIRST_RUN));
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_CHECKPOINT_FOR_LANDING);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let landing = repo.recorded_lane(LANDING_LANE);
         let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         repo.git(&landing, &["merge", "--quiet", "--ff-only", &work]);
         let landed = berth(&holder, &["release", &ended, "--json"], FIRST_RUN);
@@ -9757,14 +9748,20 @@ mod merge_extent {
 
     fn checkpoint_fixture(template: LedgerTemplate) -> (IntegrationRepository, String, String) {
         let repo = IntegrationRepository::from_recorded_template(template);
+        let (id, tip) = recorded_checkpoint(repo.root());
+        (repo, id, tip)
+    }
+
+    /// Read the reservation and the commit of its checkpoint from a copied template.
+    fn recorded_checkpoint(root: &Path) -> (String, String) {
         let CheckpointWithLaterWork {
             reservation_id,
             checkpoint_tip,
         } = serde_json::from_slice(
-            &fs::read(repo.root().join(INTEGRATION_STATE)).expect("checkpoint state should read"),
+            &fs::read(root.join(INTEGRATION_STATE)).expect("checkpoint state should read"),
         )
         .expect("checkpoint state should decode");
-        (repo, reservation_id, checkpoint_tip)
+        (reservation_id, checkpoint_tip)
     }
 
     #[test]
@@ -10883,18 +10880,14 @@ mod merge_extent {
     fn assert_saved_orphan_waits_for_its_last_recorded_commit(
         missing_later_commit: MissingLaterCommit,
     ) {
-        let fixture = Repository::with_trunk_requester();
-        let trunk = fixture.trunk();
-        match missing_later_commit {
-            MissingLaterCommit::Detached => {
-                GIT.run(&fixture.holder, ["checkout", "--quiet", "--detach"]);
-            },
+        let template = match missing_later_commit {
+            MissingLaterCommit::Detached => SAVED_ON_DETACHED_HEAD,
             MissingLaterCommit::OnSecondBranch
             | MissingLaterCommit::BranchDeleted
-            | MissingLaterCommit::BranchMadeAgain => {},
-        }
-        let id = save_checkpoint(&fixture);
-        let saved = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+            | MissingLaterCommit::BranchMadeAgain => SAVED_ON_CLAIM_BRANCH,
+        };
+        let (fixture, id, saved) = Repository::with_saved_checkpoint(template);
+        let trunk = fixture.trunk();
         match missing_later_commit {
             MissingLaterCommit::OnSecondBranch => {
                 GIT.run(&fixture.holder, ["switch", "--quiet", "--create", "next"]);
@@ -10909,10 +10902,10 @@ mod merge_extent {
         remove_holder(&fixture);
         match missing_later_commit {
             MissingLaterCommit::OnSecondBranch | MissingLaterCommit::Detached => {},
-            MissingLaterCommit::BranchDeleted => GIT.run(trunk, ["branch", "-D", "holder"]),
+            MissingLaterCommit::BranchDeleted => GIT.run(trunk, ["branch", "-D", SAVED_HOLDER]),
             MissingLaterCommit::BranchMadeAgain => {
-                GIT.run(trunk, ["branch", "-D", "holder"]);
-                GIT.run(trunk, ["branch", "holder", &saved]);
+                GIT.run(trunk, ["branch", "-D", SAVED_HOLDER]);
+                GIT.run(trunk, ["branch", SAVED_HOLDER, &saved]);
             },
         }
         GIT.run(trunk, ["merge", "--quiet", "--ff-only", &saved]);
@@ -11195,6 +11188,21 @@ mod merge_extent {
         /// These cases need a foreign requester, but no third branch or checkout.
         fn with_trunk_requester() -> Self { Self::with_requester(EditRequester::Trunk) }
 
+        /// Copy a holder that saved a checkpoint, with `main` as the requester. Return the
+        /// reservation and the saved commit too.
+        fn with_saved_checkpoint(template: LedgerTemplate) -> (Self, String, String) {
+            let worktrees = tempdir().expect("worktree parent should exist");
+            let trunk_directory = template.instantiate_with_external_worktrees(worktrees.path());
+            let (id, saved) = recorded_checkpoint(trunk_directory.path());
+            let fixture = Self {
+                holder: worktrees.path().join(SAVED_HOLDER),
+                outsider: trunk_directory.path().to_path_buf(),
+                trunk_directory,
+                worktrees,
+            };
+            (fixture, id, saved)
+        }
+
         fn with_requester(requester: EditRequester) -> Self {
             let worktrees = tempdir().expect("worktree parent should exist");
             let holder = worktrees.path().join("holder");
@@ -11286,17 +11294,6 @@ mod merge_extent {
         write(root, path, contents);
         GIT.run(root, ["add", path]);
         GIT.run(root, ["commit", "--quiet", "-m", "fixture work"]);
-    }
-
-    fn berth(root: &Path, arguments: &[&str], run: &str) -> Output {
-        berth_command(BERTH)
-            .args(arguments)
-            .current_dir(root)
-            .env("CARGO_BERTH_RUN", run)
-            .env_remove("CARGO_BERTH_SESSION_ID")
-            .env_remove("CARGO_BERTH_BYPASS")
-            .output()
-            .expect("cargo-berth should run")
     }
 
     #[track_caller]
