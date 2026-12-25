@@ -80,21 +80,14 @@ impl<'a> SupersedingJudgments<'a> {
                 candidate = Some(row);
             }
         }
-        let Some(row) = candidate.filter(|row| row.ticket != finding.ticket) else {
+        // A held judgment says that the cell still has a fault, so it settles no older finding.
+        let Some(row) =
+            candidate.filter(|row| row.ticket != finding.ticket && row.verdict != Verdict::Held)
+        else {
             return Ok(NewerJudgment::NotJudgedAgain);
         };
         if holders.contains(&&row.fingerprint)
             || holders.is_empty() && finding.followed_at.is_empty()
-        {
-            return Ok(NewerJudgment::NotJudgedAgain);
-        }
-        // A held judgment settles an older finding only when its ticket has a finding at the cell.
-        if row.verdict == Verdict::Held
-            && !self
-                .ledger
-                .finding_paths(finding, &row.ticket)?
-                .iter()
-                .any(|held| path == if manifest { tip.crate_of(held) } else { held })
         {
             return Ok(NewerJudgment::NotJudgedAgain);
         }

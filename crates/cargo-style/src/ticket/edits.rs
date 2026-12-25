@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::assignment;
-use super::fold;
+use super::held;
 use super::store::Reply;
 use super::write_error::WriteError;
 use super::write_error::WriteError::Refused;
@@ -248,15 +248,7 @@ fn yield_path(
     {
         return Err(Refused(format!("{id}: path outside ticket")));
     }
-    db.execute(
-        "DELETE FROM main.judgments WHERE ticket=? AND path=?",
-        [id, path],
-    )?;
-    restore_members(db, id, now, path)?;
-    db.execute(
-        "DELETE FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled'",
-        [id, path],
-    )?;
+    remove_judgments(db, id, now, path)?;
     db.execute(
         "INSERT INTO main.ticket_yields VALUES(?,?,?)",
         [id, path, now],
@@ -264,24 +256,18 @@ fn yield_path(
     Ok(Some(released))
 }
 
-/// Make each member of the folds that this path yield removes live again.
-fn restore_members(db: &Connection, id: &str, now: &str, path: &str) -> Result<(), WriteError> {
-    let mut query = db.prepare(
-        "SELECT finding_id FROM main.held_findings WHERE duplicate_of IN
-         (SELECT finding_id FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled')",
-    )?;
-    // A restored member can itself be a fold that the yield removes, so read again.
-    loop {
-        let members = query
-            .query_map([id, path], |row| row.get(0))?
-            .collect::<Result<Vec<String>, _>>()?;
-        if members.is_empty() {
-            return Ok(());
-        }
-        for member in &members {
-            fold::restore(db, member, now)?;
-        }
+/// Remove the judgments of the ticket at this path, so the path is read again.
+/// The findings stay, and each finding that such a judgment withdrew opens first.
+fn remove_judgments(db: &Connection, id: &str, now: &str, path: &str) -> Result<(), WriteError> {
+    let judgments = db
+        .prepare("SELECT id FROM main.judgments WHERE ticket=? AND path=?")?
+        .query_map([id, path], |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    for judgment in judgments {
+        held::open_withdrawn_by(db, judgment, now)?;
+        db.execute("DELETE FROM main.judgments WHERE id=?", [judgment])?;
     }
+    Ok(())
 }
 
 fn yield_findings(
@@ -358,8 +344,9 @@ fn release_members(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
         params![facts::spaced_python_json(&remaining)?, now, id],
     )?;
+    trim_decisions(db, id, kept)?;
     if action != "refuse" {
-        trim(db, id, kept)?;
+        trim_rules(db, id, kept)?;
     }
     Ok(())
 }
@@ -429,22 +416,17 @@ pub(super) fn closure<'a>(
     Ok(result)
 }
 
-fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
+/// Keep only the decisions with a filed finding, and select a new primary decision when necessary.
+fn trim_decisions(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     let issues: BTreeSet<_> = kept
         .iter()
         .filter(|m| m.state == "filed")
         .map(|m| &m.proposal)
         .collect();
-    let rules: BTreeSet<_> = kept.iter().map(|m| &m.rule).collect();
-    let (names, pins, primary): (String, String, String) = db.query_row(
-        "SELECT rules,rule_blobs,proposal FROM main.tickets WHERE id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let mut names: Vec<String> = serde_json::from_str(&names)?;
-    let mut pins: BTreeMap<String, String> = serde_json::from_str(&pins)?;
-    names.retain(|rule| rules.contains(rule));
-    pins.retain(|rule, _| rules.contains(rule));
+    let primary: String =
+        db.query_row("SELECT proposal FROM main.tickets WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
     db.execute("DELETE FROM main.ticket_proposals WHERE ticket=? AND proposal NOT IN (SELECT value FROM json_each(?))",params![id,serde_json::to_string(&issues)?])?;
     if !issues.contains(&primary) {
         let issue = issues
@@ -455,6 +437,21 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
             [issue.as_str(), id],
         )?;
     }
+    Ok(())
+}
+
+/// Keep only the rules that a remaining finding has.
+fn trim_rules(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
+    let rules: BTreeSet<_> = kept.iter().map(|m| &m.rule).collect();
+    let (names, pins): (String, String) = db.query_row(
+        "SELECT rules,rule_blobs FROM main.tickets WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut names: Vec<String> = serde_json::from_str(&names)?;
+    let mut pins: BTreeMap<String, String> = serde_json::from_str(&pins)?;
+    names.retain(|rule| rules.contains(rule));
+    pins.retain(|rule, _| rules.contains(rule));
     db.execute(
         "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
         params![

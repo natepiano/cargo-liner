@@ -12,6 +12,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::fixture_ledger;
 use super::git_command;
 use super::process;
 use super::process::TestResult;
@@ -45,8 +46,9 @@ fn setup(repo: &Path) -> TestResult<Connection> {
     fs::write(repo.join("src/a.rs"), "pub fn alpha() {}")?;
     fs::write(repo.join("src/b.rs"), "pub fn beta() {}")?;
     let tip = commit(repo, "")?;
-    let db = Connection::open(repo.join("db"))?;
-    db.execute_batch(r#"
+    let db = fixture_ledger(
+        &repo.join("db"),
+        r#"
         CREATE TABLE tickets(id,state,kind,base,files,finding_ids);
         INSERT INTO tickets VALUES('1','assigned','proposal','','["src/a.rs"]','["a","b"]');
         CREATE TABLE ledger_revision(revision);
@@ -60,7 +62,8 @@ fn setup(repo: &Path) -> TestResult<Connection> {
         CREATE TABLE held_findings(finding_id,path,kind,before,after,state);
         INSERT INTO held_findings VALUES('a','src/a.rs','rename','Alpha','Rename src/a.rs to src/first.rs','filed'),
         ('b','src/b.rs','rename','Beta','Rename src/b.rs to src/second.rs','filed'),
-        ('c','src/c.rs','type','u8','u16','filed'),('d','src/d.rs','type','u8','u16','filed');"#)?;
+        ('c','src/c.rs','type','u8','u16','filed'),('d','src/d.rs','type','u8','u16','filed');"#,
+    )?;
     db.execute("INSERT INTO sync VALUES(1,?)", [tip])?;
     Ok(db)
 }

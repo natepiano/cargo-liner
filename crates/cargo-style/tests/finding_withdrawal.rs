@@ -52,11 +52,16 @@ fn finding_withdrawal(root: &Path) -> TestResult<Value> {
 }
 
 #[test]
-fn held_judgment_withdraws_only_when_its_ticket_has_a_finding_at_the_cell() -> TestResult<()> {
+fn held_judgment_withdraws_no_older_finding() -> TestResult<()> {
     let directory = fixture_tempdir("cargo-style-held-judgment-");
     let root = directory.path();
     let _ = python_reply(root)?;
     let db = Connection::open(root.join("ledger.sqlite"))?;
+    let assert_open = || -> TestResult<()> {
+        let reply = finding_withdrawal(root)?;
+        assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
+        assert_finding_ids(&reply["kept"], ["body-kept"])
+    };
     // The later ticket records "held", but it has no finding at either cell.
     assert_eq!(
         db.execute(
@@ -65,11 +70,9 @@ fn held_judgment_withdraws_only_when_its_ticket_has_a_finding_at_the_cell() -> T
         )?,
         4
     );
-    let reply = finding_withdrawal(root)?;
-    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
-    assert_finding_ids(&reply["kept"], ["body-kept"])?;
+    assert_open()?;
 
-    // A finding of the later ticket at a different cell does not count.
+    // The later ticket has a finding at a different cell.
     db.execute_batch(
         "CREATE TEMP TABLE newer AS SELECT * FROM held_findings
              WHERE finding_id IN ('judgment-withdrawn','judgment-kept');
@@ -77,30 +80,21 @@ fn held_judgment_withdraws_only_when_its_ticket_has_a_finding_at_the_cell() -> T
              build_ticket='',text='fn other_name() {}',before='other_name',path='src/stale.rs';
          INSERT INTO held_findings SELECT * FROM newer;",
     )?;
-    let reply = finding_withdrawal(root)?;
-    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
-    assert_finding_ids(&reply["kept"], ["body-kept"])?;
+    assert_open()?;
 
-    // A different finding at the cell counts in any state.
+    // The later ticket has a different finding at the cell, so the cell has two faults.
     db.execute_batch(
         "UPDATE held_findings SET path='src/withdrawn.rs' WHERE finding_id='newer-judgment-withdrawn';
          UPDATE held_findings SET path='src/kept.rs' WHERE finding_id='newer-judgment-kept';",
     )?;
-    let reply = finding_withdrawal(root)?;
-    assert_finding_ids(
-        &reply["withdrawn"],
-        ["body-withdrawn", "judgment-withdrawn"],
-    )?;
-    assert_finding_ids(&reply["kept"], ["body-kept", "judgment-kept"])?;
+    assert_open()?;
 
-    // A finding that is withdrawn into the older finding does not count.
+    // The finding of the later ticket is withdrawn into the older finding.
     db.execute_batch(
         "UPDATE held_findings SET state='withdrawn',duplicate_of=substr(finding_id,length('newer-')+1)
              WHERE ticket='newer';",
     )?;
-    let reply = finding_withdrawal(root)?;
-    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
-    assert_finding_ids(&reply["kept"], ["body-kept"])
+    assert_open()
 }
 
 fn assert_finding_ids<const N: usize>(entries: &Value, expected: [&str; N]) -> TestResult<()> {

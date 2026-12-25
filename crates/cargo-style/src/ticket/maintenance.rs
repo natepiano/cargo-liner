@@ -88,7 +88,16 @@ fn withdraw(db: &Connection, request: Withdrawal) -> Result<Reply, WriteError> {
     for finding in request.withdrawn {
         let id = &finding.identity;
         let judgment = match &finding.reason {
-            Reason::RuleBodyChanged(blob) if !blob.is_empty() => 0,
+            Reason::RuleBodyChanged(blob) if !blob.is_empty() => {
+                // The ledger accepts the withdrawal only after its record.
+                db.execute(
+                    "INSERT INTO main.rule_body_withdrawals
+                     SELECT finding_id,?2 FROM main.held_findings WHERE finding_id=?1
+                     ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
+                    [id, blob],
+                )?;
+                0
+            },
             Reason::SupersedingJudgment(key) if *key > 0 => *key,
             _ => return Err(Refused(format!("{id}: invalid withdrawal evidence"))),
         };
@@ -99,13 +108,6 @@ fn withdraw(db: &Connection, request: Withdrawal) -> Result<Reply, WriteError> {
             params![judgment,now,id],
         )? != 1 {
             return Err(Refused(format!("{id}: cannot withdraw this finding")));
-        }
-        if let Reason::RuleBodyChanged(blob) = finding.reason {
-            db.execute(
-                "INSERT INTO main.rule_body_withdrawals VALUES (?,?)
-                 ON CONFLICT(finding_id) DO UPDATE SET rule_blob=excluded.rule_blob",
-                [id, &blob],
-            )?;
         }
     }
     Ok(Reply::Applied)

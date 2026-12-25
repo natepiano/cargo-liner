@@ -669,7 +669,7 @@ fn next_waives_only_settled_decision_findings() -> TestResult<()> {
 }
 
 #[test]
-fn next_waives_at_a_held_judgment_only_when_its_ticket_has_a_finding() -> TestResult<()> {
+fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
     let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-waive-later-judgment")?
@@ -693,34 +693,39 @@ fn next_waives_at_a_held_judgment_only_when_its_ticket_has_a_finding() -> TestRe
         Ok(serde_json::from_slice(&output.stdout)?)
     };
     let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    // The later judgment of ticket 2 settles the approved finding.
+    assert_eq!(reply()?["effects"][0], expected[0]);
     // Ticket 2 records "held", but it has no finding at the cell.
     assert_eq!(
         ledger.execute("UPDATE judgments SET verdict='held' WHERE ticket='2'", [])?,
         1
     );
-    let waiting = reply()?;
-    let effects = waiting["effects"].as_array().ok_or("missing effects")?;
-    assert!(
-        effects.iter().all(|effect| effect["kind"] != "waive"),
-        "{effects:?}"
-    );
-    let notes = waiting["notes"].as_array().ok_or("missing notes")?;
-    assert!(
-        notes.iter().any(|note| note["kind"] == "finding_wait"
-            && note["path"] == "crates/alpha/src/lib.rs"
-            && note["reason"] == "changed since it was judged"),
-        "{notes:?}"
-    );
+    let assert_waiting = || -> TestResult<()> {
+        let waiting = reply()?;
+        let effects = waiting["effects"].as_array().ok_or("missing effects")?;
+        assert!(
+            effects.iter().all(|effect| effect["kind"] != "waive"),
+            "{effects:?}"
+        );
+        let notes = waiting["notes"].as_array().ok_or("missing notes")?;
+        assert!(
+            notes.iter().any(|note| note["kind"] == "finding_wait"
+                && note["path"] == "crates/alpha/src/lib.rs"
+                && note["reason"] == "changed since it was judged"),
+            "{notes:?}"
+        );
+        Ok(())
+    };
+    assert_waiting()?;
 
-    // A different finding of ticket 2 at the cell settles the approved finding.
+    // A different finding of ticket 2 at the cell is a second fault.
     ledger.execute_batch(
         "CREATE TEMP TABLE newer AS SELECT * FROM held_findings;
          UPDATE newer SET finding_id='0000000000000002',ticket='2',state='waived',proposal='',
              after='u16';
          INSERT INTO held_findings SELECT * FROM newer;",
     )?;
-    assert_eq!(reply()?["effects"][0], expected[0]);
-    Ok(())
+    assert_waiting()
 }
 
 #[test]

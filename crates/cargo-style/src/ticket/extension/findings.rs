@@ -246,37 +246,16 @@ fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
     if !missing.is_empty() {
         return Ok(json!({"pins":missing}));
     }
+    // A held judgment says that the cell still has a fault, so it settles no older finding.
     if latest.is_null()
+        || latest[1] == "held"
         || latest[2] == request.ticket
         || holder.contains(&latest[3])
         || (holder.is_empty() && !followed)
     {
         return Ok(Value::Null);
     }
-    if latest[1] == "held" && !holds_finding(db, &request, &latest[2], cell)? {
-        return Ok(Value::Null);
-    }
     Ok(json!({"row":latest,"cell":cell}))
-}
-
-/// Tell whether the ticket has a finding, in any state, for the same rule and cell.
-/// A finding that is withdrawn into the older finding does not count.
-fn holds_finding(
-    db: &Connection,
-    request: &LaterJudgment,
-    ticket: &Value,
-    cell: &str,
-) -> Result<bool, WriteError> {
-    let mut query =
-        db.prepare("SELECT path FROM held_findings WHERE rule=? AND ticket=? AND duplicate_of!=?")?;
-    let mut rows = query.query(params![request.rule, ticket.as_str(), request.id])?;
-    while let Some(row) = rows.next()? {
-        let path: String = row.get(0)?;
-        if cell_owner(&path, &request.tier, &request.scope, &request.crates) == cell {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
