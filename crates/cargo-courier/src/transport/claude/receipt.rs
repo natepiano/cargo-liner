@@ -2,8 +2,10 @@
 //!
 //! Claude adds each input that a conversation takes to the transcript of that conversation. An idle
 //! conversation gets a `user` record. A conversation at work gets an `attachment` record when its
-//! running step ends. The records of the input queue prove nothing, because an input can leave the
-//! queue without an arrival.
+//! running step ends.
+//!
+//! The `enqueue` record comes before them. It proves only that the input queue got the input,
+//! because an input can leave the queue without an arrival.
 
 use std::fs;
 use std::io::Error;
@@ -36,13 +38,32 @@ use crate::transport::StopReason;
 
 /// One record of a transcript that holds an input. Each other record has another form.
 #[derive(Deserialize)]
-struct InputRecord {
-    #[serde(rename = "sessionId")]
-    session: String,
-    #[serde(rename = "isSidechain")]
-    thread:  Thread,
-    #[serde(flatten)]
-    input:   Input,
+#[serde(tag = "type", rename_all = "kebab-case")]
+enum InputRecord {
+    /// The conversation was idle.
+    User {
+        #[serde(rename = "sessionId")]
+        session: String,
+        #[serde(rename = "isSidechain")]
+        thread:  Thread,
+        message: Message,
+        origin:  Origin,
+    },
+    /// The conversation was at work.
+    Attachment {
+        #[serde(rename = "sessionId")]
+        session:    String,
+        #[serde(rename = "isSidechain")]
+        thread:     Thread,
+        attachment: Attachment,
+    },
+    /// The input queue changed.
+    QueueOperation {
+        #[serde(rename = "sessionId")]
+        session:   String,
+        operation: Operation,
+        content:   String,
+    },
 }
 
 /// The part of a conversation that a record belongs to.
@@ -59,15 +80,6 @@ impl From<bool> for Thread {
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Input {
-    /// The conversation was idle.
-    User { message: Message, origin: Origin },
-    /// The conversation was at work.
-    Attachment { attachment: Attachment },
-}
-
-#[derive(Deserialize)]
 struct Message {
     content: String,
 }
@@ -78,11 +90,25 @@ enum Attachment {
     QueuedCommand { prompt: String, origin: Origin },
 }
 
+/// A change of the input queue. Each other change proves nothing.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Operation {
+    Enqueue,
+}
+
 /// The sender of an input. Claude sets it, so the text of another input cannot imitate it.
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Origin {
     Peer,
+}
+
+/// What one record shows about an input.
+enum Trace {
+    Read,
+    Queued,
+    Absent,
 }
 
 /// The input that a submission makes in the transcript of its recipient.
@@ -99,29 +125,45 @@ impl ExpectedInput<'_> {
         smallest_check((json.len() as u64).saturating_sub(JSON_QUOTES))
     }
 
-    fn is_in(&self, record: &[u8]) -> bool {
-        let Ok(InputRecord {
-            session,
-            thread: Thread::Main,
-            input,
-        }) = serde_json::from_slice(record)
-        else {
-            return false;
+    fn trace_in(&self, record: &[u8]) -> Trace {
+        let Ok(record) = serde_json::from_slice::<InputRecord>(record) else {
+            return Trace::Absent;
         };
-        let text = match input {
-            Input::User {
+        let (session, text, trace) = match record {
+            InputRecord::User {
+                session,
+                thread: Thread::Main,
                 message: Message { content },
                 origin: Origin::Peer,
-            } => content,
-            Input::Attachment {
+            } => (session, content, Trace::Read),
+            InputRecord::Attachment {
+                session,
+                thread: Thread::Main,
                 attachment:
                     Attachment::QueuedCommand {
                         prompt,
                         origin: Origin::Peer,
                     },
-            } => prompt,
+            } => (session, prompt, Trace::Read),
+            InputRecord::QueueOperation {
+                session,
+                operation: Operation::Enqueue,
+                content,
+            } => (session, content, Trace::Queued),
+            InputRecord::User {
+                thread: Thread::Side,
+                ..
+            }
+            | InputRecord::Attachment {
+                thread: Thread::Side,
+                ..
+            } => return Trace::Absent,
         };
-        session == self.session && peer_body(&text) == Some(self.body.as_str())
+        if session == self.session && peer_body(&text) == Some(self.body.as_str()) {
+            trace
+        } else {
+            Trace::Absent
+        }
     }
 }
 
@@ -147,8 +189,9 @@ pub(super) fn transcript_end(
 }
 
 /// Looks for the input of `text` in the records after `cursor`, and moves `cursor` after the
-/// records that are not the input. `cursor` stays before the input, so a repeated check gives the
-/// same answer.
+/// records that do not confirm it. `cursor` stays before the record that confirms the input, so a
+/// repeated check also gives `ReceiptCheck::Confirmed`. It moves after the record of the input
+/// queue, so the caller keeps the answer `ReceiptCheck::Queued`.
 pub(super) fn check(
     cursor: &mut Cursor,
     session: &str,
@@ -170,35 +213,48 @@ pub(super) fn check(
     let mut found = ReceiptCheck::NotFound;
     loop {
         let result = file_tail::read_records(cursor, limits, budget, |record| {
-            if expected.is_in(record) {
-                found = ReceiptCheck::Confirmed;
-                Visit::Stop
-            } else {
-                Visit::Continue
+            match expected.trace_in(record) {
+                Trace::Read => {
+                    found = ReceiptCheck::Confirmed;
+                    return Visit::Stop;
+                },
+                Trace::Queued => found = ReceiptCheck::Queued,
+                Trace::Absent => {},
             }
+            Visit::Continue
         });
-        let (next, answer) = match result {
+        let reason = match result {
             Ok(_) if found == ReceiptCheck::Confirmed => return found,
-            Ok(next) => (next, found),
+            Ok(next) => {
+                *cursor = next;
+                return found;
+            },
             // The record is too large for the input, so the input can only be after it.
             Err(TailStop::OversizedRecord(next)) if readable >= smallest_check => {
                 *cursor = next;
                 continue;
             },
-            Err(TailStop::Allowance(next)) => (next, ReceiptCheck::Stopped(StopReason::Allowance)),
-            Err(TailStop::Deadline(next)) => (next, ReceiptCheck::Stopped(StopReason::Deadline)),
-            // The record can be the input. The cursor stays before it for a check that can read it.
-            Err(TailStop::OversizedRecord(_)) => {
-                return ReceiptCheck::Stopped(StopReason::OversizedRecord);
+            Err(TailStop::Allowance(next)) => {
+                *cursor = next;
+                StopReason::Allowance
             },
-            Err(TailStop::Replaced) => return ReceiptCheck::Stopped(StopReason::Replaced),
-            Err(TailStop::Truncated) => return ReceiptCheck::Stopped(StopReason::Truncated),
-            Err(TailStop::PositionLost) => return ReceiptCheck::Stopped(StopReason::PositionLost),
-            Err(TailStop::Compressed) => return ReceiptCheck::Stopped(StopReason::Compressed),
-            Err(TailStop::Io(_)) => return ReceiptCheck::Stopped(StopReason::Unreadable),
+            Err(TailStop::Deadline(next)) => {
+                *cursor = next;
+                StopReason::Deadline
+            },
+            // The record can be the input. The cursor stays before it for a check that can read it.
+            Err(TailStop::OversizedRecord(_)) => StopReason::OversizedRecord,
+            Err(TailStop::Replaced) => StopReason::Replaced,
+            Err(TailStop::Truncated) => StopReason::Truncated,
+            Err(TailStop::PositionLost) => StopReason::PositionLost,
+            Err(TailStop::Compressed) => StopReason::Compressed,
+            Err(TailStop::Io(_)) => StopReason::Unreadable,
         };
-        *cursor = next;
-        return answer;
+        return if found == ReceiptCheck::Queued {
+            found
+        } else {
+            ReceiptCheck::Stopped(reason)
+        };
     }
 }
 

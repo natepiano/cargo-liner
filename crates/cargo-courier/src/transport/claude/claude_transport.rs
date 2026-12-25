@@ -7,19 +7,26 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::approved_delivery::ApprovedDelivery;
+use super::constants::MAX_SEARCH_BYTES;
+use super::constants::UDS_PREFIX;
 use super::endpoint::Endpoint;
 use super::endpoint::EndpointError;
+use super::frame::Sender;
 use super::live_session;
 use super::live_session::SessionError;
 use super::peer::PeerError;
 use super::receipt;
 use super::request::PendingRequest;
+use super::send_limit::Pair;
+use super::send_limit::Place;
+use super::send_limit::SendLimit;
 use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
 use crate::identity::NativeId;
+use crate::message::Timestamp;
 use crate::process::ProcessError;
 use crate::routing;
 use crate::routing::Duty;
@@ -42,6 +49,7 @@ pub(in crate::transport) struct ClaudeTransport<'settings> {
     settings:    &'settings Settings,
     /// The folder of the sockets.
     run_root:    PathBuf,
+    send_limit:  SendLimit,
     /// The folder of the Claude session records.
     sessions:    PathBuf,
     /// The staff record.
@@ -55,6 +63,7 @@ impl<'settings> ClaudeTransport<'settings> {
         Ok(Self {
             settings,
             run_root: constants::run_root()?,
+            send_limit: SendLimit::new(&constants::state_root()?),
             sessions: constants::session_records()?,
             staff: constants::staff_record()?,
             transcripts: constants::transcripts()?,
@@ -66,7 +75,23 @@ impl<'settings> ClaudeTransport<'settings> {
         routing::duty_holder(Duty::ClaudeDelivery, &self.staff, self.settings, budget)
     }
 
+    /// The address of the socket of the Courier session.
+    fn courier_address(
+        &self,
+        courier: &Endpoint,
+        budget: &mut Budget,
+    ) -> Result<String, RejectionReason> {
+        let socket =
+            live_session::courier_socket(&self.sessions, courier, budget).map_err(|error| {
+                nothing_written(anyhow::Error::from(error).context("the session of the Courier"))
+            })?;
+        Ok(format!("{UDS_PREFIX}{}", socket.display()))
+    }
+
     /// Gets the request of the Courier for `submission` and forwards it one time.
+    ///
+    /// Each use of the send limit reads the clock, and not the time of the command, because the
+    /// wait for the Courier is between them.
     fn deliver(
         &self,
         route: &ClaudeRoute,
@@ -76,6 +101,20 @@ impl<'settings> ClaudeTransport<'settings> {
     ) -> Result<SubmitResult, RejectionReason> {
         let endpoint =
             Endpoint::of_holder(&self.run_root, &route.courier, budget).map_err(nothing_written)?;
+        let recipient_id = route.session.0.as_str();
+        let courier_address = self.courier_address(&endpoint, budget)?;
+        let pair = Pair {
+            address:   &courier_address,
+            recipient: recipient_id,
+        };
+        // A Courier with no free place does not wake.
+        if let Place::Later(at) = self
+            .send_limit
+            .check(pair, Timestamp::now, budget)
+            .map_err(nothing_written)?
+        {
+            return Ok(SubmitResult::Later(at));
+        }
         let mut request =
             PendingRequest::open(&self.run_root, &endpoint, submission).map_err(nothing_written)?;
         endpoint
@@ -84,13 +123,21 @@ impl<'settings> ClaudeTransport<'settings> {
         let delivery = ApprovedDelivery::receive(&mut request, &submission.text, budget)
             .map_err(no_request)?;
 
-        let recipient = live_session::find(&self.sessions, &route.session.0, budget)
-            .map_err(nothing_written)?;
+        let recipient = live_session::find(&self.sessions, recipient_id, budget)?;
         // The duty can move to another Courier while the request waits.
         if self.courier(budget).map_err(nothing_written)? != route.courier {
             return Err(nothing_written(EndpointError::OtherCourier));
         }
-        Ok(delivery.forward(&recipient, before_write, budget))
+        let address = match delivery.sender() {
+            Sender::Unnamed => courier_address,
+            Sender::Address(address) => address.clone(),
+        };
+        let pair = Pair {
+            address:   &address,
+            recipient: recipient_id,
+        };
+        let take_place = |budget: &mut Budget| self.send_limit.take(pair, Timestamp::now, budget);
+        Ok(delivery.forward(&recipient, take_place, before_write, budget))
     }
 }
 
@@ -210,8 +257,18 @@ impl From<SessionError> for RouteError {
     fn from(error: SessionError) -> Self {
         match error {
             SessionError::NotLive => Self::NotLive,
+            SessionError::TooManyBytes => Self::SessionRecordsTooLarge(MAX_SEARCH_BYTES),
             SessionError::Stopped(error) => error.into(),
             error => Self::Read(Error::other(error)),
+        }
+    }
+}
+
+impl From<SessionError> for RejectionReason {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::TooManyBytes => Self::SessionRecordsTooLarge(MAX_SEARCH_BYTES),
+            error => nothing_written(error),
         }
     }
 }
@@ -272,13 +329,17 @@ mod tests {
     use super::Duty;
     use super::Endpoint;
     use super::NativeId;
+    use super::Pair;
+    use super::Place;
     use super::PreWrite;
     use super::ProvenRoute;
     use super::ReceiptCheck;
     use super::RejectionReason;
     use super::RouteError;
+    use super::SendLimit;
     use super::Settings;
     use super::SubmitResult;
+    use super::Timestamp;
     use super::Transport;
     use super::receipt;
     use crate::budget::tests;
@@ -286,6 +347,8 @@ mod tests {
     use crate::cli::arguments::Arguments;
     use crate::constants::PROGRAM;
     use crate::identity::DeliveryId;
+    use crate::mailbox::fixture as mailbox_fixture;
+    use crate::message::notice;
     use crate::process as system_process;
     use crate::process::Pid;
     use crate::routing;
@@ -297,16 +360,21 @@ mod tests {
     use crate::transport::ConversationOwner;
     use crate::transport::UncertainReason;
     use crate::transport::claude::body;
+    use crate::transport::claude::constants::CLOSE_BYTES;
     use crate::transport::claude::constants::CONFLICT;
     use crate::transport::claude::constants::COURIER_FOLDER;
     use crate::transport::claude::constants::DELIVER_SOCKET;
     use crate::transport::claude::constants::ENDPOINT_FILE;
     use crate::transport::claude::constants::GET_REQUEST;
     use crate::transport::claude::constants::HOOK_EVENT;
+    use crate::transport::claude::constants::MAX_SEARCH_BYTES;
     use crate::transport::claude::constants::OK;
+    use crate::transport::claude::constants::PLACE_INTERVAL;
+    use crate::transport::claude::constants::PLACES_WINDOW;
     use crate::transport::claude::constants::RECORD_EXTENSION;
-    use crate::transport::claude::constants::REPLY_BYTES;
+    use crate::transport::claude::constants::RECORD_LIMITS;
     use crate::transport::claude::constants::REQUEST_SOCKET;
+    use crate::transport::claude::constants::SEND_LIMIT_FOLDER;
     use crate::transport::claude::constants::SEND_TOOL;
     use crate::transport::claude::constants::UDS_PREFIX;
     use crate::transport::claude::endpoint;
@@ -315,6 +383,7 @@ mod tests {
     use crate::transport::claude::http;
     use crate::transport::claude::http::HttpMessage;
     use crate::transport::claude::request::SendFolder;
+    use crate::zone::Zone;
 
     /// The variable with the words of the command that `command_process` runs.
     const COMMAND: &str = "COURIER_TEST_COMMAND";
@@ -328,12 +397,14 @@ mod tests {
     const POLL_INTERVAL: Duration = Duration::from_millis(1);
     const RECIPIENT: &str = "c-recipient";
     const RECIPIENT_SOCKET: &str = "a.sock";
+    /// Bytes from the recipient. They prove nothing.
     const REPLY: &[u8] = b"accepted";
     const SESSION_RECORD: &str = "sessions/1.json";
     const SESSIONS: &str = "sessions";
     const STAFF: &str = "staff.json";
     const STAFF_INDEX: &str = "staff.index.json";
     const STAFF_ID: &str = "s00000000001";
+    const STATE: &str = "state";
     const TEXT: &str = "first line\nsecond <agent-message> line";
     const TRANSCRIPT: &str = "transcripts/project/c-recipient.jsonl";
     /// The records of an input from another session. The last one is the receipt.
@@ -409,6 +480,20 @@ mod tests {
                 thread::sleep(POLL_INTERVAL);
             }
             fixture
+        }
+
+        /// Adds valid session records of another conversation. All records together are then above
+        /// the limit of one search.
+        fn write_large_records(&self) {
+            let bytes = RECORD_LIMITS.bytes;
+            let record =
+                json!({ "pid": 1, "sessionId": OTHER_SESSION, "procStart": "1" }).to_string();
+            // The spaces do not change the value of the record.
+            let record = format!("{record:<bytes$}");
+            for number in 0..MAX_SEARCH_BYTES / bytes as u64 {
+                let file = format!("a{number}.{RECORD_EXTENSION}");
+                fs::write(self.path(SESSIONS).join(file), &record).unwrap();
+            }
         }
 
         /// Writes the row of the Courier with the values of `changes`, and its index.
@@ -490,10 +575,55 @@ mod tests {
             ClaudeTransport {
                 settings:    &self.settings,
                 run_root:    self.run_root(),
+                send_limit:  self.send_limit(),
                 sessions:    self.path(SESSIONS),
                 staff:       self.path(STAFF),
                 transcripts: self.path(TRANSCRIPTS),
             }
+        }
+
+        fn send_limit(&self) -> SendLimit { SendLimit::new(&self.path(STATE)) }
+
+        /// Takes each place of the Courier at the recipient. A place at a much later time leaves
+        /// a time that counts as full.
+        fn take_places(&self) {
+            let address = format!("{UDS_PREFIX}{}", self.path(RECIPIENT_SOCKET).display());
+            let pair = Pair {
+                address:   &address,
+                recipient: RECIPIENT,
+            };
+            let later = Timestamp::now().plus(2 * PLACES_WINDOW);
+            let place = self
+                .send_limit()
+                .take(pair, || later, &mut tests::ample())
+                .unwrap();
+            assert_eq!(place, Place::Free);
+        }
+
+        /// The time in each file of the send limit. A pair that never took a place has no file.
+        fn limit_times(&self) -> Vec<Timestamp> {
+            fs::read_dir(self.path(STATE).join(SEND_LIMIT_FOLDER))
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.extension()
+                        .is_some_and(|name| name == RECORD_EXTENSION)
+                })
+                .map(|path| {
+                    let record: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                    Timestamp::try_from(record["time"].as_str().unwrap()).unwrap()
+                })
+                .collect()
+        }
+
+        /// Requires that one submission took one place. It began at `start` or later.
+        fn assert_one_place(&self, start: Timestamp) {
+            let taken = start.plus(PLACE_INTERVAL)..=Timestamp::now().plus(PLACE_INTERVAL);
+            let times = self.limit_times();
+            assert!(
+                matches!(times[..], [time] if taken.contains(&time)),
+                "{times:?}"
+            );
         }
 
         fn prove(&self, native_id: &str) -> Result<ProvenRoute, RouteError> {
@@ -510,8 +640,17 @@ mod tests {
 
         /// Submits `TEXT` while `act` does the work of the Courier.
         fn submit(&self, answer: PreWrite, act: impl FnOnce(&Courier<'_>)) -> SubmitResult {
+            self.submit_text(TEXT, answer, act)
+        }
+
+        fn submit_text(
+            &self,
+            text: &str,
+            answer: PreWrite,
+            act: impl FnOnce(&Courier<'_>),
+        ) -> SubmitResult {
             let route = self.route();
-            let submission = fixture::submission(TEXT);
+            let submission = fixture::submission(text);
             let result = thread::scope(|scope| {
                 let sender = scope.spawn(|| {
                     self.transport()
@@ -565,7 +704,7 @@ mod tests {
             .env("NOTIFIER_SESSIONS_DIR", path(SESSIONS))
             .env("STAFF_FILE", path(STAFF))
             .env("XDG_RUNTIME_DIR", folder.path())
-            .env("XDG_STATE_HOME", path("state"))
+            .env("XDG_STATE_HOME", path(STATE))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -662,11 +801,11 @@ mod tests {
             UnixStream::connect(address.strip_prefix(UDS_PREFIX).unwrap()).unwrap()
         }
 
-        /// Delivers `frame` as `session.send` does and gives the reply.
+        /// Delivers `frame` as `session.send` does and gives what comes back.
         fn deliver(&self, frame: &[u8]) -> Vec<u8> { exchange(self.connect(), frame) }
     }
 
-    /// A connection that is refused gives an empty reply.
+    /// Sends `bytes` and gives each byte that comes until the end of the connection.
     fn exchange(mut stream: UnixStream, bytes: &[u8]) -> Vec<u8> {
         let mut reply = Vec::new();
         let _ = stream
@@ -684,6 +823,25 @@ mod tests {
             matches!(
                 result,
                 SubmitResult::Rejected(RejectionReason::NoRequest(_))
+            ),
+            "{result:?}"
+        );
+    }
+
+    /// Requires a complete write with no proof of an arrival.
+    fn assert_unproven(result: &SubmitResult) {
+        assert_eq!(*result, SubmitResult::Uncertain(UncertainReason::Unproven));
+    }
+
+    /// Requires that nothing went out and that the next place is free after one interval. The
+    /// submission began at `start` or later.
+    fn assert_later(result: &SubmitResult, start: Timestamp) {
+        let end = Timestamp::now();
+        assert!(
+            matches!(
+                result,
+                SubmitResult::Later(at)
+                    if (start.plus(PLACE_INTERVAL)..=end.plus(PLACE_INTERVAL)).contains(at)
             ),
             "{result:?}"
         );
@@ -713,7 +871,8 @@ mod tests {
         let mut timed = TimedStream::new(&stream, deadline);
         let mut bytes = Vec::new();
         timed.read_to_end(&mut bytes).unwrap();
-        // A sender that stopped does not read the reply, and a sender reads no more than its limit.
+        // A sender that stopped does not read these bytes, and a sender reads no more than its
+        // limit.
         let _ = timed.write_all(reply);
         bytes
     }
@@ -722,6 +881,7 @@ mod tests {
     fn an_approved_request_arrives_one_time_with_its_exact_bytes() {
         let fixture = Fixture::new();
         let frame = frame_of(TEXT);
+        let start = Timestamp::now();
         let result = fixture.submit(PreWrite::Proceed, |courier| {
             assert_eq!(courier.request["message"], TEXT);
             assert_eq!(courier.get_request().start_line, CONFLICT);
@@ -733,30 +893,45 @@ mod tests {
             drop(courier.connect());
             let first = courier.connect();
             let second = courier.connect();
-            let mut replies = thread::scope(|scope| {
+            let replies = thread::scope(|scope| {
                 let frame = &frame;
                 let calls =
                     [first, second].map(|stream| scope.spawn(move || exchange(stream, frame)));
                 assert_eq!(receive(&fixture.recipient, REPLY), *frame);
                 calls.map(|call| call.join().unwrap())
             });
-            // The sender takes one of the two connections.
-            replies.sort_unstable();
-            assert_eq!(replies, [&b""[..], REPLY]);
+            // The sender takes one of the two connections. The Courier gets only the end of each.
+            assert_eq!(replies, [b"", b""]);
         });
-        assert!(matches!(result, SubmitResult::Submitted), "{result:?}");
+        assert_unproven(&result);
         fixture.assert_no_arrival();
+        fixture.assert_one_place(start);
     }
 
     #[test]
-    fn a_request_without_a_usable_reply_is_uncertain() {
+    fn a_group_of_messages_takes_one_place() {
+        let fixture = Fixture::new();
+        let messages = [TEXT, TEXT].map(mailbox_fixture::message);
+        let text = notice::grouped(&messages, DeliveryId::new(), &Zone::UTC);
+        let frame = frame_of(&text);
+        let start = Timestamp::now();
+        let result = fixture.submit_text(&text, PreWrite::Proceed, |courier| {
+            courier.approve();
+            thread::scope(|scope| {
+                scope.spawn(|| courier.deliver(&frame));
+                assert_eq!(receive(&fixture.recipient, b""), frame);
+            });
+        });
+        assert_unproven(&result);
+        fixture.assert_one_place(start);
+    }
+
+    #[test]
+    fn a_complete_write_is_uncertain_also_when_the_recipient_sends_bytes() {
         let fixture = Fixture::new();
         let frame = frame_of(TEXT);
-        let large = vec![b'a'; REPLY_BYTES + 1];
-        for (reply, reason) in [
-            (&b""[..], UncertainReason::Disconnected),
-            (large.as_slice(), UncertainReason::UnknownReply),
-        ] {
+        let large = vec![b'a'; CLOSE_BYTES + 1];
+        for reply in [&b""[..], REPLY, large.as_slice()] {
             let result = fixture.submit(PreWrite::Proceed, |courier| {
                 courier.approve();
                 thread::scope(|scope| {
@@ -765,8 +940,55 @@ mod tests {
                     assert_eq!(courier_reply.join().unwrap(), b"");
                 });
             });
-            assert_eq!(result, SubmitResult::Uncertain(reason));
+            assert_unproven(&result);
         }
+        fixture.assert_no_arrival();
+    }
+
+    #[test]
+    fn a_full_pair_opens_no_request() {
+        let fixture = Fixture::new();
+        let route = fixture.route();
+        fixture.take_places();
+        let start = Timestamp::now();
+        let submission = fixture::submission(TEXT);
+        let result = fixture.transport().submit(
+            &route,
+            &submission,
+            &|| PreWrite::Proceed,
+            &mut tests::ample(),
+        );
+        assert_later(&result, start);
+        fixture.assert_no_arrival();
+
+        // The next line of `listen` is the one of the next request.
+        fs::remove_dir_all(fixture.path(STATE)).unwrap();
+        let result = fixture.submit(PreWrite::Stop, |courier| {
+            assert_ne!(
+                courier.socket,
+                SendFolder::new(&fixture.run_root(), submission.delivery).request_socket()
+            );
+            courier.approve();
+            courier.deliver(&frame_of(TEXT));
+        });
+        assert!(
+            matches!(result, SubmitResult::Rejected(RejectionReason::Stopped)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_place_that_is_gone_at_the_write_gives_later() {
+        let fixture = Fixture::new();
+        let start = Timestamp::now();
+        let result = fixture.submit(PreWrite::Proceed, |courier| {
+            courier.approve();
+            fixture.take_places();
+            assert_eq!(courier.deliver(&frame_of(TEXT)), b"");
+        });
+        assert_later(&result, start);
+        // The connection is there before the place, and it carries no byte.
+        assert_eq!(receive(&fixture.recipient, REPLY), b"");
         fixture.assert_no_arrival();
     }
 
@@ -809,11 +1031,13 @@ mod tests {
         let fixture = Fixture::new();
         for (number, act) in cases.into_iter().enumerate() {
             let result = fixture.submit(PreWrite::Proceed, |courier| {
+                drop(courier.connect());
                 assert_eq!(act(courier), b"", "case {number}");
             });
             assert_no_request(&result);
         }
         fixture.assert_no_arrival();
+        assert_eq!(fixture.limit_times(), [] as [Timestamp; 0]);
     }
 
     #[test]
@@ -856,10 +1080,10 @@ mod tests {
             thread::scope(|scope| {
                 let reply = scope.spawn(|| courier.deliver(&frame));
                 assert_eq!(receive(&fixture.recipient, REPLY), frame);
-                assert_eq!(reply.join().unwrap(), REPLY);
+                assert_eq!(reply.join().unwrap(), b"");
             });
         });
-        assert!(matches!(result, SubmitResult::Submitted), "{result:?}");
+        assert_unproven(&result);
     }
 
     #[test]
@@ -922,6 +1146,8 @@ mod tests {
         );
         // The connection is there before the last answer of the caller, and it carries no byte.
         assert_eq!(receive(&fixture.recipient, REPLY), b"");
+        // The stop came after the place, so it costs one.
+        assert_eq!(fixture.limit_times().len(), 1);
 
         let result = fixture.submit(PreWrite::Proceed, |courier| {
             courier.approve();
@@ -1032,6 +1258,30 @@ mod tests {
         assert!(matches!(
             fixture.prove(&recipient),
             Err(RouteError::StaleEndpoint)
+        ));
+    }
+
+    #[test]
+    fn session_records_above_the_byte_limit_stop_the_submission_and_the_route() {
+        let fixture = Fixture::new();
+        // The records are too large only after the proof of the route.
+        let result = fixture.submit(PreWrite::Proceed, |courier| {
+            courier.approve();
+            fixture.write_large_records();
+            assert_eq!(courier.deliver(&frame_of(TEXT)), b"");
+        });
+        assert!(
+            matches!(
+                result,
+                SubmitResult::Rejected(RejectionReason::SessionRecordsTooLarge(131_072))
+            ),
+            "{result:?}"
+        );
+        fixture.assert_no_arrival();
+
+        assert!(matches!(
+            fixture.prove(&format!("session:{RECIPIENT}")),
+            Err(RouteError::SessionRecordsTooLarge(131_072))
         ));
     }
 

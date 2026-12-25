@@ -90,7 +90,8 @@ impl From<&ClaimFacts> for AttemptKind {
 /// When the mail of a claim that was not submitted can go again.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum GiveBack {
-    /// The mail cannot go now. A retry goes at this time.
+    /// The mail cannot go now. A retry goes at this time. The mail of a first attempt keeps no
+    /// time, so the caller gives it to the next wake.
     At(Timestamp),
     /// An error stopped the attempt. A retry waits again for the delay of the attempt before it.
     Failed,

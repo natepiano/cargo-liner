@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::agenda::Agenda;
+use super::agenda::Undone;
+use super::agenda::Wait;
 use super::agenda::Work;
 use super::batch;
 use super::constants::MAILBOX_OPTION;
@@ -148,6 +150,8 @@ enum Progress {
     Moved,
     /// The work has a new time, or another process has it.
     Waits,
+    /// The route takes the work from this time.
+    WaitsUntil(Timestamp),
     /// No route or no slot takes the work now.
     Blocked,
 }
@@ -198,9 +202,19 @@ impl Pass<'_> {
                     }
                 },
                 Ok(Progress::Waits) => {},
-                Ok(Progress::Blocked) => undone.push(work),
+                Ok(Progress::WaitsUntil(free)) => undone.push(Undone {
+                    work,
+                    wait: Wait::Until(free),
+                }),
+                Ok(Progress::Blocked) => undone.push(Undone {
+                    work,
+                    wait: Wait::RepairInterval,
+                }),
                 Err(error) => {
-                    undone.push(work);
+                    undone.push(Undone {
+                        work,
+                        wait: Wait::RepairInterval,
+                    });
                     result = result.and(Err(error));
                 },
             }
@@ -208,7 +222,10 @@ impl Pass<'_> {
                 if advance == PassAdvance::Stuck {
                     // A pass at once would stop at the same work. Limit: when this work never moves
                     // and always uses the whole time, the work after it never runs.
-                    undone.extend(due);
+                    undone.extend(due.into_iter().map(|work| Undone {
+                        work,
+                        wait: Wait::RepairInterval,
+                    }));
                 }
                 break;
             }
@@ -308,7 +325,7 @@ impl Pass<'_> {
     /// The hold can change during the pass, so the facts about the recipient are read again under
     /// the lock. After an error there, the facts `start` remain and the stored wake stays. Each
     /// read of the recipient has its own budget, so it leaves the time and the bytes for the wake.
-    fn leave_wake(&self, start: &RecipientFacts, undone: &[Work]) -> Result<(), PassError> {
+    fn leave_wake(&self, start: &RecipientFacts, undone: &[Undone]) -> Result<(), PassError> {
         // This read can build the staff index, so it is before the lock. The facts can change until
         // the lock, so only the second read decides.
         let _ = (self.read_recipient)(IndexBuild::Allowed, &mut attempt_budget(self.settings));
@@ -471,6 +488,7 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
             | Delivered::Uncertain,
         ) => Ok(Progress::Moved),
         Ok(Delivered::Postponed) => Ok(Progress::Waits),
+        Ok(Delivered::Later(at)) => Ok(Progress::WaitsUntil(at)),
         Ok(Delivered::RouteRefused(error)) => {
             cli::print_error(format_args!(
                 "{PROGRAM} {WAKE_COMMAND}: {:#}",

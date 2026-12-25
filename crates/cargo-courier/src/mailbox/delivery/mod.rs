@@ -137,6 +137,8 @@ pub(crate) enum Delivered {
     Submitted,
     /// The mail waits as before, and no attempt was used.
     Postponed,
+    /// The route takes the mail from this time. Nothing went out, and no attempt was used.
+    Later(Timestamp),
     /// The last attempt did not reach the recipient, and the process of that attempt printed the
     /// cause. `RejectedClaim::next_attempt` says whether another attempt follows.
     Rejected,

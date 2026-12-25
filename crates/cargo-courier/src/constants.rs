@@ -103,6 +103,7 @@ pub(crate) const ZONE_FILE_BYTES: usize = 65_536;
 const ZONE_FOLDERS: [&str; 2] = ["/etc/zoneinfo", "/usr/share/zoneinfo"];
 /// The labels of the rule in a zone file: the standard time and the summer time.
 pub(crate) const ZONE_RULE_LABELS: usize = 2;
+pub(crate) const ZONE_SECOND_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// The bytes of the shortest transition in a zone file: a time of 4 bytes and the index of its
 /// label.

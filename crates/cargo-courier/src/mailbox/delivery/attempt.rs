@@ -117,13 +117,28 @@ impl DeliveryContext<'_> {
                 let _ = self.give_back(delivery, GiveBack::Failed, quiet, generation);
                 Err(error)
             },
+            // The records can grow after the proof of the route. The result is the same as there.
+            (
+                Stage::Waiting(_),
+                SubmitResult::Rejected(RejectionReason::SessionRecordsTooLarge(limit)),
+            ) => {
+                self.give_back(delivery, GiveBack::RouteRefused, quiet, generation)?;
+                let refusal = RouteError::SessionRecordsTooLarge(limit);
+                Ok(Delivered::RouteRefused(refusal))
+            },
             (Stage::Waiting(ready), SubmitResult::Rejected(reason)) => {
                 self.reject(ready.attempt.claim.facts, &reason, quiet, generation)
             },
             (Stage::Begun(claim), SubmitResult::Rejected(reason)) => {
                 self.reject(claim.facts, &reason, quiet, generation)
             },
-            (Stage::Begun(claim), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
+            (Stage::Waiting(_), SubmitResult::Later(at)) => {
+                self.give_back(delivery, GiveBack::At(at), quiet, generation)?;
+                Ok(Delivered::Later(at))
+            },
+            // The permission to write came before `SubmitResult::Later`, so only a check can show
+            // what the recipient has.
+            (Stage::Begun(claim), SubmitResult::Uncertain(_) | SubmitResult::Later(_)) => {
                 let awaited = Awaited {
                     facts: claim.facts,
                     sent: claim.sent,
@@ -133,7 +148,7 @@ impl DeliveryContext<'_> {
                 self.look_for_proof(awaited, budget)
             },
             // The transport wrote and did not ask before. The claim is never submitted again.
-            (Stage::Waiting(ready), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
+            (Stage::Waiting(ready), SubmitResult::Uncertain(_)) => {
                 let budget = &mut settlement::budget(self.settings);
                 let lock = self.mailbox.lock(budget)?;
                 let books = self.held_books(&lock, quiet, generation, budget)?;
