@@ -72,6 +72,15 @@ It reads each gate through `CfgPredicate` in `rust_syntax/cfg_predicate.rs`, as 
 A switched-off import, such as one behind `#[cfg(false)]`, supplies no configuration and stays in the source.
 A destination glob that can provide the binding or trait prevents redundant import relocation.
 
+`ModuleImports::move_import` also reads each block between the import and the scope that receives it.
+`enclosing_blocks_conflict` keeps the import in place in these cases:
+
+- The block has a glob.
+- The block binds the imported name to a different target or to an item.
+- The block binds the first name of the import path. The moved import and an import such as `use anyhow::anyhow` do not count. An alias such as `use tools::v2 as tools` counts.
+
+An import whose `cfg` condition does not overlap the moved import does not count.
+
 `plan_module_imports` declines an inserted import in an included file and permits the replacement of an existing one.
 It also declines an edit that adds, removes or renames a name that the included text of the file has.
 A declined import edit returns to the subtree re-export fact-exclusion loop.
@@ -84,6 +93,15 @@ Filtering duplicate lines after rendering would miss these dependencies.
 `LocalImportRelation::for_paths` requires a nonempty descendant suffix.
 A self-module import is therefore not a descendant with an empty path.
 This prevents an empty `use ;` edit.
+
+A binding of a block can hide the first name of a child path, but not `crate`, `super` or `self`.
+Three fixes therefore write no child path in a block when a binding can hide its first name:
+
+- `analyze_use_tree` gives no shorter path for an import of a child in a `ScopeKind::Block`.
+- `analyze_function_import` keeps the written module path when the shorter path starts with a child name.
+- `CallerRewriter::import_path` in `fixes/facade_redirect/caller_rewrite.rs` writes `crate_path` when `BlockBindings::lookup_name` returns `MayBind` for the child name.
+  `BlockBindings` comes from `fixes/inline_path_qualified_type/block_bindings.rs`.
+  A glob or a statement macro such as `println!` can bind each name.
 
 ## Protected uses and configuration gates
 

@@ -756,6 +756,10 @@ A crate-rooted import within one local module boundary makes the relationship lo
 it is. When importer and imported module share a parent, prefer the local-relative form. Here
 `cargo_detector` and `process` are peers under `support`.
 
+An import of a child module inside a body keeps its `crate::` path and gives no finding.
+In `use child::Item`, `child` could name a different import or item of the body.
+After a move to the top, the import can be shortened.
+
 The fixer preserves the original `use` visibility (`use`, `pub use`, `pub(crate) use`, etc.) and rolls
 edits back if the follow-up `cargo check` fails.
 See the [included files policy](#policy-included-files) for skipped files.
@@ -1024,6 +1028,11 @@ or shadow a name at its destination:
   `#[cfg(...)]` and `#[cfg_attr(...)]` gates on the import or its enclosing constructs travel with
   a moved import so it stays conditionally compiled.
 - Glob imports inside a body are left in place because they may shadow arbitrary names.
+  An import also stays in place when its own block or an enclosing block has a glob import.
+- When an enclosing block binds the bare name to a different path or an item, the import stays in
+  place. After the move, the code would use the binding of that block.
+- The import stays in place when its path starts with a name that an enclosing block binds.
+  An example is `use Choice::First` with a local enum `Choice`.
 - When the bare name is already bound at the destination by an import of a different full path or
   a struct, enum, function, or other item, the in-body import stays in place to avoid an `E0255`
   collision. A gated import stays in place if any binding already has that bare name.

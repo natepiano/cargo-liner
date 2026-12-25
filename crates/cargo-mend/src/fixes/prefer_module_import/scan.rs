@@ -991,6 +991,40 @@ mod tests {
         )])
     }
 
+    /// The short path `tools::sub` found `second::tools` in the block (E0432).
+    #[test]
+    fn block_import_keeps_the_crate_path_of_a_child_module() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+             fn run() {}\n\
+             fn check() { use crate::second::tools; use crate::outer::tools::sub::run; run(); } }\n",
+            "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+             fn run() {}\n\
+             fn check() { use crate::second::tools; use crate::outer::tools::sub; sub::run(); } }\n",
+        )])
+    }
+
+    /// A block cannot change the path of an import at the module or a `super` path.
+    #[test]
+    fn safe_short_module_paths_are_still_written() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[
+            (
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 fn check() { run(); }\n\
+                 use crate::outer::tools::sub::run; }\n",
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 fn check() { sub::run(); }\n\
+                 use tools::sub; }\n",
+            ),
+            (
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 mod inner { fn check() { use crate::outer::tools::sub::run; run(); } } }\n",
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 mod inner { fn check() { use super::tools::sub; sub::run(); } } }\n",
+            ),
+        ])
+    }
+
     /// A call changed when an import in a different scope had its name (E0433).
     #[test]
     fn module_import_changes_calls_only_in_the_scope_of_the_import() -> anyhow::Result<()> {
