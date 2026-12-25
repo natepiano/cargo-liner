@@ -828,7 +828,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
         SSH,
         &answers(&headers, "", &reply(json!({ "result": "no_record" }))),
     )?;
-    let result = send(&machines.here, "builder", "text", &["--timeout", "29"])?;
+    let result = send(&machines.here, "builder", "text", &["--timeout", "7"])?;
     result.assert((
         [
             "PENDING",
@@ -838,7 +838,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
             None,
             Some("unknown"),
             Some(
-                "ask with status after 29 seconds; no record then means that the message is not \
+                "ask with status after 7 seconds; no record then means that the message is not \
                  stored",
             ),
         ],
@@ -848,7 +848,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
     assert_eq!(kinds(&headers), ["new", "retry"]);
     // The first request got no more time than the result says.
     let given = headers[0]["remaining"]["milliseconds"].as_u64();
-    assert!(given.is_some_and(|given| given <= 29_000), "{given:?}");
+    assert!(given.is_some_and(|given| given <= 7_000), "{given:?}");
     assert_eq!(machines.there.pending(BUILDER)?, Vec::<PathBuf>::new());
     Ok(())
 }
