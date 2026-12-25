@@ -562,25 +562,25 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
     else {
         return CheckAcquisitionDecision::NeedsLockedDecision;
     };
-    let naming = selection.path_naming();
+    let path_naming = selection.path_naming();
     let held = match selection {
         CheckReservationSelection::Explicit(_) | CheckReservationSelection::EditHook => scopes
             .as_slice()
             .iter()
-            .all(|scope| undeclared_scope(reservation, scope, naming, path_case).is_none()),
+            .all(|scope| undeclared_scope(reservation, scope, path_naming, path_case).is_none()),
         CheckReservationSelection::SessionMappingOrNew
         | CheckReservationSelection::SessionMappingOrSingleActive => matches!(
             partition_first_touch_protected_scopes(
                 reservations,
                 &scopes,
                 reservation,
-                naming,
+                path_naming,
                 path_case,
             ),
             FirstTouchProtectedScopeOwnership::AlreadyHeld(_)
         ),
     };
-    // The record of such a file needs the lock.
+    // A `Widen` record for a drift-added file of a sibling reservation needs the ledger lock.
     let names_sibling_drift_file =
         matches!(selection, CheckReservationSelection::SessionMappingOrNew) && {
             let siblings = active_run_reservations(
@@ -1675,7 +1675,8 @@ impl FirstTouchClaimExecution {
 }
 
 impl CheckReservationSelection {
-    /// The command line of `check` gives one of the last two selections, and it names the paths.
+    /// The command line of `check` gives `SessionMappingOrNew` or `Explicit`, and it names the
+    /// paths.
     const fn path_naming(self) -> PathNaming {
         match self {
             Self::EditHook | Self::SessionMappingOrSingleActive => PathNaming::Observation,
@@ -3161,10 +3162,10 @@ fn drift_held_file<'reservation>(
 fn undeclared_scope(
     reservation: &Reservation,
     scope: &ReservationScope,
-    naming: PathNaming,
+    path_naming: PathNaming,
     path_case: PathCase,
 ) -> Option<ReservationScope> {
-    if naming == PathNaming::Caller
+    if path_naming == PathNaming::Caller
         && let Some(file) = drift_held_file(reservation, scope, path_case)
     {
         return Some(file.clone());
@@ -3182,7 +3183,7 @@ fn partition_first_touch_protected_scopes<'reservation>(
     reservations: &ReservationFacts,
     protected_scopes: &ReservationScopeSet,
     reservation: &'reservation Reservation,
-    naming: PathNaming,
+    path_naming: PathNaming,
     path_case: PathCase,
 ) -> FirstTouchProtectedScopeOwnership<'reservation> {
     let (worktree_id, coordination_run_id) =
@@ -3191,7 +3192,7 @@ fn partition_first_touch_protected_scopes<'reservation>(
         .as_slice()
         .iter()
         .filter(|candidate| {
-            let named_now = naming == PathNaming::Caller
+            let named_now = path_naming == PathNaming::Caller
                 && drift_held_file(reservation, candidate, path_case).is_some();
             named_now
                 || !reservations
@@ -3202,13 +3203,7 @@ fn partition_first_touch_protected_scopes<'reservation>(
                             worktree_id,
                         )
                     })
-                    .any(|sibling| {
-                        sibling
-                            .scopes()
-                            .as_slice()
-                            .iter()
-                            .any(|held| held.contains(candidate, path_case))
-                    })
+                    .any(|sibling| declares_scope(sibling, candidate, path_case))
         })
         .cloned()
         .collect::<Vec<_>>();

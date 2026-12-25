@@ -22,7 +22,6 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
-use super::narrowing::UnchangedDriftFiles;
 use super::observation;
 use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
@@ -44,6 +43,7 @@ use super::selection::DriftSelectionError;
 use super::selection::PostCommitWideningSelection;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
+use super::unchanged_files::UnchangedDriftFiles;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
@@ -175,29 +175,6 @@ enum BashObservation {
     },
 }
 
-/// The facts that every observation of one Bash call shares.
-#[derive(Default)]
-struct BashCallObservation {
-    dirty_files:    BashObservation,
-    prior_baseline: PriorBaseline,
-}
-
-impl BashCallObservation {
-    /// A Git operation can start after the first observation saved the baseline. The last
-    /// observation then compares nothing, so the next call must check these files again.
-    fn discard_uncompared_baseline(
-        &self,
-        last: &Result<PreparedDriftExecution, DriftExecutionError>,
-        directory: &Path,
-    ) {
-        if matches!(last, Ok(PreparedDriftExecution::CompletedUnchanged(_)))
-            && self.prior_baseline.was_replaced()
-        {
-            discard_failed_bash_observation(directory);
-        }
-    }
-}
-
 impl BashObservation {
     /// `RepositorySnapshot::working_tree_status` caches status even when the parallel history read
     /// fails.
@@ -265,6 +242,29 @@ impl BashObservation {
                 rejection.with_issuing_work(issuing_work),
             )),
         )
+    }
+}
+
+/// The facts that every observation of one Bash call shares.
+#[derive(Default)]
+struct BashCallObservation {
+    dirty_files:    BashObservation,
+    prior_baseline: PriorBaseline,
+}
+
+impl BashCallObservation {
+    /// A Git operation can start after the first observation saved the baseline. The last
+    /// observation then compares nothing, so the next call must check these files again.
+    fn discard_uncompared_baseline(
+        &self,
+        last: &Result<PreparedDriftExecution, DriftExecutionError>,
+        directory: &Path,
+    ) {
+        if matches!(last, Ok(PreparedDriftExecution::CompletedUnchanged(_)))
+            && self.prior_baseline.was_replaced()
+        {
+            discard_failed_bash_observation(directory);
+        }
     }
 }
 
@@ -366,10 +366,10 @@ struct DriftMutationContext<'observation> {
 /// The reservations and the acting-head containment that drift reads before the lock.
 struct PreLockReservations {
     /// The initial reservation set with `containment` applied.
-    reservations: RetainedReservationSet,
-    containment:  ActingHeadContainment,
+    reservations:                 RetainedReservationSet,
+    containment:                  ActingHeadContainment,
     /// The status of `reservations` after the reconciliation.
-    status:       ObservedReservationsStatus,
+    observed_reservations_status: ObservedReservationsStatus,
 }
 
 impl PreLockReservations {
@@ -382,7 +382,7 @@ impl PreLockReservations {
         position: ReplayPosition,
         replayed: &RetainedReservationSet,
     ) -> Cow<'_, RetainedReservationSet> {
-        if self.status == ObservedReservationsStatus::CurrentAt(position)
+        if self.observed_reservations_status == ObservedReservationsStatus::CurrentAt(position)
             && self.reservations.shares_history_with(replayed)
         {
             Cow::Borrowed(&self.reservations)
@@ -422,7 +422,7 @@ pub(crate) fn execute(
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
     }
-    let mut bash_call = BashCallObservation::default();
+    let mut bash_call_observation = BashCallObservation::default();
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
@@ -431,7 +431,7 @@ pub(crate) fn execute(
                 repository,
                 reservations,
                 recovery_command_line,
-                &mut bash_call,
+                &mut bash_call_observation,
             );
             let holder_read = foreign_holder_read(repository, &prepared);
             (prepared, holder_read)
@@ -453,11 +453,11 @@ pub(crate) fn execute(
         ledger,
         mut observation,
     } = reconciled_drift_preflight;
-    bash_call.discard_uncompared_baseline(&observation, &invocation_directory);
+    bash_call_observation.discard_uncompared_baseline(&observation, &invocation_directory);
     *foreign_held_files = check_bash_files(
         &repository,
         &reconciliation_report.journal_snapshot,
-        &bash_call.dirty_files,
+        &bash_call_observation.dirty_files,
         &mut observation,
     );
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
@@ -638,19 +638,28 @@ fn filter_bash_writes(
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
-    prior: &mut PriorBaseline,
+    prior_baseline: &mut PriorBaseline,
 ) -> Result<(), DriftFingerprintError> {
-    observation.filter_bash_writes(repository, reporting.is_empty(), prior, |path, checked_run| {
-        if !matches!(acting_identity.acting_run(), DriftActingRun::Identified(run) if run == checked_run) {
-            return false;
-        }
-        reporting.iter().any(|id| {
-            reservations.reservation(*id).is_ok_and(|reservation| {
-                reservation.actor().run == checked_run
-                    && classification::reservation_covers_path(reservation, path, PathCase::Sensitive)
+    observation.filter_bash_writes(
+        repository,
+        reporting.is_empty(),
+        prior_baseline,
+        |path, checked_run| {
+            if !matches!(acting_identity.acting_run(), DriftActingRun::Identified(run) if run == checked_run) {
+                return false;
+            }
+            reporting.iter().any(|id| {
+                reservations.reservation(*id).is_ok_and(|reservation| {
+                    reservation.actor().run == checked_run
+                        && classification::reservation_covers_path(
+                            reservation,
+                            path,
+                            PathCase::Sensitive,
+                        )
+                })
             })
-        })
-    })
+        },
+    )
 }
 
 /// Leave explicit selections and stale identities for `validated_drift_identity`.
@@ -715,7 +724,7 @@ fn prepare_drift_execution(
     repository: &crate::git::RepositorySnapshot,
     initial_reservations: Arc<RetainedReservationSet>,
     recovery_command_line: &RecoveryCommandLine,
-    bash_call: &mut BashCallObservation,
+    bash_call_observation: &mut BashCallObservation,
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
     let bash = matches!(
@@ -766,7 +775,7 @@ fn prepare_drift_execution(
         &identity_validation,
     )
     .map_err(|error| {
-        bash_call.dirty_files.observe_refusal(
+        bash_call_observation.dirty_files.observe_refusal(
             error,
             repository,
             &initial_reservations,
@@ -788,7 +797,7 @@ fn prepare_drift_execution(
         Ok(observation) => observation,
         Err(error) => {
             if bash {
-                bash_call.dirty_files =
+                bash_call_observation.dirty_files =
                     BashObservation::from_status(repository, resolved_edit_authorization);
             }
             return Err(error.into());
@@ -802,7 +811,7 @@ fn prepare_drift_execution(
             initial_subjects.reporting.as_slice(),
             acting_identity,
             resolved_edit_authorization,
-            bash_call,
+            bash_call_observation,
         )?;
     }
     Ok(PreparedDriftExecution::Observed(Box::new(
@@ -827,7 +836,7 @@ fn record_bash_observation(
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
     authorization: ResolvedEditAuthorization,
-    bash_call: &mut BashCallObservation,
+    bash_call_observation: &mut BashCallObservation,
 ) -> Result<(), DriftFingerprintError> {
     let filtered = filter_bash_writes(
         observation,
@@ -835,9 +844,9 @@ fn record_bash_observation(
         reservations,
         reporting,
         acting_identity,
-        &mut bash_call.prior_baseline,
+        &mut bash_call_observation.prior_baseline,
     );
-    bash_call.dirty_files = BashObservation::Observed {
+    bash_call_observation.dirty_files = BashObservation::Observed {
         authorization,
         paths: observation
             .cache_value
@@ -1017,8 +1026,9 @@ fn execute_inner(
 
 /// Find the files without work that this run can remove from the reporting reservations.
 ///
-/// A run that may not widen a reservation may not remove a file from it. The ledger transaction
-/// asks the same question again.
+/// A run that may not widen a reservation may not remove a file from it.
+/// `DriftRunValidation::authorize_scope_acquisition` decides this, and the ledger transaction calls
+/// it again.
 fn find_unchanged_drift_files(
     request: DriftRequest,
     repository: &crate::git::RepositorySnapshot,
@@ -1123,7 +1133,7 @@ fn prepare_pre_lock_reservations(
     changes: &ObservedDriftChanges,
     path_case: PathCase,
 ) -> PreLockReservations {
-    let status = journal_snapshot.observed_reservations(&reservations);
+    let observed_reservations_status = journal_snapshot.observed_reservations(&reservations);
     let containment = match prepared {
         DriftContainment::FromBash(observed) => observed,
         DriftContainment::Required => ActingHeadContainment::observe_for_drift(
@@ -1138,7 +1148,7 @@ fn prepare_pre_lock_reservations(
         reservations: Arc::unwrap_or_clone(reservations)
             .with_acting_head_containment(containment.clone()),
         containment,
-        status,
+        observed_reservations_status,
     }
 }
 
@@ -1884,7 +1894,7 @@ mod tests {
         fn observe(
             &self,
         ) -> ReconciledDriftPreflight<Result<PreparedDriftExecution, DriftExecutionError>> {
-            let mut bash_call = BashCallObservation::default();
+            let mut bash_call_observation = BashCallObservation::default();
             let recovery_command_line = RecoveryCommandLine::current_process();
             let Enrollment::Enrolled(preflight) =
                 reconcile::reconcile_for_drift(self.root(), |repository, _, reservations| {
@@ -1893,7 +1903,7 @@ mod tests {
                         repository,
                         reservations,
                         &recovery_command_line,
-                        &mut bash_call,
+                        &mut bash_call_observation,
                     );
                     (prepared, ForeignHolderRead::Complete)
                 })

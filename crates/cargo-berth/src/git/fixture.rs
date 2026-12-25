@@ -3,23 +3,35 @@
 //! The fixture seeds one commit and hands back its object id as the phase start,
 //! which is what both the patch-equivalence tests and the reachability tests
 //! need. It lives in its own module because those tests sit in different files.
+//!
+//! The import functions make a history with `git fast-import`. [`path_log`] reads its commits.
 
 use std::error::Error;
+use std::fmt;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::io::Write;
+use std::io::Write as _;
+use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Stdio;
 
 #[cfg(test)]
 use cargo_berth_test_support::CommandDeadlineExt as _;
+use cargo_berth_test_support::TestProcessGroup;
+use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::fixture_git_command;
 use tempfile::TempDir;
 
 use super::error::GitError;
 use super::patch;
 use super::patch::ScopedPatchComparison;
+use super::paths;
+use super::paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use super::refs;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ScopeKind;
@@ -33,6 +45,12 @@ pub(super) const SECONDARY_PATH: &str = "src/secondary.rs";
 pub(super) const UNAVAILABLE_OBJECT_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 pub(super) type FixtureResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// The marks of the parents of one commit and the text of each file that it writes.
+pub(crate) type HistoryCommit<'a> = (&'a [usize], &'a [(&'a str, &'a str)]);
+
+/// One commit of a path log and its paths.
+type LoggedCommit = (GitObjectId, Vec<ReservationScopePath>);
 
 pub(super) struct PatchEquivalenceFixture {
     repository:                  TempDir,
@@ -145,6 +163,112 @@ fn scopes(paths: &[&str], scope_kind: ScopeKind) -> FixtureResult<ReservationSco
     Ok(ReservationScopeSet::try_from(scopes)?)
 }
 
+/// Import each commit with its marked parents. A commit without parents is a root.
+pub(crate) fn import_commits(
+    checkout: &Path,
+    commits: &[HistoryCommit<'_>],
+) -> FixtureResult<Vec<GitObjectId>> {
+    let mut stream = String::new();
+    for (index, (parents, files)) in commits.iter().enumerate() {
+        let mark = index + 1;
+        if parents.is_empty() {
+            // Without a reset, the commit gets the last commit of the branch as its parent.
+            writeln!(stream, "reset refs/heads/main")?;
+        }
+        write_commit_header(&mut stream, mark)?;
+        for (parent, word) in parents
+            .iter()
+            .zip(iter::once("from").chain(iter::repeat("merge")))
+        {
+            writeln!(stream, "{word} :{parent}")?;
+        }
+        for (path, text) in *files {
+            writeln!(
+                stream,
+                "M 100644 inline {path}\ndata {}\n{text}",
+                text.len()
+            )?;
+        }
+    }
+    import(checkout, &stream)
+}
+
+/// Import one line of `count` commits. The first commit is the oldest.
+pub(crate) fn import_line(checkout: &Path, count: usize) -> FixtureResult<Vec<GitObjectId>> {
+    let mut history = String::new();
+    for mark in 1..=count {
+        write_commit_header(&mut history, mark)?;
+    }
+    import(checkout, &history)
+}
+
+/// Write the start of the commit `mark` to a `git fast-import` stream. Its files can follow.
+fn write_commit_header(history: &mut String, mark: usize) -> fmt::Result {
+    writeln!(
+        history,
+        "commit refs/heads/main\nmark :{mark}\n\
+         committer Test <test@example.com> {} +0000\ndata 4\nWork",
+        1_700_000_000 + mark
+    )
+}
+
+/// Import a `git fast-import` stream that marks its commits from 1. The oldest commit is first.
+fn import(checkout: &Path, history: &str) -> FixtureResult<Vec<GitObjectId>> {
+    assert_success(
+        &fixture_git_command()
+            .args(["init", "--quiet", "--initial-branch", "main"])
+            .current_dir(checkout)
+            .bounded_output()?,
+    );
+    let import = TestProcessGroup::spawn(
+        fixture_git_command()
+            .args([
+                "fast-import",
+                "--quiet",
+                "--export-marks=.git/fixture-marks",
+            ])
+            .current_dir(checkout)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    assert_success(&import.output_with_input(history.as_bytes())?);
+    fs::read_to_string(checkout.join(".git/fixture-marks"))?
+        .lines()
+        .map(|line| {
+            let (_, commit) = line.split_once(' ').ok_or("invalid fixture mark")?;
+            Ok(commit.parse()?)
+        })
+        .collect()
+}
+
+/// The commits of one path log and the paths of each commit.
+pub(crate) fn path_log(
+    checkout: &Path,
+    target: &GitObjectId,
+    boundary: &[GitObjectId],
+    paths: &[&str],
+) -> FixtureResult<Vec<LoggedCommit>> {
+    let paths = paths
+        .iter()
+        .map(|path| path.parse())
+        .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+    let log = paths::incursion_path_log(checkout, target, boundary, &paths)?.success()?;
+    paths::marked_log_records::<3>(&log.output.stdout, INCURSION_ATTRIBUTION_RECORD_MARKER)
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|record| {
+            let [commit, ..] = record.fields;
+            let paths = record
+                .paths
+                .into_iter()
+                .map(|path| Ok(std::str::from_utf8(path)?.parse::<ReservationScopePath>()?))
+                .collect::<FixtureResult<Vec<_>>>()?;
+            Ok((std::str::from_utf8(commit)?.parse::<GitObjectId>()?, paths))
+        })
+        .collect()
+}
+
 fn write_file(repository_root: &Path, path: &str, contents: &str) -> io::Result<()> {
     let path = repository_root.join(path);
     let parent = path
@@ -155,7 +279,7 @@ fn write_file(repository_root: &Path, path: &str, contents: &str) -> io::Result<
 }
 
 fn run_git(repository_root: &Path, arguments: &[&str]) -> io::Result<()> {
-    let output = cargo_berth_test_support::fixture_git_command()
+    let output = fixture_git_command()
         .arg("--no-optional-locks")
         .args(arguments)
         .current_dir(repository_root)

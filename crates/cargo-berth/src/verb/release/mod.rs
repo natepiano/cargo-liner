@@ -1,5 +1,8 @@
 //! Checkpoint, resnapshot, release, and evidence revalidation.
 
+mod checkpoint_recovery;
+mod older_claim;
+
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -8,6 +11,9 @@ use std::io::Write;
 use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
+
+use checkpoint_recovery::CheckpointRecovery;
+use checkpoint_recovery::checkpoint_recovery;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -102,11 +108,6 @@ use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
 use crate::worktree::liveness::ReservationHolderPresence;
-
-mod checkpoint_recovery;
-
-use checkpoint_recovery::CheckpointRecovery;
-use checkpoint_recovery::checkpoint_recovery;
 
 /// A parsed request to checkpoint or explicitly end one reservation.
 pub(crate) struct ReleaseRequest {

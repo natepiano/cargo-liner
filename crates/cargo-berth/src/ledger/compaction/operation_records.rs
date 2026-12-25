@@ -4,6 +4,9 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs;
+use std::fs::File;
+use std::fs::Metadata;
+use std::io;
 use std::mem::Discriminant;
 use std::path::PathBuf;
 
@@ -17,19 +20,9 @@ use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
 use crate::ledger::handle::Ledger;
 use crate::ledger::history::RecordFacts;
 use crate::ledger::history::RecordRetention;
+use crate::ledger::journal::JournalFileIdentity;
 use crate::ledger::journal::JournalOperation;
 use crate::ledger::publication;
-
-/// The journal records of one operation that a compaction removes and keeps.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub(crate) struct OperationRecords {
-    /// The `op` value that these records have in the journal.
-    pub(crate) operation: String,
-    /// The records that the compaction removes.
-    pub(crate) removed:   JournalRecords,
-    /// The records that the compaction keeps.
-    pub(crate) remaining: JournalRecords,
-}
 
 /// What a compaction plan does with the journal.
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -46,15 +39,39 @@ pub(super) enum PlannedRewrite {
 #[derive(Serialize)]
 struct OperationReport<'plan> {
     /// The time that the plan uses to find expired history.
-    planned_at: &'plan RecordedAt,
-    rewrite:    PlannedRewrite,
-    operations: &'plan [OperationRecords],
+    planned_at:      &'plan RecordedAt,
+    #[serde(rename = "rewrite")]
+    planned_rewrite: PlannedRewrite,
+    operations:      &'plan [OperationRecords],
 }
 
 /// The `op` field of a journal record.
 #[derive(Deserialize)]
 struct OperationTag {
     op: String,
+}
+
+/// The journal records of one operation that a compaction removes and keeps.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct OperationRecords {
+    /// The `op` value that these records have in the journal.
+    pub(crate) operation: String,
+    /// The records that the compaction removes.
+    pub(crate) removed:   JournalRecords,
+    /// The records that the compaction keeps.
+    pub(crate) remaining: JournalRecords,
+}
+
+impl OperationRecords {
+    const fn named(operation: String) -> Self {
+        Self {
+            operation,
+            removed: JournalRecords::NONE,
+            remaining: JournalRecords::NONE,
+        }
+    }
+
+    const fn bytes(&self) -> u64 { self.removed.bytes + self.remaining.bytes }
 }
 
 /// The name of each operation that a journal holds.
@@ -96,35 +113,47 @@ impl OperationNames {
     }
 }
 
-impl OperationRecords {
-    const fn named(operation: String) -> Self {
-        Self {
-            operation,
-            removed: JournalRecords::NONE,
-            remaining: JournalRecords::NONE,
-        }
-    }
-
-    const fn bytes(&self) -> u64 { self.removed.bytes + self.remaining.bytes }
-}
-
 impl Ledger {
     /// Store the counts of a compaction plan for a person to read. No command reads the file. A
     /// failed write keeps the earlier file and changes no compaction.
+    ///
+    /// `journal` is the file that the plan read. If another file replaced it, the counts do not
+    /// describe the current journal, so this call stores nothing.
     pub(super) fn record_operations(
         &self,
+        journal: &Metadata,
         planned_at: &RecordedAt,
-        rewrite: PlannedRewrite,
+        planned_rewrite: PlannedRewrite,
         operations: &[OperationRecords],
     ) {
+        let Ok(_operations_lock) = self.lock_operations() else {
+            return;
+        };
+        if !fs::metadata(&self.paths.journal).is_ok_and(|current| {
+            JournalFileIdentity::from(&current) == JournalFileIdentity::from(journal)
+        }) {
+            return;
+        }
         publication::publish_record(
             &self.operations_path(),
             &OperationReport {
                 planned_at,
-                rewrite,
+                planned_rewrite,
                 operations,
             },
         );
+    }
+
+    /// Lock the counts until the returned file closes.
+    ///
+    /// [`Self::record_operations`] compares the journal file and stores the counts in one lock.
+    /// Reinitialization removes the counts and replaces the journal in one lock. Thus no counts of
+    /// a discarded journal stay. The lock is on the repository identity file, because no command
+    /// replaces that file and no other step locks it.
+    pub(in crate::ledger) fn lock_operations(&self) -> io::Result<File> {
+        let file = File::open(&self.paths.repo_instance_id)?;
+        file.lock()?;
+        Ok(file)
     }
 
     /// Remove the counts of a journal that reinitialization discards.
@@ -170,10 +199,22 @@ fn sort_by_bytes(operations: &mut [OperationRecords]) {
 mod tests {
     use std::error::Error;
     use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::fs::File;
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::Path;
+    use std::process::Command;
+    use std::thread;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
 
     use super::OperationRecords;
+    use super::PlannedRewrite;
     use crate::ids::RecordedAt;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;
@@ -182,6 +223,9 @@ mod tests {
     use crate::ledger::compaction::journal_compaction::JournalCompaction;
     use crate::ledger::compaction::journal_compaction::JournalRecords;
     use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
+    use crate::ledger::handle::Ledger;
+    #[cfg(target_os = "linux")]
+    use crate::ledger::journal::JournalFileIdentity;
 
     #[test]
     fn a_compaction_counts_each_operation() -> Result<(), Box<dyn Error>> {
@@ -288,6 +332,114 @@ mod tests {
         Ok(())
     }
 
+    /// A compaction can read the journal before a reinitialization and store its counts after it.
+    #[test]
+    fn a_plan_of_a_replaced_journal_stores_no_counts() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let discarded = fs::metadata(&fixture.ledger.paths.journal)?;
+        Ledger::reinitialize_after_review(fixture.repository.path())?;
+        let record = |journal| {
+            fixture.ledger.record_operations(
+                journal,
+                &RecordedAt::now(),
+                PlannedRewrite::TooFewBytes,
+                &[],
+            );
+        };
+
+        record(&discarded);
+        assert!(!fixture.ledger.operations_path().exists());
+
+        record(&fs::metadata(&fixture.ledger.paths.journal)?);
+        assert!(fixture.ledger.operations_path().exists());
+        Ok(())
+    }
+
+    /// A FIFO in place of the journal stops the compaction in its open of the journal, so the test
+    /// replaces the journal before the compaction reads a record.
+    #[test]
+    fn a_compaction_stores_no_counts_of_a_journal_replaced_during_its_read()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let records = fixture.journal()?;
+        let journal = &fixture.ledger.paths.journal;
+        let replacement = fixture.ledger.paths.directory.join("journal.replacement");
+        fs::rename(journal, &replacement)?;
+        make_fifo(journal)?;
+
+        let is_planned = thread::scope(|scope| {
+            let compaction = scope.spawn(|| {
+                matches!(
+                    fixture.ledger.prepare_compaction(
+                        fixture.repo_instance_id,
+                        journal_compaction::replays_agree,
+                        &RecordedAt::now(),
+                        u64::MAX,
+                    ),
+                    Ok(CompactionPreparation::Unchanged(_))
+                )
+            });
+            // This open returns when the compaction opens the FIFO.
+            let mut writer = OpenOptions::new().write(true).open(journal)?;
+            fs::rename(&replacement, journal)?;
+            writer.write_all(&records)?;
+            drop(writer);
+            compaction
+                .join()
+                .map_err(|_| io::Error::other("the compaction panicked"))
+        })?;
+
+        assert!(is_planned);
+        assert!(!fixture.ledger.operations_path().exists());
+        Ok(())
+    }
+
+    /// Only Linux can lock a FIFO, which [`while_operations_lock_is_held`] needs.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_counts_and_the_replacement_of_the_journal_share_one_lock() -> Result<(), Box<dyn Error>>
+    {
+        let fixture = CompactionFixture::round_trip()?;
+        let ledger = &fixture.ledger;
+        let journal = &ledger.paths.journal;
+        let operations = ledger.operations_path();
+        let planned = fs::metadata(journal)?;
+        let replacement = ledger.paths.directory.join("journal.replacement");
+        fs::write(&replacement, b"")?;
+
+        // The comparison is in the lock, so it finds a journal that was replaced before the lock.
+        while_operations_lock_is_held(
+            ledger,
+            || {
+                ledger.record_operations(
+                    &planned,
+                    &RecordedAt::now(),
+                    PlannedRewrite::TooFewBytes,
+                    &[],
+                );
+            },
+            || fs::rename(&replacement, journal),
+        )?;
+        assert!(!operations.exists());
+
+        // The removal of the counts and the replacement of the journal are in the same lock.
+        fs::write(&operations, b"{}")?;
+        let current = JournalFileIdentity::from(&fs::metadata(journal)?);
+        let discarded = while_operations_lock_is_held(
+            ledger,
+            || ledger.discard_journal(),
+            || {
+                assert!(operations.exists());
+                assert_eq!(JournalFileIdentity::from(&fs::metadata(journal)?), current);
+                Ok(())
+            },
+        )?;
+        discarded?;
+        assert!(!operations.exists());
+        assert_ne!(JournalFileIdentity::from(&fs::metadata(journal)?), current);
+        Ok(())
+    }
+
     #[test]
     fn a_failed_write_of_the_counts_changes_no_compaction() -> Result<(), Box<dyn Error>> {
         let fixture = CompactionFixture::round_trip()?;
@@ -308,6 +460,60 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(left_files, [JOURNAL_OPERATIONS_FILE_NAME]);
         Ok(())
+    }
+
+    /// Start `operation` while the test holds the lock of [`Ledger::lock_operations`]. When the
+    /// operation opens the lock file, run `check`, and then release the lock.
+    ///
+    /// A FIFO replaces the lock file. An open for a write waits until another thread opens the FIFO
+    /// for a read, so the test needs no time limit to know that the operation is at the lock.
+    #[cfg(target_os = "linux")]
+    fn while_operations_lock_is_held<Output: Send>(
+        ledger: &Ledger,
+        operation: impl FnOnce() -> Output + Send,
+        check: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Output> {
+        let path = &ledger.paths.repo_instance_id;
+        fs::remove_file(path)?;
+        make_fifo(path)?;
+        let open_reader = || {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(path)
+        };
+        let open_writer = || OpenOptions::new().write(true).open(path);
+        // The first writer needs a reader. After it, no reader stays open.
+        let reader = open_reader()?;
+        let lock: File = open_writer()?;
+        drop(reader);
+        lock.lock()?;
+        thread::scope(|scope| {
+            let operation = scope.spawn(|| {
+                let output = operation();
+                // An operation without the lock gets here first. This reader then lets the test
+                // continue, and `check` or a later assertion fails.
+                (output, open_reader())
+            });
+            let writer = open_writer()?;
+            check()?;
+            drop(lock);
+            let (output, reader) = operation
+                .join()
+                .map_err(|_| io::Error::other("the operation panicked"))?;
+            reader?;
+            drop(writer);
+            Ok(output)
+        })
+    }
+
+    fn make_fifo(path: &Path) -> io::Result<()> {
+        let output = Command::new("mkfifo").arg(path).bounded_output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!("mkfifo failed: {output:?}")))
+        }
     }
 
     fn total(

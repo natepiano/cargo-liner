@@ -34,7 +34,10 @@ use crate::board::RecordedOverlapAnswer;
 use crate::board::ReservationOrderingEdge;
 use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
+use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
+use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
+use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
 use crate::constants::REVIEW_JOURNAL;
 use crate::constants::REVIEW_ORDER;
@@ -158,9 +161,6 @@ const CHECK_REJECTED_REQUEST_SUMMARY: &str =
 const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 /// The clause a hook-facing response states when the ledger could not be read at all.
 const LEDGER_UNREADABLE_CONDITION: &str = "cargo-berth could not read the reservation ledger";
-/// The summary while the session index does not hold the claims from before an update.
-const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the earlier claims of this repository yet.";
-const EARLIER_CLAIMS_NOT_READ_DETAIL: &str = "Repeat the edit or the cargo-berth command.";
 /// The clause a hook-facing response states when the bounded lock wait ran out.
 const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-lock deadline";
 /// The summary a drift response states when it could not settle which reservation to compare.
@@ -179,8 +179,6 @@ const UNSTATED_CONDITION_SUMMARY: &str = "cargo-berth could not inspect this Bas
 /// the report all ran, and only the taking was withheld.
 const SCOPE_ACQUISITION_REFUSED_SUMMARY: &str =
     "cargo-berth refused this run's scope acquisition in a worktree another run occupies.";
-/// The largest number of earlier open incidents that one Bash answer states with a line each.
-const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 #[cfg(test)]
 const UNIMPLEMENTED_MESSAGE: &str = "The reservation engine is not implemented.";
 
@@ -6886,6 +6884,7 @@ mod tests {
     use serde_json::json;
 
     use super::CommandVerb;
+    use super::DriftCheckEnd;
     use super::IntegrationEvidenceStatus;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use super::OutputEnvelope;
@@ -6898,8 +6897,10 @@ mod tests {
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
     use super::assert_release_answer;
+    use super::untold_incursion_blocks;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
+    use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
     use crate::drift::DriftOutcome;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
@@ -6908,12 +6909,20 @@ mod tests {
     use crate::edge::OrderingReason;
     use crate::edge::UnintegratedPredecessorEvidence;
     use crate::exit::BerthExit;
+    use crate::ids::CoordinationRunId;
     use crate::ids::EdgeId;
+    use crate::ids::EventId;
+    use crate::ids::RepoInstanceId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+    use crate::ids::WorktreeId;
+    use crate::ledger::IncursionIncidentId;
     use crate::ledger::IntegrationTarget;
+    use crate::ledger::JournalEvent;
+    use crate::ledger::JournalOperation;
     use crate::ledger::LedgerError;
     use crate::ledger::LedgerInitialization;
+    use crate::ledger::LedgerTransactionError;
     use crate::ledger::ReservationScope;
     use crate::ledger::ReservationScopeSet;
     use crate::ledger::ScopeKind;
@@ -6921,6 +6930,7 @@ mod tests {
     use crate::reservation::LifecycleTransitionError;
     use crate::reservation::ReservationReplayError;
 
+    const CLAIM_HEAD: &str = "1111111111111111111111111111111111111111";
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
     fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), Error> {
@@ -7042,6 +7052,101 @@ mod tests {
             output.post_tool_use_rendering_without_live_incursions(),
             released,
         )
+    }
+
+    /// The retained state after `reservation_id` recorded the open incidents `incident_ids`.
+    fn reservations_with_open_incidents(
+        reservation_id: ReservationId,
+        incident_ids: &[IncursionIncidentId],
+    ) -> Result<RetainedReservationSet, Box<dyn std::error::Error>> {
+        let claim = serde_json::from_value::<JournalEvent>(json!({
+            "schema_version": 2,
+            "event_id": EventId::new(),
+            "actor": {
+                "repository": RepoInstanceId::new(),
+                "worktree": WorktreeId::new(),
+                "run": CoordinationRunId::new(),
+            },
+            "at": "2026-12-24T00:00:00.000Z",
+            "projection_generation": 1,
+            "op": "claim",
+            "reservation_id": reservation_id,
+            "scopes": [{"path": "src", "kind": "tree"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": CLAIM_HEAD,
+            "head_snapshot": {
+                "kind": "branch",
+                "full_ref": "refs/heads/phase",
+                "head": CLAIM_HEAD,
+            },
+            "phase_start_head": CLAIM_HEAD,
+            "worktree_root": "/repo",
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented",
+        }))?;
+        let holder = ReservationId::new();
+        let incursions = incident_ids
+            .iter()
+            .map(|incident_id| {
+                serde_json::from_value(json!({
+                    "op": "incursion",
+                    "incident_id": incident_id,
+                    "reservation_id": reservation_id,
+                    "blocked_paths": [{"path": "foreign.rs", "holders": [holder]}],
+                }))
+            })
+            .collect::<Result<Vec<JournalOperation>, Error>>()?;
+        Ok(RetainedReservationSet::replay(&[claim])?.with_pending_incursions(&incursions)?)
+    }
+
+    #[test]
+    fn earlier_incidents_above_the_limit_get_one_line_with_their_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reservation_id = ReservationId::new();
+        let report = serde_json::from_value(json!({
+            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
+            "results": [{
+                "status": "changed",
+                "reservation_id": reservation_id,
+                "effects": [{
+                    "kind": "narrowed",
+                    "removed_scopes": [{"path": "src/lib.rs", "kind": "file"}]
+                }]
+            }],
+            "scope_acquisition": {"status": "permitted"}
+        }))?;
+        let incident_ids = [(); MAXIMUM_EARLIER_INCIDENTS + 1].map(|()| IncursionIncidentId::new());
+        let stated_ids = &incident_ids[..MAXIMUM_EARLIER_INCIDENTS];
+        let assert_states_each_incident = |blocks: &[String]| {
+            assert_eq!(blocks.len(), stated_ids.len(), "{blocks:?}");
+            for (block, incident_id) in blocks.iter().zip(stated_ids) {
+                assert!(
+                    block.contains(&format!("incident {incident_id}.")),
+                    "{block}"
+                );
+            }
+        };
+
+        let at_limit = untold_incursion_blocks(
+            &report,
+            &reservations_with_open_incidents(reservation_id, stated_ids)?,
+            &BTreeSet::new(),
+        );
+        let above_limit = untold_incursion_blocks(
+            &report,
+            &reservations_with_open_incidents(reservation_id, &incident_ids)?,
+            &BTreeSet::new(),
+        );
+
+        assert_states_each_incident(&at_limit);
+        let (others, stated) = above_limit
+            .split_last()
+            .ok_or("the answer should state the incidents")?;
+        assert_states_each_incident(stated);
+        assert!(others.contains("has 1 more open incidents"), "{others}");
+        Ok(())
     }
 
     #[test]
@@ -7682,6 +7787,17 @@ mod tests {
             OutputEnvelope::claim_ordering_edge_limit_reached(2, directory).message,
             "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
         );
+    }
+
+    /// After a Bash call, the hook shows no text for this failure.
+    #[test]
+    fn a_lock_timeout_is_not_a_completed_check() {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Drift,
+            &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
+        );
+
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! pending worktree operations.
 //! This root declares them and re-exports the names the rest of the crate uses.
 
+mod ancestor_set;
 mod checkpoint_evidence;
 mod child;
 mod command;
@@ -20,6 +21,7 @@ mod installation;
 mod merge_base;
 mod merge_settings;
 mod object;
+mod parent_graph;
 mod patch;
 mod paths;
 mod protocol;
@@ -53,6 +55,14 @@ pub(crate) use discovery::hooks_directory;
 pub(crate) use error::GitError;
 pub(crate) use error::GitOutputSource;
 pub(crate) use error::bounded_git_stderr;
+#[cfg(test)]
+pub(crate) use fixture::HistoryCommit;
+#[cfg(test)]
+pub(crate) use fixture::import_commits;
+#[cfg(test)]
+pub(crate) use fixture::import_line;
+#[cfg(test)]
+pub(crate) use fixture::path_log;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;

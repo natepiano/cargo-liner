@@ -598,7 +598,8 @@ records and bytes of each journal operation, with the operation that has the mos
 bytes first.
 
 Each complete compaction plan, automatic or on demand, replaces
-`journal-operations.json` beside the journal with the same counts. A refused plan
+`journal-operations.json` beside the journal with the same counts. If another file
+replaced the journal that the plan read, the plan stores no counts. A refused plan
 keeps the earlier file. `init --reinitialize-after-review` removes it. To see
 which records make the journal large, read that file:
 

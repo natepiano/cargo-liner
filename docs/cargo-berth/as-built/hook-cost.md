@@ -52,7 +52,7 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 
 ### Files that leave a reservation
 
-`UnchangedDriftFiles::find` in `drift/narrowing.rs` adds no Git call when no drift-added file lost its changes.
+`UnchangedDriftFiles::find` in `drift/unchanged_files.rs` adds no Git call when no drift-added file lost its changes.
 For each reservation with such files, it reads the branch of `HEAD` and the index one time and starts one `git log` for all the files.
 A file that a commit changed and a later commit changed back stays in the reservation, so each full comparison starts this `git log` again.
 A file that a merge brought into the branch has the same cost: it stays in the reservation and costs one `git log` in each full comparison.
@@ -153,7 +153,7 @@ The number of judged files has no limit, but the read uses the complete status w
 
 A changed file of another worktree that the comparison does not judge is not recorded by this call.
 The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
-Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateDigest::journal` in `hook/quiet_answer.rs`), so the note then stays valid longer.
+Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
 Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
@@ -214,7 +214,7 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
   - It calls `protection_for_conflict` and keeps only `ConflictProtection::Protected`. Each holder's union is reduced once there.
 - `fn conflicts_overlapping_holders(holders, candidate, path_case, observed_at)` is the overlap step. It is a free function. It keys the candidate once, indexes each holder in a `KeyedConflictProtection` and asks `overlapping_scopes`. It compares no pair of scopes.
 - `fn conflicts_with_holders(...)` is selection followed by overlap. `conflicts`, `bind_widened_scopes` and `conflicts_for_authorized_edit` call it. They index the holders on each call.
-- `OverlapAnswers` in `reservation/partition.rs` finds the answered scopes of one overlap for `bind_widened_scopes`, `conflicts_for_authorized_edit` and a claim without an answer. It computes the protection of the holder one time. It computes one protection for all requesters against a holder of another worktree, and one for each requester against a holder of the same worktree. The number of scopes does not change this. It compares the declared scopes of a requester only with a scope that the side of the holder answered. `a_widening_computes_protections_for_each_holder_not_each_scope` counts the computations and the comparisons with 364 older overlap paths and a sibling reservation.
+- `OverlapAnswers` in `reservation/overlap_answers.rs` finds the answered scopes of one overlap for `bind_widened_scopes`, `conflicts_for_authorized_edit` and a claim without an answer. It computes the protection of the holder one time. It computes one protection for all requesters against a holder of another worktree, and one for each requester against a holder of the same worktree. The number of scopes does not change this. It compares the declared scopes of a requester only with a scope that the side of the holder answered. `a_widening_computes_protections_for_each_holder_not_each_scope` counts the computations and the comparisons with 364 older overlap paths and a sibling reservation.
 - `#[cfg(test)] fn conflicts_overlapping_holders_by_scan` compares every held scope with every candidate scope. It is the reference for the equivalence tests.
 - `struct KeyedConflictProtection<'r>` wraps one `ProtectedConflictHolder`. Its indexes are built once:
   - `file_keys` and `tree_keys` (`HashMap<Vec<String>, Vec<usize>>`) hold exact keys of held files and trees.
@@ -253,10 +253,10 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 
 ### One ancestor set per tip, one repository open per worker
 
-`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>, commit_numbers: OnceLock<Arc<CommitNumbers>>, parents_by_commit }`:
+`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>, parent_graph: OnceLock<Arc<ParentGraph<GitObjectId>>>, parents_by_commit }`:
 
-- `CommitNumbers` gives one number to each commit that the parent links name. The graph makes it one time, for the first ancestor set.
-- `AncestorSet` holds one bit for each commit of the graph, and no commit id. A tip that the graph does not name has no number. The set then holds only that tip, in `unnumbered_tip`.
+- `ParentGraph` (`git/parent_graph.rs`) gives one number to each commit that the parent links name. The graph makes it one time, for the first ancestor set. `SharedHistory` (`git/merge_base.rs`) uses the same type.
+- `AncestorSet` holds one bit for each commit of the graph, and no commit id. A tip that the graph does not name has no number. The set then holds only that tip, in `AncestorSetMembers::UnnumberedTip`.
 - `GitObjectId` holds an `Arc<str>`, so a copy of an id shares its text.
 - `fn ancestors_including(&self, tip) -> Arc<AncestorSet>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
 - One graph belongs to one request. Reachability (`descendant_commits`: is the predecessor in the successor's ancestor set?), first-parent exclusion (`first_parent_commits_after`) and merge contributions (`target_merge_contributions`) all read the same sets.

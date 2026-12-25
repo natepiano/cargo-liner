@@ -1,5 +1,20 @@
 //! Named values owned by flat top-level modules.
 
+// concurrent holder reads
+/// The largest number of holder worktrees that one pass reads at the same time.
+///
+/// Each read holds the decoded Git index of its worktree, so the memory of a pass grows with this
+/// number and not with the number of holders.
+pub(crate) const CONCURRENT_HOLDER_OBSERVATIONS: usize = 8;
+
+// earlier claims and incidents
+pub(crate) const EARLIER_CLAIMS_NOT_READ_DETAIL: &str =
+    "Repeat the edit or the cargo-berth command.";
+/// The summary while the session index does not hold the claims from before an update.
+pub(crate) const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the earlier claims of this repository yet.";
+/// The largest number of earlier open incidents that one Bash answer states with a line each.
+pub(crate) const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
+
 // gate timings
 pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 
@@ -8,10 +23,6 @@ pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";
 pub(crate) const OVERLAP_WHY_ARGUMENT_ID: &str = "overlap_why";
 pub(crate) const OVERLAP_WHY_VALUE_NAME: &str = "REASON";
-
-// remote reads
-/// With the value `1`, a command judges merges only by the local copy of the remote branch.
-pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
 
 // orphan retirement
 /// The explanation `OrphanRetirementReason::derived` records when reconciliation, rather than the
@@ -26,12 +37,16 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
 
-// session and worktree mismatch
-/// The most files that one mismatch line names. The line gives the number of the other files.
-pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
-
 // refusal recovery
 pub(crate) const LIST_RESERVATIONS: &str = "Run `cargo-berth board --json` to list reservations.";
 pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.";
 pub(crate) const REVIEW_ORDER: &str =
     "Run `cargo-berth board --json` to inspect the reservations and their order.";
+
+// remote reads
+/// With the value `1`, a command judges merges only by the local copy of the remote branch.
+pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
+
+// session and worktree mismatch
+/// The most files that one mismatch line names. The line gives the number of the other files.
+pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;

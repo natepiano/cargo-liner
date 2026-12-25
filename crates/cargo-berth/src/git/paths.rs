@@ -33,9 +33,11 @@ use super::constants::GIT_MERGE_DIFF_PER_PARENT_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
+use super::constants::GIT_NO_FOLLOW_ARG;
 use super::constants::GIT_NO_MERGE_BASE_EXIT_CODE;
 use super::constants::GIT_NO_MERGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
+use super::constants::GIT_NO_SHOW_SIGNATURE_ARG;
 use super::constants::GIT_NOT_ANCESTOR_EXIT_CODE;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PARENTS_ARG;
@@ -47,6 +49,7 @@ use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_REVERSE_ARG;
 use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
+use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::error::GitError;
 use super::error::GitText;
 use super::object::CommitObjectResolution;
@@ -437,7 +440,7 @@ fn record_ordinary_commit_paths(
         GIT_NO_RENAMES_ARG,
         GIT_NO_MERGES_ARG,
         GIT_ROOT_ARG,
-        "--no-show-signature",
+        GIT_NO_SHOW_SIGNATURE_ARG,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1318,12 +1321,12 @@ pub(crate) fn files_without_commits_since(
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
         GIT_ROOT_ARG,
-        "--no-follow",
-        "--no-show-signature",
+        GIT_NO_FOLLOW_ARG,
+        GIT_NO_SHOW_SIGNATURE_ARG,
     ]
     .map(str::to_owned)
     .to_vec();
-    arguments.push(format!("{start}...{branch}"));
+    arguments.push(format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"));
     arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         files
