@@ -1,16 +1,20 @@
 use std::ffi::OsStr;
+use std::mem;
 use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
 use import_path::ImportSource;
+use syn::Block;
 use syn::ItemMod;
 use syn::ItemUse;
 use syn::spanned::Spanned;
+use syn::visit;
 use syn::visit::Visit;
 use walkdir::WalkDir;
 
 use super::ImportScan;
+use super::ScopeKind;
 use super::UseFix;
 use super::ValidatedFixSet;
 use super::path as import_path;
@@ -71,23 +75,37 @@ struct UseVisitor<'a> {
     path:                &'a Path,
     source:              ImportSource<'a>,
     current_module_path: Vec<String>,
+    /// The kind of the scope that holds the visited `use` item.
+    scope_kind:          ScopeKind,
     findings:            Vec<ImportFinding>,
 }
 
 impl Visit<'_> for UseVisitor<'_> {
+    fn visit_block(&mut self, block: &Block) {
+        let outer_scope_kind = mem::replace(&mut self.scope_kind, ScopeKind::Block);
+        visit::visit_block(self, block);
+        self.scope_kind = outer_scope_kind;
+    }
+
     fn visit_item_mod(&mut self, item_mod: &ItemMod) {
         if let Some((_, items)) = &item_mod.content {
+            let outer_scope_kind = mem::replace(&mut self.scope_kind, ScopeKind::Module);
             self.current_module_path.push(item_mod.ident.to_string());
             for item in items {
                 self.visit_item(item);
             }
             self.current_module_path.pop();
+            self.scope_kind = outer_scope_kind;
         }
     }
 
     fn visit_item_use(&mut self, item_use: &ItemUse) {
-        let candidate = import_path::analyze_use_tree(&self.current_module_path, &item_use.tree)
-            .or_else(|| import_path::analyze_deep_super(&self.current_module_path, &item_use.tree));
+        let candidate = import_path::analyze_use_tree(
+            &self.current_module_path,
+            &item_use.tree,
+            self.scope_kind,
+        )
+        .or_else(|| import_path::analyze_deep_super(&self.current_module_path, &item_use.tree));
         if let Some(candidate) = candidate {
             let span = item_use.span();
             let start = span.start();
@@ -229,8 +247,73 @@ fn scan_file(
         path,
         source: import_path::ImportSource::new(text),
         current_module_path: base_module_path,
+        scope_kind: ScopeKind::Module,
         findings: Vec::new(),
     };
     use_visitor.visit_file(syntax_file);
     Ok(use_visitor.findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ParsedSources;
+    use super::ValidatedFixSet;
+    use crate::fixes::imports;
+
+    /// `text` as the crate root, after each fix of `scan_file` is applied.
+    fn rewrite_fixture(text: &str) -> anyhow::Result<String> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lib.rs");
+        std::fs::write(&path, text)?;
+        let sources = ParsedSources::default();
+        let module_map = sources.module_map(dir.path());
+        let fixes = super::scan_file(dir.path(), dir.path(), &path, &module_map, &sources)?
+            .into_iter()
+            .map(|finding| finding.use_fix)
+            .collect::<Vec<_>>();
+        imports::apply_fixes(&ValidatedFixSet::try_from(fixes)?)?;
+        Ok(std::fs::read_to_string(path)?)
+    }
+
+    /// The short path `tools::Item` found `other::tools` in the block. The module `inner` in the
+    /// block and the last import of `a` are outside the scope of the block.
+    #[test]
+    fn block_import_of_a_child_module_keeps_its_crate_path() -> anyhow::Result<()> {
+        assert_eq!(
+            rewrite_fixture(concat!(
+                "mod a { pub mod tools { pub struct Item; }\n",
+                "fn check() { use crate::other::tools; use crate::a::tools::Item;\n",
+                "mod inner { mod deep { pub struct Part; } use crate::a::inner::deep::Part; } }\n",
+                "use crate::a::tools::Item as Last; }\n",
+            ))?,
+            concat!(
+                "mod a { pub mod tools { pub struct Item; }\n",
+                "fn check() { use crate::other::tools; use crate::a::tools::Item;\n",
+                "mod inner { mod deep { pub struct Part; } use deep::Part; } }\n",
+                "use tools::Item as Last; }\n",
+            )
+        );
+        Ok(())
+    }
+
+    /// A block cannot change the path of an import at the module, or a path that starts with
+    /// `super` or `crate`.
+    #[test]
+    fn safe_import_paths_are_still_rewritten() -> anyhow::Result<()> {
+        assert_eq!(
+            rewrite_fixture(concat!(
+                "mod a { pub mod b { pub struct Item; }\n",
+                "use crate::a::b::Item;\n",
+                "mod c { fn check() { use crate::a::b::Item; }\n",
+                "mod d { fn check() { use super::super::b::Item; } } } }\n",
+            ))?,
+            concat!(
+                "mod a { pub mod b { pub struct Item; }\n",
+                "use b::Item;\n",
+                "mod c { fn check() { use super::b::Item; }\n",
+                "mod d { fn check() { use crate::a::b::Item; } } } }\n",
+            )
+        );
+        Ok(())
+    }
 }
