@@ -1,10 +1,13 @@
 //! What the mailbox knows about one message ID.
 
+use std::num::NonZeroU64;
+
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::Mailbox;
 use super::index::EntryState;
+use super::index::Index;
 use super::index::IndexEntry;
 use super::pending;
 use super::receipts;
@@ -12,8 +15,9 @@ use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptError;
 use super::receipts::ReceiptResult;
 use super::record::RecordError;
+use super::schedule::Schedule;
+use super::schedule::ScheduleError;
 use crate::budget::Budget;
-use crate::config::Settings;
 use crate::constants::HomeError;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -76,52 +80,6 @@ impl From<&ReceiptEntry> for StoredResult {
     }
 }
 
-/// Why the stored result was not read.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ResultError {
-    #[error(transparent)]
-    Home(#[from] HomeError),
-    #[error(transparent)]
-    Receipt(#[from] ReceiptError),
-    #[error("the index cannot be read")]
-    Index(#[from] RecordError),
-}
-
-/// Reads the stored result of one message. It takes no lock, and reads no body and no claim.
-pub(super) fn lookup(
-    mailbox: &Mailbox,
-    query: &ResultQuery,
-    settings: &Settings,
-    budget: &mut Budget,
-) -> Result<StoredResult, ResultError> {
-    if let Some(result) = receipt(mailbox, query, settings, budget)? {
-        return Ok(result);
-    }
-    if let Some(entry) = mailbox.index(budget)?.find(query.id) {
-        if (&entry.sender, &mailbox.id) != (&query.sender, &query.recipient) {
-            return Ok(StoredResult::Unknown);
-        }
-        return Ok(entry.state.into());
-    }
-    // A delivery that ends between the two reads stores the receipt before it removes the entry.
-    Ok(receipt(mailbox, query, settings, budget)?.unwrap_or(StoredResult::Unknown))
-}
-
-fn receipt(
-    mailbox: &Mailbox,
-    query: &ResultQuery,
-    settings: &Settings,
-    budget: &mut Budget,
-) -> Result<Option<StoredResult>, ReceiptError> {
-    let entry = receipts::find(&mailbox.folder, query.id, settings, budget)?;
-    Ok(entry.map(|entry| {
-        if entry.sender != query.sender || entry.recipient != query.recipient {
-            return StoredResult::Unknown;
-        }
-        StoredResult::from(&entry)
-    }))
-}
-
 /// What two uses of one message ID must have in common.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct MessageFacts {
@@ -178,6 +136,58 @@ impl From<&StoredMessage> for MessageFacts {
 pub(super) enum Sameness {
     Same,
     Different,
+}
+
+/// Why the stored result was not read.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ResultError {
+    #[error(transparent)]
+    Home(#[from] HomeError),
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    #[error(transparent)]
+    Schedule(#[from] ScheduleError),
+    #[error("the index cannot be read")]
+    Index(#[from] RecordError),
+}
+
+/// Reads the stored result of one message. It takes no lock, and reads no body and no claim.
+pub(super) fn lookup(
+    mailbox: &Mailbox,
+    query: &ResultQuery,
+    budget: &mut Budget,
+) -> Result<StoredResult, ResultError> {
+    let pages = match Schedule::read(&mailbox.folder, budget) {
+        // The mailbox never had a message.
+        Err(ScheduleError::Record(RecordError::Missing)) => return Ok(StoredResult::Unknown),
+        schedule => schedule?.receipt_pages,
+    };
+    if let Some(result) = receipt(mailbox, query, pages, budget)? {
+        return Ok(result);
+    }
+    if let Some(entry) = Index::read(&mailbox.folder, budget)?.find(query.id) {
+        if (&entry.sender, &mailbox.id) != (&query.sender, &query.recipient) {
+            return Ok(StoredResult::Unknown);
+        }
+        return Ok(entry.state.into());
+    }
+    // A delivery that ends between the two reads stores the receipt before it removes the entry.
+    Ok(receipt(mailbox, query, pages, budget)?.unwrap_or(StoredResult::Unknown))
+}
+
+fn receipt(
+    mailbox: &Mailbox,
+    query: &ResultQuery,
+    pages: NonZeroU64,
+    budget: &mut Budget,
+) -> Result<Option<StoredResult>, ReceiptError> {
+    let entry = receipts::find(&mailbox.folder, query.id, pages, budget)?;
+    Ok(entry.map(|entry| {
+        if entry.sender != query.sender || entry.recipient != query.recipient {
+            return StoredResult::Unknown;
+        }
+        StoredResult::from(&entry)
+    }))
 }
 
 pub(super) fn same_message(stored: &MessageFacts, message: &StoredMessage) -> Sameness {

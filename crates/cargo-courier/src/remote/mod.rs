@@ -15,6 +15,7 @@ mod ssh;
 
 pub(crate) use answer::Answer;
 pub(crate) use protocol::Action;
+pub(crate) use protocol::Mail;
 pub(crate) use receive::run;
 pub(crate) use ssh::Ssh;
 pub(crate) use ssh::SshError;

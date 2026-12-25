@@ -94,13 +94,13 @@ pub(crate) struct Settings {
     pub(crate) program:          String,
     pub(crate) quiet:            QuietSettings,
     pub(crate) receipts:         ReceiptSettings,
-    repair_interval:             Duration,
+    pub(crate) repair_interval:  Duration,
     pub(crate) repeats:          RepeatSettings,
     pub(crate) routes:           RouteSettings,
     pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
     pub(crate) version:          u64,
-    wake:                        WakeSettings,
+    pub(crate) wake:             WakeSettings,
     /// The time zone of the user.
     pub(crate) zone:             Zone,
     faults:                      Vec<SettingFault>,
@@ -127,7 +127,7 @@ pub(crate) struct DeliverySettings {
     /// The wait before each retry. The count is the retry limit.
     pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
-    urgent_total:              Duration,
+    pub(crate) urgent_total:   Duration,
 }
 
 /// The memory that one idle helper adds: the proportional set size on Linux and the physical
@@ -225,10 +225,10 @@ pub(crate) struct SlotSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct WakeSettings {
-    cleanup_entries: u64,
-    cpu_time:        Duration,
-    retry_delays:    Vec<Duration>,
+pub(crate) struct WakeSettings {
+    pub(crate) cleanup_entries: u64,
+    pub(crate) cpu_time:        Duration,
+    retry_delays:               Vec<Duration>,
 }
 
 impl MachineSettings {
@@ -500,6 +500,7 @@ mod tests {
     use jiff::Timestamp;
     use tempfile::TempDir;
 
+    use super::BATCH_BYTES;
     use super::CODEX_DAEMON_FILE;
     use super::MACHINES_FILE;
     use super::Machine;
@@ -510,6 +511,7 @@ mod tests {
     use super::ZONE_FILE;
     use crate::identity::MachineName;
     use crate::transport::RouteState;
+    use crate::transport::claude;
     use crate::zone::Zone;
     use crate::zone::tests;
 
@@ -672,10 +674,12 @@ max_keys=256
 
     #[test]
     fn valid_values_replace_the_defaults() {
-        let settings = load(
+        let check_bytes = claude::smallest_check(BATCH_BYTES.default);
+        let settings = load(&format!(
             "courier.route.claude=on\ncourier.urgent.total_seconds.builder=1.5\n\
-             courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop",
-        );
+             courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop\n\
+             courier.receipt.check_bytes={check_bytes}",
+        ));
         assert_eq!(fault_lines(&settings), [""; 0]);
         assert_eq!(settings.routes.claude, RouteState::On);
         assert_eq!(settings.routes.codex, RouteState::Off);
@@ -685,11 +689,15 @@ max_keys=256
             [Duration::from_secs(60), Duration::from_secs(5)]
         );
         assert_eq!(settings.machines.timer, "laptop");
+        assert_eq!(settings.receipts.check_bytes, check_bytes);
     }
 
     #[test]
     fn a_value_that_cannot_be_used_takes_the_default() {
         let defaults = values(load(""));
+        let check_minimum = claude::smallest_check(BATCH_BYTES.default);
+        let small_check = format!("courier.receipt.check_bytes={}", check_minimum - 1);
+        let check_reason = format!("not in the range {check_minimum}..");
         for (line, reason) in [
             (
                 "courier.urgent.total_seconds=121",
@@ -711,6 +719,7 @@ max_keys=256
             ("session_batch_minutes=1e300", "not in the range 0.001.."),
             ("courier.slots.urgent=0", "not in the range 1..8"),
             ("courier.batch.bytes=-1", "not a whole number"),
+            (small_check.as_str(), check_reason.as_str()),
             ("courier.receipt.check_offsets_seconds=0 30 30", "ascending"),
             ("courier.retry.delays_seconds=", "empty"),
             ("courier.program=", "empty"),

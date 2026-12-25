@@ -13,6 +13,7 @@ pub(crate) use route::Destination;
 pub(crate) use route::ProvenRoute;
 pub(crate) use route::RouteState;
 pub(crate) use route::Transport;
+pub(crate) use route::for_family;
 pub(crate) use submission::PreWrite;
 pub(crate) use submission::ReceiptCheck;
 pub(crate) use submission::RejectionReason;

@@ -5,10 +5,16 @@ use serde::Serialize;
 use super::command;
 use super::constants::WORKER;
 use super::error::RoutingError;
+use super::sender;
+use super::sender::ResolvedSender;
+use super::sender::SenderError;
+use super::sender::SenderName;
 use super::staff_index;
+use super::staff_index::IndexError;
 use super::staff_index::IndexKey;
 use super::staff_row::StaffRow;
 use crate::address::Address;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::config::MachineSettings;
 use crate::config::Settings;
@@ -17,10 +23,13 @@ use crate::identity::Family;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::NativeId;
+use crate::identity::StaffId;
 use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
 use crate::message::RecipientRole;
+use crate::outcome::Outcome;
+use crate::transport::Destination;
 
 /// Where the crate looks for a recipient.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,18 +64,26 @@ impl From<Option<NativeId>> for CurrentConversation {
     fn from(native_id: Option<NativeId>) -> Self { native_id.map_or(Self::None, Self::Known) }
 }
 
+/// The conversation that a delivery to a recipient goes to now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CurrentDestination {
+    Known(Destination),
+    /// The staff member has no conversation yet.
+    None,
+}
+
 /// The one mailbox that an address names, with the facts that decide the delivery.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Recipient {
-    pub(crate) mailbox: MailboxId,
-    pub(crate) bound:   BoundRecipient,
-    family:             Family,
+    pub(crate) mailbox:      MailboxId,
+    pub(crate) bound:        BoundRecipient,
+    pub(crate) family:       Family,
     #[serde(flatten)]
-    machine:            RecipientMachine,
-    role:               RecipientRole,
-    hold:               Hold,
-    quiet_period:       QuietPeriod,
-    current:            CurrentConversation,
+    machine:                 RecipientMachine,
+    pub(crate) role:         RecipientRole,
+    pub(crate) hold:         Hold,
+    pub(crate) quiet_period: QuietPeriod,
+    current:                 CurrentConversation,
 }
 
 impl Recipient {
@@ -74,6 +91,16 @@ impl Recipient {
     pub(crate) const fn machine(&self) -> &MachineName {
         let (RecipientMachine::Recorded(name) | RecipientMachine::Assumed(name)) = &self.machine;
         name
+    }
+
+    /// The present conversation, bound to this recipient.
+    pub(crate) fn destination(&self) -> CurrentDestination {
+        match &self.current {
+            CurrentConversation::Known(native_id) => {
+                CurrentDestination::Known(Destination::new(native_id.clone(), &self.bound))
+            },
+            CurrentConversation::None => CurrentDestination::None,
+        }
     }
 }
 
@@ -89,19 +116,113 @@ pub(crate) fn resolve_recipient(
     recipient(address, scope, rows, settings)
 }
 
-/// Finds a recipient on this machine for a request of another machine. An index that does not fit
-/// the staff record is built again one time, because the sender cannot do that.
+/// The sender and the recipient of one message.
+#[derive(Debug)]
+pub(crate) struct MessageEnds {
+    pub(crate) sender:    ResolvedSender,
+    pub(crate) recipient: Recipient,
+}
+
+/// Why an end of a message is not known.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum EndsError {
+    #[error(transparent)]
+    Sender(#[from] SenderError),
+    #[error(transparent)]
+    Recipient(#[from] RoutingError),
+}
+
+impl EndsError {
+    pub(crate) const fn outcome(&self) -> Outcome {
+        match self {
+            Self::Sender(error) => error.outcome(),
+            Self::Recipient(error) => error.outcome(),
+        }
+    }
+}
+
+/// Finds the sender with the name `name` and the recipient of `address`. An index that does not fit
+/// the staff record is built again one time for both.
+pub(crate) fn resolve_ends(
+    name: &SenderName,
+    address: &Address,
+    scope: &Scope,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<MessageEnds, EndsError> {
+    let find = |budget: &mut Budget| -> Result<MessageEnds, EndsError> {
+        Ok(MessageEnds {
+            sender:    sender::resolve_sender(name.clone(), settings, budget)?,
+            recipient: resolve_recipient(address, scope, settings, budget)?,
+        })
+    };
+    let index_error = match find(budget) {
+        Err(
+            error @ (EndsError::Sender(SenderError::Routing(
+                RoutingError::NoIndex | RoutingError::StaleIndex,
+            ))
+            | EndsError::Recipient(RoutingError::NoIndex | RoutingError::StaleIndex)),
+        ) => error,
+        result => return result,
+    };
+    rebuild_index(index_error, budget)?;
+    find(budget)
+}
+
+/// The staff member that has a conversation now.
+#[derive(Debug)]
+pub(crate) enum CurrentMember {
+    Known(StaffId),
+    /// No staff row names the conversation.
+    None,
+}
+
+/// Finds the staff member whose current conversation is `native_id`.
+pub(crate) fn current_member(
+    native_id: &NativeId,
+    budget: &mut Budget,
+) -> Result<CurrentMember, RoutingError> {
+    let staff = constants::staff_record()?;
+    let rows = staff_index::lookup(&staff, &IndexKey::from(native_id), budget)?;
+    let member = StaffRow::member(native_id, rows)?;
+    Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
+}
+
+impl From<&MailboxId> for Address {
+    /// The address that always names the owner of the mailbox. A name can get another owner.
+    fn from(id: &MailboxId) -> Self {
+        match id {
+            MailboxId::Staff(staff_id) => Self::Staff(staff_id.clone()),
+            MailboxId::Conversation(native_id) => Self::Conversation(native_id.clone()),
+        }
+    }
+}
+
+/// Finds a recipient on this machine for a delivery or for a request of another machine. An index
+/// that does not fit the staff record is built again one time.
 pub(crate) fn resolve_here(
     address: &Address,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Recipient, RoutingError> {
-    match resolve_recipient(address, &Scope::Here, settings, budget) {
-        Err(RoutingError::NoIndex | RoutingError::StaleIndex) => {
-            command::build_index(budget)?;
-            resolve_recipient(address, &Scope::Here, settings, budget)
-        },
-        result => result,
+    let index_error = match resolve_recipient(address, &Scope::Here, settings, budget) {
+        Err(error @ (RoutingError::NoIndex | RoutingError::StaleIndex)) => error,
+        result => return result,
+    };
+    rebuild_index(index_error, budget)?;
+    resolve_recipient(address, &Scope::Here, settings, budget)
+}
+
+/// Builds the index again after `index_error`. A record that does not fit in the allowance that is
+/// left keeps that error.
+fn rebuild_index<E: From<RoutingError>>(index_error: E, budget: &mut Budget) -> Result<(), E> {
+    match command::build_index(budget) {
+        Ok(()) => Ok(()),
+        Err(IndexError::Read {
+            error: ReadError::Allowance(_),
+            ..
+        }) => Err(index_error),
+        Err(error) => Err(RoutingError::from(error).into()),
     }
 }
 
@@ -204,6 +325,8 @@ mod tests {
     use serde_json::json;
 
     use super::CurrentConversation;
+    use super::CurrentDestination;
+    use super::Destination;
     use super::Recipient;
     use super::RecipientMachine;
     use super::RoutingError;
@@ -246,16 +369,20 @@ mod tests {
                 recipient.current,
                 CurrentConversation::Known(NativeId::try_from(CLAUDE_ADDRESS).unwrap())
             );
+            let native_id = NativeId::try_from(CLAUDE_ADDRESS).unwrap();
+            assert_eq!(
+                recipient.destination(),
+                CurrentDestination::Known(Destination::new(native_id, &recipient.bound))
+            );
             assert_eq!(
                 recipient.machine,
                 RecipientMachine::Recorded(machine(SERVER))
             );
         }
         let new = fixture::row(&json!({ "current_session": "" }));
-        assert_eq!(
-            resolve(NAME, &Scope::Any, &[new]).unwrap().current,
-            CurrentConversation::None
-        );
+        let recipient = resolve(NAME, &Scope::Any, &[new]).unwrap();
+        assert_eq!(recipient.current, CurrentConversation::None);
+        assert_eq!(recipient.destination(), CurrentDestination::None);
     }
 
     #[test]

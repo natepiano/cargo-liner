@@ -232,6 +232,7 @@ mod tests {
     use crate::identity::MachineName;
     use crate::remote::fixture;
     use crate::remote::fixture::ID;
+    use crate::shared_fixture;
 
     const BODY: &str = "secret text";
     /// The first time for a script that sends the ready line and no reply.
@@ -239,14 +240,20 @@ mod tests {
     /// Sufficient time for a script that ends by itself.
     const LONG: Duration = Duration::from_secs(10);
     const OTHER_ID: &str = "01900000-0000-7000-8000-000000000002";
+    /// The extension of the file with the script of the program.
+    const SCRIPT: &str = "script";
     /// The time for a wait that only the deadline ends.
-    const SHORT: Duration = Duration::from_millis(400);
+    const SHORT: Duration = Duration::from_millis(150);
 
-    /// Writes the script that stands for `ssh`.
+    /// Writes the script that stands for `ssh`. Each script in `folder` has the same program,
+    /// because macOS checks each new program at its first start, which is slow.
     fn ssh(folder: &Path, script: &str) -> Ssh {
         let program = folder.join(SSH);
-        fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
+        if !program.exists() {
+            fs::write(&program, format!("#!/bin/sh\n. \"$0.{SCRIPT}\"\n")).unwrap();
+            fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        shared_fixture::replace_file(&program.with_extension(SCRIPT), script);
         Ssh { program }
     }
 
@@ -284,7 +291,7 @@ mod tests {
         );
         for (script, time) in [
             ("exit 255".to_owned(), LONG),
-            (format!("echo '{{\"v\":1'\n{copy}"), SHORT),
+            (format!("echo '{{\"v\":1'\n{copy}"), LONG),
             (format!("echo other\n{copy}"), LONG),
             // The text of a login shell comes before the line.
             (format!("echo Welcome\necho '{ready_line}'\n{copy}"), LONG),
@@ -297,7 +304,6 @@ mod tests {
                 "{script}: {result:?}"
             );
             assert!(!input.exists(), "{script}");
-            fs::remove_file(folder.path().join(SSH)).unwrap();
         }
 
         let program = folder.path().join("absent");
@@ -322,7 +328,6 @@ mod tests {
                 matches!(result, Err(SshError::ReplyLost(_))),
                 "{script}: {result:?}"
             );
-            fs::remove_file(folder.path().join(SSH)).unwrap();
         }
     }
 

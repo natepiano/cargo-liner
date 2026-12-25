@@ -4,15 +4,12 @@ use std::fs;
 use std::io::Error as IoError;
 use std::num::NonZeroU32;
 use std::path::Path;
-use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Error;
 
 use super::Mailbox;
-use super::constants::CLAIM_MESSAGE_BYTES;
-use super::constants::CLAIM_MESSAGE_VALUES;
+use super::constants::CLAIM_LIMITS;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::durable;
@@ -21,6 +18,7 @@ use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
 use super::schedule::Writer;
+use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::RemainingBudget;
 use crate::identity::Checksum;
@@ -77,12 +75,19 @@ pub(super) struct UncertainClaim {
     pub(super) sent:  Sent,
 }
 
+/// When the mail of a rejected attempt goes again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextAttempt {
+    At(Timestamp),
+    /// No attempt remains.
+    Never,
+}
+
 /// Proof exists that the recipient got nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RejectedClaim {
-    pub(super) facts:    ClaimFacts,
-    /// The time of the next attempt. It is absent after the last one.
-    pub(super) retry_at: Option<Timestamp>,
+    pub(super) facts:        ClaimFacts,
+    pub(super) next_attempt: NextAttempt,
 }
 
 /// The recipient has the messages. Their receipts and the deletion of their files can be open.
@@ -100,6 +105,14 @@ pub(super) enum StoredClaim {
     Uncertain(UncertainClaim),
     Rejected(RejectedClaim),
     Confirmed(ConfirmedClaim),
+}
+
+/// What the file of a claim has.
+#[derive(Debug)]
+pub(super) enum ClaimContent {
+    /// The content gives no claim, also after a later read.
+    Damaged,
+    Readable(Box<StoredClaim>),
 }
 
 /// Why a claim was not read or not changed.
@@ -122,8 +135,8 @@ pub(crate) enum ClaimError {
     NotWaiting(MessageId),
     #[error("the owner of a claim is not known")]
     Process(#[from] ProcessError),
-    #[error("the claim has no JSON form")]
-    Form(#[from] Error),
+    #[error("the claim has no JSON form in its limits")]
+    Form(#[from] JsonError),
     #[error(transparent)]
     Durable(#[from] DurableError),
 }
@@ -144,6 +157,7 @@ struct ClaimRecord {
     submitted_at:  Option<Timestamp>,
     checks_done:   usize,
     remaining:     Option<RemainingBudget>,
+    /// The time of the next attempt. It is absent when no attempt remains.
     retry_at:      Option<Timestamp>,
 }
 
@@ -221,8 +235,12 @@ impl StoredClaim {
     }
 
     pub(super) fn save(&self, lock: &MailboxLock) -> Result<(), ClaimError> {
-        let path = path(lock.folder(), self.facts().delivery);
-        Ok(durable::replace(lock, &path, &serde_json::to_vec(self)?)?)
+        let json = record::to_bytes(self, CLAIM_LIMITS)?;
+        Ok(durable::replace(
+            lock,
+            &file_name(self.facts().delivery),
+            &json,
+        )?)
     }
 
     pub(super) fn read(
@@ -230,9 +248,8 @@ impl StoredClaim {
         delivery: DeliveryId,
         budget: &mut Budget,
     ) -> Result<Self, ClaimError> {
-        let limits =
-            record::list_limits(mailbox.entries, CLAIM_MESSAGE_BYTES, CLAIM_MESSAGE_VALUES);
-        let claim: Self = record::read(&path(&mailbox.folder, delivery), limits, budget)
+        let path = mailbox.folder.join(file_name(delivery));
+        let claim: Self = record::read(&path, CLAIM_LIMITS, budget)
             .map_err(|error| ClaimError::Record(delivery, error))?;
         let found = claim.facts().delivery;
         if found != delivery {
@@ -243,6 +260,34 @@ impl StoredClaim {
         }
         Ok(claim)
     }
+
+    /// Reads a claim that other work must not wait for. Damaged content is no error. An error of
+    /// the system or of the budget stays an error.
+    pub(super) fn read_content(
+        mailbox: &Mailbox,
+        delivery: DeliveryId,
+        budget: &mut Budget,
+    ) -> Result<ClaimContent, ClaimError> {
+        match Self::read(mailbox, delivery, budget) {
+            Ok(claim) => Ok(ClaimContent::Readable(Box::new(claim))),
+            Err(ClaimError::OtherClaim { .. }) => Ok(ClaimContent::Damaged),
+            Err(ClaimError::Record(_, error)) if error.is_damaged() => Ok(ClaimContent::Damaged),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl From<NextAttempt> for Option<Timestamp> {
+    fn from(next_attempt: NextAttempt) -> Self {
+        match next_attempt {
+            NextAttempt::At(at) => Some(at),
+            NextAttempt::Never => None,
+        }
+    }
+}
+
+impl From<Option<Timestamp>> for NextAttempt {
+    fn from(retry_at: Option<Timestamp>) -> Self { retry_at.map_or(Self::Never, Self::At) }
 }
 
 impl From<PreparedClaim> for StoredClaim {
@@ -275,9 +320,12 @@ impl From<StoredClaim> for ClaimRecord {
             StoredClaim::Uncertain(claim) => {
                 (StateRecord::Uncertain, claim.facts, Some(claim.sent), None)
             },
-            StoredClaim::Rejected(claim) => {
-                (StateRecord::Rejected, claim.facts, None, claim.retry_at)
-            },
+            StoredClaim::Rejected(claim) => (
+                StateRecord::Rejected,
+                claim.facts,
+                None,
+                claim.next_attempt.into(),
+            ),
             StoredClaim::Confirmed(claim) => (StateRecord::Confirmed, claim.facts, None, None),
         };
         let mut record = Self {
@@ -344,7 +392,11 @@ impl TryFrom<ClaimRecord> for StoredClaim {
                 Ok(SubmittingClaim { facts, sent }.into())
             },
             (StateRecord::Uncertain, Some(sent), None) => Ok(UncertainClaim { facts, sent }.into()),
-            (StateRecord::Rejected, None, retry_at) => Ok(RejectedClaim { facts, retry_at }.into()),
+            (StateRecord::Rejected, None, retry_at) => Ok(RejectedClaim {
+                facts,
+                next_attempt: retry_at.into(),
+            }
+            .into()),
             (StateRecord::Confirmed, None, None) => Ok(ConfirmedClaim { facts }.into()),
             _ => Err(ClaimFormError(delivery)),
         }
@@ -368,16 +420,12 @@ pub(super) fn list(folder: &Path) -> Result<Vec<DeliveryId>, ClaimError> {
 
 /// Removes the files of claims that ended.
 pub(super) fn remove(lock: &MailboxLock, deliveries: &[DeliveryId]) -> Result<(), ClaimError> {
-    let paths: Vec<_> = deliveries
-        .iter()
-        .map(|delivery| path(lock.folder(), *delivery))
-        .collect();
-    durable::remove(lock, &paths)?;
+    let files: Vec<_> = deliveries.iter().copied().map(file_name).collect();
+    durable::remove(lock, &files)?;
     Ok(())
 }
 
-fn path(folder: &Path, delivery: DeliveryId) -> PathBuf {
-    folder
-        .join(DELIVERY_FOLDER)
-        .join(format!("{delivery}{RECORD_SUFFIX}"))
+/// The file of claim `delivery` in the folder of the mailbox.
+fn file_name(delivery: DeliveryId) -> String {
+    format!("{DELIVERY_FOLDER}/{delivery}{RECORD_SUFFIX}")
 }

@@ -5,7 +5,6 @@ use std::os::unix::net::UnixStream;
 use std::process;
 use std::process::Command;
 use std::process::Stdio;
-use std::time::Duration;
 
 use rustix::process::WaitId;
 use rustix::process::WaitIdOptions;
@@ -20,22 +19,13 @@ use super::liveness;
 use super::parent;
 use super::peer;
 use super::process_start;
-use crate::budget::Budget;
-use crate::budget::Deadline;
-use crate::budget::ReadAllowance;
-
-fn budget(bytes: u64) -> Budget {
-    Budget {
-        reads:    ReadAllowance::new(bytes),
-        deadline: Deadline::after(Duration::from_secs(60)),
-    }
-}
+use crate::bounded::fixture;
 
 fn own_pid() -> Pid { Pid::from(process::id()) }
 
 #[test]
 fn the_record_of_a_process_is_stable_and_correct() {
-    let mut budget = budget(1_048_576);
+    let mut budget = fixture::budget(1_048_576);
     let pid = own_pid();
     let start = process_start(pid, &mut budget).unwrap();
     assert_eq!(process_start(pid, &mut budget).unwrap(), start);
@@ -52,7 +42,7 @@ fn the_record_of_a_process_is_stable_and_correct() {
 
 #[test]
 fn another_start_is_another_process() {
-    let mut budget = budget(1_048_576);
+    let mut budget = fixture::budget(1_048_576);
     let other = ProcessStart("another start".to_owned());
     assert_eq!(
         liveness(own_pid(), &other, &mut budget).unwrap(),
@@ -61,12 +51,23 @@ fn another_start_is_another_process() {
 }
 
 #[test]
+fn a_process_of_another_user_is_another_process() {
+    let mut budget = fixture::budget(1_048_576);
+    let start = ProcessStart("another start".to_owned());
+    // PID 1 belongs to the system. Linux gives its record, and macOS refuses it.
+    assert_eq!(
+        liveness(Pid(1), &start, &mut budget).unwrap(),
+        Liveness::Replaced
+    );
+}
+
+#[test]
 fn a_used_budget_proves_nothing_about_a_process() {
-    let mut full = budget(1_048_576);
+    let mut full = fixture::budget(1_048_576);
     let start = process_start(own_pid(), &mut full).unwrap();
     assert!(full.reads.used() > 0);
 
-    let mut empty = budget(0);
+    let mut empty = fixture::budget(0);
     for result in [
         liveness(own_pid(), &start, &mut empty).map(drop),
         parent(own_pid(), &mut empty).map(drop),
@@ -80,7 +81,7 @@ fn a_used_budget_proves_nothing_about_a_process() {
 
 #[test]
 fn an_exited_child_is_gone() {
-    let mut budget = budget(1_048_576);
+    let mut budget = fixture::budget(1_048_576);
     // `cat` runs until its input closes.
     let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
     let pid = Pid::from(child.id());
@@ -111,7 +112,7 @@ fn the_peer_of_a_socket_pair_is_this_process() {
 #[cfg(target_os = "macos")]
 #[test]
 fn the_start_is_the_text_of_ps() {
-    let mut budget = budget(1_048_576);
+    let mut budget = fixture::budget(1_048_576);
     let output = Command::new("ps")
         .args(["-o", "lstart=", "-p", &process::id().to_string()])
         .env("LC_ALL", "C")

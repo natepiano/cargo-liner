@@ -1,9 +1,8 @@
-//! The lock of one mailbox.
+//! The lock of one mailbox, and the files that are only locked.
 
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
-use std::io;
 use std::io::Error;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -16,28 +15,39 @@ use super::constants::LOCK_FILE;
 use super::constants::LOCK_RETRY;
 use super::constants::PRIVATE_FILE_MODE;
 
-/// The one writer of a mailbox. Each function that changes a mailbox file takes it.
-///
-/// The lock is on a file that is never replaced. A lock on a replaced file admits a second writer.
+/// A locked file of a folder. The lock ends with this value or with its process.
 #[derive(Debug)]
-pub(crate) struct MailboxLock {
+#[must_use = "the lock ends when this value ends"]
+pub(crate) struct LockedFile {
     folder: PathBuf,
     file:   File,
 }
 
+/// The one writer of a mailbox. Each function that changes a mailbox file takes it.
+///
+/// The lock is on a file that is never replaced. A lock on a replaced file admits a second writer.
+#[derive(Debug)]
+pub(crate) struct MailboxLock(LockedFile);
+
 /// Why the lock was not taken.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LockError {
-    #[error("another writer holds the mailbox")]
+    #[error("another process holds the lock")]
     Busy,
-    #[error("the lock of the mailbox cannot be used")]
+    #[error("the lock cannot be used")]
     Io(#[from] Error),
 }
 
-impl MailboxLock {
-    /// Takes the lock of the mailbox in `folder`, or gives `LockError::Busy` after `wait`.
-    pub(crate) fn acquire(folder: &Path, wait: Duration) -> Result<Self, LockError> {
-        let file = open_lock_file(&folder.join(LOCK_FILE))?;
+impl LockedFile {
+    /// Locks the file `name` of `folder`, or gives `LockError::Busy` after `wait`. It creates an
+    /// absent file. With no wait it tries one time.
+    pub(crate) fn acquire(folder: &Path, name: &str, wait: Duration) -> Result<Self, LockError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(PRIVATE_FILE_MODE)
+            .open(folder.join(name))?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
@@ -57,22 +67,19 @@ impl MailboxLock {
             thread::sleep(left.min(LOCK_RETRY));
         }
     }
+}
+
+impl MailboxLock {
+    /// Takes the lock of the mailbox in `folder`, or gives `LockError::Busy` after `wait`.
+    pub(crate) fn acquire(folder: &Path, wait: Duration) -> Result<Self, LockError> {
+        LockedFile::acquire(folder, LOCK_FILE, wait).map(Self)
+    }
 
     /// The folder of the mailbox.
-    pub(super) fn folder(&self) -> &Path { &self.folder }
+    pub(super) fn folder(&self) -> &Path { &self.0.folder }
 }
 
-/// Opens a private file that is only locked, and creates it when it is absent.
-pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(PRIVATE_FILE_MODE)
-        .open(path)
-}
-
-impl Drop for MailboxLock {
+impl Drop for LockedFile {
     fn drop(&mut self) {
         // A child process that starts now can have a copy of the file, and the unlock covers it.
         // After a failed unlock, the close of the file releases the lock.

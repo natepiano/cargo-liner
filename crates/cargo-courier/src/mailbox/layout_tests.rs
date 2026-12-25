@@ -2,13 +2,16 @@
 
 use std::env;
 use std::fs;
+use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::atomic::AtomicUsize;
+use std::sync::Barrier;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -16,14 +19,18 @@ use std::time::Instant;
 use serde_json::Value;
 use serde_json::json;
 
+use super::Mailbox;
 use super::MailboxError;
 use super::capacity;
 use super::capacity::Admission;
 use super::capacity::CapacityError;
 use super::capacity::RebuildNext;
 use super::constants::INDEX_FILE;
+use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
+use super::constants::RECOUNT_FILES;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_LIMITS;
 use super::constants::TEMPORARY_FOLDER;
 use super::durable;
 use super::durable::DurableError;
@@ -40,6 +47,7 @@ use super::lock::LockError;
 use super::lock::MailboxLock;
 use super::pending;
 use super::pending::PendingError;
+use super::record;
 use super::schedule::NoticeCondition;
 use super::schedule::NoticeState;
 use super::schedule::Reservation;
@@ -53,22 +61,33 @@ use crate::wake::timer::ArmedWake;
 
 const HELD_FILE: &str = "held";
 const LOCK_FOLDER: &str = "COURIER_TEST_LOCK_FOLDER";
+/// More reservations than a schedule file can hold.
+const MANY_RESERVATIONS: usize = 2 * MAILBOX_MESSAGES;
+/// The longest wait for a read that must not wait.
+const READ_WAIT: Duration = Duration::from_secs(1);
+/// More messages than an index file can hold.
+const TOO_MANY_MESSAGES: usize = 4 * MAILBOX_MESSAGES;
 
 #[test]
 fn two_threads_never_hold_the_lock_together() {
     let folder = fixture::folder();
-    let holders = AtomicUsize::new(0);
+    let barrier = Barrier::new(2);
+    let released = AtomicBool::new(false);
     thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                for _ in 0..20 {
-                    let _lock = MailboxLock::acquire(folder.path(), WAIT).unwrap();
-                    assert_eq!(holders.fetch_add(1, Ordering::SeqCst), 0);
-                    thread::yield_now();
-                    assert_eq!(holders.fetch_sub(1, Ordering::SeqCst), 1);
-                }
-            });
-        }
+        scope.spawn(|| {
+            let lock = MailboxLock::acquire(folder.path(), WAIT).unwrap();
+            barrier.wait();
+            // The other thread asks for the lock between the two meetings.
+            barrier.wait();
+            released.store(true, Ordering::SeqCst);
+            drop(lock);
+        });
+        barrier.wait();
+        let second = MailboxLock::acquire(folder.path(), Duration::ZERO);
+        barrier.wait();
+        assert!(matches!(second, Err(LockError::Busy)), "{second:?}");
+        let _lock = MailboxLock::acquire(folder.path(), WAIT).unwrap();
+        assert!(released.load(Ordering::SeqCst));
     });
 }
 
@@ -104,8 +123,11 @@ fn a_process_that_stops_releases_the_lock() {
         thread::sleep(Duration::from_millis(1));
     }
     let second = MailboxLock::acquire(folder.path(), Duration::ZERO);
+    // The end of the input also ends the process, so the input stays open until the process stops.
+    let input = child.stdin.take();
     child.kill().unwrap();
     child.wait().unwrap();
+    drop(input);
     assert!(matches!(second, Err(LockError::Busy)), "{second:?}");
     MailboxLock::acquire(folder.path(), WAIT).unwrap();
 }
@@ -115,7 +137,7 @@ fn a_replaced_schedule_admits_no_second_holder() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(&fixture.budget).unwrap();
-    let (schedule, _) = mailbox.read(&lock, &mut fixture.budget).unwrap();
+    let (schedule, _) = Mailbox::read(&lock, &mut fixture.budget).unwrap();
     let version = schedule.version;
     schedule
         .commit(&lock, version, &mut fixture.budget)
@@ -136,6 +158,7 @@ fn a_new_mailbox_has_the_first_layout() {
         stored(&mailbox.folder, SCHEDULE_FILE),
         json!({
             "layout": 1, "version": 1, "index_version": 1, "writer_generation": 1,
+            "receipt_pages": fixture.settings.receipts.pages,
             "batch_start": null, "last_user_prompt": null, "prompt_holds": [],
             "deadlines": {
                 "delivery": null, "receipt_check": null, "retry": null, "notice": null,
@@ -165,7 +188,7 @@ fn a_stale_commit_keeps_the_stored_deadline() {
     let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
-    let (first, _) = mailbox.read(&lock, budget).unwrap();
+    let (first, _) = Mailbox::read(&lock, budget).unwrap();
     let read_version = first.version;
     let mut second = first.clone();
 
@@ -198,7 +221,7 @@ fn the_index_and_the_schedule_change_together() {
     let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
-    let (mut schedule, mut index) = mailbox.read(&lock, budget).unwrap();
+    let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
     for body in ["first", "second"] {
         index
             .entries
@@ -210,7 +233,7 @@ fn the_index_and_the_schedule_change_together() {
         assert_eq!(schedule.version, version + 1);
         assert_eq!(index.version, schedule.version);
         assert_eq!(
-            mailbox.read(&lock, budget).unwrap(),
+            Mailbox::read(&lock, budget).unwrap(),
             (schedule.clone(), index.clone())
         );
     }
@@ -219,23 +242,96 @@ fn the_index_and_the_schedule_change_together() {
     let version = schedule.version;
     let schedule = schedule.commit(&lock, version, budget).unwrap();
     assert_eq!(
-        mailbox.read(&lock, budget).unwrap(),
+        Mailbox::read(&lock, budget).unwrap(),
         (schedule.clone(), index.clone())
     );
 
     // The writer stops after the index and before the schedule.
     index.version = schedule.version + 1;
-    let bytes = serde_json::to_vec(&index).unwrap();
-    durable::replace(&lock, &mailbox.folder.join(INDEX_FILE), &bytes).unwrap();
+    durable::replace(&lock, INDEX_FILE, &index.to_bytes().unwrap()).unwrap();
     assert!(matches!(
-        mailbox.read(&lock, budget),
+        Mailbox::read(&lock, budget),
         Err(MailboxError::Inconsistent { .. })
     ));
 }
 
 #[test]
+fn a_smaller_setting_leaves_the_index_readable() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let default = fixture.settings.mailbox.routine.messages;
+    fixture.settings.mailbox.routine.messages = MAILBOX_MESSAGES as u64;
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let (schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
+    index.entries = fixture::index_entries(MAILBOX_MESSAGES);
+    let version = schedule.version;
+    let stored = schedule
+        .commit_with_index(index, &lock, version, budget)
+        .unwrap();
+    drop(lock);
+
+    fixture.settings.mailbox.routine.messages = default;
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    assert_eq!(Mailbox::read(&lock, budget).unwrap(), stored);
+}
+
+#[test]
+fn a_schedule_above_its_read_limit_is_not_stored() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let before = Mailbox::read(&lock, budget).unwrap();
+    let version = before.0.version;
+    let mut schedule = before.0.clone();
+    let reservation = fixture::reservation(MessageId::new(), 500, &fixture.settings);
+    schedule.reservations = vec![reservation; MANY_RESERVATIONS];
+    assert!(schedule.commit(&lock, version, budget).is_err());
+    assert_eq!(Mailbox::read(&lock, budget).unwrap(), before);
+}
+
+#[test]
+fn an_index_above_its_read_limit_is_not_stored() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let before = Mailbox::read(&lock, budget).unwrap();
+    let version = before.0.version;
+    let index = Index {
+        version,
+        entries: fixture::index_entries(TOO_MANY_MESSAGES),
+    };
+    let refused = before
+        .0
+        .clone()
+        .commit_with_index(index, &lock, version, budget);
+    assert!(refused.is_err());
+    assert_eq!(Mailbox::read(&lock, budget).unwrap(), before);
+}
+
+#[test]
+fn the_last_version_has_no_next_one() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let (schedule, index) = Mailbox::read(&lock, budget).unwrap();
+    let schedule = schedule.store(&lock, u64::MAX).unwrap();
+    let alone = schedule.clone().commit(&lock, u64::MAX, budget);
+    assert!(alone.is_err(), "{alone:?}");
+    let together = schedule
+        .clone()
+        .commit_with_index(index.clone(), &lock, u64::MAX, budget);
+    assert!(together.is_err(), "{together:?}");
+    assert_eq!(Mailbox::read(&lock, budget).unwrap(), (schedule, index));
+}
+
+#[test]
 fn a_transfer_refuses_the_earlier_writer() {
-    let mut schedule = Schedule::first(1);
+    let mut schedule = fixture::first_schedule();
     let held = schedule.writer_generation;
     schedule.require_generation(held).unwrap();
     schedule.writer_generation += 1;
@@ -258,6 +354,40 @@ fn a_newer_layout_is_refused_with_its_unknown_fields() {
 }
 
 #[test]
+fn a_newer_layout_can_have_another_shape() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.open().unwrap().folder;
+    let depth = SCHEDULE_LIMITS.depth;
+    let (start, end) = ("[".repeat(depth), "]".repeat(depth));
+    let schedule = format!(r#"{{"layout":2,"other":{start}{end}}}"#);
+    fs::write(folder.join(SCHEDULE_FILE), schedule).unwrap();
+    let error = fixture.open().unwrap_err();
+    assert!(matches!(error, MailboxError::NewerLayout(2)), "{error}");
+}
+
+#[test]
+fn a_creation_that_starts_again_flushes_the_folders_that_exist() {
+    let mut fixture = Fixture::new();
+    let folder = fixture.open().unwrap().folder;
+    let (complete, flushes) = fixture::with_flushes(FlushMode::Counted, || fixture.open());
+    complete.unwrap();
+    assert_eq!(flushes, 0);
+
+    // An earlier creation stopped before its files, and possibly before the flush of a folder.
+    for file in [INDEX_FILE, SCHEDULE_FILE] {
+        fs::remove_file(folder.join(file)).unwrap();
+    }
+    let (again, flushes) = fixture::with_flushes(FlushMode::Counted, || fixture.open());
+    again.unwrap();
+    // The folders have four parents: the state root, the folder of all mailboxes, the mailbox and
+    // `receipts`.
+    let parents = 4;
+    // Each of the two files has a flush of its content and one of its name.
+    let files = 2 * 2;
+    assert!(flushes >= parents + files, "{flushes}");
+}
+
+#[test]
 fn an_index_with_mail_and_no_schedule_is_kept() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
@@ -266,14 +396,16 @@ fn an_index_with_mail_and_no_schedule_is_kept() {
         version: 4,
         entries: vec![fixture::publish(&lock, &message("body"), Priority::Routine)],
     };
-    let bytes = serde_json::to_vec(&index).unwrap();
-    durable::replace(&lock, &mailbox.folder.join(INDEX_FILE), &bytes).unwrap();
-    durable::remove(&lock, &[mailbox.folder.join(SCHEDULE_FILE)]).unwrap();
+    durable::replace(&lock, INDEX_FILE, &index.to_bytes().unwrap()).unwrap();
+    durable::remove(&lock, &[SCHEDULE_FILE.to_owned()]).unwrap();
     drop(lock);
 
     let error = fixture.open().unwrap_err();
     assert!(matches!(error, MailboxError::ScheduleMissing), "{error}");
-    assert_eq!(mailbox.index(&mut fixture.budget).unwrap(), index);
+    assert_eq!(
+        Index::read(&mailbox.folder, &mut fixture.budget).unwrap(),
+        index
+    );
 }
 
 #[test]
@@ -342,7 +474,7 @@ fn a_published_message_is_never_replaced() {
 fn each_priority_has_its_own_room() {
     let settings = Fixture::new().settings;
     let admit = |messages: (u64, u64), bytes: (u64, u64), priority, size| {
-        let mut schedule = Schedule::first(1);
+        let mut schedule = fixture::first_schedule();
         schedule.counts.routine.messages = messages.0;
         schedule.counts.urgent.messages = messages.1;
         schedule.counts.routine.bytes = bytes.0;
@@ -402,21 +534,51 @@ fn each_priority_has_its_own_room() {
 }
 
 #[test]
+fn routine_mail_leaves_the_room_of_urgent_mail_free() {
+    let mut settings = Fixture::new().settings;
+    settings.mailbox.routine.messages = MAILBOX_MESSAGES as u64;
+    let mut schedule = fixture::first_schedule();
+    for priority in [Priority::Routine, Priority::Urgent] {
+        while capacity::admission(&schedule, priority, 1, &settings) == Admission::Fits {
+            schedule.usage(priority).add(1);
+        }
+    }
+    let reserve = settings.mailbox.urgent.messages;
+    assert_eq!(schedule.counts.urgent.messages, reserve);
+    assert_eq!(
+        schedule.counts.routine.messages,
+        MAILBOX_MESSAGES as u64 - reserve
+    );
+
+    // Urgent mail from the time of a larger setting also has places below the fixed limit.
+    settings.mailbox.urgent.messages = 1;
+    schedule.usage(Priority::Routine).remove(1);
+    assert_eq!(
+        capacity::admission(&schedule, Priority::Routine, 1, &settings),
+        Admission::Fits
+    );
+    schedule.usage(Priority::Routine).add(1);
+    assert_eq!(
+        capacity::admission(&schedule, Priority::Routine, 1, &settings),
+        Admission::RoutineFull
+    );
+}
+
+#[test]
 fn a_recount_in_groups_gives_the_stored_counts() {
     let mut fixture = Fixture::new();
     let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
-    let (mut schedule, mut index) = mailbox.read(&lock, budget).unwrap();
+    let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
     // One published file gives the form. The copies need no flush of the disk.
     let first = message("body");
     let entry = fixture::publish(&lock, &first, Priority::Routine);
-    let pending = mailbox.folder.join(PENDING_FOLDER);
-    let source = pending.join(format!("{}.json", first.id));
+    let source = pending::path(&mailbox.folder, first.id);
     index.entries.push(entry.clone());
     for count in 1..140 {
         let id = MessageId::new();
-        fs::copy(&source, pending.join(format!("{id}.json"))).unwrap();
+        fs::copy(&source, pending::path(&mailbox.folder, id)).unwrap();
         let priority = if count % 20 == 0 {
             Priority::Urgent
         } else {
@@ -453,7 +615,7 @@ fn a_recount_in_groups_gives_the_stored_counts() {
             &lock,
             &schedule,
             &index,
-            64,
+            RECOUNT_FILES,
             after.as_deref(),
             &budget.deadline,
         )
@@ -472,16 +634,39 @@ fn a_recount_in_groups_gives_the_stored_counts() {
     let counts = &schedule.counts;
     assert_eq!(routine, (counts.routine.messages, counts.routine.bytes));
     assert_eq!(urgent, (counts.urgent.messages, counts.urgent.bytes));
-    // 140 messages, the lock, the schedule and the index.
-    assert_eq!(groups, 3);
-    let files = fs::read_dir(&pending)
+    assert_eq!(groups, index.entries.len().div_ceil(RECOUNT_FILES.get()));
+    let expected: u64 = fs::read_dir(mailbox.folder.join(PENDING_FOLDER))
         .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .chain([SCHEDULE_FILE, INDEX_FILE].map(|file| mailbox.folder.join(file)));
-    let expected: u64 = files
-        .map(|file| durable::allocated_bytes(&file).unwrap())
+        .map(|entry| durable::allocated_bytes(&entry.unwrap().path()).unwrap())
         .sum();
     assert_eq!(allocated, expected);
+}
+
+#[test]
+fn the_allocated_bytes_are_those_of_the_message_files() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let (schedule, index) = Mailbox::read(&lock, budget).unwrap();
+    let allocated = || {
+        let deadline = &Deadline::after(WAIT);
+        capacity::rebuild(&lock, &schedule, &index, RECOUNT_FILES, None, deadline)
+            .unwrap()
+            .allocated_bytes
+    };
+    assert_eq!(allocated(), 0);
+
+    // The second message has only its temporary file.
+    let (published, unpublished) = (message("first"), message("second"));
+    fixture::publish(&lock, &published, Priority::Routine);
+    let bytes = pending::to_bytes(&unpublished).unwrap();
+    let temporary = pending::write_temporary(&mailbox.folder, unpublished.id, &bytes).unwrap();
+    assert_eq!(
+        allocated(),
+        pending::allocated_bytes(&mailbox.folder, published.id).unwrap()
+    );
+    drop(temporary);
 }
 
 #[test]
@@ -489,9 +674,10 @@ fn a_recount_with_an_ended_deadline_stops() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(&fixture.budget).unwrap();
-    let (schedule, index) = mailbox.read(&lock, &mut fixture.budget).unwrap();
+    let (schedule, index) = Mailbox::read(&lock, &mut fixture.budget).unwrap();
     let ended = Deadline::after(Duration::ZERO);
-    let error = capacity::rebuild(&lock, &schedule, &index, 64, None, &ended).unwrap_err();
+    let error =
+        capacity::rebuild(&lock, &schedule, &index, RECOUNT_FILES, None, &ended).unwrap_err();
     assert!(matches!(error, CapacityError::Deadline(_)), "{error}");
 }
 
@@ -500,11 +686,11 @@ fn a_damaged_size_does_not_overflow_a_count() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(&fixture.budget).unwrap();
-    let (mut schedule, index) = mailbox.read(&lock, &mut fixture.budget).unwrap();
+    let (mut schedule, index) = Mailbox::read(&lock, &mut fixture.budget).unwrap();
     let reservation = fixture::reservation(MessageId::new(), u64::MAX, &fixture.settings);
     schedule.reservations = vec![reservation.clone(), reservation];
     let deadline = &fixture.budget.deadline;
-    let step = capacity::rebuild(&lock, &schedule, &index, 64, None, deadline).unwrap();
+    let step = capacity::rebuild(&lock, &schedule, &index, RECOUNT_FILES, None, deadline).unwrap();
     assert_eq!((step.routine.messages, step.routine.bytes), (2, u64::MAX));
 }
 
@@ -514,9 +700,9 @@ fn each_change_of_a_file_is_flushed() {
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(&fixture.budget).unwrap();
     // The new file, and then the folder with its name.
-    let target = mailbox.folder.join(SCHEDULE_FILE);
-    let (result, flushes) =
-        fixture::with_flushes(FlushMode::Real, || durable::replace(&lock, &target, b"{}"));
+    let (result, flushes) = fixture::with_flushes(FlushMode::Real, || {
+        durable::replace(&lock, SCHEDULE_FILE, b"{}")
+    });
     result.unwrap();
     assert_eq!(flushes, 2);
     assert_eq!(stored(&mailbox.folder, SCHEDULE_FILE), json!({}));
@@ -527,8 +713,60 @@ fn each_change_of_a_file_is_flushed() {
 }
 
 #[test]
+fn a_replacement_that_fails_leaves_no_temporary_file() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    // A file cannot replace a folder.
+    let refused = durable::replace(&lock, PENDING_FOLDER, b"{}");
+    assert!(
+        matches!(refused, Err(DurableError::Io { .. })),
+        "{refused:?}"
+    );
+    let temporary = fs::read_dir(mailbox.folder.join(TEMPORARY_FOLDER)).unwrap();
+    assert_eq!(temporary.count(), 0);
+}
+
+#[test]
+fn a_record_that_is_a_named_pipe_does_not_stop_its_reader() {
+    let folder = fixture::folder();
+    let pipe = folder.path().join(INDEX_FILE);
+    assert!(
+        Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (sender, receiver) = mpsc::channel();
+    let is_damaged = thread::scope(|scope| {
+        scope.spawn(|| {
+            let read = record::read_bytes(&pipe, SCHEDULE_LIMITS, &mut fixture::budget());
+            let is_damaged = read.is_err_and(|error| error.is_damaged());
+            sender.send(is_damaged).unwrap();
+        });
+        let is_damaged = receiver.recv_timeout(READ_WAIT);
+        // A writer that opens and closes the pipe ends a read that waits.
+        let writer = OpenOptions::new().read(true).write(true).open(&pipe);
+        drop(writer.unwrap());
+        is_damaged
+    });
+    assert_eq!(is_damaged, Ok(true));
+}
+
+#[test]
+fn a_record_that_is_a_folder_is_damaged() {
+    let folder = fixture::folder();
+    let read = record::read_bytes(folder.path(), SCHEDULE_LIMITS, &mut fixture::budget());
+    assert!(
+        matches!(&read, Err(error) if error.is_damaged()),
+        "{read:?}"
+    );
+}
+
+#[test]
 fn a_notice_is_requested_one_time_until_its_condition_ends() {
-    let mut schedule = Schedule::first(1);
+    let mut schedule = fixture::first_schedule();
     let now = fixture::time("2026-02-28T10:00:00Z");
     let delivery = DeliveryId::new();
     let failed = NoticeCondition::Failed { delivery };
@@ -556,7 +794,7 @@ fn a_notice_is_requested_one_time_until_its_condition_ends() {
 
 #[test]
 fn a_later_writer_keeps_its_wake() {
-    let mut schedule = Schedule::first(1);
+    let mut schedule = fixture::first_schedule();
     let early = fixture::time("2026-02-28T10:00:00Z");
     let late = early.plus(Duration::from_secs(1));
     let wake = |version, armed_for| ArmedWake {
@@ -564,11 +802,11 @@ fn a_later_writer_keeps_its_wake() {
         unit: format!("wake-{version}"),
         version,
     };
-    assert!(!schedule.has_wake_for(3, late));
+    assert!(!schedule.has_wake_for(3, late, early));
     assert_eq!(schedule.keep_later_wake(wake(3, late)), None);
     // A wake of an earlier version covers only work that is not due before it.
-    assert!(schedule.has_wake_for(4, late));
-    assert!(!schedule.has_wake_for(4, early));
+    assert!(schedule.has_wake_for(4, late, early));
+    assert!(!schedule.has_wake_for(4, early, early));
     assert_eq!(
         schedule.keep_later_wake(wake(4, early)),
         Some(wake(3, late))
@@ -580,12 +818,16 @@ fn a_later_writer_keeps_its_wake() {
     );
     assert_eq!(schedule.wake, Some(wake(4, early)));
     schedule.wake = Some(wake(5, late));
-    assert!(schedule.has_wake_for(5, early));
+    assert!(schedule.has_wake_for(5, early, early));
+    // The pass of a wake begins at its time or later, and it is over some time after that.
+    assert!(schedule.has_wake_for(5, late, late));
+    let later = late.plus(Duration::from_secs(1));
+    assert!(!schedule.has_wake_for(5, later, later));
 }
 
 #[test]
 fn a_prompt_moves_the_delivery_only_later() {
-    let mut schedule = Schedule::first(1);
+    let mut schedule = fixture::first_schedule();
     let quiet = Duration::from_mins(15);
     let prompt = fixture::time("2026-02-28T10:12:00Z");
     schedule.record_prompt(prompt);

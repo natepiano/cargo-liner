@@ -5,6 +5,7 @@ use std::fs::Metadata;
 use std::io::Error;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::num::NonZeroU64;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -12,12 +13,14 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::CountedReader;
-use super::ReadError;
+use super::capped_read::CountedReadError;
+use super::capped_read::CountedReader;
 use super::constants::CHUNK_BYTES;
+use super::constants::COMPRESSED_MARK_BYTES;
 use super::constants::COMPRESSED_MARKS;
 use super::constants::RECORD_END;
 use crate::budget::Budget;
+use crate::support::regular_file;
 
 /// The file behind a path. A new file at the same path has another identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,54 +39,82 @@ impl From<&Metadata> for FileIdentity {
     }
 }
 
-/// The byte before `Cursor::offset`.
+/// The place of a `Cursor` in its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PreviousByte {
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+enum Position {
     StartOfFile,
-    Byte(u8),
+    /// `byte` is the last byte before `offset`.
+    After {
+        offset: NonZeroU64,
+        byte:   u8,
+    },
 }
 
-/// A position in one file. The bytes before it are never read again.
+impl Position {
+    const fn offset(self) -> u64 {
+        match self {
+            Self::StartOfFile => 0,
+            Self::After { offset, .. } => offset.get(),
+        }
+    }
+
+    /// The position after `bytes`, which start at this position.
+    const fn advance(self, bytes: &[u8]) -> Self {
+        let offset = NonZeroU64::new(self.offset() + bytes.len() as u64);
+        match (offset, bytes.last()) {
+            (Some(offset), Some(byte)) => Self::After {
+                offset,
+                byte: *byte,
+            },
+            _ => self,
+        }
+    }
+}
+
+/// A position in one file. Of the bytes before it, `read_records` reads only the last one again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Cursor {
-    path:          PathBuf,
-    identity:      FileIdentity,
-    offset:        u64,
-    previous_byte: PreviousByte,
+pub(crate) struct Cursor {
+    path:     PathBuf,
+    identity: FileIdentity,
+    position: Position,
 }
 
 /// The limits of the records that `read_records` holds in memory.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RecordLimits {
-    pub(super) record_bytes: usize,
+pub(crate) struct RecordLimits {
+    /// The `ReadAllowance` of each call must have at least `record_bytes + 2` bytes: the byte
+    /// before the `Cursor`, the record and its `RECORD_END`. With fewer bytes, a complete record
+    /// inside this limit can stop each call at the same `Cursor`. Calculate this limit from the
+    /// allowance.
+    pub(crate) record_bytes: usize,
 }
 
 /// The answer of the caller after each record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Visit {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the receipt checks")
-    )]
+pub(crate) enum Visit {
     Continue,
     Stop,
 }
 
 /// Why `cursor_at_end` gave no `Cursor`.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum TailError {
+pub(crate) enum TailError {
     #[error("the file became shorter during the read")]
     Truncated,
+    #[error("the file is compressed")]
+    Compressed,
     #[error(transparent)]
-    Read(#[from] ReadError),
+    Read(#[from] CountedReadError),
 }
 
-/// Why `read_records` stopped before the end of the file. A `Cursor` in a variant is after the
-/// last record that the caller got.
+/// Why `read_records` stopped before the end of the file.
+///
+/// The next call continues at the `Cursor` in a variant. The `Cursor` is after the last record that
+/// the caller got or that the call skipped, or inside a record that the next call skips.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum TailStop {
+pub(crate) enum TailStop {
     #[error("another file is at the path")]
     Replaced,
     #[error("the file is shorter than the saved position")]
@@ -93,7 +124,7 @@ pub(super) enum TailStop {
     #[error("the file is compressed")]
     Compressed,
     #[error("a record is larger than its limit")]
-    OversizedRecord,
+    OversizedRecord(Cursor),
     #[error("the attempt has no byte left to read")]
     Allowance(Cursor),
     #[error("the deadline passed")]
@@ -103,12 +134,11 @@ pub(super) enum TailStop {
 }
 
 impl TailStop {
-    fn after(cursor: Cursor, read_error: ReadError) -> Self {
-        match read_error {
-            ReadError::TooLarge => Self::OversizedRecord,
-            ReadError::Allowance(_) => Self::Allowance(cursor),
-            ReadError::Deadline(_) => Self::Deadline(cursor),
-            ReadError::Io(error) => Self::Io(error),
+    fn after(cursor: Cursor, error: CountedReadError) -> Self {
+        match error {
+            CountedReadError::Allowance(_) => Self::Allowance(cursor),
+            CountedReadError::Deadline(_) => Self::Deadline(cursor),
+            CountedReadError::Io(error) => Self::Io(error),
         }
     }
 }
@@ -120,55 +150,62 @@ enum Progress {
     Collect,
 }
 
-/// The position after the last byte of the file. It reads one byte.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the receipt checks")
-)]
-pub(super) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
-    let mut file = File::open(path).map_err(ReadError::from)?;
-    let metadata = file.metadata().map_err(ReadError::from)?;
-    let offset = metadata.len();
-    let previous_byte = match offset.checked_sub(1) {
-        None => PreviousByte::StartOfFile,
-        Some(last) => {
-            file.seek(SeekFrom::Start(last)).map_err(ReadError::from)?;
+/// The position after the last byte of the file. It reads the first bytes, which show whether the
+/// file is compressed, and the last byte.
+pub(crate) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
+    let mut file = regular_file::open(path).map_err(CountedReadError::from)?;
+    let metadata = file.metadata().map_err(CountedReadError::from)?;
+    let position = match NonZeroU64::new(metadata.len()) {
+        None => Position::StartOfFile,
+        Some(offset) => {
+            let mut start = [0; COMPRESSED_MARK_BYTES];
+            let count = CountedReader::new(&file, budget).read(&mut start)?;
+            if is_compressed(&start[..count]) {
+                return Err(TailError::Compressed);
+            }
+            file.seek(SeekFrom::Start(offset.get() - 1))
+                .map_err(CountedReadError::from)?;
             let mut byte = [0];
             if CountedReader::new(file, budget).read(&mut byte)? == 0 {
                 return Err(TailError::Truncated);
             }
-            PreviousByte::Byte(byte[0])
+            Position::After {
+                offset,
+                byte: byte[0],
+            }
         },
     };
     Ok(Cursor {
         path: path.to_owned(),
         identity: FileIdentity::from(&metadata),
-        offset,
-        previous_byte,
+        position,
     })
 }
 
 /// Gives each complete record after `cursor` to `visit`, without its line end.
 ///
 /// The returned `Cursor` is after the last complete record. A record with no line end yet stays
-/// for the next call.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the receipt checks")
-)]
-pub(super) fn read_records(
+/// for the next call. When `cursor` is inside a record, the rest of that record is skipped, and the
+/// returned `Cursor` can be inside it.
+///
+/// Only a read from the start of the file finds a compressed file. `cursor_at_end` gives no
+/// `Cursor` for one.
+pub(crate) fn read_records(
     cursor: &Cursor,
     limits: RecordLimits,
     budget: &mut Budget,
     mut visit: impl FnMut(&[u8]) -> Visit,
 ) -> Result<Cursor, TailStop> {
     let mut reader = CountedReader::new(open_at(cursor, budget)?, budget);
-    let mut progress = match cursor.previous_byte {
-        PreviousByte::StartOfFile | PreviousByte::Byte(RECORD_END) => Progress::Collect,
-        PreviousByte::Byte(_) => Progress::Skip,
+    let mut progress = match cursor.position {
+        Position::StartOfFile
+        | Position::After {
+            byte: RECORD_END, ..
+        } => Progress::Collect,
+        Position::After { .. } => Progress::Skip,
     };
     let mut cursor = cursor.clone();
-    let mut offset = cursor.offset;
+    let mut position = cursor.position;
     let mut record = Vec::new();
     let mut chunk = [0; CHUNK_BYTES];
     loop {
@@ -177,47 +214,58 @@ pub(super) fn read_records(
             Ok(count) => count,
             Err(error) => return Err(TailStop::after(cursor, error)),
         };
-        let mut rest = &chunk[..count];
-        if offset == 0 && COMPRESSED_MARKS.iter().any(|mark| rest.starts_with(mark)) {
+        let bytes = &chunk[..count];
+        if position == Position::StartOfFile && is_compressed(bytes) {
             return Err(TailStop::Compressed);
         }
-        offset += count as u64;
-        while let Some(end) = rest.iter().position(|byte| *byte == RECORD_END) {
-            let part = &rest[..end];
-            rest = &rest[end + 1..];
-            if matches!(progress, Progress::Collect) {
-                collect(&mut record, part, limits)?;
+        for piece in bytes.split_inclusive(|byte| *byte == RECORD_END) {
+            let part = piece.strip_suffix(&[RECORD_END]).unwrap_or(piece);
+            let start = position;
+            position = start.advance(piece);
+            match progress {
+                Progress::Skip => {
+                    cursor.position = position;
+                    if piece.ends_with(&[RECORD_END]) {
+                        progress = Progress::Collect;
+                    }
+                },
+                Progress::Collect => {
+                    if part.len() > limits.record_bytes - record.len() {
+                        // The position is before the line end, so the next call skips the rest.
+                        cursor.position = start.advance(part);
+                        return Err(TailStop::OversizedRecord(cursor));
+                    }
+                    record.extend_from_slice(part);
+                    if piece.ends_with(&[RECORD_END]) {
+                        cursor.position = position;
+                        let answer = visit(&record);
+                        record.clear();
+                        if answer == Visit::Stop {
+                            return Ok(cursor);
+                        }
+                    }
+                },
             }
-            cursor.offset = offset - rest.len() as u64;
-            cursor.previous_byte = PreviousByte::Byte(RECORD_END);
-            if matches!(progress, Progress::Skip) {
-                progress = Progress::Collect;
-                continue;
-            }
-            let answer = visit(&record);
-            record.clear();
-            if answer == Visit::Stop {
-                return Ok(cursor);
-            }
-        }
-        if matches!(progress, Progress::Collect) {
-            collect(&mut record, rest, limits)?;
         }
     }
 }
 
-/// Opens the file of `cursor` at `Cursor::offset` after it proves that the position is the same.
+/// Opens the file of `cursor` at `Cursor::position` after it proves that the position is the same.
 fn open_at(cursor: &Cursor, budget: &mut Budget) -> Result<File, TailStop> {
-    let mut file = File::open(&cursor.path)?;
+    let mut file = regular_file::open(&cursor.path)?;
     let metadata = file.metadata()?;
     if FileIdentity::from(&metadata) != cursor.identity {
         return Err(TailStop::Replaced);
     }
-    if metadata.len() < cursor.offset {
+    if metadata.len() < cursor.position.offset() {
         return Err(TailStop::Truncated);
     }
-    if let PreviousByte::Byte(expected) = cursor.previous_byte {
-        file.seek(SeekFrom::Start(cursor.offset.saturating_sub(1)))?;
+    if let Position::After {
+        offset,
+        byte: expected,
+    } = cursor.position
+    {
+        file.seek(SeekFrom::Start(offset.get() - 1))?;
         let mut byte = [0];
         match CountedReader::new(&file, budget).read(&mut byte) {
             Ok(0) => return Err(TailStop::Truncated),
@@ -229,11 +277,7 @@ fn open_at(cursor: &Cursor, budget: &mut Budget) -> Result<File, TailStop> {
     Ok(file)
 }
 
-/// Adds `part` to `record` only when the result is inside the limit.
-fn collect(record: &mut Vec<u8>, part: &[u8], limits: RecordLimits) -> Result<(), TailStop> {
-    if part.len() > limits.record_bytes - record.len() {
-        return Err(TailStop::OversizedRecord);
-    }
-    record.extend_from_slice(part);
-    Ok(())
+/// Whether the first bytes of a file are one of `COMPRESSED_MARKS`.
+fn is_compressed(start: &[u8]) -> bool {
+    COMPRESSED_MARKS.iter().any(|mark| start.starts_with(mark))
 }

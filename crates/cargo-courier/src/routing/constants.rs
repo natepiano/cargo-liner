@@ -36,7 +36,8 @@ pub(super) const LAYOUT: u64 = 1;
 pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
 /// The largest number of blocks. The ranges of more blocks do not fit the header.
 pub(super) const MOST_BLOCKS: usize = 128;
-/// The largest staff record that a build reads. The read limit of an attempt does not apply to it.
+/// The largest staff record that a build reads. A build in an attempt also has the read limit of
+/// the attempt.
 pub(super) const RECORD_BYTES: usize = 16_777_216;
 /// The largest staff row that a build accepts and a lookup reads.
 pub(super) const ROW_BYTES: usize = 16_384;
@@ -54,10 +55,6 @@ pub(super) const SPLIT_BYTES: usize = BLOCK_BYTES / 2;
 // sender
 /// The variable with the ID of the Codex conversation that started the command.
 pub(super) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
-/// The parent processes that can have the session record of the sender.
-pub(super) const PARENT_STEPS: usize = 32;
-/// The processes that have no parent. The system gives `0` as the parent of the first process.
-pub(super) const TOP_PROCESSES: [u32; 2] = [0, 1];
 
 // staff record
 pub(super) const CLAUDE_DELIVERY: &str = "claude-delivery";

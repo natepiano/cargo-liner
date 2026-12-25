@@ -70,12 +70,6 @@ impl ReadAllowance {
         self.remaining = self.remaining.saturating_sub(bytes);
     }
 
-    /// Counts `bytes` in `used` and leaves `remaining` as it is. The reads of these bytes had a
-    /// limit of their own.
-    pub(crate) const fn count(&mut self, bytes: u64) {
-        self.limit = self.limit.saturating_add(bytes);
-    }
-
     pub(crate) const fn remaining(&self) -> u64 { self.remaining }
 
     pub(crate) const fn used(&self) -> u64 { self.limit - self.remaining }

@@ -224,7 +224,7 @@ mod tests {
         )
         .expect("write manifest");
 
-        let lint = LintConfig {
+        let lint_config = LintConfig {
             enabled: LintIndicator::Enabled,
             include: vec!["bevy_lagrange".to_string()],
             exclude: Vec::new(),
@@ -237,11 +237,11 @@ mod tests {
         let worktree = RegisterProjectRequest::new("~/rust/bevy_lagrange_style_fix", abs_path);
 
         assert_eq!(
-            watch_eligibility(&lint, &direct),
+            watch_eligibility(&lint_config, &direct),
             WatchEligibility::Eligible
         );
         assert_eq!(
-            watch_eligibility(&lint, &worktree),
+            watch_eligibility(&lint_config, &worktree),
             WatchEligibility::Eligible
         );
     }
@@ -256,7 +256,7 @@ mod tests {
         .expect("write manifest");
         let primary_root = AbsolutePath::from(project_dir.path().join("bevy_hana"));
 
-        let lint = LintConfig {
+        let lint_config = LintConfig {
             enabled: LintIndicator::Enabled,
             include: vec!["bevy_hana".to_string()],
             exclude: Vec::new(),
@@ -268,7 +268,7 @@ mod tests {
                 .with_linked_primary_root(Some(primary_root));
 
         assert_eq!(
-            watch_eligibility(&lint, &register_project_request),
+            watch_eligibility(&lint_config, &register_project_request),
             WatchEligibility::Eligible
         );
     }

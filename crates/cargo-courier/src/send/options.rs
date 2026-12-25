@@ -25,7 +25,7 @@ use crate::message::UrgentFlag;
 
 /// How long the command tries to deliver routine mail.
 #[derive(Debug, PartialEq, Eq)]
-enum Timeout {
+pub(super) enum Timeout {
     FromSettings,
     Given(Duration),
 }
@@ -61,13 +61,11 @@ pub(super) enum OptionError {
 /// The options of one `send` command after each check that needs no file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SendOptions {
-    recipient:       RecipientOptions,
-    pub(super) body: BodySource,
-    urgent:          UrgentFlag,
-    /// A short label of the message. Without it, the message has no label.
-    summary:         Option<String>,
-    protection:      Protection,
-    timeout:         Timeout,
+    pub(super) recipient:  RecipientOptions,
+    pub(super) body:       BodySource,
+    pub(super) urgent:     UrgentFlag,
+    pub(super) protection: Protection,
+    pub(super) timeout:    Timeout,
 }
 
 impl SendOptions {
@@ -77,6 +75,8 @@ impl SendOptions {
             return Err(OptionError::NotHandled(option));
         }
         read_arguments.no_words()?;
+        // An old command line can give a summary. It must have a value, and nothing uses it.
+        read_arguments.filled(SUMMARY)?;
         Ok(Self {
             recipient:  RecipientOptions::try_from(&read_arguments)?,
             body:       BodySource::try_from(&read_arguments)?,
@@ -84,7 +84,6 @@ impl SendOptions {
                 Flag::Present => UrgentFlag::Present,
                 Flag::Absent => UrgentFlag::Absent,
             },
-            summary:    read_arguments.filled(SUMMARY)?.map(str::to_owned),
             protection: match read_arguments.flag(HUMAN) {
                 Flag::Present => Protection::Protected,
                 Flag::Absent => Protection::Normal,
@@ -153,7 +152,6 @@ mod tests {
                 },
                 body:       BodySource::StandardInput,
                 urgent:     UrgentFlag::Absent,
-                summary:    None,
                 protection: Protection::Normal,
                 timeout:    Timeout::FromSettings,
             })
@@ -175,7 +173,6 @@ mod tests {
                 },
                 body:       BodySource::File(PathBuf::from("notes.txt")),
                 urgent:     UrgentFlag::Present,
-                summary:    Some("short".to_owned()),
                 protection: Protection::Protected,
                 timeout:    Timeout::Given(Duration::from_millis(1500)),
             })
@@ -186,5 +183,6 @@ mod tests {
         assert_eq!(options.recipient.scope, Scope::Here);
         let options = read(&["--to", "builder", "--file", "-"]).unwrap();
         assert_eq!(options.body, BodySource::StandardInput);
+        assert!(read(&["--to", "builder", "--summary", ""]).is_err());
     }
 }

@@ -17,6 +17,7 @@ use crate::config::Settings;
 use crate::identity::Family;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
+use crate::message::BoundRecipient;
 
 /// The route to the conversations of one agent family.
 pub(crate) trait Transport {
@@ -38,10 +39,11 @@ pub(crate) trait Transport {
         budget: &mut Budget,
     ) -> SubmitResult;
 
-    /// Checks the original submission only. Reads from the saved cursor.
+    /// Checks the original submission only. Reads from the saved cursor, and moves it only after
+    /// records that are not the submission. The caller stores the route for the next check.
     fn check(
         &self,
-        route: &ProvenRoute,
+        route: &mut ProvenRoute,
         submission: &Submission,
         budget: &mut Budget,
     ) -> ReceiptCheck;
@@ -62,8 +64,24 @@ pub(super) enum ConversationOwner {
     Staff {
         staff_id: StaffId,
     },
-    /// No staff record names the conversation.
+    /// The mail is for the conversation itself, not for a staff member.
     Unlisted,
+}
+
+impl Destination {
+    /// The conversation `native_id` of the recipient `bound`.
+    pub(crate) fn new(native_id: NativeId, bound: &BoundRecipient) -> Self {
+        let owner = match bound {
+            BoundRecipient::Staff { staff_id }
+            | BoundRecipient::Role {
+                holder: staff_id, ..
+            } => ConversationOwner::Staff {
+                staff_id: staff_id.clone(),
+            },
+            BoundRecipient::Conversation { .. } => ConversationOwner::Unlisted,
+        };
+        Self { native_id, owner }
+    }
 }
 
 /// A route that `Transport::prove` accepted. A claim stores it for each later check.
@@ -81,11 +99,11 @@ pub(crate) enum RouteState {
     On,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-fn for_family(family: Family, settings: &Settings) -> Result<Box<dyn Transport + '_>, RouteError> {
+/// The route to the conversations of `family`, when the settings permit it.
+pub(crate) fn for_family(
+    family: Family,
+    settings: &Settings,
+) -> Result<Box<dyn Transport + '_>, RouteError> {
     let state = match family {
         Family::Claude => settings.routes.claude,
         Family::Codex => settings.routes.codex,
@@ -171,13 +189,13 @@ mod tests {
             CodexTransport.prove(&destination, &mut budget),
             Err(RouteError::NotBuilt)
         ));
-        let route = ProvenRoute::Codex(CodexRoute { native_id });
+        let mut route = ProvenRoute::Codex(CodexRoute { native_id });
         assert!(matches!(
             CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
             SubmitResult::Rejected(RejectionReason::NotBuilt)
         ));
         assert_eq!(
-            CodexTransport.check(&route, &submission, &mut budget),
+            CodexTransport.check(&mut route, &submission, &mut budget),
             ReceiptCheck::Stopped(StopReason::NotBuilt)
         );
     }

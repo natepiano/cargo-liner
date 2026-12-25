@@ -3,37 +3,60 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs;
+use std::mem;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
+use serde_json::Value;
 use serde_json::json;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::admission;
+use super::admission::AdmitRequest;
+use super::admission::Admitted;
+use super::capacity;
+use super::capacity::Admission;
 use super::claim;
 use super::claim::ClaimError;
+use super::claim::NextAttempt;
+use super::claim::PreparedClaim;
 use super::claim::StoredClaim;
+use super::claim::SubmittingClaim;
+use super::claim::UncertainClaim;
 use super::constants::DELIVERY_FOLDER;
+use super::constants::INDEX_FILE;
+use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
+use super::constants::SCHEDULE_FILE;
 use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
 use super::delivery::DeliveryError;
+use super::delivery::IndexBuild;
 use super::delivery::RecipientFacts;
 use super::delivery::Selection;
 use super::fixture;
 use super::fixture::Fixture;
+use super::fixture::MAILBOX;
 use super::index::EntryState;
 use super::index::Index;
+use super::index::IndexEntry;
+use super::lock::LockError;
+use super::lock::LockedFile;
+use super::lock::MailboxLock;
 use super::pending;
 use super::receipts;
 use super::receipts::ReceiptResult;
 use super::result;
 use super::result::ResultQuery;
 use super::result::StoredResult;
+use super::schedule::Notice;
 use super::schedule::NoticeCondition;
+use super::schedule::NoticeState;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -45,11 +68,14 @@ use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Hold;
+use crate::message::Protection;
 use crate::message::QuietPeriod;
 use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process::ProcessStart;
+use crate::routing::CurrentDestination;
+use crate::routing::RoutingError;
 use crate::transport::Destination;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
@@ -62,12 +88,14 @@ use crate::transport::SubmitResult;
 use crate::transport::Transport;
 use crate::transport::UncertainReason;
 use crate::wake::slots::Slots;
+use crate::wake::timer::Timers;
 
-pub(super) const QUIET: Duration = Duration::from_mins(15);
+pub(crate) const QUIET: Duration = Duration::from_mins(15);
+pub(crate) const REFUSED: SubmitResult = SubmitResult::Rejected(RejectionReason::Refused);
 
 /// How a transport asks before it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Asks {
+pub(crate) enum Asks {
     Never,
     Once,
     Twice,
@@ -75,40 +103,46 @@ pub(super) enum Asks {
 
 /// What a scripted transport answers to the proof of the route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Proof {
+pub(crate) enum Proof {
     Given,
     Refused,
 }
 
 /// A transport that follows a script. With an empty script, a submission is accepted and a check
 /// finds nothing.
-pub(super) struct ScriptedTransport<'a> {
-    pub(super) submits:   Mutex<VecDeque<SubmitResult>>,
-    pub(super) checks:    Mutex<VecDeque<ReceiptCheck>>,
+pub(crate) struct ScriptedTransport<'a> {
+    pub(crate) submits:       Mutex<VecDeque<SubmitResult>>,
+    pub(crate) checks:        Mutex<VecDeque<ReceiptCheck>>,
     /// Each text that a recipient can have.
-    pub(super) submitted: Mutex<Vec<Submission>>,
+    pub(crate) submitted:     Mutex<Vec<Submission>>,
+    /// What a check does to the route, and what it reads after its first byte.
+    pub(crate) on_check:      &'a (dyn Fn(&mut ProvenRoute, &mut Budget) + Sync),
     /// What another program does after the proof of the route.
-    pub(super) on_prove:  &'a (dyn Fn() + Sync),
+    pub(crate) on_prove:      &'a (dyn Fn() + Sync),
+    /// What another program does between the permission to write and the answer.
+    pub(crate) on_permission: &'a (dyn Fn() + Sync),
     /// Runs when the text goes to the recipient.
-    pub(super) on_write:  &'a (dyn Fn() + Sync),
-    pub(super) asks:      Asks,
-    pub(super) proof:     Proof,
+    pub(crate) on_write:      &'a (dyn Fn() + Sync),
+    pub(crate) asks:          Asks,
+    pub(crate) proof:         Proof,
 }
 
 impl ScriptedTransport<'_> {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            submits:   Mutex::default(),
-            checks:    Mutex::default(),
-            submitted: Mutex::default(),
-            on_prove:  &|| (),
-            on_write:  &|| (),
-            asks:      Asks::Once,
-            proof:     Proof::Given,
+            submits:       Mutex::default(),
+            checks:        Mutex::default(),
+            submitted:     Mutex::default(),
+            on_check:      &|_, _| (),
+            on_prove:      &|| (),
+            on_permission: &|| (),
+            on_write:      &|| (),
+            asks:          Asks::Once,
+            proof:         Proof::Given,
         }
     }
 
-    pub(super) fn with(submits: &[SubmitResult], checks: &[ReceiptCheck]) -> Self {
+    pub(crate) fn with(submits: &[SubmitResult], checks: &[ReceiptCheck]) -> Self {
         Self {
             submits: Mutex::new(submits.iter().cloned().collect()),
             checks: Mutex::new(checks.iter().copied().collect()),
@@ -116,7 +150,7 @@ impl ScriptedTransport<'_> {
         }
     }
 
-    pub(super) fn count(&self) -> usize { self.submitted.lock().unwrap().len() }
+    pub(crate) fn count(&self) -> usize { self.submitted.lock().unwrap().len() }
 }
 
 impl Transport for ScriptedTransport<'_> {
@@ -125,7 +159,7 @@ impl Transport for ScriptedTransport<'_> {
         if self.proof == Proof::Refused {
             return Err(RouteError::NoServer);
         }
-        Ok(serde_json::from_value(json!({ "kind": "codex", "native_id": "codex:a" })).unwrap())
+        Ok(route("codex:a"))
     }
 
     fn submit(
@@ -141,6 +175,7 @@ impl Transport for ScriptedTransport<'_> {
         if self.asks == Asks::Twice {
             assert_eq!(before_write(), PreWrite::Stop);
         }
+        (self.on_permission)();
         let result = self.submits.lock().unwrap().pop_front();
         let result = result.unwrap_or(SubmitResult::Submitted);
         self.submitted.lock().unwrap().push(submission.clone());
@@ -150,37 +185,58 @@ impl Transport for ScriptedTransport<'_> {
         result
     }
 
-    fn check(&self, _: &ProvenRoute, submission: &Submission, budget: &mut Budget) -> ReceiptCheck {
+    fn check(
+        &self,
+        route: &mut ProvenRoute,
+        submission: &Submission,
+        budget: &mut Budget,
+    ) -> ReceiptCheck {
         let original = self.submitted.lock().unwrap().last().cloned();
         if let Some(original) = original {
             assert_eq!(original, *submission);
         }
         let reservation = budget.reads.reserve(1).unwrap();
         budget.reads.settle(reservation, 1);
+        (self.on_check)(route, budget);
         let result = self.checks.lock().unwrap().pop_front();
         result.unwrap_or(ReceiptCheck::NotFound)
     }
 }
 
+/// A route to `native_id`. The checks take a change of this ID for a new position.
+fn route(native_id: &str) -> ProvenRoute {
+    serde_json::from_value(json!({ "kind": "codex", "native_id": native_id })).unwrap()
+}
+
+/// Whether the process that wrote a record still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterState {
+    Running,
+    Stopped,
+}
+
 /// A mailbox with its slots and its recipient.
-pub(super) struct Scene {
-    pub(super) settings:  Settings,
-    pub(super) mailbox:   Mailbox,
-    pub(super) slots:     Slots,
-    pub(super) recipient: RecipientFacts,
+pub(crate) struct Scene {
+    pub(crate) settings:  Settings,
+    pub(crate) mailbox:   Mailbox,
+    pub(crate) slots:     Slots,
+    pub(crate) recipient: RecipientFacts,
 }
 
 impl Scene {
-    pub(super) fn open(root: &Path) -> Self {
+    pub(crate) fn open(root: &Path) -> Self { Self::open_mailbox(root, MAILBOX) }
+
+    pub(crate) fn open_mailbox(root: &Path, name: &str) -> Self {
         let settings = fixture::settings(root);
+        let budget = &mut fixture::budget();
         Self {
-            mailbox: fixture::open_at(root, &settings, &mut fixture::budget()).unwrap(),
+            mailbox: fixture::open_mailbox(root, name, &settings, budget).unwrap(),
             slots: Slots::open_in(root).unwrap(),
             settings,
             recipient: RecipientFacts {
                 hold:        Hold::Active,
                 quiet:       QuietPeriod::Minutes(15.0),
-                destination: Some(destination("codex:a")),
+                destination: CurrentDestination::Known(destination("codex:a")),
             },
         }
     }
@@ -188,13 +244,16 @@ impl Scene {
     pub(super) fn state(&self) -> (Schedule, Index) {
         let budget = &mut fixture::budget();
         let lock = self.mailbox.lock(budget).unwrap();
-        self.mailbox.read(&lock, budget).unwrap()
+        Mailbox::read(&lock, budget).unwrap()
     }
 
-    fn change(&self, change: impl FnOnce(&mut Schedule)) {
+    /// The writer generation of the stored schedule.
+    fn generation(&self) -> u64 { self.state().0.writer_generation }
+
+    pub(super) fn change(&self, change: impl FnOnce(&mut Schedule)) {
         let budget = &mut fixture::budget();
         let lock = self.mailbox.lock(budget).unwrap();
-        let (mut schedule, _) = self.mailbox.read(&lock, budget).unwrap();
+        let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
         let version = schedule.version;
         change(&mut schedule);
         schedule.commit(&lock, version, budget).unwrap();
@@ -205,7 +264,7 @@ impl Scene {
         let budget = &mut fixture::budget();
         let lock = self.mailbox.lock(budget).unwrap();
         let bytes = pending::to_bytes(message).unwrap().len() as u64;
-        let (mut schedule, _) = self.mailbox.read(&lock, budget).unwrap();
+        let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
         let version = schedule.version;
         let reservation = Reservation {
             priority: message.priority,
@@ -214,7 +273,7 @@ impl Scene {
         schedule.reserve(reservation, QUIET, now);
         schedule.commit(&lock, version, budget).unwrap();
 
-        let (mut schedule, mut index) = self.mailbox.read(&lock, budget).unwrap();
+        let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
         let version = schedule.version;
         schedule.take_reservation(message.id).unwrap();
         let entry = fixture::publish(&lock, message, message.priority);
@@ -224,10 +283,111 @@ impl Scene {
             .unwrap();
     }
 
-    fn add_new(&self, body: &str, now: Timestamp) -> StoredMessage {
+    /// Stores a message as a command does.
+    pub(crate) fn admit(&self, message: &StoredMessage, timers: &Timers, now: Timestamp) {
+        let request = AdmitRequest {
+            message:    message.clone(),
+            quiet:      self.recipient.quiet,
+            hold:       self.recipient.hold,
+            protection: Protection::Normal,
+        };
+        let budget = &mut fixture::budget();
+        let admitted =
+            admission::admit(&self.mailbox, &request, now, timers, &self.settings, budget);
+        assert!(
+            matches!(admitted, Ok(Admitted::Stored { .. })),
+            "{admitted:?}"
+        );
+    }
+
+    pub(crate) fn add_new(&self, body: &str, now: Timestamp) -> StoredMessage {
         let message = fixture::message(body);
         self.add(&message, now);
         message
+    }
+
+    /// Stores a message and refuses its first attempt. It gives the claim and the transport.
+    fn refuse_new(&self) -> (DeliveryId, ScriptedTransport<'static>) {
+        let message = self.add_new("body", arrival());
+        let transport = ScriptedTransport::with(&[REFUSED], &[]);
+        self.deliver(&transport, &select(&[&message]), due())
+            .unwrap();
+        (self.delivery(), transport)
+    }
+
+    pub(crate) fn add_urgent(&self, body: &str, now: Timestamp) -> StoredMessage {
+        let mut message = fixture::message(body);
+        message.priority = Priority::Urgent;
+        self.add(&message, now);
+        message
+    }
+
+    /// Gives the message to a first attempt of this process, which submitted nothing.
+    pub(super) fn claim(&self, message: &StoredMessage, now: Timestamp) -> PreparedClaim {
+        let budget = &mut fixture::budget();
+        let lock = self.mailbox.lock(budget).unwrap();
+        let terms = Terms {
+            settings: &self.settings,
+            now,
+            quiet: QUIET,
+        };
+        let mut books = Books::open(&self.mailbox, &lock, terms, budget).unwrap();
+        let CurrentDestination::Known(destination) = self.recipient.destination.clone() else {
+            panic!("the recipient has no conversation");
+        };
+        let claim = books
+            .claim(&select(&[message]), destination, budget)
+            .unwrap();
+        books.commit(budget).unwrap();
+        claim
+    }
+
+    /// Holds the room of an urgent message that has no file yet.
+    pub(crate) fn reserve_urgent(&self, writer: WriterState, now: Timestamp) {
+        let mut reservation = Reservation {
+            priority: Priority::Urgent,
+            ..fixture::reservation(MessageId::new(), 1, &self.settings)
+        };
+        if writer == WriterState::Stopped {
+            reservation.writer.start = other_start();
+        }
+        self.change(|schedule| {
+            schedule.reserve(reservation, QUIET, now);
+        });
+    }
+
+    pub(crate) fn record_prompt(&self, at: Timestamp) {
+        self.change(|schedule| schedule.record_prompt(at));
+    }
+
+    pub(crate) fn request_notice(&self, at: Timestamp) {
+        self.change(|schedule| {
+            schedule.request_notice(NoticeCondition::Full, at);
+        });
+    }
+
+    /// The file of a message that waits.
+    pub(crate) fn body_file(&self, id: MessageId) -> PathBuf {
+        pending::path(&self.mailbox.folder, id)
+    }
+
+    /// Gives the index the version of an older change than the schedule has.
+    pub(crate) fn make_index_older(&self) {
+        let mut index = fixture::stored(&self.mailbox.folder, INDEX_FILE);
+        index["version"] = json!(1);
+        fs::write(self.mailbox.folder.join(INDEX_FILE), index.to_string()).unwrap();
+    }
+
+    /// The stored schedule.
+    pub(crate) fn schedule(&self) -> Value { fixture::stored(&self.mailbox.folder, SCHEDULE_FILE) }
+
+    /// The number of messages that no delivery has.
+    pub(crate) fn unclaimed(&self) -> usize {
+        let (_, index) = self.state();
+        [Priority::Routine, Priority::Urgent]
+            .into_iter()
+            .map(|priority| index.unclaimed(priority).count())
+            .sum()
     }
 
     pub(super) fn with_context<T>(
@@ -239,8 +399,9 @@ impl Scene {
         work(&DeliveryContext {
             mailbox: &self.mailbox,
             transport,
-            recipient: &|_| Ok(self.recipient.clone()),
+            read_recipient: &|_, _| Ok(self.recipient.clone()),
             slots: &self.slots,
+            slot_use: &Cell::default(),
             settings: &self.settings,
             now,
         })
@@ -268,7 +429,7 @@ impl Scene {
         })
     }
 
-    pub(super) fn check(
+    pub(crate) fn check(
         &self,
         transport: &ScriptedTransport<'_>,
         delivery: DeliveryId,
@@ -286,17 +447,57 @@ impl Scene {
     }
 
     /// The ID of the one claim.
-    pub(super) fn delivery(&self) -> DeliveryId {
+    pub(crate) fn delivery(&self) -> DeliveryId {
         let claims = self.claims();
         assert_eq!(claims.len(), 1);
         claims[0].facts().delivery
+    }
+
+    /// The route of the one claim, which has a submission.
+    fn stored_route(&self) -> ProvenRoute {
+        match self.claims().pop() {
+            Some(
+                StoredClaim::Submitting(SubmittingClaim { sent, .. })
+                | StoredClaim::Uncertain(UncertainClaim { sent, .. }),
+            ) => sent.route,
+            claim => panic!("{claim:?}"),
+        }
+    }
+
+    /// The next attempt of the one claim, which is rejected.
+    pub(super) fn next_attempt(&self) -> NextAttempt {
+        let claims = self.claims();
+        let [StoredClaim::Rejected(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        claim.next_attempt
+    }
+
+    /// Checks that the one claim is a rejected first attempt whose retry comes at `retry_at`.
+    fn assert_first_attempt(&self, retry_at: Timestamp) {
+        let claims = self.claims();
+        let [StoredClaim::Rejected(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        assert_eq!(
+            (claim.facts.attempt.get(), claim.next_attempt),
+            (1, NextAttempt::At(retry_at))
+        );
+    }
+
+    /// Takes each routine slot.
+    pub(crate) fn take_slots(&self) -> Vec<LockedFile> {
+        (0..self.settings.slots.routine)
+            .map(|_| self.slots.take(Priority::Routine, &self.settings))
+            .collect::<Result<_, _>>()
+            .unwrap()
     }
 
     pub(super) fn receipt(&self, id: MessageId) -> Option<ReceiptResult> {
         receipts::find(
             &self.mailbox.folder,
             id,
-            &self.settings,
+            fixture::receipt_pages(&self.settings),
             &mut fixture::budget(),
         )
         .unwrap()
@@ -307,6 +508,28 @@ impl Scene {
         fs::read_dir(self.mailbox.folder.join(folder))
             .unwrap()
             .count()
+    }
+
+    /// Checks that a claim of its own ended the delivery of a message with no readable file.
+    pub(crate) fn assert_failed_alone(&self, id: MessageId) {
+        let claims = self.claims();
+        let claim = claims
+            .iter()
+            .find(|claim| claim.facts().messages.contains(&id));
+        let Some(StoredClaim::Rejected(claim)) = claim else {
+            panic!("{claims:?}");
+        };
+        assert_eq!(claim.facts.messages, [id]);
+        assert_eq!(claim.next_attempt, NextAttempt::Never);
+        let delivery = claim.facts.delivery;
+        let (schedule, index) = self.state();
+        assert_eq!(
+            json!(schedule.notices),
+            json!([{ "condition": { "kind": "failed", "delivery": delivery }, "state": "open" }])
+        );
+        let entry = index.find(id).unwrap();
+        assert_eq!(entry.state, EntryState::Claimed(delivery));
+        assert_eq!(self.receipt(id), Some(ReceiptResult::Failed));
     }
 
     /// Checks that no mail and no claim remains.
@@ -327,6 +550,89 @@ impl Scene {
     }
 }
 
+/// How the staff index fits the staff record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexFit {
+    Fits,
+    Absent,
+    Stale,
+    /// The staff record changes again after each build.
+    AlwaysStale,
+}
+
+/// Where a build of the staff index ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildPlace {
+    Free,
+    /// Each admission to the mailbox waits for this build.
+    UnderMailboxLock,
+}
+
+/// A staff index that names the recipient of `scene` and records its builds.
+pub(crate) struct StaffIndex<'a> {
+    scene:  &'a Scene,
+    fit:    Mutex<IndexFit>,
+    builds: Mutex<Vec<BuildPlace>>,
+}
+
+impl<'a> StaffIndex<'a> {
+    pub(crate) fn new(scene: &'a Scene, fit: IndexFit) -> Self {
+        Self {
+            scene,
+            fit: Mutex::new(fit),
+            builds: Mutex::default(),
+        }
+    }
+
+    /// Changes the staff record or its index.
+    pub(crate) fn change(&self, fit: IndexFit) { *self.fit.lock().unwrap() = fit; }
+
+    /// Reads the recipient. An index that does not fit is built first, or the read fails.
+    pub(crate) fn read(&self, index_build: IndexBuild) -> Result<RecipientFacts, RoutingError> {
+        let fit = *self.fit.lock().unwrap();
+        if fit != IndexFit::Fits {
+            if index_build == IndexBuild::Forbidden {
+                return Err(match fit {
+                    IndexFit::Absent => RoutingError::NoIndex,
+                    _ => RoutingError::StaleIndex,
+                });
+            }
+            let folder = &self.scene.mailbox.folder;
+            let place = match MailboxLock::acquire(folder, Duration::ZERO) {
+                Ok(_) => BuildPlace::Free,
+                Err(LockError::Busy) => BuildPlace::UnderMailboxLock,
+                Err(error) => panic!("{error}"),
+            };
+            self.builds.lock().unwrap().push(place);
+        }
+        if fit != IndexFit::AlwaysStale {
+            self.change(IndexFit::Fits);
+        }
+        Ok(self.scene.recipient.clone())
+    }
+
+    /// The builds since the last call.
+    pub(crate) fn take_builds(&self) -> Vec<BuildPlace> {
+        mem::take(&mut *self.builds.lock().unwrap())
+    }
+
+    /// Does `work` with a recipient that comes from this index.
+    fn with_context<T>(
+        &self,
+        transport: &ScriptedTransport<'_>,
+        now: Timestamp,
+        work: impl FnOnce(&DeliveryContext<'_>) -> T,
+    ) -> T {
+        let read_recipient = |index_build, _: &mut Budget| self.read(index_build);
+        self.scene.with_context(transport, now, |context| {
+            work(&DeliveryContext {
+                read_recipient: &read_recipient,
+                ..*context
+            })
+        })
+    }
+}
+
 fn destination(native_id: &str) -> Destination {
     serde_json::from_value(json!({ "native_id": native_id, "owner": { "kind": "unlisted" } }))
         .unwrap()
@@ -337,6 +643,9 @@ pub(super) fn other_start() -> ProcessStart {
     serde_json::from_value(json!("another start")).unwrap()
 }
 
+/// The error of a delivery whose claim another process has.
+pub(crate) fn done_elsewhere() -> DeliveryError { ClaimError::NotReady(DeliveryId::new()).into() }
+
 pub(super) fn select(messages: &[&StoredMessage]) -> Selection {
     Selection {
         oldest:   messages[0].id,
@@ -345,14 +654,12 @@ pub(super) fn select(messages: &[&StoredMessage]) -> Selection {
     }
 }
 
-pub(super) fn arrival() -> Timestamp { fixture::time("2026-02-28T10:00:00Z") }
+pub(crate) fn arrival() -> Timestamp { fixture::time("2026-02-28T10:00:00Z") }
 
 /// The end of the quiet period of mail that came at `arrival`.
-pub(super) fn due() -> Timestamp { arrival().plus(QUIET) }
+pub(crate) fn due() -> Timestamp { arrival().plus(QUIET) }
 
-fn after(seconds: u64) -> Timestamp { due().plus(Duration::from_secs(seconds)) }
-
-const REFUSED: SubmitResult = SubmitResult::Rejected(RejectionReason::Refused);
+pub(crate) fn after(seconds: u64) -> Timestamp { due().plus(Duration::from_secs(seconds)) }
 
 #[test]
 fn a_full_batch_ends_with_a_receipt_for_each_message() {
@@ -410,10 +717,7 @@ fn four_groups_of_twelve_threads_submit_one_time() {
 fn a_pause_or_a_new_prompt_postpones_the_batch() {
     let prompt = due();
     let held = |scene: &Scene, expected: Timestamp, result: Result<Delivered, DeliveryError>| {
-        assert!(
-            matches!(result, Ok(Delivered::Postponed { due }) if due == expected),
-            "{result:?}"
-        );
+        assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
         let (schedule, index) = scene.state();
         assert_eq!(index.entries[0].state, EntryState::Pending);
         assert_eq!(schedule.deadlines.delivery, Some(expected));
@@ -425,10 +729,18 @@ fn a_pause_or_a_new_prompt_postpones_the_batch() {
     let mut scene = Scene::open(fixture.root());
     let message = scene.add_new("body", arrival());
     let selection = select(&[&message]);
-    let transport = ScriptedTransport::new();
+    let version = scene.state().0.version;
+    // The transport does not run, and no claim is made.
+    let transport = ScriptedTransport {
+        on_prove: &|| panic!("the mail has a hold"),
+        ..ScriptedTransport::new()
+    };
+    let early = scene.deliver(&transport, &selection, arrival());
+    held(&scene, due(), early);
     scene.recipient.hold = Hold::Paused;
     let result = scene.deliver(&transport, &selection, due());
     held(&scene, due(), result);
+    assert_eq!(scene.state().0.version, version);
 
     scene.recipient.hold = Hold::Active;
     let new_prompt = || scene.change(|schedule| schedule.record_prompt(prompt));
@@ -463,7 +775,7 @@ fn a_new_conversation_of_the_recipient_stops_the_write() {
     let message = scene.add_new("body", arrival());
     let transport = ScriptedTransport::new();
     let calls = Cell::new(0);
-    let recipient = |_: &mut Budget| {
+    let read_recipient = |_: IndexBuild, _: &mut Budget| {
         calls.set(calls.get() + 1);
         let native_id = if calls.get() == 1 {
             "codex:a"
@@ -471,23 +783,156 @@ fn a_new_conversation_of_the_recipient_stops_the_write() {
             "codex:b"
         };
         Ok(RecipientFacts {
-            destination: Some(destination(native_id)),
+            destination: CurrentDestination::Known(destination(native_id)),
             ..scene.recipient.clone()
         })
     };
     let result = scene.with_context(&transport, due(), |context| {
         let context = DeliveryContext {
-            recipient: &recipient,
+            read_recipient: &read_recipient,
             ..*context
         };
         delivery::deliver(&context, &select(&[&message]), &mut fixture::budget())
     });
+    assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
+    assert_eq!(transport.count(), 0);
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.deadlines.delivery, Some(due()));
+    assert_eq!(index.entries[0].state, EntryState::Pending);
+}
+
+/// Checks that an index with the new state `fit` before the write postpones the mail.
+fn assert_postponed_after(fit: IndexFit) {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_urgent("body", arrival());
+    let selection = select(&[&message]);
+    let index = StaffIndex::new(&scene, IndexFit::Fits);
+    let change = || index.change(fit);
+    let transport = ScriptedTransport {
+        on_prove: &change,
+        ..ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
+    };
+    let result = index.with_context(&transport, arrival(), |context| {
+        delivery::deliver(context, &selection, &mut fixture::budget())
+    });
+    assert_eq!(index.take_builds(), []);
+    assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
+    assert_eq!(transport.count(), 0);
+    assert_eq!(scene.claims(), []);
+    assert_eq!(scene.unclaimed(), 1);
+
+    // The next delivery builds the index before it takes the lock.
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let result = index.with_context(&transport, arrival(), |context| {
+        delivery::deliver(context, &selection, &mut fixture::budget())
+    });
+    assert!(matches!(result, Ok(Delivered::Confirmed)), "{result:?}");
+    assert_eq!(index.take_builds(), [BuildPlace::Free]);
+    scene.assert_delivered(&[message.id]);
+}
+
+#[test]
+fn a_stale_index_before_the_write_postpones_the_mail_and_starts_no_build() {
+    assert_postponed_after(IndexFit::Stale);
+}
+
+#[test]
+fn an_absent_index_before_the_write_postpones_the_mail_and_starts_no_build() {
+    assert_postponed_after(IndexFit::Absent);
+}
+
+#[test]
+fn a_stale_index_before_the_write_of_a_retry_uses_no_attempt() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (delivery, _) = scene.refuse_new();
+
+    let index = StaffIndex::new(&scene, IndexFit::Fits);
+    let change = || index.change(IndexFit::Stale);
+    let transport = ScriptedTransport {
+        on_prove: &change,
+        ..ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
+    };
+    let result = index.with_context(&transport, after(30), |context| {
+        delivery::retry(context, delivery, &mut fixture::budget())
+    });
+    assert_eq!(index.take_builds(), []);
+    assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
+    assert_eq!(transport.count(), 0);
+    // The retry is due at once, and not after the repair interval.
+    scene.assert_first_attempt(after(30));
+}
+
+/// Checks when a retry goes again after it finds under the lock the recipient of `change` and a
+/// prompt at `prompt`. It used no attempt.
+fn assert_goes_again(
+    change: impl FnOnce(&mut RecipientFacts),
+    prompt: Option<Timestamp>,
+    expected: impl FnOnce(&Settings) -> Timestamp,
+) {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (delivery, _) = scene.refuse_new();
+
+    let mut changed = scene.recipient.clone();
+    change(&mut changed);
+    let read_recipient = |index_build, _: &mut Budget| {
+        Ok(match index_build {
+            IndexBuild::Allowed => scene.recipient.clone(),
+            // Only the read under the lock permits no build.
+            IndexBuild::Forbidden => changed.clone(),
+        })
+    };
+    let on_prove = || {
+        if let Some(prompt) = prompt {
+            scene.record_prompt(prompt);
+        }
+    };
+    let transport = ScriptedTransport {
+        on_prove: &on_prove,
+        ..ScriptedTransport::new()
+    };
+    let result = scene.with_context(&transport, after(30), |context| {
+        let context = DeliveryContext {
+            read_recipient: &read_recipient,
+            ..*context
+        };
+        delivery::retry(&context, delivery, &mut fixture::budget())
+    });
+    assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
+    assert_eq!(transport.count(), 0);
+    scene.assert_first_attempt(expected(&scene.settings));
+}
+
+#[test]
+fn a_retry_that_cannot_go_under_the_lock_does_not_wait_for_its_delay_again() {
+    let now = after(30);
+    assert_goes_again(
+        |recipient| recipient.destination = CurrentDestination::Known(destination("codex:b")),
+        None,
+        |_| now,
+    );
+    assert_goes_again(|recipient| recipient.hold = Hold::Paused, None, |_| now);
+    // The quiet period after this prompt ends before a second delay does.
+    let prompt = arrival().plus(Duration::from_secs(40));
+    assert_goes_again(|_| {}, Some(prompt), |_| after(40));
+    assert_goes_again(
+        |recipient| recipient.destination = CurrentDestination::None,
+        None,
+        |settings| now.plus(settings.repair_interval),
+    );
+}
+
+/// Checks that the mailbox refused a writer that lost it to a transfer.
+fn assert_superseded(result: &Result<Delivered, DeliveryError>) {
     assert!(
-        matches!(result, Ok(Delivered::Postponed { due: at }) if at == due()),
+        matches!(
+            result,
+            Err(DeliveryError::Mailbox(MailboxError::Schedule(_)))
+        ),
         "{result:?}"
     );
-    assert_eq!(transport.count(), 0);
-    assert_eq!(scene.state().1.entries[0].state, EntryState::Pending);
 }
 
 #[test]
@@ -500,17 +945,348 @@ fn a_transfer_during_the_attempt_stops_the_write() {
         on_prove: &transfer,
         ..ScriptedTransport::new()
     };
-    let result = scene.deliver(&transport, &select(&[&message]), due());
-    assert!(
-        matches!(
-            result,
-            Err(DeliveryError::Mailbox(MailboxError::Schedule(_)))
-        ),
-        "{result:?}"
-    );
+    assert_superseded(&scene.deliver(&transport, &select(&[&message]), due()));
     assert_eq!(transport.count(), 0);
     // The mailbox belongs to another writer, so the claim stays as it is.
     assert!(matches!(scene.claims()[..], [StoredClaim::Prepared(_)]));
+}
+
+#[test]
+fn a_transfer_refuses_the_rejection_of_the_old_writer() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transfer = || scene.change(|schedule| schedule.writer_generation += 1);
+    let transport = ScriptedTransport {
+        on_prove: &transfer,
+        asks: Asks::Never,
+        ..ScriptedTransport::with(&[REFUSED], &[])
+    };
+    assert_superseded(&scene.deliver(&transport, &select(&[&message]), due()));
+    assert!(matches!(scene.claims()[..], [StoredClaim::Prepared(_)]));
+}
+
+#[test]
+fn a_transfer_refuses_the_check_of_the_old_writer() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transfer = || scene.change(|schedule| schedule.writer_generation += 1);
+    let transport = ScriptedTransport {
+        on_write: &transfer,
+        ..ScriptedTransport::new()
+    };
+    assert_superseded(&scene.deliver(&transport, &select(&[&message]), due()));
+    let claims = scene.claims();
+    let [StoredClaim::Submitting(claim)] = &claims[..] else {
+        panic!("{claims:?}");
+    };
+    assert_eq!(claim.sent.checks_done, 0);
+}
+
+#[test]
+fn a_transfer_after_the_read_of_a_claim_refuses_its_check() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport = ScriptedTransport::new();
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let (generation, before) = (scene.generation(), scene.claims());
+    let old = before[0].clone();
+    scene.change(|schedule| schedule.writer_generation += 1);
+    let result = scene.with_context(&transport, after(30), |context| {
+        context.check_claim(old, generation, &mut fixture::budget())
+    });
+    assert_superseded(&result);
+    assert_eq!(scene.claims(), before);
+}
+
+#[test]
+fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport = ScriptedTransport::new();
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let (old, generation) = (scene.claims().remove(0), scene.generation());
+    for seconds in [90, 100] {
+        scene
+            .check(&transport, scene.delivery(), after(seconds))
+            .unwrap();
+    }
+    let stored = || {
+        let claims = scene.claims();
+        let [StoredClaim::Uncertain(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        (claim.sent.checks_done, claim.sent.remaining.read_bytes)
+    };
+    let before = stored();
+
+    // This check read the claim before the two others and ends after them.
+    let result = scene.with_context(&transport, after(30), |context| {
+        context.check_claim(old, generation, &mut fixture::budget())
+    });
+    assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
+    assert_eq!(stored(), before);
+}
+
+#[test]
+fn each_check_starts_where_the_last_one_stopped() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let starts = Mutex::new(Vec::new());
+    let next = Mutex::new(VecDeque::from(["codex:b", "codex:c", "codex:c", "codex:d"]));
+    let move_route = |checked: &mut ProvenRoute, _: &mut Budget| {
+        starts.lock().unwrap().push(checked.clone());
+        *checked = route(next.lock().unwrap().pop_front().unwrap());
+    };
+    let transport = ScriptedTransport {
+        on_check: &move_route,
+        ..ScriptedTransport::new()
+    };
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    // The check at 90 seconds makes the delivery uncertain, and a later check can still come.
+    for seconds in [30, 90, 600] {
+        scene.check(&transport, delivery, after(seconds)).unwrap();
+    }
+    assert_eq!(
+        *starts.lock().unwrap(),
+        ["codex:a", "codex:b", "codex:c", "codex:c"].map(route)
+    );
+    assert_eq!(scene.stored_route(), route("codex:d"));
+}
+
+#[test]
+fn a_check_that_does_not_move_the_route_keeps_a_later_one() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    scene
+        .deliver(&ScriptedTransport::new(), &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    let moving = ScriptedTransport {
+        on_check: &|checked, _| *checked = route("codex:b"),
+        ..ScriptedTransport::new()
+    };
+    // Another process completes its check during this one.
+    let other_check = |_: &mut ProvenRoute, _: &mut Budget| {
+        scene.check(&moving, delivery, after(30)).unwrap();
+    };
+    let transport = ScriptedTransport {
+        on_check: &other_check,
+        ..ScriptedTransport::new()
+    };
+    scene.check(&transport, delivery, after(30)).unwrap();
+    assert_eq!(scene.stored_route(), route("codex:b"));
+}
+
+#[test]
+fn a_check_that_loses_its_claim_stores_no_route() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    scene
+        .deliver(&ScriptedTransport::new(), &select(&[&message]), due())
+        .unwrap();
+    // Another process submits the next attempt during the check.
+    let lose_claim = |checked: &mut ProvenRoute, _: &mut Budget| {
+        *checked = route("codex:b");
+        let Some(StoredClaim::Submitting(mut claim)) = scene.claims().pop() else {
+            panic!("the claim has another state");
+        };
+        claim.facts.attempt = claim.facts.attempt.saturating_add(1);
+        let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
+        StoredClaim::from(claim).save(&lock).unwrap();
+    };
+    let transport = ScriptedTransport {
+        on_check: &lose_claim,
+        ..ScriptedTransport::new()
+    };
+    let result = scene.check(&transport, scene.delivery(), after(30));
+    assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+    assert_eq!(scene.stored_route(), route("codex:a"));
+}
+
+#[test]
+fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
+    let fixture = Fixture::new();
+    let offsets = "courier.receipt.check_offsets_seconds=0 30 90 300 900\n";
+    fs::write(fixture.root().join("send.conf"), offsets).unwrap();
+    let scene = Scene::open(fixture.root());
+    let settings = &scene.settings;
+    let message = scene.add_new("body", arrival());
+    let reads = Mutex::new(Vec::new());
+    // Each check uses all its bytes and moves its position.
+    let read_all = |checked: &mut ProvenRoute, budget: &mut Budget| {
+        budget.reads.debit(u64::MAX);
+        let number = {
+            let mut reads = reads.lock().unwrap();
+            reads.push(budget.reads.used());
+            reads.len()
+        };
+        *checked = route(&format!("codex:{number}"));
+    };
+    let transport = ScriptedTransport {
+        on_check: &read_all,
+        ..ScriptedTransport::new()
+    };
+    let limits = settings.new_attempt(settings.delivery.timeout);
+    let delivered = scene.with_context(&transport, due(), |context| {
+        let budget = &mut Budget::for_attempt(settings, limits);
+        delivery::deliver(context, &select(&[&message]), budget)
+    });
+    assert!(
+        matches!(delivered, Ok(Delivered::Submitted)),
+        "{delivered:?}"
+    );
+    let delivery = scene.delivery();
+    for seconds in [30, 90, 300] {
+        let result = scene.check(&transport, delivery, after(seconds));
+        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+    }
+    // The first three checks are full, and the fourth one gets the rest.
+    let before = reads.lock().unwrap().clone();
+    let check_bytes = settings.receipts.check_bytes;
+    assert_eq!(before.len(), 4);
+    assert_eq!(before[..3], [check_bytes; 3]);
+    assert!(before[3] < check_bytes, "{before:?}");
+    assert!(before.iter().sum::<u64>() <= settings.delivery.read_bytes);
+
+    // The last check has no bytes. It reads nothing, and the claim stays with its position.
+    let result = scene.check(&transport, delivery, after(900));
+    assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
+    assert_eq!(*reads.lock().unwrap(), before);
+    assert_eq!(scene.delivery(), delivery);
+    assert_eq!(scene.stored_route(), route("codex:4"));
+}
+
+#[test]
+fn a_slot_that_becomes_free_before_the_waiting_entry_is_used() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let slots = scene.take_slots();
+    // The first flush of the delivery belongs to its entry in the waiting list.
+    fixture::at_next_flush(|| drop(slots));
+    let transport = ScriptedTransport::new();
+    let result = scene.deliver(&transport, &select(&[&message]), due());
+    assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+    assert_eq!(transport.count(), 1);
+    let waiting = scene
+        .slots
+        .oldest_waiting(Priority::Routine, &mut fixture::budget())
+        .unwrap();
+    assert_eq!(waiting, None);
+}
+
+#[test]
+fn a_late_rejection_ends_the_doubt_about_its_attempt() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let finds_nothing = ScriptedTransport::new();
+    let last_check = || {
+        let checked = scene.check(&finds_nothing, scene.delivery(), after(90));
+        assert!(matches!(checked, Ok(Delivered::Uncertain)), "{checked:?}");
+    };
+    let transport = ScriptedTransport {
+        on_permission: &last_check,
+        ..ScriptedTransport::with(&[REFUSED], &[])
+    };
+    let result = scene.deliver(&transport, &select(&[&message]), due());
+    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.deadlines.retry, Some(after(30)));
+    assert_eq!(schedule.notices.len(), 0);
+    assert_eq!(schedule.deadlines.notice, None);
+}
+
+#[test]
+fn a_rejection_of_an_older_attempt_changes_nothing() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let next_attempt = || {
+        let Some(StoredClaim::Submitting(claim)) = scene.claims().pop() else {
+            panic!("the claim has another state");
+        };
+        let mut facts = claim.facts;
+        facts.attempt = facts.attempt.saturating_add(1);
+        let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
+        StoredClaim::from(PreparedClaim { facts })
+            .save(&lock)
+            .unwrap();
+    };
+    let transport = ScriptedTransport {
+        on_permission: &next_attempt,
+        ..ScriptedTransport::with(&[REFUSED], &[])
+    };
+    let result = scene.deliver(&transport, &select(&[&message]), due());
+    let claims = scene.claims();
+    let [StoredClaim::Prepared(claim)] = &claims[..] else {
+        panic!("{result:?}, {claims:?}");
+    };
+    assert_eq!(claim.facts.attempt.get(), 2);
+}
+
+#[test]
+fn a_check_of_an_older_claim_changes_nothing() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let read = Mutex::new(Vec::new());
+    let read_claims = || {
+        let claims = scene.claims();
+        *read.lock().unwrap() = claims;
+    };
+    let transport = ScriptedTransport {
+        on_permission: &read_claims,
+        ..ScriptedTransport::with(&[REFUSED], &[])
+    };
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    // This process read the claim before the rejection.
+    let old = read.lock().unwrap().remove(0);
+    let generation = scene.generation();
+    let check_old = || {
+        scene.with_context(&ScriptedTransport::new(), after(90), |context| {
+            context.check_claim(old.clone(), generation, &mut fixture::budget())
+        })
+    };
+
+    let rejected = scene.claims();
+    let result = check_old();
+    assert_eq!(scene.claims(), rejected, "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+
+    let during_retry = || {
+        let prepared = scene.claims();
+        let result = check_old();
+        assert_eq!(scene.claims(), prepared, "{result:?}");
+        assert!(
+            matches!(&result, Err(error) if error.is_done_elsewhere()),
+            "{result:?}"
+        );
+    };
+    let transport = ScriptedTransport {
+        on_prove: &during_retry,
+        ..ScriptedTransport::new()
+    };
+    let retried = scene.retry(&transport, scene.delivery(), after(90));
+    assert!(matches!(retried, Ok(Delivered::Submitted)), "{retried:?}");
 }
 
 #[test]
@@ -523,22 +1299,18 @@ fn a_rejected_message_goes_again_after_each_delay() {
     let first = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(
-        matches!(first, Delivered::Rejected { retry_at } if retry_at == Some(after(30))),
-        "{first:?}"
-    );
+    assert!(matches!(first, Delivered::Rejected), "{first:?}");
+    assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let delivery = scene.delivery();
-    for (seconds, next) in [(30, 90), (90, 210)] {
+    for (seconds, later) in [(30, 90), (90, 210)] {
         assert_eq!(scene.state().0.deadlines.retry, Some(after(seconds)));
         let early = scene
             .retry(&transport, delivery, after(seconds - 1))
             .unwrap();
-        assert!(matches!(early, Delivered::Rejected { .. }), "{early:?}");
+        assert!(matches!(early, Delivered::Rejected), "{early:?}");
         let again = scene.retry(&transport, delivery, after(seconds)).unwrap();
-        assert!(
-            matches!(again, Delivered::Rejected { retry_at } if retry_at == Some(after(next))),
-            "{again:?}"
-        );
+        assert!(matches!(again, Delivered::Rejected), "{again:?}");
+        assert_eq!(scene.next_attempt(), NextAttempt::At(after(later)));
     }
     assert_eq!(transport.count(), 3);
     let last = scene.retry(&transport, delivery, after(210)).unwrap();
@@ -553,21 +1325,9 @@ fn a_rejected_message_goes_again_after_each_delay() {
 fn a_retry_that_does_not_submit_keeps_its_attempt() {
     let fixture = Fixture::new();
     let mut scene = Scene::open(fixture.root());
-    let message = scene.add_new("body", arrival());
-    let transport = ScriptedTransport::with(&[REFUSED], &[]);
-    scene
-        .deliver(&transport, &select(&[&message]), due())
-        .unwrap();
-    let delivery = scene.delivery();
+    let (delivery, transport) = scene.refuse_new();
     let assert_first_attempt = |scene: &Scene, retry_at: Timestamp| {
-        let claims = scene.claims();
-        let [StoredClaim::Rejected(claim)] = &claims[..] else {
-            panic!("{claims:?}");
-        };
-        assert_eq!(
-            (claim.facts.attempt.get(), claim.retry_at),
-            (1, Some(retry_at))
-        );
+        scene.assert_first_attempt(retry_at);
         assert_eq!(scene.state().0.deadlines.retry, Some(retry_at));
     };
 
@@ -580,23 +1340,32 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
         matches!(refused, Delivered::RouteRefused(RouteError::NoServer)),
         "{refused:?}"
     );
-    assert_first_attempt(&scene, after(60));
+    let repair_time = after(30).plus(scene.settings.repair_interval);
+    assert_first_attempt(&scene, repair_time);
 
+    let unused = ScriptedTransport {
+        on_prove: &|| panic!("the retry has a hold"),
+        ..ScriptedTransport::new()
+    };
     scene.recipient.hold = Hold::Paused;
-    let paused = scene.retry(&transport, delivery, after(60)).unwrap();
-    assert!(
-        matches!(paused, Delivered::Postponed { due } if due == after(90)),
-        "{paused:?}"
-    );
-    assert_first_attempt(&scene, after(90));
+    let paused = scene.retry(&unused, delivery, repair_time).unwrap();
+    assert!(matches!(paused, Delivered::Postponed), "{paused:?}");
+    assert_first_attempt(&scene, repair_time);
 
-    scene.recipient.destination = None;
-    let absent = scene.retry(&transport, delivery, after(90)).unwrap();
+    scene.recipient.hold = Hold::Active;
+    scene.record_prompt(after(300));
+    let prompt_end = after(300).plus(QUIET);
+    let prompted = scene.retry(&unused, delivery, repair_time).unwrap();
+    assert!(matches!(prompted, Delivered::Postponed), "{prompted:?}");
+    assert_first_attempt(&scene, prompt_end);
+
+    scene.recipient.destination = CurrentDestination::None;
+    let absent = scene.retry(&transport, delivery, prompt_end).unwrap();
     assert!(
         matches!(absent, Delivered::RouteRefused(RouteError::NotLive)),
         "{absent:?}"
     );
-    assert_first_attempt(&scene, after(120));
+    assert_first_attempt(&scene, prompt_end.plus(scene.settings.repair_interval));
     assert_eq!(transport.count(), 1);
 }
 
@@ -655,6 +1424,107 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert_eq!(schedule.deadlines.notice, None);
     let waiting: Vec<_> = index.entries.iter().map(|entry| entry.id).collect();
     assert_eq!(waiting, [later.id]);
+}
+
+/// Changes the message file of a submission. Each check then counts and looks for nothing.
+fn assert_ends_in_doubt(change: impl FnOnce(StoredMessage, &Path)) {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::NotFound]);
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    let path = scene.body_file(message.id);
+    change(message, &path);
+
+    let confirms = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let second = scene.check(&confirms, delivery, after(30)).unwrap();
+    assert!(matches!(second, Delivered::Submitted), "{second:?}");
+    let last = scene.check(&confirms, delivery, after(90)).unwrap();
+    assert!(matches!(last, Delivered::Uncertain), "{last:?}");
+    assert_eq!(confirms.checks.lock().unwrap().len(), 1);
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.deadlines.receipt_check, None);
+    assert_eq!(
+        json!(schedule.notices),
+        json!([{ "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" }])
+    );
+}
+
+#[test]
+fn a_text_that_changed_is_never_looked_for() {
+    assert_ends_in_doubt(|mut message, path| {
+        "other".clone_into(&mut message.body);
+        fs::write(path, pending::to_bytes(&message).unwrap()).unwrap();
+    });
+}
+
+#[test]
+fn a_submission_with_no_message_file_ends_in_doubt() {
+    assert_ends_in_doubt(|_, path| fs::remove_file(path).unwrap());
+}
+
+#[test]
+fn a_submission_with_a_damaged_message_file_ends_in_doubt() {
+    assert_ends_in_doubt(|_, path| fs::write(path, "{").unwrap());
+    assert_ends_in_doubt(|mut message, path| {
+        message.id = MessageId::new();
+        fs::write(path, pending::to_bytes(&message).unwrap()).unwrap();
+    });
+}
+
+#[test]
+fn a_check_that_the_system_stops_does_not_count() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport = ScriptedTransport::new();
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let before = scene.claims();
+    fixture::make_unreadable(&scene.body_file(message.id));
+    let result = scene.check(&transport, scene.delivery(), after(30));
+    assert!(
+        matches!(
+            result,
+            Err(DeliveryError::Mailbox(MailboxError::Pending(_)))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(scene.claims(), before);
+}
+
+#[test]
+fn a_check_of_a_claim_that_ended_elsewhere_is_done() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport =
+        ScriptedTransport::with(&[], &[ReceiptCheck::NotFound, ReceiptCheck::Confirmed]);
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let (old, generation) = (scene.claims().remove(0), scene.generation());
+    let delivery = scene.delivery();
+    scene.check(&transport, delivery, after(30)).unwrap();
+    scene.assert_delivered(&[message.id]);
+
+    // This pass read the claim before the other one completed it.
+    let result = scene.with_context(&transport, after(30), |context| {
+        context.check_claim(old, generation, &mut fixture::budget())
+    });
+    assert!(
+        matches!(&result, Err(error) if error.is_done_elsewhere()),
+        "{result:?}"
+    );
+    let result = scene.check(&transport, delivery, after(30));
+    assert!(
+        matches!(&result, Err(error) if error.is_done_elsewhere()),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -741,7 +1611,7 @@ fn a_refused_route_keeps_the_mail_and_its_due_time() {
     };
     assert_unchanged(&scene);
 
-    scene.recipient.destination = None;
+    scene.recipient.destination = CurrentDestination::None;
     let result = scene
         .deliver(&transport, &select(&[&message]), after(5))
         .unwrap();
@@ -762,10 +1632,8 @@ fn a_failed_message_stays_and_later_mail_goes() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(
-        matches!(result, Delivered::Rejected { retry_at: None }),
-        "{result:?}"
-    );
+    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert_eq!(scene.next_attempt(), NextAttempt::Never);
     let delivery = scene.delivery();
     let (schedule, index) = scene.state();
     assert_eq!(schedule.deadlines.retry, None);
@@ -778,12 +1646,7 @@ fn a_failed_message_stays_and_later_mail_goes() {
         sender:    SenderKey::from(&message),
         recipient: scene.mailbox.id.clone(),
     };
-    let known = result::lookup(
-        &scene.mailbox,
-        &query,
-        &scene.settings,
-        &mut fixture::budget(),
-    );
+    let known = result::lookup(&scene.mailbox, &query, &mut fixture::budget());
     assert_eq!(known.unwrap(), StoredResult::Failed { at: due() });
 
     let later = scene.add_new("later", after(1));
@@ -794,22 +1657,71 @@ fn a_failed_message_stays_and_later_mail_goes() {
 }
 
 #[test]
+fn a_mailbox_at_its_fixed_limit_still_ends_each_delivery() {
+    for (result, freed) in [(REFUSED, 0), (SubmitResult::Submitted, 1)] {
+        let fixture = Fixture::new();
+        let mut scene = Scene::open(fixture.root());
+        scene.settings.delivery.retry_delays = Vec::new();
+        scene.settings.mailbox.routine.messages = u64::MAX;
+        scene.settings.mailbox.routine.bytes = u64::MAX;
+        // Routine mail can use each place below the fixed limit.
+        scene.settings.mailbox.urgent.messages = 0;
+        let mut counted = fixture::first_schedule();
+        let full = (0..=MAILBOX_MESSAGES)
+            .find(|count| {
+                counted.counts.routine.messages = *count as u64;
+                capacity::admission(&counted, Priority::Routine, 1, &scene.settings)
+                    != Admission::Fits
+            })
+            .unwrap();
+
+        // Each other message has the longest form of its entry, and a notice.
+        let message = scene.add_new("body", arrival());
+        {
+            let budget = &mut fixture::budget();
+            let lock = scene.mailbox.lock(budget).unwrap();
+            let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
+            let version = schedule.version;
+            for entry in fixture::index_entries(full - 1) {
+                let delivery = DeliveryId::new();
+                schedule.counts.routine.add(entry.bytes);
+                schedule.notices.push(Notice {
+                    condition: NoticeCondition::Failed { delivery },
+                    state:     NoticeState::Open,
+                });
+                index.entries.push(IndexEntry {
+                    state: EntryState::Claimed(delivery),
+                    ..entry
+                });
+            }
+            schedule
+                .commit_with_index(index, &lock, version, budget)
+                .unwrap();
+        }
+
+        let transport = ScriptedTransport::with(&[result], &[ReceiptCheck::Confirmed]);
+        let settings = &scene.settings;
+        let limits = settings.new_attempt(settings.delivery.timeout);
+        let budget = &mut Budget::for_attempt(settings, limits);
+        scene
+            .with_context(&transport, due(), |context| {
+                delivery::deliver(context, &select(&[&message]), budget)
+            })
+            .unwrap();
+        let (schedule, index) = scene.state();
+        assert_eq!(schedule.notices.len(), full - freed);
+        assert_eq!(index.entries.len(), full - freed);
+    }
+}
+
+#[test]
 fn only_the_owner_of_a_claim_begins_its_submission() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
     let message = scene.add_new("body", arrival());
+    let mut claim = scene.claim(&message, due());
     let budget = &mut fixture::budget();
     let lock = scene.mailbox.lock(budget).unwrap();
-    let terms = Terms {
-        settings: &scene.settings,
-        now:      due(),
-        quiet:    QUIET,
-    };
-    let mut books = Books::open(&scene.mailbox, &lock, terms, budget).unwrap();
-    let mut claim = books
-        .claim(&select(&[&message]), destination("codex:a"), budget)
-        .unwrap();
-    books.commit(budget).unwrap();
     let mut sent = serde_json::to_value(StoredClaim::from(claim.clone())).unwrap();
     sent["state"] = json!("submitting");
     sent["text_checksum"] = json!(format!("sha256:{}", "0".repeat(64)));
@@ -905,10 +1817,56 @@ fn a_transport_that_never_wrote_uses_one_attempt() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
+    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+}
+
+#[test]
+fn a_message_whose_file_is_lost_fails_with_no_attempt() {
+    // The file is absent, and then it is damaged.
+    for content in [None, Some("{}")] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let message = scene.add_new("body", arrival());
+        let file = scene.body_file(message.id);
+        fs::remove_file(&file).unwrap();
+        if let Some(content) = content {
+            fs::write(&file, content).unwrap();
+        }
+        let transport = ScriptedTransport::new();
+        let result = scene.deliver(&transport, &select(&[&message]), due());
+        assert!(matches!(result, Ok(Delivered::Lost)), "{result:?}");
+        assert_eq!(transport.count(), 0);
+        scene.assert_failed_alone(message.id);
+    }
+}
+
+#[test]
+fn a_message_whose_file_cannot_be_read_now_is_not_lost() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_urgent("body", arrival());
+    let file = scene.body_file(message.id);
+    let content = fs::read(&file).unwrap();
+    fixture::make_unreadable(&file);
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let result = scene.deliver(&transport, &select(&[&message]), arrival());
     assert!(
-        matches!(result, Delivered::Rejected { retry_at } if retry_at == Some(after(30))),
+        matches!(
+            result,
+            Err(DeliveryError::Mailbox(MailboxError::Pending(_)))
+        ),
         "{result:?}"
     );
+    assert_eq!((transport.count(), scene.unclaimed()), (0, 1));
+    assert_eq!(scene.receipt(message.id), None);
+
+    // The next try finds the message again.
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, content).unwrap();
+    let result = scene.deliver(&transport, &select(&[&message]), arrival());
+    assert!(matches!(result, Ok(Delivered::Confirmed)), "{result:?}");
+    scene.assert_delivered(&[message.id]);
 }
 
 #[test]

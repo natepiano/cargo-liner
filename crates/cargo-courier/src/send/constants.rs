@@ -1,4 +1,6 @@
-//! The option names of `send`.
+//! The option names of `send` and the interval of its direct delivery.
+
+use std::time::Duration;
 
 use crate::cli::arguments::OptionForm;
 use crate::constants::FROM;
@@ -6,9 +8,13 @@ use crate::constants::HERE;
 use crate::constants::MACHINE;
 use crate::constants::TO;
 
+// direct delivery
+/// The time between two tries to take a slot, and between two receipt checks.
+pub(super) const DIRECT_INTERVAL: Duration = Duration::from_secs(1);
+
 // handled options
 pub(super) const FILE: &str = "--file";
-/// Each option that `send` acts on.
+/// Each option that `send` accepts. `SUMMARY` has no effect.
 pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (FILE, OptionForm::Value),
     (FROM, OptionForm::Value),
@@ -30,7 +36,7 @@ pub(super) const TIMEOUT: &str = "--timeout";
 pub(super) const URGENT: &str = "--urgent";
 
 // refused options
-/// Each option of `send.py` that `send` knows and does not act on.
+/// Each option of `send.py` that `send` knows and refuses.
 pub(super) const REFUSED_OPTIONS: &[(&str, OptionForm)] = &[
     // A push to the user.
     ("--action", OptionForm::Value),

@@ -5,12 +5,12 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::constants::INDEX_ENTRY_BYTES;
-use super::constants::INDEX_ENTRY_VALUES;
 use super::constants::INDEX_FILE;
+use super::constants::INDEX_LIMITS;
 use super::pending;
 use super::record;
 use super::record::RecordError;
+use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -20,21 +20,20 @@ use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 
-/// The pending mail in arrival order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Index {
-    pub(super) version: u64,
-    pub(super) entries: Vec<IndexEntry>,
+/// Whether a delivery has the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryState {
+    Pending,
+    Claimed(DeliveryId),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "EntryRecord", into = "EntryRecord")]
-pub(super) struct IndexEntry {
-    pub(super) id:       MessageId,
+pub(crate) struct IndexEntry {
+    pub(crate) id:       MessageId,
     pub(super) priority: Priority,
     /// The size of the stored file.
-    pub(super) bytes:    u64,
+    pub(crate) bytes:    u64,
     /// The checksum of the body.
     pub(super) checksum: Checksum,
     pub(super) sent_at:  Timestamp,
@@ -42,11 +41,26 @@ pub(super) struct IndexEntry {
     pub(super) state:    EntryState,
 }
 
-/// Whether a delivery has the message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EntryState {
+impl IndexEntry {
+    /// The entry of a message that no delivery has. Its file has `bytes` bytes.
+    pub(super) fn pending(message: &StoredMessage, bytes: u64) -> Self {
+        Self {
+            id: message.id,
+            priority: message.priority,
+            bytes,
+            checksum: pending::checksum(message),
+            sent_at: message.sent_at,
+            sender: SenderKey::from(message),
+            state: EntryState::Pending,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateRecord {
     Pending,
-    Claimed(DeliveryId),
+    Claimed,
 }
 
 /// The file form of an entry.
@@ -61,13 +75,6 @@ struct EntryRecord {
     sender:   SenderKey,
     state:    StateRecord,
     delivery: Option<DeliveryId>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum StateRecord {
-    Pending,
-    Claimed,
 }
 
 /// The state of the entry and its delivery ID do not agree.
@@ -115,19 +122,12 @@ impl TryFrom<EntryRecord> for IndexEntry {
     }
 }
 
-impl IndexEntry {
-    /// The entry of a message that no delivery has. Its file has `bytes` bytes.
-    pub(super) fn pending(message: &StoredMessage, bytes: u64) -> Self {
-        Self {
-            id: message.id,
-            priority: message.priority,
-            bytes,
-            checksum: pending::checksum(message),
-            sent_at: message.sent_at,
-            sender: SenderKey::from(message),
-            state: EntryState::Pending,
-        }
-    }
+/// The pending mail in arrival order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Index {
+    pub(super) version: u64,
+    pub(super) entries: Vec<IndexEntry>,
 }
 
 impl Index {
@@ -139,14 +139,13 @@ impl Index {
         }
     }
 
-    /// Reads the index of a mailbox that can hold `entries` messages.
-    pub(super) fn read(
-        folder: &Path,
-        entries: usize,
-        budget: &mut Budget,
-    ) -> Result<Self, RecordError> {
-        let limits = record::list_limits(entries, INDEX_ENTRY_BYTES, INDEX_ENTRY_VALUES);
-        record::read(&folder.join(INDEX_FILE), limits, budget)
+    pub(super) fn read(folder: &Path, budget: &mut Budget) -> Result<Self, RecordError> {
+        record::read(&folder.join(INDEX_FILE), INDEX_LIMITS, budget)
+    }
+
+    /// The content of the file, which `read` accepts.
+    pub(super) fn to_bytes(&self) -> Result<Vec<u8>, JsonError> {
+        record::to_bytes(self, INDEX_LIMITS)
     }
 
     pub(super) fn find(&self, id: MessageId) -> Option<&IndexEntry> {
@@ -154,9 +153,14 @@ impl Index {
     }
 
     /// The first message of `priority` that no delivery has.
-    pub(super) fn oldest_unclaimed(&self, priority: Priority) -> Option<&IndexEntry> {
+    pub(crate) fn oldest_unclaimed(&self, priority: Priority) -> Option<&IndexEntry> {
+        self.unclaimed(priority).next()
+    }
+
+    /// The messages of `priority` that no delivery has, in arrival order.
+    pub(crate) fn unclaimed(&self, priority: Priority) -> impl Iterator<Item = &IndexEntry> {
         self.entries
             .iter()
-            .find(|entry| entry.priority == priority && entry.state == EntryState::Pending)
+            .filter(move |entry| entry.priority == priority && entry.state == EntryState::Pending)
     }
 }

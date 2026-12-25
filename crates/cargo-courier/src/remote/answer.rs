@@ -8,6 +8,7 @@ use super::constants::DETAIL_LENGTH;
 use crate::mailbox::AdmitRefusal;
 use crate::mailbox::Admitted;
 use crate::mailbox::StoredResult;
+use crate::message::Timestamp;
 use crate::outcome;
 use crate::outcome::HandoffWait;
 
@@ -16,8 +17,9 @@ use crate::outcome::HandoffWait;
 pub(crate) enum Answer {
     /// The mailbox stored the message now.
     Kept {
-        /// What the message waits for. It is absent for a message that goes at once.
-        wait: Option<HandoffWait>,
+        due:  Timestamp,
+        /// What the message waits for.
+        wait: HandoffWait,
     },
     /// The repeat rule held this copy.
     Held {
@@ -45,6 +47,13 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
+    /// The answer for a message that `error` proves not to be delivered.
+    pub(crate) fn failed(error: impl Into<Error>) -> Self {
+        Self::Failed {
+            detail: detail(error),
+        }
+    }
+
     /// The answer to a question that got no result because of `error`.
     pub(crate) fn unknown(error: impl Into<Error>) -> Self {
         Self::Unknown {
@@ -70,7 +79,7 @@ impl From<StoredResult> for Answer {
 impl From<Admitted> for Answer {
     fn from(admitted: Admitted) -> Self {
         match admitted {
-            Admitted::Stored { wait, .. } => Self::Kept { wait },
+            Admitted::Stored { due, wait } => Self::Kept { due, wait },
             Admitted::AlreadyStored(result) => result.into(),
         }
     }
@@ -93,9 +102,7 @@ impl From<AdmitRefusal> for Answer {
             },
             AdmitRefusal::Inconsistent
             | AdmitRefusal::WakeFailed(..)
-            | AdmitRefusal::Storage(..) => Self::Failed {
-                detail: detail(refusal),
-            },
+            | AdmitRefusal::Storage(..) => Self::failed(refusal),
             AdmitRefusal::InProgress => Self::InProgress,
             // The mailbox completes the message, so a new send can give two copies.
             AdmitRefusal::Unsettled => Self::unknown(refusal),

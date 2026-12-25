@@ -4,6 +4,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::io;
 use std::io::Error;
+use std::io::ErrorKind;
 use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,6 +25,7 @@ use super::constants::MAILBOX_OPTION;
 use super::constants::PATH_VARIABLE;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::SHORTEST_DELAY;
+use super::constants::START_TIME_DIVISOR;
 use super::constants::STOP_COMMAND;
 use super::constants::SYSTEMCTL;
 use super::constants::SYSTEMD_RUN;
@@ -65,7 +67,8 @@ pub(crate) struct ArmedWake {
     pub(crate) armed_for: Timestamp,
     /// The name of the timer in the service manager.
     pub(crate) unit:      String,
-    /// The version of the schedule that set the timer.
+    /// The version of the last schedule whose writer started this timer or kept it. That writer
+    /// read all work before that version.
     pub(crate) version:   u64,
 }
 
@@ -90,8 +93,10 @@ pub(crate) enum TimerError {
 }
 
 impl Timers {
-    /// Finds the programs one time, at the start of a command.
-    pub(crate) fn from_path() -> Result<Self, TimerError> {
+    /// Finds the programs one time, at the start of a command. A machine whose timers are in
+    /// another place needs no program.
+    pub(crate) fn from_path(place: TimerPlace) -> Result<Self, TimerError> {
+        require_this_machine(place)?;
         Self::in_folders(&env::var_os(PATH_VARIABLE).unwrap_or_default())
     }
 
@@ -116,48 +121,53 @@ impl Timers {
         settings: &Settings,
         deadline: &Deadline,
     ) -> Result<ArmedWake, TimerError> {
-        if settings.machines.timer_place() == TimerPlace::OtherMachine {
-            return Err(TimerError::RemoteNotBuilt);
-        }
+        require_this_machine(settings.machines.timer_place())?;
         let WakeRequest {
             mailbox,
             version,
             at,
         } = request;
+        let unit = unit_name(mailbox, *version);
+        let command = [
+            &settings.program,
+            WAKE_COMMAND,
+            MAILBOX_OPTION,
+            &mailbox.to_string(),
+            SCHEDULE_VERSION_OPTION,
+            &version.to_string(),
+        ];
+        self.start(&unit, *at, &command, deadline)?;
+        Ok(ArmedWake {
+            armed_for: *at,
+            unit,
+            version: *version,
+        })
+    }
+
+    /// Starts the timer `unit`, which runs `command` at `at`. The start uses only a part of the
+    /// time before `deadline`, so the caller can still stop a timer that is not confirmed.
+    pub(super) fn start(
+        &self,
+        unit: &str,
+        at: Timestamp,
+        command: &[&str],
+        deadline: &Deadline,
+    ) -> Result<(), TimerError> {
         let delay = at.since(Timestamp::now());
         // The service manager never starts a calendar time that is over, and only a calendar time
         // continues while the machine sleeps.
         let start = if delay > CALENDAR_MARGIN {
-            format!("--on-calendar={}", calendar(*at))
+            format!("--on-calendar={}", calendar(at))
         } else {
             format!(
                 "--on-active={:.6}s",
                 delay.max(SHORTEST_DELAY).as_secs_f64()
             )
         };
-        let unit = format!("{WAKE_UNIT_PREFIX}{mailbox}-{version}");
-        run_to_end(
-            &self.systemd_run,
-            &[
-                USER_MANAGER,
-                UNIT_COLLECTION,
-                &format!("--unit={unit}"),
-                &start,
-                TIMER_ACCURACY,
-                &settings.program,
-                WAKE_COMMAND,
-                MAILBOX_OPTION,
-                &mailbox.to_string(),
-                SCHEDULE_VERSION_OPTION,
-                &version.to_string(),
-            ],
-            deadline,
-        )?;
-        Ok(ArmedWake {
-            armed_for: *at,
-            unit,
-            version: *version,
-        })
+        let unit = format!("--unit={unit}");
+        let options = [USER_MANAGER, UNIT_COLLECTION, &unit, &start, TIMER_ACCURACY];
+        let limit = deadline.within(deadline.remaining()? / START_TIME_DIVISOR);
+        run_to_end(&self.systemd_run, &[&options, command].concat(), &limit)
     }
 
     /// Stops the timer `unit`. A pass that runs continues. A timer that does not exist is stopped.
@@ -178,12 +188,26 @@ impl Timers {
     }
 }
 
+const fn require_this_machine(place: TimerPlace) -> Result<(), TimerError> {
+    match place {
+        TimerPlace::ThisMachine => Ok(()),
+        TimerPlace::OtherMachine => Err(TimerError::RemoteNotBuilt),
+    }
+}
+
+/// The name of the timer that the writer of `version` starts for `mailbox`.
+pub(super) fn unit_name(mailbox: &MailboxId, version: u64) -> String {
+    format!("{WAKE_UNIT_PREFIX}{mailbox}-{version}")
+}
+
 pub(crate) fn run(arguments: Arguments, _: &Settings) -> ExitCode { arguments.not_built() }
 
 /// The form of a time that `--on-calendar` reads.
-fn calendar(at: Timestamp) -> String { at.to_string().replace('T', " ").replace('Z', " UTC") }
+pub(super) fn calendar(at: Timestamp) -> String {
+    at.to_string().replace('T', " ").replace('Z', " UTC")
+}
 
-/// Runs a program to its end inside `deadline`.
+/// Runs a program to its end before `deadline`.
 fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result<(), TimerError> {
     deadline.remaining()?;
     let failed = |source| TimerError::Run {
@@ -220,11 +244,16 @@ fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result
     })
 }
 
-/// The start of what the program wrote to its error output.
+/// The start of what the program wrote to its error output. The program ended, so its text is in
+/// the pipe. A child of the program can keep the pipe open, so the read does not wait for its end.
 fn error_text(child: Child) -> io::Result<String> {
     let mut text = Vec::new();
     if let Some(errors) = child.stderr {
-        errors.take(ERROR_TEXT_BYTES).read_to_end(&mut text)?;
+        rustix::io::ioctl_fionbio(&errors, true)?;
+        match errors.take(ERROR_TEXT_BYTES).read_to_end(&mut text) {
+            Err(error) if error.kind() != ErrorKind::WouldBlock => return Err(error),
+            _ => {},
+        }
     }
     Ok(String::from_utf8_lossy(&text).trim().to_owned())
 }

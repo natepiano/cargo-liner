@@ -20,10 +20,6 @@ serde_through_text!(Timestamp);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Timestamp(jiff::Timestamp);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 impl Timestamp {
     /// Reads the clock. A command calls this one time at its start.
     pub(crate) fn now() -> Self {
@@ -48,7 +44,7 @@ impl Timestamp {
     }
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
-    pub(super) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
+    pub(crate) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
 }
 
 impl From<jiff::Timestamp> for Timestamp {

@@ -33,7 +33,7 @@ impl Transport for CodexTransport {
         SubmitResult::Rejected(RejectionReason::NotBuilt)
     }
 
-    fn check(&self, _: &ProvenRoute, _: &Submission, _: &mut Budget) -> ReceiptCheck {
+    fn check(&self, _: &mut ProvenRoute, _: &Submission, _: &mut Budget) -> ReceiptCheck {
         ReceiptCheck::Stopped(StopReason::NotBuilt)
     }
 }

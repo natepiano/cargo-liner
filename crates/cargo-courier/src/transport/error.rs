@@ -3,6 +3,7 @@
 use std::io::Error;
 
 use crate::bounded::ReadError;
+use crate::bounded::file_tail::TailError;
 use crate::budget::AllowanceError;
 use crate::budget::DeadlineError;
 use crate::constants::HomeError;
@@ -28,6 +29,8 @@ pub(crate) enum RouteError {
     NotLive,
     #[error("the record of the conversation is not found")]
     NoTranscript,
+    #[error("more than one record of the conversation exists")]
+    SeveralTranscripts,
     #[error("no server is proved to own the conversation")]
     NoServer,
     #[error("more than one server can own the conversation")]
@@ -53,6 +56,17 @@ impl From<ReadError> for RouteError {
             ReadError::Deadline(error) => error.into(),
             ReadError::Io(error) => error.into(),
             error @ ReadError::TooLarge => Self::Read(Error::other(error)),
+        }
+    }
+}
+
+impl From<TailError> for RouteError {
+    fn from(error: TailError) -> Self {
+        match error {
+            TailError::Read(error) => ReadError::from(error).into(),
+            error @ (TailError::Truncated | TailError::Compressed) => {
+                Self::Read(Error::other(error))
+            },
         }
     }
 }
