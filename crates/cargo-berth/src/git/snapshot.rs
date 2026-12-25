@@ -360,13 +360,14 @@ impl RepositorySnapshot {
         commit: &GitObjectId,
         parents: [&GitObjectId; 2],
     ) -> Result<MergeCommitOrigin, GitError> {
-        let comparison = MergeComparison::of_merge_commit(commit, parents);
+        let merge_comparison = MergeComparison::of_merge_commit(commit, parents);
         let failed_merges = FailedMerges::new(&self.context.ledger_directory());
         // A later merge of another caller can have the answer.
-        if failed_merges.contains(&comparison)
-            && !self
-                .saved_merges
-                .contains(&canonical_checkout(self.repository_root())?, &comparison)
+        if failed_merges.contains(&merge_comparison)
+            && !self.saved_merges.contains(
+                &canonical_checkout(self.repository_root())?,
+                &merge_comparison,
+            )
         {
             return Ok(MergeCommitOrigin::Unknown);
         }
@@ -374,7 +375,7 @@ impl RepositorySnapshot {
             Ok(paths) if paths.is_empty() => MergeCommitOrigin::Git,
             Ok(_) => MergeCommitOrigin::Hand,
             Err(_) => {
-                failed_merges.add(comparison);
+                failed_merges.add(merge_comparison);
                 MergeCommitOrigin::Unknown
             },
         })
@@ -384,14 +385,14 @@ impl RepositorySnapshot {
     fn merge_paths(
         &self,
         checkout: &Path,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let checkout = canonical_checkout(checkout)?;
-        self.saved_merges.paths(&checkout, comparison, || {
+        self.saved_merges.paths(&checkout, merge_comparison, || {
             self.merge_session(checkout.clone())
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .paths(&checkout, comparison)
+                .paths(&checkout, merge_comparison)
         })
     }
 

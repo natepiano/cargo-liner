@@ -33,8 +33,10 @@ use super::operation_records::PlannedRewrite;
 use crate::ids::RecordedAt;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
+use crate::ledger::constants::INSPECT_JOURNAL;
 use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_FILE_NAME;
 use crate::ledger::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
+use crate::ledger::constants::OPEN_JOURNAL_FOR_COMPACTION;
 use crate::ledger::constants::READ_JOURNAL_FOR_COMPACTION;
 use crate::ledger::constants::WRITE_COMPACTED_JOURNAL;
 use crate::ledger::error::LedgerError;
@@ -145,7 +147,7 @@ struct CompactionPlan {
     /// The replay of the whole journal.
     replay:     JournalReplay,
     /// Whether the rewrite keeps each complete record of the journal, in append order.
-    records:    Vec<RecordRetention>,
+    retentions: Vec<RecordRetention>,
     /// The original byte and record counts, before pruning its expected fold.
     original:   JournalRecords,
     /// The expired reservations that the plan removes.
@@ -192,6 +194,14 @@ enum ExplicitCompactionPreparation {
     IncompleteFinalRecord,
 }
 
+/// Whether a compaction holds the locks for the publication of its rewrite.
+enum PublicationLocking {
+    /// The compaction holds both locks and can publish.
+    Locked(MutationLock, OriginalJournalLock),
+    /// A new record requires a new plan, so the compaction holds no lock.
+    PlanAgain,
+}
+
 /// The lock on the journal file that a compaction replaces. A replay checkpoint writer takes the
 /// same lock, so no replay of that file publishes a checkpoint while the compaction publishes.
 pub(super) struct OriginalJournalLock {
@@ -210,7 +220,7 @@ impl OriginalJournalLock {
     /// Wait until no replay checkpoint writer holds the journal at `journal_path`, then lock it.
     fn acquire(journal_path: &Path) -> Result<Self, LedgerError> {
         let journal = File::open(journal_path).map_err(LedgerError::io_at(
-            "open the journal for compaction",
+            OPEN_JOURNAL_FOR_COMPACTION,
             journal_path,
         ))?;
         journal.lock().map_err(LedgerError::io_at(
@@ -225,7 +235,7 @@ impl OriginalJournalLock {
         journal_path: &Path,
     ) -> Result<OriginalJournalLockAttempt, LedgerError> {
         let journal = File::open(journal_path).map_err(LedgerError::io_at(
-            "open the journal for compaction",
+            OPEN_JOURNAL_FOR_COMPACTION,
             journal_path,
         ))?;
         match journal.try_lock() {
@@ -261,7 +271,7 @@ impl PreparedJournalCompaction {
         ))?;
         let current = source
             .metadata()
-            .map_err(LedgerError::io_at("inspect the journal", path))?;
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
         if current.dev() != self.source.dev()
             || current.ino() != self.source.ino()
             || current.len() < self.source_end
@@ -358,8 +368,7 @@ impl PreparedJournalCompaction {
     }
 
     fn still_current(&self, path: &Path) -> Result<bool, LedgerError> {
-        let current =
-            fs::metadata(path).map_err(LedgerError::io_at("inspect the journal", path))?;
+        let current = fs::metadata(path).map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
         let stamp = |metadata: &Metadata| {
             (
                 metadata.dev(),
@@ -416,7 +425,8 @@ impl Ledger {
             let CompactionPreparation::Ready(mut prepared) = preparation else {
                 return Ok(JournalCompaction::NothingToCompact);
             };
-            let Some((lock, original_journal)) = self.lock_original_journal(lock, &mut prepared)?
+            let PublicationLocking::Locked(lock, original_journal) =
+                self.lock_original_journal(lock, &mut prepared)?
             else {
                 continue;
             };
@@ -433,7 +443,7 @@ impl Ledger {
     }
 
     /// Lock the original journal for the publication of `prepared`, and return that lock with the
-    /// mutation lock. There is none when a new record requires a new plan.
+    /// mutation lock. A new record can require a new plan.
     ///
     /// A replay checkpoint writer can hold the journal for a complete replay. The wait for it
     /// releases the mutation lock, so that other commands can continue. The rewrite then includes
@@ -442,19 +452,19 @@ impl Ledger {
         &self,
         mut lock: MutationLock,
         prepared: &mut PreparedJournalCompaction,
-    ) -> Result<Option<(MutationLock, OriginalJournalLock)>, JournalCompactionError> {
+    ) -> Result<PublicationLocking, JournalCompactionError> {
         let journal = &self.paths.journal;
         loop {
             if let OriginalJournalLockAttempt::Acquired(original_journal) =
                 OriginalJournalLock::try_acquire(journal)?
             {
-                return Ok(Some((lock, original_journal)));
+                return Ok(PublicationLocking::Locked(lock, original_journal));
             }
             std::mem::drop(lock);
             std::mem::drop(OriginalJournalLock::acquire(journal)?);
             lock = MutationLock::acquire(&self.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)?;
             if !prepared.include_committed_tail(journal)? {
-                return Ok(None);
+                return Ok(PublicationLocking::PlanAgain);
             }
         }
     }
@@ -505,11 +515,11 @@ impl Ledger {
     /// How the journal ends, from its last byte.
     fn journal_ending(&self) -> Result<JournalEnding, LedgerError> {
         let path = &self.paths.journal;
-        let journal = File::open(path)
-            .map_err(LedgerError::io_at("open the journal for compaction", path))?;
+        let journal =
+            File::open(path).map_err(LedgerError::io_at(OPEN_JOURNAL_FOR_COMPACTION, path))?;
         let length = journal
             .metadata()
-            .map_err(LedgerError::io_at("inspect the journal", path))?
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?
             .len();
         let Some(last_offset) = length.checked_sub(1) else {
             return Ok(JournalEnding::CompleteRecord);
@@ -528,7 +538,8 @@ impl Ledger {
     /// Read, prune, write and verify a rewrite without owning the mutation lock. A rewrite that
     /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no journal.
     ///
-    /// Each complete plan stores its counts ([`Self::record_operations`]).
+    /// Each complete plan of the current journal file stores its counts
+    /// ([`Self::record_operations`]).
     ///
     /// The journal is read two times, first to plan and then to copy the kept records. Each read
     /// holds one record in memory at a time.
@@ -541,14 +552,13 @@ impl Ledger {
     ) -> Result<CompactionPreparation, JournalCompactionError> {
         let path = &self.paths.journal;
         let mut journal = BufReader::new(
-            File::open(path)
-                .map_err(LedgerError::io_at("open the journal for compaction", path))?,
+            File::open(path).map_err(LedgerError::io_at(OPEN_JOURNAL_FOR_COMPACTION, path))?,
         );
         let source = journal
             .get_ref()
             .metadata()
-            .map_err(LedgerError::io_at("inspect the journal", path))?;
-        let planning = CompactionPlan::of(
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
+        let compaction_planning = CompactionPlan::of(
             &mut journal,
             repo_instance_id,
             now,
@@ -556,14 +566,14 @@ impl Ledger {
             path,
             minimum_freed_bytes,
         )?;
-        let (rewrite, operations) = planning.operations();
-        self.record_operations(now, rewrite, operations);
-        let CompactionPlanning::Rewrite(plan) = planning else {
+        let (planned_rewrite, operations) = compaction_planning.operations();
+        self.record_operations(&source, now, planned_rewrite, operations);
+        let CompactionPlanning::Rewrite(plan) = compaction_planning else {
             return Ok(CompactionPreparation::Unchanged(source));
         };
         let CompactionPlan {
             replay: original_replay,
-            records,
+            retentions,
             original,
             removed,
             operations,
@@ -594,7 +604,7 @@ impl Ledger {
             .map_err(LedgerError::io_at(READ_JOURNAL_FOR_COMPACTION, path))?;
         let temporary_file = &prepared.temporary_file;
         let last_record = write_kept_records(
-            &records,
+            &retentions,
             &mut journal,
             path,
             temporary_file,
@@ -605,7 +615,7 @@ impl Ledger {
             &prepared.journal_path,
         ))?;
         let compacted = Journal::replay_read_only(&prepared.journal_path)?;
-        let kept_records = records
+        let kept_records = retentions
             .iter()
             .filter(|retention| matches!(retention, RecordRetention::Keep))
             .count();
@@ -717,12 +727,12 @@ impl CompactionPlan {
     ) -> Result<CompactionPlanning, JournalCompactionError> {
         let mut session_fold = SessionCompactionFold::default();
         let mut records = Vec::new();
-        let mut names = OperationNames::default();
+        let mut operation_names = OperationNames::default();
         let (mut replay, ending) = JournalReplay::empty()
             .extended_over_reader(journal, path, |event, bytes| {
                 session_fold.observe(event);
                 records.push(
-                    names
+                    operation_names
                         .observe(&event.operation)
                         .and_then(|()| RecordFacts::of(event, bytes)),
                 );
@@ -753,7 +763,7 @@ impl CompactionPlan {
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         let roots = session_fold.into_roots();
-        let kept_extents = records
+        let extent_retentions = records
             .iter()
             .zip(0_u64..)
             .enumerate()
@@ -771,14 +781,14 @@ impl CompactionPlan {
         let expired = ExpiredHistory::of(
             &replay,
             &records,
-            &kept_extents,
+            &extent_retentions,
             now,
             repository_root,
             &roots.reservations,
         )
         .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         let original = JournalRecords::replayed(&replay);
-        let retentions = kept_extents
+        let retentions = extent_retentions
             .into_iter()
             .enumerate()
             .map(|(ordinal, extent)| {
@@ -789,7 +799,7 @@ impl CompactionPlan {
                 }
             })
             .collect::<Vec<_>>();
-        let operations = names.count(&records, &retentions);
+        let operations = operation_names.count(&records, &retentions);
         let freed_bytes = operations
             .iter()
             .map(|operation| operation.removed.bytes)
@@ -802,7 +812,7 @@ impl CompactionPlan {
             .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         Ok(CompactionPlanning::Rewrite(Box::new(Self {
             replay,
-            records: retentions,
+            retentions,
             original,
             removed: expired.into_ids(),
             operations,
@@ -810,12 +820,12 @@ impl CompactionPlan {
     }
 }
 
-/// Copy each record that `records` keeps from `journal` to `compacted`, byte for byte, and give the
-/// last one, newline included. The paths name the files in an error.
+/// Copy each record that `retentions` keeps from `journal` to `compacted`, byte for byte, and give
+/// the last one, newline included. The paths name the files in an error.
 ///
 /// The copy stops after the last planned record, so it leaves out a record appended after the plan.
 fn write_kept_records(
-    records: &[RecordRetention],
+    retentions: &[RecordRetention],
     journal: &mut impl BufRead,
     path: &Path,
     compacted: impl Write,
@@ -824,7 +834,7 @@ fn write_kept_records(
     let mut compacted = BufWriter::new(compacted);
     let mut record = Vec::new();
     let mut last_record = Vec::new();
-    for retention in records {
+    for retention in retentions {
         record.clear();
         journal
             .read_until(b'\n', &mut record)
@@ -928,6 +938,7 @@ mod tests {
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::OriginalJournalLock;
     use super::PublicationBoundary;
+    use super::PublicationLocking;
     use super::replays_agree;
     use super::write_kept_records;
     use crate::answer::ConflictAuthorization;
@@ -1961,7 +1972,7 @@ mod tests {
                 .join()
                 .map_err(|_| "the compaction thread panicked")??)
         })?;
-        assert!(publication.is_some());
+        assert!(matches!(publication, PublicationLocking::Locked(..)));
         let kept = journal::complete_record_events(&fs::read(&prepared.journal_path)?)?;
         assert_eq!(kept.last().map(|event| event.event_id), Some(appended_id));
         assert_eq!(prepared.replay.record_count, u64::try_from(kept.len())?);
@@ -2234,7 +2245,8 @@ mod tests {
     fn kept_bytes(plan: &CompactionPlan, mut journal: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         let path = Path::new("/ledger/journal.ndjson");
         let mut kept = Vec::new();
-        let last_record = write_kept_records(&plan.records, &mut journal, path, &mut kept, path)?;
+        let last_record =
+            write_kept_records(&plan.retentions, &mut journal, path, &mut kept, path)?;
         assert_eq!(
             kept.split_inclusive(|byte| *byte == b'\n').next_back(),
             Some(last_record.as_slice())

@@ -529,12 +529,17 @@ fn enrollment_authorizes_both_edits_but_holds_integration(mode: &str, acting_ind
     );
 }
 
+/// Each record of the journal, in append order.
+fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
+    journal_text(repository_root)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal should decode"))
+        .collect()
+}
+
 /// Reconstruct the phase start retained by claim or its latest active reanchor.
 fn assert_lower_phase_start(root: &Path, id: &str, trunk: &str, second_split: &str) {
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = journal_events(root);
     let latest = events
         .iter()
         .rev()
@@ -564,10 +569,7 @@ fn assert_split_checkpoint_interval(
     first_split: &str,
     second_split: &str,
 ) {
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = journal_events(root);
     let checkpoint = events
         .iter()
         .rev()
@@ -808,12 +810,7 @@ fn two_pending_rewrites_with_ordering_hold() -> DeferredRewriteGateFixture {
 }
 
 fn assert_second_rewrite_remains_deferred(fixture: &DeferredRewriteGateFixture) {
-    let operations = journal_text(fixture.pair.repository.path())
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("journal event should decode")
-        })
-        .collect::<Vec<_>>();
+    let operations = journal_events(fixture.pair.repository.path());
     assert!(operations.iter().any(|event| event["op"] == "resnapshot" && event["reservation_id"] == fixture.first_id),
         "first distinct subject must consume the acceptance budget: {operations:?}");
     assert!(
@@ -837,10 +834,7 @@ fn assert_second_rewrite_remains_deferred(fixture: &DeferredRewriteGateFixture) 
 /// Tie the one-use consumption and bypass audit to the checkpoint's issued permit.
 fn assert_checkpoint_permit_audit(repository_root: &Path, reservation_id: &str) {
     assert_forced_permit_consumed(repository_root);
-    let records = journal_text(repository_root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .collect::<Vec<_>>();
+    let records = journal_events(repository_root);
     let issued = records
         .iter()
         .find(|event| event["op"] == "forced_integration_permit")
@@ -951,11 +945,8 @@ fn assert_target_compared_each_reservation(
     fixture: &PreparedGateScopedComparisonFixture,
     target: &str,
 ) {
-    let records = journal_text(fixture.repository.path())
-        .lines()
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record).expect("journal record should parse")
-        })
+    let records = journal_events(fixture.repository.path())
+        .into_iter()
         .filter(|record| {
             record["op"] == "scoped_patch_equivalence_checked" && record["target"] == target
         })
@@ -3486,11 +3477,8 @@ impl ResetToOwnCommit {
 
     /// Each start that a rewrite of the branch recorded for the reservation.
     fn recorded_starts(&self) -> Vec<serde_json::Value> {
-        journal_text(self.repository.path())
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).expect("journal should decode")
-            })
+        journal_events(self.repository.path())
+            .into_iter()
             .filter(|event| event["op"] == "resnapshot" && event["reservation_id"] == self.id)
             .map(|event| event["snapshot"]["claim_snapshot"].clone())
             .collect()
@@ -3575,10 +3563,7 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
 
     // Read before any berth command can reconcile: the managed hook must already
     // anchor this still-active phase after the unrelated upstream commit.
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = journal_events(root);
     let reanchor = events
         .iter()
         .rev()
@@ -3594,10 +3579,9 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
     let checkpointed = run_berth(&holder, &["release", &id, "--json"]);
     assert_reservation_open(&checkpointed);
     assert_eq!(json_output(&checkpointed)["status"], "outstanding");
-    let checkpoint = journal_text(root)
-        .lines()
+    let checkpoint = journal_events(root)
+        .into_iter()
         .rev()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
         .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
         .expect("rebased active work should have an outstanding checkpoint");
     assert_eq!(checkpoint["protected_tip"], rewritten_tip, "{checkpoint}");
@@ -5261,12 +5245,8 @@ fn managed_hook_journals_an_environment_bypass_when_the_journal_is_writable() {
         "bypass should succeed: {}",
         String::from_utf8_lossy(&bypassed.stderr)
     );
-    let bypass_record = journal_text(repository.path())
-        .lines()
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record)
-                .expect("journal record should deserialize")
-        })
+    let bypass_record = journal_events(repository.path())
+        .into_iter()
         .find(|record| record["op"] == "bypass")
         .expect("environment bypass should be journalled");
     assert_eq!(bypass_record["action"], "integration");
@@ -6094,10 +6074,9 @@ fn forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_
     );
     let board = run_berth(root, &["board", "--json"]);
     assert!(board.status.success(), "{}", json_output(&board));
-    let settlements = journal_text(root)
-        .lines()
+    let settlements = journal_events(root)
+        .into_iter()
         .skip(before)
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
         .filter(|event| event["op"] == "release" && event["reservation_id"] == fixture.blocked_id)
         .count();
     assert_eq!(

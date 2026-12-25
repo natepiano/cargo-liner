@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use gix::ObjectId;
 use gix::Repository;
 
+use super::parent_graph::CommitBits;
+use super::parent_graph::ParentGraph;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
@@ -21,11 +23,9 @@ pub(super) struct MergeRequired;
 /// reject a repository that overrides them: a shallow history, a graft or a replacement.
 #[derive(Default)]
 pub(super) struct SharedHistory {
-    numbers:          HashMap<ObjectId, usize>,
-    commits:          Vec<ObjectId>,
-    parents:          Vec<Vec<usize>>,
+    parent_graph:     ParentGraph<ObjectId>,
     /// The ancestors of each acting commit, which many holders are compared with.
-    acting_ancestors: HashMap<usize, Vec<bool>>,
+    acting_ancestors: HashMap<usize, CommitBits>,
 }
 
 impl SharedHistory {
@@ -37,12 +37,12 @@ impl SharedHistory {
         holder: ObjectId,
     ) -> Result<ObjectId, MergeRequired> {
         self.read(repository, acting, holder)?;
-        let acting = *self.numbers.get(&acting).ok_or(MergeRequired)?;
-        let holder = *self.numbers.get(&holder).ok_or(MergeRequired)?;
+        let acting = self.parent_graph.number(&acting).ok_or(MergeRequired)?;
+        let holder = self.parent_graph.number(&holder).ok_or(MergeRequired)?;
         let acting_ancestors = self
             .acting_ancestors
             .entry(acting)
-            .or_insert_with(|| reachable(&self.parents, vec![acting]));
+            .or_insert_with(|| self.parent_graph.ancestors_including(vec![acting]));
         let mut candidates = Vec::new();
         let mut visited = HashSet::new();
         let mut pending = vec![holder];
@@ -51,24 +51,24 @@ impl SharedHistory {
                 continue;
             }
             // A commit that a later comparison read is not an ancestor, and has no entry.
-            if acting_ancestors.get(number) == Some(&true) {
+            if acting_ancestors.contains(number) {
                 candidates.push(number);
             } else {
-                pending.extend(&self.parents[number]);
+                pending.extend(self.parent_graph.parents(number));
             }
         }
         // A candidate is not a merge base if another candidate already contains it.
         if candidates.len() > 1 {
             let parents = candidates
                 .iter()
-                .flat_map(|&candidate| &self.parents[candidate])
+                .flat_map(|&candidate| self.parent_graph.parents(candidate))
                 .copied()
                 .collect();
-            let contained = reachable(&self.parents, parents);
-            candidates.retain(|&candidate| !contained[candidate]);
+            let contained = self.parent_graph.ancestors_including(parents);
+            candidates.retain(|&candidate| !contained.contains(candidate));
         }
         match candidates.as_slice() {
-            [base] => Ok(self.commits[*base]),
+            [base] => Ok(*self.parent_graph.id(*base)),
             _ => Err(MergeRequired),
         }
     }
@@ -81,16 +81,18 @@ impl SharedHistory {
         acting: ObjectId,
         holder: ObjectId,
     ) -> Result<(), MergeRequired> {
-        if self.numbers.contains_key(&acting) && self.numbers.contains_key(&holder) {
+        if [acting, holder]
+            .iter()
+            .all(|commit| self.parent_graph.number(commit).is_some())
+        {
             return Ok(());
         }
         #[cfg(test)]
         test_work::record(Work::HistoryRead);
-        let mut added = HashMap::new();
         let mut links = Vec::new();
         let walk = repository
             .rev_walk([acting, holder])
-            .selected(|id| !self.numbers.contains_key(id))
+            .selected(|id| self.parent_graph.number(id).is_none())
             .map_err(|_| MergeRequired)?;
         for commit in walk {
             let commit = commit.map_err(|_| MergeRequired)?;
@@ -98,41 +100,10 @@ impl SharedHistory {
             if commit.generation.is_none() {
                 test_work::record(Work::HistoryObjectDecode);
             }
-            added.insert(commit.id, self.commits.len() + links.len());
             links.push((commit.id, commit.parent_ids));
         }
-        let parents = links
-            .iter()
-            .map(|(_, parents)| {
-                parents
-                    .iter()
-                    .map(|parent| {
-                        added
-                            .get(parent)
-                            .or_else(|| self.numbers.get(parent))
-                            .copied()
-                            .ok_or(MergeRequired)
-                    })
-                    .collect()
-            })
-            .collect::<Result<Vec<Vec<usize>>, _>>()?;
-        self.parents.extend(parents);
-        self.commits.extend(links.iter().map(|(id, _)| *id));
-        self.numbers.extend(added);
-        Ok(())
+        self.parent_graph.extend(links).map_err(|_| MergeRequired)
     }
-}
-
-/// Mark the commits with these numbers and all their ancestors.
-fn reachable(parents: &[Vec<usize>], mut pending: Vec<usize>) -> Vec<bool> {
-    let mut reached = vec![false; parents.len()];
-    while let Some(number) = pending.pop() {
-        if !reached[number] {
-            reached[number] = true;
-            pending.extend(&parents[number]);
-        }
-    }
-    reached
 }
 
 #[cfg(test)]
@@ -261,13 +232,13 @@ mod tests {
             unrelated,
         ];
         let repository = gix::open(fixture.root())?;
-        let mut history = SharedHistory::default();
+        let mut shared_history = SharedHistory::default();
         let missing = ObjectId::from_hex(UNAVAILABLE_OBJECT_ID.as_bytes())?;
         let mut undecided = 0;
         for acting in &commits {
             let id = |commit: &GitObjectId| ObjectId::from_hex(commit.to_string().as_bytes());
             assert!(
-                history
+                shared_history
                     .unique_merge_base(&repository, id(acting)?, missing)
                     .is_err(),
                 "a commit that Git cannot read stops only its own comparison"
@@ -285,7 +256,7 @@ mod tests {
                 };
                 undecided += usize::from(expected.is_none());
                 assert_eq!(
-                    history
+                    shared_history
                         .unique_merge_base(&repository, id(acting)?, id(holder)?)
                         .ok()
                         .map(|base| base.to_string()),
@@ -317,15 +288,18 @@ mod tests {
 
         let repository = gix::open(fixture.root())?;
         let id = |commit: &GitObjectId| ObjectId::from_hex(commit.to_string().as_bytes());
-        let mut history = SharedHistory::default();
+        let mut shared_history = SharedHistory::default();
         assert!(
-            history
+            shared_history
                 .unique_merge_base(&repository, id(&other)?, id(&tip)?)
                 .is_err()
         );
-        assert!(history.commits.is_empty(), "a failed read adds nothing");
+        assert!(
+            shared_history.parent_graph.is_empty(),
+            "a failed read adds nothing"
+        );
         assert_eq!(
-            history
+            shared_history
                 .unique_merge_base(&repository, id(&other)?, id(&base)?)
                 .ok(),
             Some(id(&base)?)

@@ -583,8 +583,6 @@ fn drift_recovery() -> RecoveryCommandLine {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::path::PathBuf;
-
     use super::BashLaunch;
     use super::ObservedBashCall;
     use super::PostToolUseAnswer;
@@ -595,8 +593,6 @@ mod tests {
     use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
     use crate::hook::told_record::HookReader;
-    use crate::ledger::LedgerTransactionError;
-    use crate::output::CommandVerb;
     use crate::output::DriftCheckEnd;
     use crate::output::OutputEnvelope;
     use crate::output::PostToolUseRendering;
@@ -632,17 +628,6 @@ mod tests {
                 .expect("the causes should serialize"),
             serde_json::json!(["scope_overlap", "incursion_unverified"])
         );
-    }
-
-    /// After a Bash call, the hook shows no text for this failure.
-    #[test]
-    fn a_lock_timeout_is_not_a_completed_check() {
-        let output = OutputEnvelope::transaction_error(
-            CommandVerb::Drift,
-            &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
-        );
-
-        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
     #[test]

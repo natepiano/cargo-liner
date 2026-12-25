@@ -554,6 +554,21 @@ pub(crate) struct IssuingWorktreeRun {
     pub(crate) worktree_id:         WorktreeId,
 }
 
+/// The work of the issuing checkout, read for a refused check after a Bash call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IssuingWorktreeWork {
+    /// The command did not read the work, or Git could not answer.
+    #[default]
+    Unknown,
+    /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
+    Nothing,
+    /// A file is dirty, or `HEAD` has a commit that is in no such place.
+    Present {
+        /// The dirty files that no active claim of this checkout covers.
+        unclaimed_files: Vec<ReservationScopePath>,
+    },
+}
+
 /// The complete holder and issuer facts for a session-to-worktree mismatch.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "session_worktree_mismatch_rejection")]
@@ -588,21 +603,6 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     issuing_work:        IssuingWorktreeWork,
-}
-
-/// The work of the issuing checkout, read for a refused check after a Bash call.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum IssuingWorktreeWork {
-    /// The command did not read the work, or Git could not answer.
-    #[default]
-    Unknown,
-    /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
-    Nothing,
-    /// A file is dirty, or `HEAD` has a commit that is in no such place.
-    Present {
-        /// The dirty files that no active claim of this checkout covers.
-        unclaimed_files: Vec<ReservationScopePath>,
-    },
 }
 
 impl SessionWorktreeMismatchRejection {
@@ -1274,10 +1274,12 @@ mod tests {
     use super::CoordinationIdentityRecoveryActions;
     use super::CoordinationIdentityRejection;
     use super::IssuingWorktreeWork;
+    use super::MAXIMUM_NAMED_UNCLAIMED_FILES;
     use super::MismatchRetry;
     use super::PresentedCoordinationRun;
     use super::RecoveryCommandLine;
     use super::RunnableRecoveryCommandLine;
+    use super::SessionWorktreeMismatchRecoveryAction;
     use super::SessionWorktreeMismatchRejection;
     use super::shell_quote;
     use super::user_command_mismatch_recovery_actions;
@@ -1597,40 +1599,87 @@ mod tests {
             OsString::from_vec(vec![b'f', 0x80]),
         ])
         .expect("non-empty recovery command should construct");
-        let cwd = std::env::current_dir()
-            .expect("current directory should resolve")
-            .to_str()
-            .expect("current directory should be UTF-8")
-            .parse()
-            .expect("current directory should be canonical");
+        let cwd = current_root();
 
         assert!(command.runnable_arguments().is_err());
         let recovery_actions = user_command_mismatch_recovery_actions(&command, &cwd);
         assert_eq!(
             recovery_actions,
-            [] as [super::SessionWorktreeMismatchRecoveryAction; 0]
+            [] as [SessionWorktreeMismatchRecoveryAction; 0]
         );
         let coordination_identity_rejection =
-            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
-                SessionWorktreeMismatchRejection {
-                    coordination_run_id: CoordinationRunId::new(),
-                    reservation_id: ReservationId::new(),
-                    holding_worktree_id: WorktreeId::new(),
-                    issuing_worktree_id: WorktreeId::new(),
-                    holding_root: cwd.clone(),
-                    issuing_root: cwd,
-                    recovery_actions,
-                    issuing_session: None,
-                    other_session: None,
-                    retry: MismatchRetry::HoldingFolder,
-                    issuing_work: IssuingWorktreeWork::Unknown,
-                },
-            ));
+            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(mismatch_rejection(
+                cwd,
+                recovery_actions,
+                IssuingWorktreeWork::Unknown,
+            )));
         let diagnostic = coordination_identity_rejection.to_string();
         assert!(diagnostic.contains("run the original command in the holding folder"));
         assert!(diagnostic.contains("phase_reservation.py claim"));
         assert!(!diagnostic.contains("clear-session"));
         assert!(!diagnostic.contains("CARGO_BERTH_SESSION_ID"));
         assert!(diagnostic.ends_with("No state changed."));
+    }
+
+    #[test]
+    fn a_mismatch_names_a_limited_number_of_changed_files() {
+        let paths = (0..MAXIMUM_NAMED_UNCLAIMED_FILES + 2)
+            .map(|index| format!("many/{index:02}.rs"))
+            .collect::<Vec<_>>();
+        let named = paths[..MAXIMUM_NAMED_UNCLAIMED_FILES]
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (count, ending) in [
+            (MAXIMUM_NAMED_UNCLAIMED_FILES, "."),
+            (MAXIMUM_NAMED_UNCLAIMED_FILES + 2, ", and 2 more."),
+        ] {
+            let unclaimed_files = paths[..count]
+                .iter()
+                .map(|path| path.parse().expect("parse the changed path"))
+                .collect();
+            let root = current_root();
+            let line =
+                format!("\nNo active claim in {root} covers these changed files: {named}{ending}");
+
+            let message = mismatch_rejection(
+                root,
+                Vec::new(),
+                IssuingWorktreeWork::Present { unclaimed_files },
+            )
+            .to_string();
+
+            assert!(message.ends_with(&line), "{message}");
+        }
+    }
+
+    fn current_root() -> CanonicalWorktreeRoot {
+        std::env::current_dir()
+            .expect("current directory should resolve")
+            .to_str()
+            .expect("current directory should be UTF-8")
+            .parse()
+            .expect("current directory should be canonical")
+    }
+
+    fn mismatch_rejection(
+        root: CanonicalWorktreeRoot,
+        recovery_actions: Vec<SessionWorktreeMismatchRecoveryAction>,
+        issuing_work: IssuingWorktreeWork,
+    ) -> SessionWorktreeMismatchRejection {
+        SessionWorktreeMismatchRejection {
+            coordination_run_id: CoordinationRunId::new(),
+            reservation_id: ReservationId::new(),
+            holding_worktree_id: WorktreeId::new(),
+            issuing_worktree_id: WorktreeId::new(),
+            holding_root: root.clone(),
+            issuing_root: root,
+            recovery_actions,
+            issuing_session: None,
+            other_session: None,
+            retry: MismatchRetry::HoldingFolder,
+            issuing_work,
+        }
     }
 }
