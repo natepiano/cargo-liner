@@ -123,6 +123,8 @@ pub(crate) enum Recording {
     Missing,
     /// It empties its transcript, so no later check can find the message.
     TranscriptEmptied,
+    /// It empties its transcript and closes the connection with no reply.
+    Unanswered,
 }
 
 /// The two conversations with the `listen` process of the Courier. The drop ends that process.
@@ -197,14 +199,21 @@ impl<'a> ClaudePeers<'a> {
         match recording {
             Recording::Written => self.record(&envelope)?,
             Recording::Missing => {},
-            Recording::TranscriptEmptied => fs::write(self.scene.transcript(), "")?,
+            Recording::TranscriptEmptied | Recording::Unanswered => {
+                fs::write(self.scene.transcript(), "")?;
+            },
         }
-        // `send` waits for this reply, so the transcript has its last state before a check.
-        sender.write_all(REPLY.as_bytes())?;
+        let reply = match recording {
+            Recording::Written | Recording::Missing | Recording::TranscriptEmptied => REPLY,
+            Recording::Unanswered => "",
+        };
+        // `send` waits for the reply or for the end of the connection, so the transcript has its
+        // last state before a check.
+        sender.write_all(reply.as_bytes())?;
         drop(sender);
-        let mut reply = String::new();
-        courier.read_to_string(&mut reply)?;
-        assert_eq!(reply, REPLY);
+        let mut courier_reply = String::new();
+        courier.read_to_string(&mut courier_reply)?;
+        assert_eq!(courier_reply, reply);
         Ok(field(&request, "message")?.to_owned())
     }
 
