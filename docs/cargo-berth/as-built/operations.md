@@ -629,8 +629,8 @@ Compaction runs on its own after an ordinary mutating command when a rewrite can
 free 16 MiB or more. The count includes superseded observations and expired
 finished history; the expiry check runs at most once per minute. The hooks
 and `drift` do not compact. The next ordinary command does it. A rewrite waits
-at most 250 ms for the ledger lock. If it cannot publish, it tries again after
-10 minutes. A failed automatic
+at most 250 ms for the ledger lock. If it cannot publish, or if the command is
+killed during the compaction, the next try waits 10 minutes. A failed automatic
 compaction never fails the command that triggered it, and the journal stays
 unchanged.
 
@@ -689,18 +689,22 @@ Only `recently_finished` has a time limit.
 Each cause gets the kept records that its roots reach, but only the records that no
 earlier cause has. A record is `direct` when it names its root. It is `chained`
 when it does not name its root. Other records then connect a reservation that it
-names to the root. `without_reservation` counts the kept records that name no
-reservation of the journal. Thus each kept record is in exactly one count, and
-this check gives `true`:
+names to the root. A `chained` record can also name a different root, also an
+`active` one. This occurs when an earlier root, by cause and then by id, reached
+another reservation of the record. `without_reservation` counts the kept records
+that name no reservation of the journal. Thus each kept record is in exactly one
+count, and this check gives `true`:
 
 ```sh
 jq '(.kept_history | .without_reservation.bytes + ([.causes[] | .direct.bytes + .chained.bytes] | add))
-    == ([.operations[].remaining.bytes] | add)' \
+    == ([.operations[].remaining.bytes] | add // 0)' \
   "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
 ```
 
 `largest_roots` names at most 10 roots by reservation id and cause, the root that
-keeps the most bytes first. The counts hold no file name and no message text.
+keeps the most bytes first. Each entry has the keys `cause`, `reservation_id`,
+`direct` and `chained`. `direct` and `chained` each have `records` and `bytes`. The
+counts hold no file name and no message text.
 
 The bytes of a cause are not all removable when that cause ends, because a later
 cause can also keep them. The same is true for one root. The count of
@@ -740,7 +744,9 @@ the journal: the journal file's device and inode, its length then as
 automatic compaction waits until 16 MiB more is appended, so a defect costs one
 attempt per 16 MiB instead of one per command. Read `cause` to see why. The
 marker clears itself on the next successful compaction; `init
---repair-projection` deletes it, and `init --compact-journal` ignores it.
+--repair-projection` deletes it, and `init --compact-journal` ignores it. After you
+delete it, the next automatic try can still wait until 10 minutes after the start
+of the refused try.
 
 Tools that read `journal.ndjson` directly identify records by `event_id`, which
 compaction never changes. Line numbers and byte offsets change, the file gets a

@@ -768,8 +768,10 @@ tagged by `status`:
 
 An automatic compaction has no response. It stores its counts, and the kept
 records and bytes of each cause, in `journal-operations.json` in the ledger
-directory ([operations.md](operations.md)). If another file replaced the journal
-that it read, it stores no counts.
+directory ([operations.md](operations.md)). Each entry of
+`kept_history.largest_roots` in that file is `{ "cause", "reservation_id",
+"direct": { "records", "bytes" }, "chained": { "records", "bytes" } }`. If another
+file replaced the journal that it read, it stores no counts.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
