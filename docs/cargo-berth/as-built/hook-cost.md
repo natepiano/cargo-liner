@@ -142,7 +142,7 @@ A comparison also needs the complete status in these cases:
 - the file system ignores letter case;
 - the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
 
-`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules. If the read can need the content of a file that selects a filter driver, Git reads the status (`filter_drivers`, List 6409).
 Metadata proves nothing for a file that changed in the second of the index file.
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
 The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
@@ -156,7 +156,7 @@ The next board, claim, release, gate, full drift or drift after a commit of the 
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
-Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check adds a metadata read for each tracked file of a complete status.
 
 | Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
 | --- | --- | --- | --- |

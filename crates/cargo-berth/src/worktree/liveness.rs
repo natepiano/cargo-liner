@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -289,7 +290,11 @@ impl WorktreeRegistry {
     pub(crate) fn read(snapshot: &RepositorySnapshot) -> Result<Self, WorktreeRegistryError> {
         let worktree_context = snapshot.context();
         let porcelain = snapshot.worktree_list_porcelain()?;
-        let mut registry = Self::parse(worktree_context.repository_root(), porcelain)?;
+        let mut registry = Self::from_porcelain(
+            worktree_context.repository_root(),
+            worktree_context.common_git_directory(),
+            porcelain,
+        )?;
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
@@ -307,11 +312,15 @@ impl WorktreeRegistry {
         snapshot: &RepositorySnapshot,
     ) -> Result<HashMap<PathBuf, WorktreeHead>, WorktreeRegistryError> {
         let porcelain = snapshot.worktree_list_porcelain()?;
-        Ok(Self::parse(snapshot.repository_root(), porcelain)?
-            .registrations
-            .into_iter()
-            .map(|registration| (registration.root, registration.head))
-            .collect())
+        Ok(Self::from_porcelain(
+            snapshot.repository_root(),
+            snapshot.context().common_git_directory(),
+            porcelain,
+        )?
+        .registrations
+        .into_iter()
+        .map(|registration| (registration.root, registration.head))
+        .collect())
     }
 
     /// Integration without a checkpoint counts every registration, including one with
@@ -574,6 +583,17 @@ impl WorktreeRegistry {
         }
     }
 
+    /// Parse the registered worktrees and correct the HEAD of each root with two registrations.
+    fn from_porcelain(
+        repository_root: &Path,
+        common_git_directory: &Path,
+        porcelain: &[u8],
+    ) -> Result<Self, WorktreeRegistryError> {
+        let mut registry = Self::parse(repository_root, porcelain)?;
+        read_heads_of_shared_roots(&mut registry.registrations, common_git_directory);
+        Ok(registry)
+    }
+
     fn parse(repository_root: &Path, porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
         let mut registrations = Vec::new();
         let mut fields = porcelain.split(|byte| *byte == b'\0');
@@ -637,6 +657,40 @@ impl WorktreeRegistry {
         }
         Ok(Self { registrations })
     }
+}
+
+/// Give each registration that shares its root the HEAD of the checkout at this root.
+///
+/// A removal that dies can keep the Git directory of the old checkout while a new checkout uses the
+/// root. The list of worktrees does not show which HEAD is the HEAD of the checkout.
+fn read_heads_of_shared_roots(
+    registrations: &mut [WorktreeRegistration],
+    common_git_directory: &Path,
+) {
+    let mut roots = HashSet::new();
+    let mut heads = HashMap::new();
+    for registration in &*registrations {
+        let root = &registration.root;
+        if !roots.insert(root) && !heads.contains_key(root) {
+            heads.insert(root.clone(), checkout_head(root, common_git_directory));
+        }
+    }
+    for registration in registrations {
+        if let Some(head) = heads.get(&registration.root) {
+            registration.head = head.clone();
+        }
+    }
+}
+
+/// Read the HEAD of the checkout at a registered root.
+fn checkout_head(root: &Path, common_git_directory: &Path) -> WorktreeHead {
+    // In a folder that is not a checkout, Git reads the HEAD of a repository above the folder.
+    let Ok(RegisteredWorktreeAvailability::Readable(_)) =
+        WorktreeContext::from_registered_root(root, common_git_directory)
+    else {
+        return WorktreeHead::Unavailable;
+    };
+    git::head_object_id(root).map_or(WorktreeHead::Unavailable, WorktreeHead::Resolved)
 }
 
 fn registered_worktree_location(
@@ -752,6 +806,7 @@ impl From<GitError> for WorktreeRegistryError {
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::path::PathBuf;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::json;
@@ -766,6 +821,7 @@ mod tests {
     use super::WorktreeRelocation;
     use super::observation;
     use super::registered_worktree_location;
+    use crate::git::RepositorySnapshot;
     use crate::ids::WorktreeKind;
     use crate::ledger::JournalEvent;
     use crate::ledger::WORKTREE_ID_FILE_NAME;
@@ -886,6 +942,70 @@ mod tests {
                 WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD"))
             )
         );
+    }
+
+    /// A removal can leave the Git directory of the old checkout while a new checkout uses its
+    /// root.
+    #[test]
+    fn a_holder_gets_the_head_of_its_checkout_beside_an_old_registration_of_its_root() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        run_git(&root, &["init", "--quiet", "--bare", "common"]);
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT, HOLDER_AT_RECORDED_ROOT]),
+            observation(
+                WorktreeLiveness::Live,
+                WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD"))
+            )
+        );
+    }
+
+    /// The second read finds a folder without a checkout inside the main worktree.
+    #[test]
+    fn two_registrations_of_one_root_give_only_the_head_of_its_checkout() {
+        let parent = tempdir().expect("create the repository parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the repository");
+        run_git(&root, &["init", "--quiet"]);
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Berth Test",
+                "-c",
+                "user.email=berth@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "initial",
+            ],
+        );
+        for checkout in [REPLACEMENT, HOLDER_AT_RECORDED_ROOT, IDENTITY_COPY] {
+            register(&root, &root.join(".git"), &checkout);
+        }
+        let snapshot = RepositorySnapshot::discover(&root).expect("open the repository");
+
+        let heads = WorktreeRegistry::read_heads(&snapshot).expect("read each HEAD");
+
+        let shared_root = root.join(HOLDER_AT_RECORDED_ROOT.folder);
+        assert_eq!(
+            heads.get(&shared_root),
+            Some(&WorktreeHead::Resolved(
+                HOLDER_HEAD.parse().expect("parse the HEAD")
+            ))
+        );
+        assert_eq!(
+            heads.get(&root.join(IDENTITY_COPY.folder)),
+            Some(&WorktreeHead::Resolved(
+                OTHER_HEAD.parse().expect("parse the HEAD")
+            ))
+        );
+        assert!(matches!(heads.get(&root), Some(WorktreeHead::Resolved(_))));
+
+        fs::remove_file(shared_root.join(".git")).expect("remove the link to the Git directory");
+        let snapshot = RepositorySnapshot::discover(&root).expect("open the repository");
+        let heads = WorktreeRegistry::read_heads(&snapshot).expect("read each HEAD");
+        assert_eq!(heads.get(&shared_root), Some(&WorktreeHead::Unavailable));
     }
 
     #[test]
@@ -1019,32 +1139,39 @@ mod tests {
         }
     }
 
+    /// Write the folder and the Git directory of a linked checkout. Return the folder.
+    fn register(root: &Path, common: &Path, checkout: &LinkedCheckout) -> PathBuf {
+        let folder = root.join(checkout.folder);
+        let administrative = common.join("worktrees").join(checkout.registration);
+        fs::create_dir_all(&folder).expect("create the checkout");
+        fs::create_dir_all(&administrative).expect("create the Git directory");
+        for (path, text) in [
+            (
+                folder.join(".git"),
+                format!("gitdir: {}\n", administrative.display()),
+            ),
+            (
+                administrative.join("gitdir"),
+                format!("{}\n", folder.join(".git").display()),
+            ),
+            (administrative.join("commondir"), "../..\n".to_owned()),
+            (administrative.join("HEAD"), format!("{}\n", checkout.head)),
+            (
+                administrative.join(WORKTREE_ID_FILE_NAME),
+                format!("{}\n", checkout.identity),
+            ),
+        ] {
+            fs::write(path, text).expect("write the registration");
+        }
+        folder
+    }
+
     /// Classify a reservation that `HOLDER_ID` claimed at `HOLDER_AT_RECORDED_ROOT`.
     fn classify_holder(root: &Path, checkouts: &[LinkedCheckout]) -> WorktreeLivenessObservation {
         let common = root.join("common");
         let mut porcelain = Vec::new();
         for checkout in checkouts {
-            let folder = root.join(checkout.folder);
-            let administrative = common.join("worktrees").join(checkout.registration);
-            fs::create_dir_all(&folder).expect("create the checkout");
-            fs::create_dir_all(&administrative).expect("create the Git directory");
-            for (path, text) in [
-                (
-                    folder.join(".git"),
-                    format!("gitdir: {}\n", administrative.display()),
-                ),
-                (
-                    administrative.join("gitdir"),
-                    format!("{}\n", folder.join(".git").display()),
-                ),
-                (administrative.join("commondir"), "../..\n".to_owned()),
-                (
-                    administrative.join(WORKTREE_ID_FILE_NAME),
-                    format!("{}\n", checkout.identity),
-                ),
-            ] {
-                fs::write(path, text).expect("write the registration");
-            }
+            let folder = register(root, &common, checkout);
             porcelain.extend_from_slice(
                 format!(
                     "worktree {}\0HEAD {}\0{}\0",
@@ -1055,8 +1182,8 @@ mod tests {
                 .as_bytes(),
             );
         }
-        let mut registry =
-            WorktreeRegistry::parse(root, &porcelain).expect("parse the registrations");
+        let mut registry = WorktreeRegistry::from_porcelain(root, &common, &porcelain)
+            .expect("parse the registrations");
         for registration in &mut registry.registrations {
             registration.location = registered_worktree_location(&registration.root, &common)
                 .expect("read the registration");

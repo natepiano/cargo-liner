@@ -201,6 +201,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
 
+- If a status must read the content of a file that uses a filter driver, for example `git-lfs`, Git now reads the status with a time limit. Before, `cargo-berth` started the driver itself and waited for it with no time limit (List 6409).
+
+- A stopped Git command can now remove its lock files when its time limit ends. Before, `cargo-berth` killed the stopped command, and a lock file could stay in the repository (List 6409).
+
+- A failed `git merge-tree` command now ends with its exit status when a different process keeps its error output open. Before, `cargo-berth` waited for that process with no time limit (List 6409).
+
+- `cargo-berth` no longer uses the commit of an old worktree entry when two entries in `.git/worktrees` have the same path. It now reads the commit from the worktree itself (List 6409).
+
 - A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
 
 - An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).

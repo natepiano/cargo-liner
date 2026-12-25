@@ -451,6 +451,8 @@ pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
 ];
 
 // status of some files
+/// The Git attribute that selects a filter driver for a file.
+pub(super) const GIT_FILTER_ATTRIBUTE: &str = "filter";
 /// Prefix that makes a repository-root-relative pathspec literal.
 pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
 /// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
