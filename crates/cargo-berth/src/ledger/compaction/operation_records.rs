@@ -148,8 +148,9 @@ impl Ledger {
     ///
     /// [`Self::record_operations`] compares the journal file and stores the counts in one lock.
     /// Reinitialization removes the counts and replaces the journal in one lock. Thus no counts of
-    /// a discarded journal stay. The lock is on the repository identity file, because no command
-    /// replaces that file and no other step locks it.
+    /// a discarded journal stay. If only the lock call of the reinitialization fails, it continues
+    /// without the lock, and an old compaction can still store its counts. The lock is on the
+    /// repository identity file, because no command replaces that file and no other step locks it.
     pub(in crate::ledger) fn lock_operations(&self) -> io::Result<File> {
         let file = File::open(&self.paths.repo_instance_id)?;
         file.lock()?;

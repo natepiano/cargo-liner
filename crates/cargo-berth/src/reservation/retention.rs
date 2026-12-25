@@ -73,6 +73,7 @@ use crate::ids::ProjectionGeneration;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationRevision;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::BlockedIncursionPath;
 use crate::ledger::BlockedIncursionPathSet;
@@ -1925,10 +1926,12 @@ impl ReservationFacts {
                 reservation_id,
                 protected_tip,
                 trunk_snapshot,
+                accepted_files,
             } => self.apply_checkpoint(
                 *reservation_id,
                 protected_tip,
                 trunk_snapshot,
+                accepted_files,
                 event.recorded_at(),
             ),
             JournalOperation::Resnapshot {
@@ -2095,6 +2098,7 @@ impl ReservationFacts {
                 SuccessorScopedPatchTargetEvaluationSchedule::default(),
             race_scopes: replayed_claim.scopes.clone(),
             drift_added: Vec::new(),
+            accepted_files: Vec::new(),
             merge_extent: MergeExtent::NotDerived {
                 protection: replayed_claim.scopes.clone(),
             },
@@ -2215,6 +2219,7 @@ impl ReservationFacts {
         reservation_id: ReservationId,
         protected_tip: &ProtectedReservationTip,
         trunk_snapshot: &GitObjectId,
+        accepted_files: &[ReservationScopePath],
         recorded_at: &RecordedAt,
     ) -> Result<(), ReservationReplayError> {
         let reservation = self.find_mut(reservation_id)?;
@@ -2228,6 +2233,7 @@ impl ReservationFacts {
         reservation.integration_trunk_snapshot =
             IntegrationTrunkSnapshot::AtCheckpoint(trunk_snapshot.clone());
         reservation.integration_status = IntegrationEvidenceStatus::NotIntegrated;
+        reservation.accept_files(accepted_files);
         reservation.last_activity_at = recorded_at.clone();
         reservation.advance_revision()
     }
@@ -2251,8 +2257,10 @@ impl ReservationFacts {
             ReservationSnapshot::Outstanding {
                 protected_tip,
                 trunk_oid,
+                accepted_files,
                 ..
             } => {
+                reservation.accept_files(accepted_files);
                 reservation
                     .lifecycle
                     .resnapshot(protected_tip.clone())
@@ -3421,6 +3429,22 @@ mod tests {
             ),
             "a resnapshot of a released reservation must make the journal unreadable"
         );
+        Ok(())
+    }
+
+    /// An older version wrote the `checkpoint` and `resnapshot` records without `accepted_files`.
+    #[test]
+    fn records_without_accepted_files_replay_to_no_accepted_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let reservation_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let [claim, checkpoint, .., resnapshot] = lifecycle_events()?;
+        let events = [claim, checkpoint, resnapshot];
+
+        for events in [&events[..2], &events[..]] {
+            let reservations = RetainedReservationSet::replay(events)?;
+            let reservation = reservations.reservation(reservation_id)?;
+            assert_eq!(reservation.accepted_file_scopes(), None);
+        }
         Ok(())
     }
 

@@ -9,6 +9,8 @@ use super::checkpoint::EndedClaim;
 use super::phase_group::PhaseCheckpointRange;
 use crate::git;
 use crate::git::CheckpointRefusal;
+use crate::git::CommitPaths;
+use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 
 /// The first-parent commits of a `PhaseCheckpointRange`, read when a path is outside the
@@ -18,7 +20,7 @@ use crate::ids::GitObjectId;
 /// commits of the range. The graph does not show who made a commit, so these commits count as
 /// commits of the unit.
 pub(super) struct OwnLine<'range> {
-    repository_root:        &'range Path,
+    repository:             &'range RepositorySnapshot,
     phase_checkpoint_range: PhaseCheckpointRange<'range>,
     target:                 &'range GitObjectId,
     ended:                  &'range [EndedClaim<'range>],
@@ -27,13 +29,13 @@ pub(super) struct OwnLine<'range> {
 
 impl<'range> OwnLine<'range> {
     pub(super) const fn new(
-        repository_root: &'range Path,
+        repository: &'range RepositorySnapshot,
         phase_checkpoint_range: PhaseCheckpointRange<'range>,
         target: &'range GitObjectId,
         ended: &'range [EndedClaim<'range>],
     ) -> Self {
         Self {
-            repository_root,
+            repository,
             phase_checkpoint_range,
             target,
             ended,
@@ -64,21 +66,18 @@ impl<'range> OwnLine<'range> {
     /// the `PhaseCheckpointRange`.
     fn read(&self) -> Result<HashMap<GitObjectId, Vec<Vec<u8>>>, CheckpointRefusal> {
         if !self.ended.iter().all(|ended_claim| {
-            checkpoint::ended_work_is_on(self.repository_root, ended_claim, self.target)
+            checkpoint::ended_work_is_on(self.repository, ended_claim, self.target)
         }) {
             return Ok(HashMap::new());
         }
+        let repository_root = self.repository.repository_root();
         let PhaseCheckpointRange { start, tip, .. } = self.phase_checkpoint_range;
-        let commits =
-            git::first_parent_commit_paths(self.repository_root, start, tip, self.target)?;
-        let Some(base) = commits
+        let commits = git::first_parent_commit_paths(repository_root, start, tip, &[self.target])?;
+        if commits
             .first()
-            .and_then(|commit| commit.first_parent.as_ref())
-        else {
-            return Ok(HashMap::new());
-        };
-        // A merge can bring `start` into first-parent commits that another branch made.
-        if !git::checkpoint_ancestry(self.repository_root, start, base)? {
+            .is_none_or(|commit| commit.first_parent().is_none())
+            || commit_off_line(repository_root, start, &commits)?.is_some()
+        {
             return Ok(HashMap::new());
         }
         Ok(commits
@@ -86,4 +85,22 @@ impl<'range> OwnLine<'range> {
             .map(|commit| (commit.id, commit.paths))
             .collect())
     }
+}
+
+/// The first of the first-parent `commits`, when it does not continue from `start`.
+///
+/// A merge can bring `start` into first-parent commits that another branch made, and a reset can
+/// leave `start`. A root commit has no older work below it, so it is not returned.
+pub(super) fn commit_off_line<'commits>(
+    repository_root: &Path,
+    start: &GitObjectId,
+    commits: &'commits [CommitPaths],
+) -> Result<Option<&'commits CommitPaths>, CheckpointRefusal> {
+    let Some(first) = commits.first() else {
+        return Ok(None);
+    };
+    let Some(base) = first.first_parent() else {
+        return Ok(None);
+    };
+    Ok((!git::checkpoint_ancestry(repository_root, start, base)?).then_some(first))
 }

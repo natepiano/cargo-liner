@@ -1864,7 +1864,9 @@ impl Ledger {
         empty
             .sync_all()
             .map_err(LedgerError::io_at(SYNC_REPLACEMENT_JOURNAL, &empty_path))?;
-        // Without this lock, a compaction stores no counts either.
+        // If only this lock call fails, the replacement continues without the lock. An old
+        // compaction can then store its counts after `remove_operations`. The result is a wrong
+        // diagnostic file that no command reads.
         let operations_lock = self.lock_operations();
         self.remove_operations();
         fs::rename(empty_path, &self.paths.journal)
