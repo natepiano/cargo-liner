@@ -464,3 +464,16 @@ pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
 pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
 /// The reason of a failure when Git status reports a rename.
 pub(super) const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";
+
+// worktree entries
+/// Tell how to remove an unused entry. When two entries have the same path, `git worktree prune`
+/// can remove the entry in use, so the dry run comes first.
+pub(crate) const UNUSED_ENTRY_REMOVAL_ADVICE: &str = "To remove an unused worktree entry, first run `git worktree prune --dry-run --verbose`. \
+     If it names only unused entries, run `git worktree prune`. \
+     If it names an entry in use, do not run `git worktree prune`. \
+     If it does not name the unused entry, `git worktree prune` cannot remove that entry. \
+     In these two cases, a person must examine the entries. \
+     The `.git` file of a checkout names the entry in use. \
+     If it names a folder that does not exist, an entry with the path of that checkout can hold its `HEAD` and index. \
+     Do not remove that entry before you save the work of the checkout. \
+     Remove only the unused entry folder.";

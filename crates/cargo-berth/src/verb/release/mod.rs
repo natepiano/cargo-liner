@@ -39,6 +39,7 @@ use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ReservationCheckpointCommits;
+use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
 use crate::git::UnlandedAcceptedFiles;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
@@ -1362,7 +1363,7 @@ fn require_absent_holder(
             Err(refuse(format!(
                 "The recorded holder path {} for reservation {id} {path_state}. \
                  Cannot confirm that the holder is absent. {blockers} \
-                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
+                 {UNUSED_ENTRY_REMOVAL_ADVICE} \
                  Run `cargo-berth release {id}` again.",
                 holder.display()
             )))
@@ -2883,6 +2884,7 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
     use std::error::Error;
+    use std::path::Path;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
@@ -2900,6 +2902,7 @@ mod tests {
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
+    use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
@@ -3045,44 +3048,57 @@ mod tests {
         }
     }
 
+    fn git(checkout: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = cargo_berth_test_support::fixture_git_command()
+            .current_dir(checkout)
+            .args(args)
+            .bounded_output()?;
+        cargo_berth_test_support::assert_success(&output);
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    /// Make a repository with one commit, and return the path of a holder worktree without a
+    /// folder. Git still lists this worktree, so its absent folder can hold edits.
+    fn repository_with_absent_holder(checkout: &Path) -> Result<String, Box<dyn Error>> {
+        git(checkout, &["init", "-q", "-b", "main"])?;
+        git(
+            checkout,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        )?;
+        let absent = checkout.canonicalize()?.join("absent");
+        let absent = absent.to_str().ok_or("the test folder is not UTF-8")?;
+        git(
+            checkout,
+            &["worktree", "add", "--quiet", "--detach", absent],
+        )?;
+        std::fs::remove_dir_all(absent)?;
+        Ok(absent.to_owned())
+    }
+
     fn release_diagnostic(
         evidence_case: EvidenceCase,
         reservation_progress: ReservationProgress,
     ) -> Result<String, Box<dyn Error>> {
         let checkout = tempfile::tempdir()?;
-        let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
-            let output = cargo_berth_test_support::fixture_git_command()
-                .current_dir(checkout.path())
-                .args(args)
-                .bounded_output()?;
-            cargo_berth_test_support::assert_success(&output);
-            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-        };
-        git(&["init", "-q", "-b", "main"])?;
-        git(&[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.com",
-            "commit",
-            "--allow-empty",
-            "-m",
-            "base",
-        ])?;
+        let absent = repository_with_absent_holder(checkout.path())?;
         let repository = super::RepositorySnapshot::discover(checkout.path())?;
         let head = repository.head_object_id()?.clone();
         let tip = match evidence_case {
             EvidenceCase::MissingHolder => head.to_string(),
             EvidenceCase::MissingTip => "a".repeat(40),
-            EvidenceCase::TreeAsTip => git(&["rev-parse", "HEAD^{tree}"])?,
+            EvidenceCase::TreeAsTip => git(checkout.path(), &["rev-parse", "HEAD^{tree}"])?,
         };
         let id = ReservationId::new();
-        // Git still lists this worktree, so its absent folder can hold edits.
-        let absent = checkout.path().canonicalize()?.join("absent");
-        let absent = absent.to_str().ok_or("the test folder is not UTF-8")?;
-        git(&["worktree", "add", "--quiet", "--detach", absent])?;
-        std::fs::remove_dir_all(absent)?;
-        let events = checkpoint_events(id, &head, &tip, absent)?;
+        let events = checkpoint_events(id, &head, &tip, &absent)?;
         let scopes = json!([{"kind":"file","path":"pending.rs"}]);
         let reservations = super::RetainedReservationSet::replay(&events)?;
         let reservation = reservations.reservation(id)?;
@@ -3126,7 +3142,33 @@ mod tests {
             .as_str()
             .ok_or("no message")?
             .replace(&id.to_string(), "<id>")
-            .replace(absent, "/repo/absent"))
+            .replace(&absent, "/repo/absent"))
+    }
+
+    #[test]
+    fn refusal_for_an_unverified_holder_gives_the_safe_entry_removal() -> Result<(), Box<dyn Error>>
+    {
+        let checkout = tempfile::tempdir()?;
+        let absent = repository_with_absent_holder(checkout.path())?;
+        let repository = super::RepositorySnapshot::discover(checkout.path())?;
+        let head = repository.head_object_id()?.clone();
+        let id = ReservationId::new();
+        let events = checkpoint_events(id, &head, &head.to_string(), &absent)?;
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+
+        let Err(super::ReleaseRejection::ForeignActiveReservation(message)) =
+            super::require_absent_holder(&repository, reservations.reservation(id)?)
+        else {
+            return Err("a listed holder without a folder must refuse the release".into());
+        };
+
+        assert!(
+            message.ends_with(&format!(
+                "{UNUSED_ENTRY_REMOVAL_ADVICE} Run `cargo-berth release {id}` again."
+            )),
+            "{message}"
+        );
+        Ok(())
     }
 
     #[test]

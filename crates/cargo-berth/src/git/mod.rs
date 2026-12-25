@@ -58,6 +58,7 @@ pub(crate) use constants::EXECUTE_PERMISSION_BITS;
 pub(crate) use constants::FAILED_MERGES_FILE;
 pub(crate) use constants::GIT_DIR_PREFIX;
 pub(crate) use constants::SAVED_MERGES_FILE;
+pub(crate) use constants::UNUSED_ENTRY_REMOVAL_ADVICE;
 pub(crate) use discovery::hooks_directory;
 pub(crate) use error::GitError;
 pub(crate) use error::GitOutputSource;

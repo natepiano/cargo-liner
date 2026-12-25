@@ -14,7 +14,6 @@ use gix::bstr::ByteSlice as _;
 use gix::refs::FullName;
 use gix::refs::Target;
 use gix::refs::packed::Buffer;
-use gix::worktree::Proxy;
 
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::error::GitError;
@@ -67,7 +66,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     }
     linked.sort_by(|(left, _), (right, _)| left.root.cmp(&right.root));
     for (registration, proxy) in linked {
-        let Some(head_name) = linked_head_name(&proxy) else {
+        let Some(head_name) = proxy.id().ok().and_then(linked_head_name) else {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::ExtendedWorktreeRegistration,
             ));
@@ -118,6 +117,23 @@ impl RegistrationDirectories {
                 Err(format!("multiple Git directories: {}", names.join(", ")))
             },
         }
+    }
+
+    /// List the worktree root and the entry folder of each registration that `linked_head_name`
+    /// refuses.
+    pub(crate) fn refused_entries(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        self.by_root
+            .iter()
+            .flat_map(|(root, directories)| {
+                directories
+                    .iter()
+                    .map(move |directory| (root.as_path(), directory.as_path()))
+            })
+            .filter(|(_, directory)| {
+                directory.file_name().is_some_and(|entry_name| {
+                    linked_head_name(entry_name.as_encoded_bytes().as_bstr()).is_none()
+                })
+            })
     }
 }
 
@@ -219,9 +235,9 @@ fn append_worktree_root(output: &mut Vec<u8>, root: &Path) {
 /// Name the HEAD of a linked worktree in the shared ref store. Git accepts a registration
 /// folder that is not a valid reference component, such as `.removing-1`, but
 /// `Store::try_find_packed` refuses its name.
-fn linked_head_name(proxy: &Proxy<'_>) -> Option<FullName> {
+fn linked_head_name(entry_name: &BStr) -> Option<FullName> {
     let mut name = BString::from("worktrees/");
-    name.extend_from_slice(proxy.id().ok()?);
+    name.extend_from_slice(entry_name);
     name.extend_from_slice(b"/HEAD");
     FullName::try_from(name).ok()
 }
@@ -281,7 +297,11 @@ fn append_worktree_head(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::path::PathBuf;
+
     use super::LinkedWorktree;
+    use super::registration_directory;
     use super::worktrees;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
@@ -293,6 +313,9 @@ mod tests {
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
+
+    /// The name that an unfinished worktree removal leaves in `.git/worktrees`.
+    const LEFT_ENTRY: &str = ".removing-123-0123456789abcdef";
 
     fn in_process(read: RepositoryRead<Vec<u8>>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         match read {
@@ -365,19 +388,10 @@ mod tests {
     fn registration_folder_with_an_invalid_reference_name_uses_git() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         let parent = tempfile::tempdir()?;
-        let linked = parent.path().join("linked");
-        fixture.git(&[
-            GIT_WORKTREE_COMMAND,
-            "add",
-            "--detach",
-            linked.to_str().ok_or("path encoding")?,
-        ])?;
+        add_linked_worktree(&fixture, parent.path())?;
         let registered = git_worktree_list(&fixture)?;
         let registrations = fixture.root().join(".git/worktrees");
-        std::fs::rename(
-            registrations.join("linked"),
-            registrations.join(".removing-123-0123456789abcdef"),
-        )?;
+        std::fs::rename(registrations.join("linked"), registrations.join(LEFT_ENTRY))?;
 
         assert!(matches!(
             worktrees(fixture.root())?,
@@ -385,6 +399,50 @@ mod tests {
         ));
         assert_eq!(git_worktree_list(&fixture)?, registered);
         Ok(())
+    }
+
+    /// `UNUSED_ENTRY_REMOVAL_ADVICE` relies on the dry run to name the entry in use.
+    #[test]
+    fn prune_dry_run_names_the_entry_in_use_when_a_left_entry_has_its_path() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&fixture, parent.path())?;
+        let common = fixture.root().join(".git");
+        let registrations = common.join("worktrees");
+        let left = registrations.join(LEFT_ENTRY);
+        std::fs::create_dir(&left)?;
+        std::fs::copy(registrations.join("linked/gitdir"), left.join("gitdir"))?;
+
+        assert_eq!(
+            registration_directory(&common, &mut Vec::new())
+                .refused_entries()
+                .collect::<Vec<_>>(),
+            [(linked.as_path(), left.as_path())]
+        );
+        let dry_run = command::git_output(
+            fixture.root(),
+            [GIT_WORKTREE_COMMAND, "prune", "--dry-run", "--verbose"],
+        )?;
+        assert!(dry_run.status.success(), "{dry_run:?}");
+        let named = String::from_utf8([dry_run.stdout, dry_run.stderr].concat())?;
+        assert!(named.contains("worktrees/linked"), "{named}");
+        assert!(!named.contains(LEFT_ENTRY), "{named}");
+        Ok(())
+    }
+
+    /// Add the detached worktree `linked` in `parent`, and return its root as Git records it.
+    fn add_linked_worktree(
+        fixture: &PatchEquivalenceFixture,
+        parent: &Path,
+    ) -> FixtureResult<PathBuf> {
+        let linked = parent.canonicalize()?.join("linked");
+        fixture.git(&[
+            GIT_WORKTREE_COMMAND,
+            "add",
+            "--detach",
+            linked.to_str().ok_or("path encoding")?,
+        ])?;
+        Ok(linked)
     }
 
     fn assert_worktree_registration_route(fixture: &PatchEquivalenceFixture) -> FixtureResult {
@@ -419,13 +477,7 @@ mod tests {
         let parent = tempfile::tempdir()?;
         let alias = parent.path().join("main alias");
         std::os::unix::fs::symlink(fixture.root(), &alias)?;
-        let linked = parent.path().join("linked");
-        fixture.git(&[
-            "worktree",
-            "add",
-            "--detach",
-            linked.to_str().ok_or("path encoding")?,
-        ])?;
+        let linked = add_linked_worktree(&fixture, parent.path())?;
         for checkout in [&alias, &linked] {
             let expected =
                 command::git_output(checkout, ["worktree", "list", "--porcelain", "-z"])?;

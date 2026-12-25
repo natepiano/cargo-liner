@@ -144,6 +144,12 @@ A comparison also needs the complete status in these cases:
 
 `status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules. If the read can need the content of a file that selects a filter driver, Git reads the status (`filter_drivers`, List 6409).
 Metadata proves nothing for a file that changed in the second of the index file.
+
+Known limits of the check for filter drivers:
+
+- A file that selects a configured driver, or its attribute, can change after `filter_drivers` and before `gix` reads its status. `gix` can then start the driver, and that wait has no time limit.
+- A file with a driver that was written in the same second as the index needs a read of its content in each status that selects it. Berth does not update the index. Thus each such status starts Git, and Git starts the driver, until another Git command updates the index.
+
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
 The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
 The number of judged files has no limit, but the read uses the complete status when that is cheaper:
@@ -156,7 +162,7 @@ The next board, claim, release, gate, full drift or drift after a commit of the 
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
-Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check adds a metadata read for each tracked file of a complete status.
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver.
 
 | Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
 | --- | --- | --- | --- |

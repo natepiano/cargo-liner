@@ -30,6 +30,8 @@ The report lists individual worktree failures in `report.failures`.
    - `Eligible(WorktreeContext)` for `Available` or `Locked` registrations that were `Discovered`.
    - `Unavailable { root }` for everything else, reported as `unavailable`.
    - If `ledger::worktree_identity` fails for a candidate, that is also reported as `unavailable`.
+   - Before the candidates, `refused_entry_failures` adds one `unavailable` failure for each entry folder in `RegistrationDirectories::refused_entries`. The function `linked_head_name` in `git/worktree.rs` refuses the name of such a folder, for example `.removing-123-0123`. The diagnostic names the folder and ends with `UNUSED_ENTRY_REMOVAL_ADVICE`. Only `init` makes this list.
+   - An `Unavailable` candidate adds no failure when its root already has one.
 3. **Check history.** `reservation_history(events, worktree_id)` returns `AlreadyReserved` if any `JournalOperation::Claim` has that worktree as actor, whatever its source or lifecycle. Otherwise it returns `NeverReserved`.
 4. **Observe the footprint** (`observe_footprint`, all Git, no lock):
    - `git::WorktreeOperation::observe` names a pending rebase, merge, cherry-pick, or revert in the administrative directory → `operation_in_progress`. Drift reads the same type and defers acquisition and incursions until the operation ends. A completed `--no-commit` cherry-pick or revert leaves no pending marker, so its dirty paths count as this worktree's edits.
@@ -100,6 +102,7 @@ The report lists individual worktree failures in `report.failures`.
 - `worktree/constants.rs`: `ENROLLMENT_SEQUENCE_REASON`, `MERGE_BASE_NO_COMMON_ANCESTOR_EXIT_CODE`.
 - `git/worktree_operation.rs`: the single `WORKTREE_OPERATION_MARKERS` mapping used by `WorktreeOperation::observe`, with marker spellings owned by `git/constants.rs` (`rebase-merge`, `rebase-apply`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`).
 - `answer/constants.rs`: `ENROLLMENT_AUTHORIZATION_REASON`.
+- `git/constants.rs`: `UNUSED_ENTRY_REMOVAL_ADVICE`, which `release` also uses.
 
 ## Invariants
 
@@ -125,7 +128,7 @@ The report lists individual worktree failures in `report.failures`.
 - **Run marker publish failure.** If publishing fails after the claim commits, running `init` again does not retry it: the worktree now has history.
 - **Ended endpoints.** Unresolved overlaps are replayed from `Enrollment` authorizations minus `ResolveDefer` events, not read from the ordering graph. A pair stays reported while at least one of its reservations is not released, until `sequence` resolves it; once both have ended, the pair holds nothing and the board drops it.
 - **Stacked worktrees.** The pairwise checks cover both candidates and observed worktrees that already have history. A worktree stacked on an in-flight branch forms no pair for the parent commits its HEAD already contains. Claim scopes themselves stay target-relative; only the recorded overlap is narrowed.
-- **Locked and prunable worktrees.** Locked worktrees are enrolled. Prunable or undiscoverable registrations are reported as `unavailable`.
+- **Locked and prunable worktrees.** Locked worktrees are enrolled. Prunable or undiscoverable registrations are reported as `unavailable`. An entry whose name `linked_head_name` refuses is also reported as `unavailable`, even when its path is again a checkout.
 - **Clean repository.** Managed hooks install into Git's hooks directory and the configuration is ignored through the common `info/exclude`, so `init` leaves no untracked `.claude/` entry and enrolls nothing in a clean repository.
 - **Config errors.** An invalid linked `berth.toml` makes `init` from that worktree fail before the main file exists. A present main file is accepted without reading the linked file.
 - **Test fixtures.** `tests/hooks.rs` `add_worktree` copies the main configuration into the new worktree. Fixtures that need a linked-only or unconfigured worktree use `add_worktree_without_configuration` or remove the file after adding. The shared cargo target directory can serve integration binaries built in another worktree; `touch crates/cargo-berth/tests/*.rs` forces a rebuild.

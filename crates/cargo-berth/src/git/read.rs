@@ -465,8 +465,8 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
 /// Require Git if the status of the `pathspecs` can start a filter driver.
 ///
 /// `gix` starts the driver of a file when it reads the content of the file. Without a configured
-/// driver, this check reads no file. With one, it reads the metadata of the tracked files that the
-/// `pathspecs` select.
+/// driver, this check reads no file. With one, it reads the attribute files for the tracked files
+/// that the `pathspecs` select. It reads the metadata only of a file that selects a driver.
 fn filter_drivers(
     root: &Path,
     repository: &Repository,
@@ -498,24 +498,24 @@ fn filter_drivers(
         if !pathspec.is_included(relative_path, Some(false)) {
             continue;
         }
-        let path = gix::path::from_bstr(relative_path)
-            .map_err(|error| failure(root, "read an index path", error))?;
-        if !metadata.content_read_is_possible(&path, entry) {
-            continue;
-        }
         let has_attribute = stack
             .at_entry(relative_path, Some(entry.mode))
             .map_err(|error| failure(root, "read attributes", error))?
             .matching_attributes(&mut selected);
-        if has_attribute
+        let selects_driver = has_attribute
             && selected.iter_selected().any(|attribute| {
                 matches!(
                     attribute.assignment.state,
                     StateRef::Value(name)
                         if drivers.iter().any(|driver| driver.name == name.as_bstr())
                 )
-            })
-        {
+            });
+        if !selects_driver {
+            continue;
+        }
+        let path = gix::path::from_bstr(relative_path)
+            .map_err(|error| failure(root, "read an index path", error))?;
+        if metadata.content_read_is_possible(&path, entry) {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::FilterDriver,
             ));
