@@ -115,9 +115,9 @@ fn run_build(arguments: Arguments) -> ExitCode {
 fn run_lookup(arguments: Arguments, settings: &Settings) -> ExitCode {
     let address = match read_address(&arguments) {
         Ok(address) => address,
-        Err(LookupError::Address(error @ AddressError::NotDelivered(_))) => {
-            return cli::print(&Report::new(Outcome::Refused, error.to_string()));
-        },
+        Err(LookupError::Address(
+            error @ (AddressError::NoConversation(_) | AddressError::NotDelivered(_)),
+        )) => return cli::print(&Report::new(Outcome::Refused, error.to_string())),
         Err(error) => return arguments.usage_error(error),
     };
     let limits = settings.new_attempt(settings.delivery.timeout);

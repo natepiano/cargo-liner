@@ -20,45 +20,25 @@ use crate::cli;
 use crate::constants;
 use crate::constants::PROGRAM;
 
-/// The processor time, the memory and the bytes of one process with its ended children, or of all
-/// processes of a run.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ResourceUsage {
-    #[serde(rename = "user_cpu_microseconds", with = "super::microseconds")]
-    pub(super) user_cpu:            Duration,
-    #[serde(rename = "system_cpu_microseconds", with = "super::microseconds")]
-    pub(super) system_cpu:          Duration,
-    /// The largest peak of one process, also for a run.
-    pub(super) peak_resident_bytes: u64,
-    #[serde(flatten)]
-    pub(super) bytes:               ByteCounts,
-    /// The bytes that the readers of the program counted, also those from a socket.
-    pub(super) counted_read_bytes:  ByteCount,
+/// Why a measurement is not complete.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MissingReason {
+    /// The system cannot give it.
+    System,
+    NotReadable,
+    /// The process ended before it wrote its count.
+    NoCountLine,
 }
 
-impl ResourceUsage {
-    /// The usage of both together.
-    pub(super) fn plus(self, other: &Self) -> Self {
-        Self {
-            user_cpu:            self.user_cpu.saturating_add(other.user_cpu),
-            system_cpu:          self.system_cpu.saturating_add(other.system_cpu),
-            peak_resident_bytes: self.peak_resident_bytes.max(other.peak_resident_bytes),
-            bytes:               ByteCounts {
-                read:    self.bytes.read.plus(other.bytes.read),
-                written: self.bytes.written.plus(other.bytes.written),
-            },
-            counted_read_bytes:  self.counted_read_bytes.plus(other.counted_read_bytes),
-        }
+impl Display for MissingReason {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::System => "the system cannot give it",
+            Self::NotReadable => "it was not readable",
+            Self::NoCountLine => "the process wrote no count",
+        })
     }
-}
-
-/// The bytes that the system counted. Those that the program took from a socket are not in them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct ByteCounts {
-    #[serde(rename = "read_bytes")]
-    pub(super) read:    ByteCount,
-    #[serde(rename = "written_bytes")]
-    pub(super) written: ByteCount,
 }
 
 /// A number of bytes, or the reason why it is not known. A sum with an incomplete part is
@@ -97,24 +77,44 @@ impl Display for ByteCount {
     }
 }
 
-/// Why a measurement is not complete.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum MissingReason {
-    /// The system cannot give it.
-    System,
-    NotReadable,
-    /// The process ended before it wrote its count.
-    NoCountLine,
+/// The bytes that the system counted. Those that the program took from a socket are not in them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ByteCounts {
+    #[serde(rename = "read_bytes")]
+    pub(super) read:    ByteCount,
+    #[serde(rename = "written_bytes")]
+    pub(super) written: ByteCount,
 }
 
-impl Display for MissingReason {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::System => "the system cannot give it",
-            Self::NotReadable => "it was not readable",
-            Self::NoCountLine => "the process wrote no count",
-        })
+/// The processor time, the memory and the bytes of one process with its ended children, or of all
+/// processes of a run.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ResourceUsage {
+    #[serde(rename = "user_cpu_microseconds", with = "super::microseconds")]
+    pub(super) user_cpu:            Duration,
+    #[serde(rename = "system_cpu_microseconds", with = "super::microseconds")]
+    pub(super) system_cpu:          Duration,
+    /// The largest peak of one process, also for a run.
+    pub(super) peak_resident_bytes: u64,
+    #[serde(flatten)]
+    pub(super) bytes:               ByteCounts,
+    /// The bytes that the readers of the program counted, also those from a socket.
+    pub(super) counted_read_bytes:  ByteCount,
+}
+
+impl ResourceUsage {
+    /// The usage of both together.
+    pub(super) fn plus(self, other: &Self) -> Self {
+        Self {
+            user_cpu:            self.user_cpu.saturating_add(other.user_cpu),
+            system_cpu:          self.system_cpu.saturating_add(other.system_cpu),
+            peak_resident_bytes: self.peak_resident_bytes.max(other.peak_resident_bytes),
+            bytes:               ByteCounts {
+                read:    self.bytes.read.plus(other.bytes.read),
+                written: self.bytes.written.plus(other.bytes.written),
+            },
+            counted_read_bytes:  self.counted_read_bytes.plus(other.counted_read_bytes),
+        }
     }
 }
 

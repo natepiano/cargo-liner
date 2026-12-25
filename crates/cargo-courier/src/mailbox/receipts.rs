@@ -122,7 +122,9 @@ impl ReceiptEntry {
             delivery,
             result,
             at,
-            expires: at.plus(settings.receipts.keep),
+            // A message can have a time a little after the clock. The receipt must stay as long as
+            // the mailbox accepts the message, or a repeat stores a second copy.
+            expires: at.max(message.sent_at).plus(settings.receipts.keep),
         }
     }
 }

@@ -13,12 +13,14 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::child::ChildRecord;
+use super::constants::MEMORY_TABLE_HEAD;
 use super::constants::REPORT_JSON;
 use super::constants::REPORT_NOTES;
 use super::constants::REPORT_TABLE;
 use super::constants::TABLE_HEAD;
 use super::microseconds;
 use super::step::StepError;
+use super::usage::ByteCount;
 use super::usage::MissingReason;
 use super::usage::ResourceUsage;
 use crate::constants::PROGRAM;
@@ -45,6 +47,32 @@ pub(super) struct MemoryPoint {
     pub(super) resident_bytes: u64,
     /// The memory that the process adds to the machine.
     pub(super) added_bytes:    u64,
+    /// The memory of the process in swap, where the system gives it apart from `added_bytes`.
+    pub(super) swapped_bytes:  ByteCount,
+}
+
+/// When the recipient recorded the message.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum FirstInput {
+    Recorded {
+        #[serde(rename = "microseconds", with = "super::microseconds")]
+        after: Duration,
+    },
+    NotRecorded,
+}
+
+/// How long the mail stayed in the mailbox after the last `send`.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(super) enum MailboxTime {
+    /// The end is the end of the `wake` that emptied the mailbox.
+    Lasted {
+        #[serde(rename = "microseconds", with = "super::microseconds")]
+        time: Duration,
+    },
+    Direct,
+    StillWaiting,
 }
 
 /// The size and the times of one delivery. They have no time of a model, because the fixture has
@@ -97,28 +125,11 @@ impl Display for RouteTimes {
     }
 }
 
-/// When the recipient recorded the message.
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum FirstInput {
-    Recorded {
-        #[serde(rename = "microseconds", with = "super::microseconds")]
-        after: Duration,
-    },
-    NotRecorded,
-}
-
-/// How long the mail stayed in the mailbox after the last `send`.
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum MailboxTime {
-    /// The end is the end of the `wake` that emptied the mailbox.
-    Lasted {
-        #[serde(rename = "microseconds", with = "super::microseconds")]
-        time: Duration,
-    },
-    Direct,
-    StillWaiting,
+#[derive(Debug, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(super) enum CaseEnd {
+    Passed,
+    Failed { cause: String },
 }
 
 /// The result of one case of the scenario `limits`.
@@ -127,13 +138,6 @@ pub(super) struct Case {
     pub(super) name: &'static str,
     #[serde(flatten)]
     pub(super) end:  CaseEnd,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub(super) enum CaseEnd {
-    Passed,
-    Failed { cause: String },
 }
 
 /// One complete run of a scenario.
@@ -202,11 +206,14 @@ impl Run {
         for route in &self.routes {
             let _ = write!(text, "\n{route}\n");
         }
+        if !self.memory.is_empty() {
+            let _ = write!(text, "\n{MEMORY_TABLE_HEAD}");
+        }
         for point in &self.memory {
-            let _ = write!(
+            let _ = writeln!(
                 text,
-                "\n`listen` {}: {} bytes resident, {} bytes added.\n",
-                point.moment, point.resident_bytes, point.added_bytes
+                "| {} | {} | {} | {} |",
+                point.moment, point.resident_bytes, point.added_bytes, point.swapped_bytes
             );
         }
         for missing in &self.missing {
@@ -350,9 +357,10 @@ mod tests {
     use super::Report;
     use super::StepError;
 
+    const TEXT: &str = "text";
+
     #[test]
     fn the_report_replaces_no_file_and_follows_no_link() -> io::Result<()> {
-        const TEXT: &str = "text";
         let out = TempDir::new()?;
         let json = out.path().join(REPORT_JSON);
         let table = out.path().join(REPORT_TABLE);

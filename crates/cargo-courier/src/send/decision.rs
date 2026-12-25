@@ -9,6 +9,7 @@ use std::time::Duration;
 use anyhow::Error;
 
 use super::direct;
+use super::options::IdSource;
 use super::options::Timeout;
 use super::report;
 use crate::address::Address;
@@ -50,6 +51,7 @@ use crate::zone::Zone;
 
 /// What the caller wants to send.
 pub(super) struct Draft {
+    pub(super) id_source:  IdSource,
     pub(super) recipient:  RecipientOptions,
     pub(super) body:       String,
     pub(super) urgent:     UrgentFlag,
@@ -80,9 +82,14 @@ impl MessageRoute {
     }
 }
 
-/// Delivers or stores the message at the time `now`, one time at most.
+/// Delivers or stores the message at the time `now`, one time at most. The message has the time of
+/// its ID, so a repeat with the same ID is the same message.
 pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Report {
-    let id = MessageId::new();
+    let id_source = draft.id_source;
+    let id = match id_source {
+        IdSource::New => MessageId::new(),
+        IdSource::Given(id) => id,
+    };
     let routine_time = match draft.timeout {
         Timeout::FromSettings => settings.delivery.timeout,
         Timeout::Given(time) => time,
@@ -103,7 +110,7 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
     let ends = routing::resolve_ends(&from, &address, &scope, settings, &mut budget);
     let MessageEnds { sender, recipient } = match ends {
         Ok(ends) => ends,
-        Err(error) => return lookup_report(error, id),
+        Err(error) => return lookup_report(error, id_source, id),
     };
     let priority = message::priority(draft.urgent, &draft.body, recipient.role);
     let time_limit = match priority {
@@ -124,7 +131,7 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
         address_type: AddressType::from(&address),
         recipient: recipient.bound.clone(),
         reply_route: sender.reply_route,
-        sent_at: now,
+        sent_at: id.into(),
         priority,
         body: draft.body,
     };
@@ -137,16 +144,17 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
         protection: draft.protection,
     };
     let report = match route {
-        MessageRoute::Direct => match transport::for_family(recipient.family, settings) {
-            Ok(transport) => direct::direct(
-                &request.message,
-                &recipient,
-                transport.as_ref(),
-                budget,
-                settings,
-            ),
-            Err(error) => Report::from(Answer::failed(error)),
-        },
+        MessageRoute::Direct => transport::for_family(recipient.family, settings)
+            .map_err(Error::from)
+            .and_then(|transport| {
+                direct::direct(
+                    &request.message,
+                    &recipient,
+                    transport.as_ref(),
+                    budget,
+                    settings,
+                )
+            }),
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
         },
@@ -158,17 +166,20 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
             &mut budget,
         ),
     };
-    report.with_id(id)
+    report
+        .unwrap_or_else(|error| failed_report(error, id_source))
+        .with_id(id)
 }
 
-/// Stores the message in a mailbox of this machine. Urgent mail then goes at once.
+/// Stores the message in a mailbox of this machine. Urgent mail then goes at once. After an error,
+/// this command stored nothing.
 fn store_here(
     request: &AdmitRequest,
     family: Family,
     now: Timestamp,
     settings: &Settings,
     budget: &mut Budget,
-) -> Report {
+) -> Result<Report, Error> {
     let answer =
         mailbox::admit(request, now, settings, budget).map_or_else(Answer::from, Answer::from);
     let is_urgent = request.message.priority == Priority::Urgent;
@@ -177,7 +188,7 @@ fn store_here(
     }
     // The typed address can be a name, and that name can have another owner now.
     let address = Address::from(&request.message.mailbox());
-    match transport::for_family(family, settings) {
+    Ok(match transport::for_family(family, settings) {
         Ok(transport) => {
             let delivered = mailbox::deliver_now(
                 &request.message,
@@ -192,30 +203,29 @@ fn store_here(
             delivered_report(delivered, &settings.zone)
         },
         Err(error) => tried_again(Error::from(error)),
-    }
+    })
 }
 
 /// Asks the machine of the recipient to store the message. A lost reply permits one more request,
-/// which cannot store a second copy.
+/// which cannot store a second copy. After an error, this command stored nothing.
 fn store_there(
     request: AdmitRequest,
     machine: &MachineName,
     time_limit: Duration,
     settings: &Settings,
     budget: &mut Budget,
-) -> Report {
+) -> Result<Report, Error> {
     let ssh = Ssh::default();
     let first = Action::New(Box::new(Mail::from(request.clone())));
     match ssh.call(machine, first, budget, settings) {
         Ok(answer) => return first_report(answer, &settings.zone),
         Err(error @ SshError::NotSent(_)) => {
-            let error = Error::from(error).context("nothing was sent and nothing is stored");
-            return Report::from(Answer::failed(error));
+            return Err(Error::from(error).context("this command sent nothing and stored nothing"));
         },
         Err(error @ SshError::ReplyLost(_)) => report::print_cause(Error::from(error)),
     }
     let retry = Action::Retry(Box::new(Mail::from(request)));
-    match ssh.call(machine, retry, budget, settings) {
+    Ok(match ssh.call(machine, retry, budget, settings) {
         Ok(answer) => {
             let first_request = time_limit.min(settings.delivery.remote_timeout);
             retry_report(answer, first_request, &settings.zone)
@@ -224,23 +234,38 @@ fn store_there(
             report::print_cause(Error::from(error));
             ask_status("the other machine did not answer".to_owned())
         },
+    })
+}
+
+/// The result of a command that stored nothing and delivered nothing because of `error`. With a
+/// given ID, that says nothing about an earlier command, so the mailbox must give the result.
+fn failed_report(error: Error, id_source: IdSource) -> Report {
+    match id_source {
+        IdSource::New => Report::from(Answer::failed(error)),
+        IdSource::Given(_) => {
+            let error = error
+                .context("this command failed, and an earlier one can have stored the message");
+            ask_status(format!("{error:#}"))
+        },
     }
 }
 
 /// The result of a message whose sender or recipient is not known. Nothing is written.
-fn lookup_report(error: EndsError, id: MessageId) -> Report {
+fn lookup_report(error: EndsError, id_source: IdSource, id: MessageId) -> Report {
     match error.outcome() {
-        Outcome::Failed => Report::from(Answer::failed(error)).with_id(id),
+        Outcome::Failed => failed_report(error.into(), id_source).with_id(id),
         outcome => Report::new(outcome, format!("{:#}", Error::from(error))),
     }
 }
 
-/// The result of the first request to store a message.
-fn first_report(answer: Answer, zone: &Zone) -> Report {
+/// The result of the first request to store a message. An error means that the request stored
+/// nothing.
+fn first_report(answer: Answer, zone: &Zone) -> Result<Report, Error> {
     match answer {
-        Answer::Held { detail } => Report::new(Outcome::Held, detail),
-        Answer::Refused { detail } => Report::new(Outcome::Refused, detail),
-        answer => known_report(answer, zone),
+        Answer::Held { detail } => Ok(Report::new(Outcome::Held, detail)),
+        Answer::Refused { detail } => Ok(Report::new(Outcome::Refused, detail)),
+        Answer::Failed { detail } => Err(Error::msg(detail)),
+        answer => Ok(known_report(answer, zone)),
     }
 }
 
@@ -273,13 +298,14 @@ fn known_report(answer: Answer, zone: &Zone) -> Report {
             kept(detail, DeliveryState::Saved).with_handoff(wait)
         },
         Answer::InProgress => ask_status("another task stores this message now".to_owned()),
-        Answer::Unknown { detail } | Answer::Held { detail } | Answer::Refused { detail } => {
-            ask_status(detail)
-        },
+        Answer::Unknown { detail }
+        | Answer::Held { detail }
+        | Answer::Refused { detail }
+        | Answer::Failed { detail } => ask_status(detail),
         answer @ (Answer::Saved
         | Answer::Claimed
         | Answer::Confirmed
-        | Answer::Failed { .. }
+        | Answer::DeliveryFailed { .. }
         | Answer::NoRecord) => Report::from(answer),
     }
 }
@@ -365,6 +391,7 @@ mod tests {
     use super::Answer;
     use super::Delivered;
     use super::EndsError;
+    use super::IdSource;
     use super::MessageId;
     use super::Timestamp;
     use crate::mailbox::MailboxError;
@@ -406,8 +433,8 @@ mod tests {
                 format!("PENDING: a reason\n{ASK}"),
             ),
             (
-                Answer::Failed { detail: detail() },
-                "FAILED: a reason\nSEND_STATE: failed\n".to_owned(),
+                Answer::DeliveryFailed { at: time },
+                format!("FAILED: the delivery failed at {time}\nSEND_STATE: failed\n"),
             ),
             (
                 Answer::Confirmed,
@@ -432,10 +459,8 @@ mod tests {
             .unwrap()
             .to_minute(&zone);
         for (answer, expected) in known_answers(&due) {
-            assert_eq!(
-                tests::text(&super::first_report(answer.clone(), &zone)),
-                expected
-            );
+            let first = super::first_report(answer.clone(), &zone).unwrap();
+            assert_eq!(tests::text(&first), expected);
             let retry = super::retry_report(answer, Duration::from_secs(30), &zone);
             assert_eq!(tests::text(&retry), expected);
         }
@@ -449,10 +474,8 @@ mod tests {
             (Answer::Held { detail: detail() }, "HELD: a reason\n"),
             (Answer::Refused { detail: detail() }, "REFUSED: a reason\n"),
         ] {
-            assert_eq!(
-                tests::text(&super::first_report(answer.clone(), &zone)),
-                first
-            );
+            let report = super::first_report(answer.clone(), &zone).unwrap();
+            assert_eq!(tests::text(&report), first);
             let retry = super::retry_report(answer, Duration::from_secs(30), &zone);
             assert_eq!(tests::text(&retry), format!("PENDING: a reason\n{ASK}"));
         }
@@ -468,6 +491,35 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn a_failure_with_a_given_id_says_nothing_about_an_earlier_command() {
+        let folder = TempDir::new().unwrap();
+        let zone = shared_fixture::settings(folder.path()).zone;
+        let given = IdSource::Given(MessageId::new());
+        for (id_source, expected) in [
+            (
+                IdSource::New,
+                "FAILED: a reason\nSEND_STATE: failed\n".to_owned(),
+            ),
+            (
+                given,
+                format!(
+                    "PENDING: this command failed, and an earlier one can have stored the message: \
+                     a reason\n{ASK}"
+                ),
+            ),
+        ] {
+            let answer = Answer::Failed { detail: detail() };
+            let error = super::first_report(answer, &zone).unwrap_err();
+            let report = super::failed_report(error, id_source);
+            assert_eq!(tests::text(&report), expected);
+        }
+        // The first request can have stored the message, so the second one proves no failure.
+        let answer = Answer::Failed { detail: detail() };
+        let retry = super::retry_report(answer, Duration::from_secs(30), &zone);
+        assert_eq!(tests::text(&retry), format!("PENDING: a reason\n{ASK}"));
     }
 
     #[test]
@@ -526,12 +578,12 @@ mod tests {
         let id = MessageId::new();
         let unknown = EndsError::from(RoutingError::Unknown("builder".to_owned()));
         assert_eq!(
-            tests::text(&super::lookup_report(unknown, id)),
+            tests::text(&super::lookup_report(unknown, IdSource::New, id)),
             "REFUSED: no staff member has the address `builder`\n"
         );
         let unreadable = RoutingError::Index(io::Error::other("no disk").into());
         assert_eq!(
-            tests::text(&super::lookup_report(unreadable.into(), id)),
+            tests::text(&super::lookup_report(unreadable.into(), IdSource::New, id)),
             format!("FAILED: the staff index: no disk\nSEND_ID: {id}\nSEND_STATE: failed\n")
         );
     }

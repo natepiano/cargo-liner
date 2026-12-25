@@ -81,6 +81,12 @@ pub(crate) const SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") {
     108
 };
 
+// result
+/// The label of the line with the ID of the message.
+pub(crate) const SEND_ID: &str = "SEND_ID";
+/// The label of the line with the state of the delivery.
+pub(crate) const SEND_STATE: &str = "SEND_STATE";
+
 // text
 /// Each character that a reader can take as a line break.
 pub(crate) const LINE_BREAKS: [char; 10] = [

@@ -84,3 +84,9 @@
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
 - Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file.
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
+- Add `send --id`, which gives a message its ID. A repeat of the same command then prints the stored result and stores no second copy. It does not protect direct mail.
+- Refuse a `session:` or `codex:` address whose ID is no lower-case UUID, in `send`, `status`, `staff-index lookup` and `receive`.
+- Give a stored result also when the message is older than its receipt can be.
+- Give `delivery_failed` with its time in the reply of `receive` for a stored message whose delivery failed. `failed` now says only that the request stored nothing.
+- Say for a `submitted` direct message that the session can end before it reads the message.
+- Show the memory of `listen` in swap in its own column of the report of `measure`.

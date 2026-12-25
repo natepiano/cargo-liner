@@ -74,6 +74,8 @@ pub(crate) enum ReceiptCheck {
     /// The input queue of the conversation got the complete input. No record shows that the
     /// conversation read it.
     Queued,
+    /// The input queue got the complete input, and then the check stopped before the last record.
+    QueuedThenStopped(StopReason),
     /// The records after the cursor do not hold the input. This never means failure.
     NotFound,
     Stopped(StopReason),

@@ -53,6 +53,32 @@ impl ByteCounter {
     }
 }
 
+/// The memory of a process that runs.
+pub(super) struct LiveMemory {
+    pub(super) resident: u64,
+    /// The memory that the process adds to the machine. A page that several processes use counts
+    /// in parts.
+    pub(super) added:    u64,
+    /// The pages in swap, which `added` does not have. They count in parts too.
+    pub(super) swapped:  ByteCount,
+}
+
+impl LiveMemory {
+    pub(super) fn of(pid: u32) -> io::Result<Self> {
+        Self::from_rollup(&fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))?)
+    }
+
+    fn from_rollup(text: &str) -> io::Result<Self> {
+        Ok(Self {
+            resident: kibibytes(text, "Rss:")?,
+            added:    kibibytes(text, "Pss:")?,
+            swapped:  ByteCount::Complete {
+                value: kibibytes(text, "SwapPss:")?,
+            },
+        })
+    }
+}
+
 fn difference(value: Option<u64>) -> ByteCount {
     value.map_or(
         ByteCount::Incomplete {
@@ -65,24 +91,6 @@ fn difference(value: Option<u64>) -> ByteCount {
 /// The largest memory that this process had.
 pub(super) fn own_peak() -> io::Result<u64> {
     kibibytes(&fs::read_to_string(SELF_STATUS)?, "VmHWM:")
-}
-
-/// The memory of a process that runs.
-pub(super) struct LiveMemory {
-    pub(super) resident: u64,
-    /// The memory that the process adds to the machine. A page that several processes use counts
-    /// in parts.
-    pub(super) added:    u64,
-}
-
-impl LiveMemory {
-    pub(super) fn of(pid: u32) -> io::Result<Self> {
-        let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))?;
-        Ok(Self {
-            resident: kibibytes(&text, "Rss:")?,
-            added:    kibibytes(&text, "Pss:")?,
-        })
-    }
 }
 
 /// Removes the pages of `path` from the file cache. No process can use the file at this time.
@@ -113,4 +121,38 @@ fn field(text: &str, name: &str) -> Option<u64> {
         .next()?
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use super::ByteCount;
+    use super::KIBIBYTE;
+    use super::LiveMemory;
+
+    /// The text of the system for a process with pages in swap.
+    const ROLLUP: &str = "\
+00400000-7ffc1a5e2000 ---p 00000000 00:00 0                              [rollup]
+Rss:                1200 kB
+Pss:                 340 kB
+Pss_Dirty:           300 kB
+Swap:                512 kB
+SwapPss:             128 kB
+Locked:                0 kB
+";
+
+    #[test]
+    fn pages_in_swap_have_their_own_count() -> io::Result<()> {
+        let memory = LiveMemory::from_rollup(ROLLUP)?;
+        assert_eq!(memory.resident, 1_200 * KIBIBYTE);
+        assert_eq!(memory.added, 340 * KIBIBYTE);
+        assert_eq!(
+            memory.swapped,
+            ByteCount::Complete {
+                value: 128 * KIBIBYTE,
+            }
+        );
+        Ok(())
+    }
 }

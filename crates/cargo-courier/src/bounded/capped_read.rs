@@ -143,6 +143,9 @@ mod tests {
     use crate::bounded::fixture;
     use crate::budget::Deadline;
 
+    /// Other tests of this process can read at the same time, but not so many bytes.
+    const INPUT_BYTES: usize = 16 * 1_024 * 1_024;
+
     fn input(bytes: usize) -> impl Read { io::repeat(b'a').take(bytes as u64) }
 
     #[test]
@@ -164,8 +167,6 @@ mod tests {
 
     #[test]
     fn the_count_has_each_read_one_time() {
-        // Other tests of this process can read at the same time, but not so many bytes.
-        const INPUT_BYTES: usize = 16 * 1_024 * 1_024;
         let before = super::counted_reads();
         let mut budget = fixture::budget(u64::MAX);
         let mut reader = CountedReader::new(input(INPUT_BYTES), &mut budget);

@@ -34,17 +34,14 @@ impl ByteCounter {
     pub(super) const fn stop(self, _: usize) -> ByteCounts { self.counts }
 }
 
-/// The largest memory that this process had.
-pub(super) fn own_peak() -> io::Result<u64> {
-    let peak = resource::getrusage(UsageWho::RUSAGE_SELF)?.max_rss();
-    u64::try_from(peak).map_err(io::Error::other)
-}
-
 /// The memory of a process that runs.
 pub(super) struct LiveMemory {
     pub(super) resident: u64,
-    /// The memory that the process adds to the machine, which is its physical footprint.
+    /// The memory that the process adds to the machine, which is its physical footprint. It has
+    /// the compressed pages and the pages in swap.
     pub(super) added:    u64,
+    /// The pages in swap, which this system does not give apart from `added`.
+    pub(super) swapped:  ByteCount,
 }
 
 impl LiveMemory {
@@ -54,8 +51,17 @@ impl LiveMemory {
         Ok(Self {
             resident: usage.ri_resident_size,
             added:    usage.ri_phys_footprint,
+            swapped:  ByteCount::Incomplete {
+                reason: MissingReason::System,
+            },
         })
     }
+}
+
+/// The largest memory that this process had.
+pub(super) fn own_peak() -> io::Result<u64> {
+    let peak = resource::getrusage(UsageWho::RUSAGE_SELF)?.max_rss();
+    u64::try_from(peak).map_err(io::Error::other)
 }
 
 /// This system has no call that removes the pages of one file from the file cache.

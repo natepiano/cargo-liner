@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::cli::arguments::OptionForm;
 use crate::constants::FROM;
 use crate::constants::HERE;
+use crate::constants::ID;
 use crate::constants::MACHINE;
 use crate::constants::TO;
 
@@ -20,6 +21,7 @@ pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (FROM, OptionForm::Value),
     (HERE, OptionForm::Flag),
     (HUMAN, OptionForm::Flag),
+    (ID, OptionForm::Value),
     (MACHINE, OptionForm::Value),
     (SUMMARY, OptionForm::Value),
     (TEXT, OptionForm::Text),

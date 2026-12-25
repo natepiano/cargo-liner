@@ -5,16 +5,20 @@ use std::io::ErrorKind;
 use super::attempt::Attempt;
 use super::claude_scenarios;
 use super::constants::COLD_START;
+use super::constants::FILL;
 use super::constants::HOOK_CHARACTER;
 use super::constants::HOOK_CHECK;
 use super::constants::HOOK_HEAD;
 use super::constants::HOOK_TAIL;
 use super::constants::LARGE_TEXT_BYTES;
+use super::constants::PLANNER_NAME;
 use super::constants::PLANNER_NATIVE_ID;
 use super::constants::PROMPT_RECORD;
 use super::constants::SEND;
+use super::constants::SHORT_TEXT;
 use super::constants::SMALL_TEXT_BYTES;
 use super::constants::STATUS;
+use super::constants::TESTER_NAME;
 use super::constants::WARM_START;
 use super::limits;
 use super::platform;
@@ -144,7 +148,7 @@ pub(super) fn send_to_planner(
     name: &str,
     text: &str,
 ) -> Result<String, StepError> {
-    let words = [SEND, FROM, "tester", TO, "planner", TEXT, text];
+    let words = [SEND, FROM, TESTER_NAME, TO, PLANNER_NAME, TEXT, text];
     let output = attempt.run(name, &words, b"")?;
     step::require_result(name, &output, Outcome::Kept, DeliveryState::Saved)
 }
@@ -152,8 +156,8 @@ pub(super) fn send_to_planner(
 fn send_stored(workspace: &Workspace) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, "")?;
     for (name, text) in [
-        ("send a short text", "a".repeat(SMALL_TEXT_BYTES)),
-        ("send a long text", "a".repeat(LARGE_TEXT_BYTES)),
+        ("send a short text", FILL.repeat(SMALL_TEXT_BYTES)),
+        ("send a long text", FILL.repeat(LARGE_TEXT_BYTES)),
         // JSON writes two bytes for each quotation mark.
         (
             "send a long text of quotation marks",
@@ -183,7 +187,7 @@ fn hook_check(workspace: &Workspace) -> Result<Run, StepError> {
 
 fn status(workspace: &Workspace) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, "")?;
-    let id = send_to_planner(&attempt, SEND, "text")?;
+    let id = send_to_planner(&attempt, SEND, SHORT_TEXT)?;
     let output = attempt.run(STATUS, &status_words(&id), b"")?;
     step::require_result(STATUS, &output, Outcome::Kept, DeliveryState::Saved)?;
     attempt.finish()
@@ -191,13 +195,13 @@ fn status(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// The words that ask for the message `id` of `send_to_planner`.
 pub(super) const fn status_words(id: &str) -> [&str; 7] {
-    [STATUS, ID, id, TO, "planner", FROM, "tester"]
+    [STATUS, ID, id, TO, PLANNER_NAME, FROM, TESTER_NAME]
 }
 
 fn prompt_record(workspace: &Workspace) -> Result<Run, StepError> {
     let name = PROMPT_RECORD.join(" ");
     let attempt = Attempt::new(workspace, "")?;
-    send_to_planner(&attempt, SEND, "text")?;
+    send_to_planner(&attempt, SEND, SHORT_TEXT)?;
     let now = Timestamp::now().to_string();
     let [prompt, record] = PROMPT_RECORD;
     let words = [prompt, record, NATIVE, PLANNER_NATIVE_ID, AT, &now];

@@ -75,6 +75,13 @@ pub(crate) struct MessageId(Uuid);
 
 impl MessageId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
+
+    /// The time of the ID, in milliseconds since 1970.
+    pub(crate) const fn milliseconds(self) -> u64 {
+        // The time is in the first 48 bits.
+        let [first, second, third, fourth, fifth, sixth, ..] = *self.0.as_bytes();
+        u64::from_be_bytes([0, 0, first, second, third, fourth, fifth, sixth])
+    }
 }
 
 impl TryFrom<&str> for MessageId {
@@ -355,7 +362,7 @@ impl Display for Checksum {
 }
 
 /// Reads the lower-case form with hyphens, which is the one form that the crate writes.
-fn canonical_uuid(text: &str) -> Option<Uuid> {
+pub(crate) fn canonical_uuid(text: &str) -> Option<Uuid> {
     Uuid::try_parse(text)
         .ok()
         .filter(|uuid| uuid.to_string() == text)
@@ -393,9 +400,8 @@ mod tests {
     use super::Priority;
     use super::StaffId;
     use crate::constants::CONVERSATION_LENGTH;
-
-    const VERSION_4: &str = "0b0e5c1a-8d5f-4c55-9a3e-2f1d6c7b8a90";
-    const VERSION_7: &str = "01900000-0000-7000-8000-00000000000a";
+    use crate::shared_fixture::VERSION_4;
+    use crate::shared_fixture::VERSION_7;
 
     fn reads_only<T>(accepted: &[&str], refused: &[&str])
     where
@@ -409,6 +415,19 @@ mod tests {
         }
         for text in refused {
             assert!(T::try_from(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn the_time_of_an_id_is_its_milliseconds() {
+        for (id, milliseconds) in [
+            (VERSION_7, 0x0190_0000_0000),
+            // The example of RFC 9562 for 2022-02-22T19:22:22Z.
+            ("017f22e2-79b0-7cc3-98c4-dc0c0c07398f", 1_645_557_742_000),
+            ("00000000-0000-7000-8000-000000000000", 0),
+        ] {
+            let id = MessageId::try_from(id).unwrap();
+            assert_eq!(id.milliseconds(), milliseconds, "{id}");
         }
     }
 

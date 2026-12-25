@@ -4,6 +4,8 @@ use std::fmt::Display;
 use std::io;
 use std::process::Output;
 
+use crate::constants::SEND_ID;
+use crate::constants::SEND_STATE;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 
@@ -55,7 +57,7 @@ pub(super) fn require_result(
             .find_map(|line| line.strip_prefix(label)?.strip_prefix(": "))
     };
     let holds = value(outcome.header()).is_some()
-        && value("SEND_STATE") == Some(delivery_state.to_string().as_str());
+        && value(SEND_STATE) == Some(delivery_state.to_string().as_str());
     require(holds, step, format_args!("{output:?}"))?;
-    Ok(value("SEND_ID").unwrap_or_default().to_owned())
+    Ok(value(SEND_ID).unwrap_or_default().to_owned())
 }

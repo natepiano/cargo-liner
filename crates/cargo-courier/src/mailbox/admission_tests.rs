@@ -563,7 +563,7 @@ fn a_message_outside_its_time_is_refused() {
     let settings = &scene.fixture.settings;
     let second = Duration::from_secs(1);
     let old = request(fixture::message("body"));
-    let late = old.message.sent_at.plus(settings.receipts.keep + second);
+    let late = old.message.sent_at.plus(settings.receipts.keep);
     let refusal = scene.admit(&old, late).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
 
@@ -573,6 +573,26 @@ fn a_message_outside_its_time_is_refused() {
     assert!(matches!(refusal, AdmitRefusal::ClockSkew), "{refusal}");
     scene.assert_empty();
     scene.admit(&request(early), start().plus(second)).unwrap();
+}
+
+#[test]
+fn a_repeat_of_an_old_message_gives_its_stored_result() {
+    let scene = Scene::new();
+    let waits = request(fixture::message("body"));
+    let late = waits
+        .message
+        .sent_at
+        .plus(scene.fixture.settings.receipts.keep);
+    scene.admit(&waits, start()).unwrap();
+    assert_eq!(
+        scene.admit(&waits, late).unwrap(),
+        Admitted::AlreadyStored(StoredResult::Saved)
+    );
+
+    let unknown = request(fixture::message("other"));
+    let refusal = scene.admit(&unknown, late).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
+    assert_eq!(scene.state().1.entries.len(), 1);
 }
 
 #[test]

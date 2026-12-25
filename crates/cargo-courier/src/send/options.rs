@@ -19,7 +19,10 @@ use crate::cli::arguments::Flag;
 use crate::cli::arguments::ReadArguments;
 use crate::cli::recipient_options::RecipientError;
 use crate::cli::recipient_options::RecipientOptions;
+use crate::constants::ID;
 use crate::constants::PROGRAM;
+use crate::identity::IdentityError;
+use crate::identity::MessageId;
 use crate::message::Protection;
 use crate::message::UrgentFlag;
 
@@ -46,10 +49,33 @@ impl TryFrom<&ReadArguments> for Timeout {
     }
 }
 
+/// Where the ID of the message comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IdSource {
+    /// This command makes the ID, so no earlier command sent the message.
+    New,
+    /// The caller gave the ID, so an earlier command can have sent the message.
+    Given(MessageId),
+}
+
+impl TryFrom<&ReadArguments> for IdSource {
+    type Error = OptionError;
+
+    fn try_from(read_arguments: &ReadArguments) -> Result<Self, Self::Error> {
+        read_arguments.value(ID)?.map_or(Ok(Self::New), |text| {
+            MessageId::try_from(text)
+                .map(Self::Given)
+                .map_err(OptionError::Id)
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum OptionError {
     #[error(transparent)]
     Argument(#[from] ArgumentError),
+    #[error("`{ID}`: {0}")]
+    Id(IdentityError),
     #[error("{program} does not handle {0}; use send.py", program = PROGRAM)]
     NotHandled(&'static str),
     #[error(transparent)]
@@ -61,6 +87,7 @@ pub(super) enum OptionError {
 /// The options of one `send` command after each check that needs no file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SendOptions {
+    pub(super) id_source:  IdSource,
     pub(super) recipient:  RecipientOptions,
     pub(super) body:       BodySource,
     pub(super) urgent:     UrgentFlag,
@@ -78,6 +105,7 @@ impl SendOptions {
         // An old command line can give a summary. It must have a value, and nothing uses it.
         read_arguments.filled(SUMMARY)?;
         Ok(Self {
+            id_source:  IdSource::try_from(&read_arguments)?,
             recipient:  RecipientOptions::try_from(&read_arguments)?,
             body:       BodySource::try_from(&read_arguments)?,
             urgent:     match read_arguments.flag(URGENT) {
@@ -122,6 +150,7 @@ mod tests {
     use std::time::Duration;
 
     use super::BodySource;
+    use super::IdSource;
     use super::OptionError;
     use super::SendOptions;
     use super::Timeout;
@@ -129,11 +158,14 @@ mod tests {
     use crate::cli::arguments::Arguments;
     use crate::cli::recipient_options::RecipientOptions;
     use crate::identity::MachineName;
+    use crate::identity::MessageId;
     use crate::identity::NativeId;
     use crate::message::Protection;
     use crate::message::UrgentFlag;
     use crate::routing::Scope;
     use crate::routing::SenderName;
+    use crate::shared_fixture::VERSION_4;
+    use crate::shared_fixture::VERSION_7;
 
     fn read(words: &[&str]) -> Result<SendOptions, OptionError> {
         SendOptions::read(&Arguments::new("send", words.iter().map(Into::into)))
@@ -144,6 +176,7 @@ mod tests {
         assert_eq!(
             read(&["--to", "builder"]),
             Ok(SendOptions {
+                id_source:  IdSource::New,
                 recipient:  RecipientOptions {
                     to:      "builder".to_owned(),
                     address: Address::Name("builder".to_owned()),
@@ -160,16 +193,20 @@ mod tests {
 
     #[test]
     fn each_option_sets_its_own_part() {
-        let words = "--to codex:a-1 --from tester --file notes.txt --urgent --summary short \
-                     --human --machine laptop --timeout 1.5";
+        let to = format!("codex:{VERSION_4}");
+        let words = format!(
+            "--to {to} --from tester --file notes.txt --urgent --summary short --human \
+             --machine laptop --timeout 1.5 --id {VERSION_7}"
+        );
         assert_eq!(
             read(&words.split_whitespace().collect::<Vec<_>>()),
             Ok(SendOptions {
+                id_source:  IdSource::Given(MessageId::try_from(VERSION_7).unwrap()),
                 recipient:  RecipientOptions {
-                    to:      "codex:a-1".to_owned(),
-                    address: Address::Conversation(NativeId::Codex("a-1".to_owned())),
-                    from:    SenderName::Given("tester".to_owned()),
-                    scope:   Scope::Machine(MachineName::try_from("laptop").unwrap()),
+                    to,
+                    address: Address::Conversation(NativeId::Codex(VERSION_4.to_owned())),
+                    from: SenderName::Given("tester".to_owned()),
+                    scope: Scope::Machine(MachineName::try_from("laptop").unwrap()),
                 },
                 body:       BodySource::File(PathBuf::from("notes.txt")),
                 urgent:     UrgentFlag::Present,

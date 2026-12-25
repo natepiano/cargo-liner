@@ -411,6 +411,7 @@ mod tests {
 
     #[test]
     fn a_codex_thread_comes_before_a_session_record() {
+        let other_family = format!("codex:{SESSION}");
         let fixture = Fixture::new();
         fixture.write_session(&json!({}));
         for (thread, name, sender) in [
@@ -444,7 +445,7 @@ mod tests {
             (
                 SESSION,
                 SenderName::FromRecord,
-                known("codex:c-1", "codex:c-1", None),
+                known(&other_family, &other_family, None),
             ),
         ] {
             assert_eq!(fixture.resolve(Some(thread), name), sender);
@@ -456,7 +457,10 @@ mod tests {
         let fixture = Fixture::new();
         fixture.write_session(&json!({}));
         let sender = fixture.resolve(None, SenderName::FromRecord);
-        assert_eq!(sender, known(NAME, "session:c-1", Some(STAFF_ID)));
+        assert_eq!(
+            sender,
+            known(NAME, &format!("session:{SESSION}"), Some(STAFF_ID))
+        );
 
         // The sender does not use the socket of its own session.
         fixture.write_session(&json!({ "sessionId": "c-2", "messagingSocketPath": 5 }));

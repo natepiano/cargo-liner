@@ -42,8 +42,9 @@ pub(crate) trait Transport {
 
     /// Checks the original submission only. Reads from the saved cursor, and never moves it after
     /// the record that confirms the submission. The caller stores the route for the next check.
-    /// The cursor can move after the proof of `ReceiptCheck::Queued`, so a later check can give
-    /// `ReceiptCheck::NotFound`, and the caller keeps this fact.
+    /// The cursor can move after the proof of `ReceiptCheck::Queued` or
+    /// `ReceiptCheck::QueuedThenStopped`, so a later check can give `ReceiptCheck::NotFound`, and
+    /// the caller keeps this fact.
     fn check(
         &self,
         route: &mut ProvenRoute,

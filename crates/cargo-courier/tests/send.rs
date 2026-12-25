@@ -69,6 +69,12 @@ const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
+const HAS_MESSAGE: Lines<'static> = (
+    ["KEPT", "the mailbox has the message"],
+    [None, Some("saved"), None],
+);
+/// The length that a refused HTTP message declares.
+const LARGE_LENGTH: u64 = 1_260_000_000;
 /// The Claude route with one slot for urgent mail.
 const ONE_SLOT: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
 /// Each first word that the command prints, with its exit code and its possible states. These are
@@ -91,6 +97,8 @@ const RECORDED: Lines<'static> = (
 );
 /// The folder of the send limit below the folder of the state.
 const SEND_LIMIT: &str = "cargo-courier/send_limit";
+/// The part of the body that a message with `LARGE_LENGTH` sends.
+const SENT_BODY_BYTES: usize = 131_072;
 const SLEEPER: &str = "staff-s00000000008";
 const SLOTS: &str = "cargo-courier/slots";
 /// The smallest value that the program accepts for `courier.receipt.check_bytes`. It comes from the
@@ -216,6 +224,13 @@ fn send(
         "send", "--from", "tester", "--to", recipient, "--text", text,
     ];
     SendResult::read(&machine.run(&[&words[..], options].concat(), b"")?)
+}
+
+/// An ID whose time is `time` after 1970.
+fn id_of(time: Duration) -> io::Result<String> {
+    let milliseconds = u64::try_from(time.as_millis()).map_err(io::Error::other)?;
+    let id = uuid::Builder::from_unix_timestamp_millis(milliseconds, &[7; 10]).into_uuid();
+    Ok(id.to_string())
 }
 
 /// The command that sends the urgent `text` to builder from the conversation of the caller.
@@ -555,6 +570,69 @@ fn the_third_copy_of_a_message_is_held() -> io::Result<()> {
 }
 
 #[test]
+fn a_repeat_of_routine_mail_gives_the_stored_result() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let options = ["--id", id.as_str()];
+    let first = send(&machine, "builder", "text", &options)?;
+    assert_eq!(first.outcome, "KEPT", "{first:?}");
+    assert_eq!(first.id.as_deref(), Some(id.as_str()));
+    // The third command is no third copy.
+    for _ in 0..2 {
+        let repeat = send(&machine, "builder", "text", &options)?;
+        repeat.assert(HAS_MESSAGE);
+        assert_eq!(repeat.id, first.id);
+    }
+    assert_eq!(
+        only_message(&machine, BUILDER)?["id"].as_str(),
+        Some(id.as_str())
+    );
+    assert_wakes(&machine, BUILDER, 1)
+}
+
+#[test]
+fn a_repeat_after_a_lost_result_stores_no_second_copy() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let words = [
+        "send", "--from", "tester", "--to", "builder", "--text", "text", "--id", &id,
+    ];
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let mut lost = machine.command(&words);
+    let status = lost.stdin(Stdio::null()).stdout(writer).status()?;
+    assert_eq!(status.code(), Some(5));
+    let stored = only_message(&machine, BUILDER)?;
+
+    SendResult::read(&machine.run(&words, b"")?)?.assert(HAS_MESSAGE);
+    assert_eq!(only_message(&machine, BUILDER)?, stored);
+    Ok(())
+}
+
+#[test]
+fn an_id_of_another_text_or_of_a_wrong_time_is_refused() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let first = send(&machine, "builder", "text", &["--id", &id])?;
+    assert_eq!(first.outcome, "KEPT", "{first:?}");
+    let day = Duration::from_hours(24);
+    for (id, detail) in [
+        (id, "another message has this ID"),
+        (
+            id_of(now()?.saturating_sub(30 * day))?,
+            "the message is older than its receipt can be",
+        ),
+        (id_of(now()? + day)?, "the message has a time in the future"),
+    ] {
+        let refused = send(&machine, "builder", "other", &["--id", &id])?;
+        refused.assert((["REFUSED", detail], [None; 3]));
+        assert_eq!(refused.id, Some(id));
+    }
+    assert_eq!(only_message(&machine, BUILDER)?["body"], "text");
+    Ok(())
+}
+
+#[test]
 fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()> {
     let machine = machine("")?;
     let output = urgent_from_codex(&machine, "text").output()?;
@@ -637,6 +715,24 @@ fn a_stored_urgent_message_goes_at_once() -> io::Result<()> {
     assert_eq!(direct.outcome, "FAILED", "{direct:?}");
     assert!(direct.detail.contains("can go from "), "{direct:?}");
     peers.assert_no_arrival();
+    Ok(())
+}
+
+#[test]
+fn a_repeat_of_delivered_urgent_mail_starts_no_second_delivery() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let id = Uuid::now_v7().to_string();
+    let command = || {
+        let mut command = urgent_from_codex(&machine, "text");
+        command.args(["--id", &id]);
+        command
+    };
+    let (result, _) = send_through(&peers, command(), Recording::Written)?;
+    result.assert(RECORDED);
+    SendResult::read(&command().output()?)?.assert(RECORDED);
+    peers.assert_no_arrival();
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
     Ok(())
 }
 
@@ -822,7 +918,7 @@ fn a_message_with_a_large_declared_length_closes_its_connection() -> io::Result<
     let command = urgent(&machine, "text");
     // The refused call does not end the request, so the message still arrives one time.
     let (output, text) = running_command::output_during(command, || {
-        peers.refuse_large_message(1_260_000_000, 131_072)
+        peers.refuse_large_message(LARGE_LENGTH, SENT_BODY_BYTES)
     })?;
     SendResult::read(&output)?.assert(RECORDED);
     assert_no_cause(&machine, &output)?;
@@ -873,15 +969,12 @@ fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
     SendResult::read(&output)?.assert((
         [
             "SENT",
-            "the session of the recipient accepted the message; no record is proved yet",
+            "the input queue of the session has the message; the session can end before it reads it",
         ],
         [
             None,
             Some("submitted"),
-            Some(
-                "do not send again; the session takes the message at its next step. status has no \
-                 record of direct mail",
-            ),
+            Some("do not send again; status has no record of direct mail"),
         ],
     ));
     assert_no_cause(&machine, &output)?;
@@ -1052,7 +1145,7 @@ fn a_connection_that_never_was_ready_is_a_failure() -> io::Result<()> {
         assert!(
             result
                 .detail
-                .starts_with("nothing was sent and nothing is stored"),
+                .starts_with("this command sent nothing and stored nothing"),
             "{script}{result:?}"
         );
         assert!(
@@ -1125,6 +1218,7 @@ fn the_answer_of_the_other_machine_decides_the_result() -> io::Result<()> {
     let ask = [None, Some("unknown"), Some("ask with status")];
     let stores_now = ["PENDING", "another task stores this message now"];
     let saved = [None, Some("saved"), None];
+    let failed = [None, Some("failed"), None];
     let first_answers = [
         (in_progress.clone(), (stores_now, ask)),
         (unknown.clone(), (["PENDING", "a reason"], ask)),
@@ -1144,7 +1238,17 @@ fn the_answer_of_the_other_machine_decides_the_result() -> io::Result<()> {
         (json!({ "result": "confirmed" }), RECORDED),
         (
             json!({ "result": "failed", "detail": "a reason" }),
-            (["FAILED", "a reason"], [None, Some("failed"), None]),
+            (["PENDING", "a reason"], ask),
+        ),
+        (
+            json!({ "result": "delivery_failed", "at": "2026-01-02T03:04:05.000000Z" }),
+            (
+                [
+                    "FAILED",
+                    "the delivery failed at 2026-01-02T03:04:05.000000Z",
+                ],
+                failed,
+            ),
         ),
     ];
     let rows =

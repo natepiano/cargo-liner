@@ -29,9 +29,14 @@ pub(crate) enum Answer {
     Refused {
         detail: String,
     },
-    /// Proof exists that the message is not delivered.
+    /// The request stored nothing and delivered nothing. An earlier request can have stored the
+    /// message.
     Failed {
         detail: String,
+    },
+    /// The mailbox has the proof that the message is not delivered.
+    DeliveryFailed {
+        at: Timestamp,
     },
     /// Another process stores the message now.
     InProgress,
@@ -47,7 +52,7 @@ pub(crate) enum Answer {
 }
 
 impl Answer {
-    /// The answer for a message that `error` proves not to be delivered.
+    /// The answer to a request that `error` ended.
     pub(crate) fn failed(error: impl Into<Error>) -> Self {
         Self::Failed {
             detail: detail(error),
@@ -68,9 +73,7 @@ impl From<StoredResult> for Answer {
             StoredResult::Saved => Self::Saved,
             StoredResult::Claimed { .. } => Self::Claimed,
             StoredResult::Confirmed { .. } => Self::Confirmed,
-            StoredResult::Failed { at } => Self::Failed {
-                detail: format!("the delivery failed at {at}"),
-            },
+            StoredResult::Failed { at } => Self::DeliveryFailed { at },
             StoredResult::Unknown => Self::NoRecord,
         }
     }
@@ -135,12 +138,7 @@ mod tests {
             (StoredResult::Saved, Answer::Saved),
             (StoredResult::Claimed { delivery }, Answer::Claimed),
             (StoredResult::Confirmed { at }, Answer::Confirmed),
-            (
-                StoredResult::Failed { at },
-                Answer::Failed {
-                    detail: format!("the delivery failed at {at}"),
-                },
-            ),
+            (StoredResult::Failed { at }, Answer::DeliveryFailed { at }),
             (StoredResult::Unknown, Answer::NoRecord),
         ] {
             assert_eq!(Answer::from(result), answer);

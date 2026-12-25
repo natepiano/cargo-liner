@@ -34,17 +34,23 @@ pub(super) const WAKE: [&str; 3] = [Command::Wake.word(), MAILBOX_OPTION, BUILDE
 pub(super) const ONE_MESSAGE: &str = "one message";
 
 // fixture
-/// The variable that makes a command a part of a Codex conversation. Urgent mail from it to a
-/// Claude conversation goes through the mailbox.
-pub(super) const CODEX_THREAD: (&str, &str) = ("CODEX_THREAD_ID", "c-1");
+/// The staff name of builder.
+pub(super) const BUILDER_NAME: &str = "builder";
+/// The Codex conversation of a sender. Urgent mail from it to a Claude conversation goes through
+/// the mailbox.
+pub(super) const CODEX_CONVERSATION: &str = "c-1";
 /// The conversation that holds the duty of the Claude delivery.
 pub(super) const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 /// The mailbox of planner.
 pub(super) const PLANNER: &str = "staff-s00000000004";
+/// The staff name of planner.
+pub(super) const PLANNER_NAME: &str = "planner";
 /// The conversation of planner, in the form of the option `--native`.
 pub(super) const PLANNER_NATIVE_ID: &str = "session:00000000-0000-4000-8000-000000000004";
 /// The conversation of builder, which gets the messages of the Claude route.
 pub(super) const RECIPIENT_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+/// The staff name of the sender of the mail to planner.
+pub(super) const TESTER_NAME: &str = "tester";
 
 // folder
 /// The records of the helper processes, below the folder of a machine.
@@ -102,6 +108,10 @@ pub(super) const SIGNAL_STATUS_BASE: i32 = 128;
 pub(super) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
 // report
+pub(super) const MEMORY_TABLE_HEAD: &str = "\
+| Memory of `listen` | Resident | Added | In swap |
+| --- | ---: | ---: | ---: |
+";
 pub(super) const REPORT_JSON: &str = "report.json";
 /// What a reader of the table must know about the numbers.
 pub(super) const REPORT_NOTES: &str = "\
@@ -146,11 +156,17 @@ pub(super) const STATUS_WITH_NO_VALUE: &str = "status with no value";
 pub(super) const WARM_START: &str = "warm start";
 
 // text
+/// The text that fills a message to its size.
+pub(super) const FILL: &str = "a";
 /// The two texts of a group. Together they have 30,720 bytes, which is below the default of
 /// `courier.batch.bytes`. The report gives the size of their notice, which also has the lines of
 /// the program.
 pub(super) const GROUP_TEXT_BYTES: [usize; 2] = [16_384, 14_336];
 pub(super) const LARGE_TEXT_BYTES: usize = 16_384;
+/// The error text of a read allowance that is used.
+pub(super) const NO_BYTES_LEFT: &str = "0 bytes are left";
+/// The text of a message whose size is not important.
+pub(super) const SHORT_TEXT: &str = "text";
 pub(super) const SMALL_TEXT_BYTES: usize = 512;
 
 // time

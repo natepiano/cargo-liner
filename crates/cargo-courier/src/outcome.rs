@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::constants::SEND_ID;
+use crate::constants::SEND_STATE;
 use crate::identity::MessageId;
 
 /// The result of a send or a status request. Each header and exit code is a fixed contract.
@@ -162,10 +164,10 @@ impl Report {
             writeln!(out, "SEND_HANDOFF: {handoff}")?;
         }
         if let Some(id) = &self.id {
-            writeln!(out, "SEND_ID: {id}")?;
+            writeln!(out, "{SEND_ID}: {id}")?;
         }
         if let Some(state) = self.state {
-            writeln!(out, "SEND_STATE: {state}")?;
+            writeln!(out, "{SEND_STATE}: {state}")?;
         }
         if let Some(action) = &self.action {
             writeln!(out, "SEND_ACTION: {}", one_line(action))?;

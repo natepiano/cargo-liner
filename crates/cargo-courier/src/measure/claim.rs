@@ -12,6 +12,7 @@ use super::peers::BUILDER;
 use super::peers::Machine;
 use super::step;
 use super::step::StepError;
+use crate::mailbox::DELIVERY_FOLDER;
 
 /// The content of the claim file at one time.
 pub(super) struct ClaimFile {
@@ -22,7 +23,7 @@ pub(super) struct ClaimFile {
 impl ClaimFile {
     /// Reads the claim. An absent claim or a second one is an error.
     pub(super) fn read(machine: &Machine) -> Result<Self, StepError> {
-        let paths = fs::read_dir(machine.mailbox(BUILDER).join("delivery"))?
+        let paths = fs::read_dir(machine.mailbox(BUILDER).join(DELIVERY_FOLDER))?
             .map(|entry| Ok(entry?.path()))
             .collect::<io::Result<Vec<_>>>()?;
         let [path] = paths.as_slice() else {

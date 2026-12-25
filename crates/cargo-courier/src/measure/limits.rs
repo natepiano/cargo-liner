@@ -18,12 +18,14 @@ use super::constants::JSON_VALUES;
 use super::constants::LARGE_CHECK_SECONDS;
 use super::constants::LARGE_LENGTH;
 use super::constants::LOOKUP_BYTES;
+use super::constants::NO_BYTES_LEFT;
 use super::constants::PLANNER;
 use super::constants::SECOND_CHECK;
 use super::constants::SEND;
 use super::constants::SEND_WITH_LARGE_MESSAGE;
 use super::constants::SEND_WITHOUT_LARGE_MESSAGE;
 use super::constants::SENT_BODY_BYTES;
+use super::constants::SHORT_TEXT;
 use super::constants::STATUS_WITH_MANY_VALUES;
 use super::constants::STATUS_WITH_NO_VALUE;
 use super::constants::WAKE;
@@ -43,6 +45,7 @@ use super::usage::ByteCount;
 use super::workspace::Workspace;
 use crate::config::SMALLEST_RECEIPT_CHECK;
 use crate::constants::RECEIVE;
+use crate::mailbox::SCHEDULE_FILE;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 
@@ -86,37 +89,6 @@ struct Group {
     cases:    &'static [(&'static str, Proof)],
 }
 
-static GROUPS: [Group; 6] = [
-    Group {
-        settings: GroupSettings::Defaults,
-        cases:    &[("receive-allowance", receive_allowance)],
-    },
-    Group {
-        settings: GroupSettings::SmallestChecks { count: 3 },
-        // The second case uses the claim that the first one leaves.
-        cases:    &[
-            ("receipt-allowance", receipt_allowance),
-            ("restart", restart),
-        ],
-    },
-    Group {
-        settings: GroupSettings::SmallestChecks { count: 1 },
-        cases:    &[("exhausted", exhausted)],
-    },
-    Group {
-        settings: GroupSettings::Defaults,
-        cases:    &[("json-values", json_values)],
-    },
-    Group {
-        settings: GroupSettings::ClaudeOn,
-        cases:    &[("http-length", http_length)],
-    },
-    Group {
-        settings: GroupSettings::ClaudeOn,
-        cases:    &[("native-request", native_request)],
-    },
-];
-
 impl Group {
     fn run(&self, workspace: &Workspace) -> GroupResult {
         let attempt = match Attempt::new(workspace, &self.settings.text()) {
@@ -157,6 +129,37 @@ impl Group {
         }
     }
 }
+
+static GROUPS: [Group; 6] = [
+    Group {
+        settings: GroupSettings::Defaults,
+        cases:    &[("receive-allowance", receive_allowance)],
+    },
+    Group {
+        settings: GroupSettings::SmallestChecks { count: 3 },
+        // The second case uses the claim that the first one leaves.
+        cases:    &[
+            ("receipt-allowance", receipt_allowance),
+            ("restart", restart),
+        ],
+    },
+    Group {
+        settings: GroupSettings::SmallestChecks { count: 1 },
+        cases:    &[("exhausted", exhausted)],
+    },
+    Group {
+        settings: GroupSettings::Defaults,
+        cases:    &[("json-values", json_values)],
+    },
+    Group {
+        settings: GroupSettings::ClaudeOn,
+        cases:    &[("http-length", http_length)],
+    },
+    Group {
+        settings: GroupSettings::ClaudeOn,
+        cases:    &[("native-request", native_request)],
+    },
+];
 
 /// Runs all groups at the same time, and adds the result of each case to `report`. The run has the
 /// commands of all groups.
@@ -203,11 +206,12 @@ fn names(cases: &[Case]) -> String {
 
 /// A request from another machine whose allowance ends in the lookup of the recipient.
 fn receive_allowance(attempt: &Attempt) -> Result<(), StepError> {
-    let request = Request::new("text").with("/remaining/read_bytes", LOOKUP_BYTES.into());
+    let request = Request::new(SHORT_TEXT).with("/remaining/read_bytes", LOOKUP_BYTES.into());
     let output = attempt.run(RECEIVE, &[RECEIVE], &request.input())?;
     let reply = peers::reply(&output)?;
     let stopped = reply["result"] == "failed"
-        && reply["detail"] == "the staff index: the read needs 1 bytes and 0 bytes are left"
+        && reply["detail"]
+            == format!("the staff index: the read needs 1 bytes and {NO_BYTES_LEFT}")
         && reply["bytes_read"] == LOOKUP_BYTES;
     step::require(stopped, RECEIVE, &reply)?;
     let pending = attempt.machine().pending(BUILDER)?;
@@ -218,7 +222,7 @@ fn receive_allowance(attempt: &Attempt) -> Result<(), StepError> {
 /// claim after the first receipt check.
 fn submit(attempt: &Attempt) -> Result<ClaimFile, StepError> {
     let peers = attempt.peers()?;
-    let command = claude_scenarios::through_mailbox(attempt, SEND, "text");
+    let command = claude_scenarios::through_mailbox(attempt, SEND, SHORT_TEXT);
     let (output, _) = claude_scenarios::deliver(&peers, command, Recording::Queued)?;
     step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
     peers.require_no_arrival()?;
@@ -316,8 +320,8 @@ fn exhausted(attempt: &Attempt) -> Result<(), StepError> {
 
 /// A stored schedule with too many values. The memory of the refusal does not grow with them.
 fn json_values(attempt: &Attempt) -> Result<(), StepError> {
-    let id = scenarios::send_to_planner(attempt, SEND, "text")?;
-    let path = attempt.machine().mailbox(PLANNER).join("schedule.json");
+    let id = scenarios::send_to_planner(attempt, SEND, SHORT_TEXT)?;
+    let path = attempt.machine().mailbox(PLANNER).join(SCHEDULE_FILE);
     let mut schedule: Value = serde_json::from_slice(&fs::read(&path)?)?;
     let mut status = |name: &str, values: usize| -> Result<String, StepError> {
         // A schedule has no such field, so the program refuses both files.
@@ -399,11 +403,11 @@ fn native_request(attempt: &Attempt) -> Result<(), StepError> {
     let peers = attempt.peers()?;
     let length =
         usize::try_from(attempt.settings().delivery.read_bytes).map_err(io::Error::other)?;
-    let command = claude_scenarios::direct(attempt, SEND, "text");
+    let command = claude_scenarios::direct(attempt, SEND, SHORT_TEXT);
     let (output, ()) = peers::output_during(command, || peers.submit_large_request(length))?;
     step::require_result(SEND, &output, Outcome::Failed, DeliveryState::Failed)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    step::require(text.contains("0 bytes are left"), SEND, &text)?;
+    step::require(text.contains(NO_BYTES_LEFT), SEND, &text)?;
     peers.require_no_arrival()?;
     peers.finish()?;
     Ok(())
@@ -411,6 +415,8 @@ fn native_request(attempt: &Attempt) -> Result<(), StepError> {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::Case;
     use super::CaseEnd;
     use super::GROUPS;
@@ -430,11 +436,13 @@ mod tests {
 
     #[test]
     fn a_failed_group_keeps_the_results_of_the_others() {
+        let stopped = &GROUPS[1];
+        let stopped_names: Vec<_> = stopped.cases.iter().map(|&(name, _)| name).collect();
         let mut report = Report::new("limits");
         let run = super::add_results(
             [
                 passed("first", Ok(Run::new(Vec::new(), 1))),
-                GROUPS[1].failed(StepError::Thread),
+                stopped.failed(StepError::Thread),
                 passed("third", Err(StepError::Thread)),
                 passed("last", Ok(Run::new(Vec::new(), 2))),
             ],
@@ -446,21 +454,16 @@ mod tests {
             .iter()
             .map(|case| (case.name, matches!(case.end, CaseEnd::Passed)))
             .collect();
-        assert_eq!(
-            passed_cases,
-            [
-                ("first", true),
-                ("receipt-allowance", false),
-                ("restart", false),
-                ("third", true),
-                ("last", true),
-            ]
-        );
+        let expected: Vec<_> = iter::once(("first", true))
+            .chain(stopped_names.iter().map(|name| (*name, false)))
+            .chain([("third", true), ("last", true)])
+            .collect();
+        assert_eq!(passed_cases, expected);
         assert_eq!(
             report.failures,
             [
-                "receipt-allowance, restart: a thread of the scenario stopped",
-                "third: a thread of the scenario stopped",
+                format!("{}: {}", stopped_names.join(", "), StepError::Thread),
+                format!("third: {}", StepError::Thread),
             ]
         );
         assert!(report.result().is_err(), "{report:?}");

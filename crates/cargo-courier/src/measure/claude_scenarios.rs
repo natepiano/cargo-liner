@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 use std::thread;
@@ -11,8 +12,10 @@ use std::time::Instant;
 use super::attempt::Attempt;
 use super::child;
 use super::claim::ClaimFile;
+use super::constants::BUILDER_NAME;
 use super::constants::CLAUDE_ON;
-use super::constants::CODEX_THREAD;
+use super::constants::CODEX_CONVERSATION;
+use super::constants::FILL;
 use super::constants::GROUP_TEXT_BYTES;
 use super::constants::IDLE_TIME;
 use super::constants::LAST_CHECK;
@@ -42,6 +45,7 @@ use crate::constants::PROGRAM;
 use crate::constants::TO;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
+use crate::routing::CODEX_THREAD;
 use crate::send::TEXT;
 use crate::send::URGENT;
 use crate::transport::claude::SEND_LIMIT_FOLDER;
@@ -84,8 +88,8 @@ impl StoredDelivery {
     /// Stores the messages, and delivers all of them with one `wake` after the quiet period.
     fn run(&self, attempt: &Attempt, peers: &ClaudePeers<'_>) -> Result<Arrival, StepError> {
         for (name, bytes) in self.sends {
-            let text = "a".repeat(*bytes);
-            let words = [SEND, TO, "builder", TEXT, &text];
+            let text = FILL.repeat(*bytes);
+            let words = [SEND, TO, BUILDER_NAME, TEXT, &text];
             let output = attempt.run(name, &words, b"")?;
             step::require_result(name, &output, Outcome::Kept, DeliveryState::Saved)?;
         }
@@ -115,15 +119,14 @@ impl StoredDelivery {
 
 /// The command that sends the urgent `text` to builder and stores nothing.
 pub(super) fn direct(attempt: &Attempt, name: &str, text: &str) -> Command {
-    let words = [SEND, TO, "builder", URGENT, TEXT, text];
+    let words = [SEND, TO, BUILDER_NAME, URGENT, TEXT, text];
     attempt.command(name, &words)
 }
 
 /// The command that stores the urgent `text` for builder and then delivers it at once.
 pub(super) fn through_mailbox(attempt: &Attempt, name: &str, text: &str) -> Command {
     let mut command = direct(attempt, name, text);
-    let (variable, thread) = CODEX_THREAD;
-    command.env(variable, thread);
+    command.env(CODEX_THREAD, CODEX_CONVERSATION);
     command
 }
 
@@ -202,7 +205,7 @@ fn direct_run(
 ) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, settings)?;
     let peers = attempt.peers()?;
-    let command = direct(&attempt, SEND, &"a".repeat(SMALL_TEXT_BYTES));
+    let command = direct(&attempt, SEND, &FILL.repeat(SMALL_TEXT_BYTES));
     let (output, arrival) = deliver(&peers, command, recording)?;
     step::require_result(SEND, &output, Outcome::Sent, delivery_state)?;
     peers.finish()?;
@@ -234,11 +237,16 @@ pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
     let peers = attempt.peers()?;
     let pid = attempt.pid(LISTEN)?;
     let memory = |moment| -> Result<MemoryPoint, StepError> {
-        let LiveMemory { resident, added } = LiveMemory::of(pid)?;
+        let LiveMemory {
+            resident,
+            added,
+            swapped,
+        } = LiveMemory::of(pid)?;
         Ok(MemoryPoint {
             moment,
             resident_bytes: resident,
             added_bytes: added,
+            swapped_bytes: swapped,
         })
     };
     let start = memory("after its start")?;
@@ -246,7 +254,7 @@ pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
     let idle = memory("after the idle time")?;
     for number in 0..WAKES {
         if number.is_multiple_of(SEND_PLACES) {
-            remove_send_limit(&attempt)?;
+            remove_send_limit(&attempt.machine().state())?;
         }
         // Each text is different, because the program holds a text that comes again and again.
         let command = direct(&attempt, SEND, &format!("wake {number}"));
@@ -260,10 +268,10 @@ pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
     Ok(run)
 }
 
-/// Removes the times of the earlier messages, so the next ones need no wait.
-fn remove_send_limit(attempt: &Attempt) -> io::Result<()> {
-    let state_root = attempt.machine().state().join(PROGRAM);
-    match fs::remove_dir_all(state_root.join(SEND_LIMIT_FOLDER)) {
+/// Removes the times of the earlier messages from the state folder `state` of a machine, so the
+/// next messages need no wait.
+fn remove_send_limit(state: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(state.join(PROGRAM).join(SEND_LIMIT_FOLDER)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -274,7 +282,7 @@ fn remove_send_limit(attempt: &Attempt) -> io::Result<()> {
 pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, CLAUDE_ON)?;
     let peers = attempt.peers()?;
-    let command = through_mailbox(&attempt, SEND, &"a".repeat(SMALL_TEXT_BYTES));
+    let command = through_mailbox(&attempt, SEND, &FILL.repeat(SMALL_TEXT_BYTES));
     let (output, arrival) = deliver(&peers, command, Recording::Missing)?;
     // The submission was before this moment, so each check is due when its wait ends.
     let submitted = Instant::now();
@@ -299,4 +307,43 @@ pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let times = route_times(&run, ONE_MESSAGE, SEND, arrival, mailbox_time)?;
     run.routes.push(times);
     Ok(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+
+    use tempfile::TempDir;
+
+    use super::PROGRAM;
+    use super::SEND_LIMIT_FOLDER;
+    use crate::mailbox::MAILBOXES_FOLDER;
+
+    const KNOWN_FILE: &str = "known";
+
+    #[test]
+    fn only_the_send_limit_of_the_machine_is_removed() -> io::Result<()> {
+        let state = TempDir::new()?;
+        // A folder of the same name outside the folder of the program stays.
+        let removed = state.path().join(PROGRAM).join(SEND_LIMIT_FOLDER);
+        let kept = [
+            state.path().join(SEND_LIMIT_FOLDER),
+            state.path().join(PROGRAM).join(MAILBOXES_FOLDER),
+        ];
+        for folder in kept.iter().chain([&removed]) {
+            fs::create_dir_all(folder)?;
+            fs::write(folder.join(KNOWN_FILE), "")?;
+        }
+
+        // The second call has no folder to remove.
+        for _ in 0..2 {
+            super::remove_send_limit(state.path())?;
+            assert!(!removed.exists());
+            for folder in &kept {
+                assert!(folder.join(KNOWN_FILE).exists(), "{}", folder.display());
+            }
+        }
+        Ok(())
+    }
 }

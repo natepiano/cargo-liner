@@ -33,9 +33,10 @@ An option name has no short form: `--tex` is not `--text`.
 | --- | --- |
 | `--to <address>` | The recipient. This option is required. |
 | `--from <name>` | The sender name that the recipient sees |
+| `--id <ID>` | The ID of the message, for a repeat of the same command. See [Repeat a `send`](#repeat-a-send). |
 | `--text <text>` | The message |
 | `--file <path>` | The file that holds the message. `-` is the standard input. |
-| `--urgent` | Deliver the message without the wait for a group |
+| `--urgent` | Deliver the message without the wait for a group. A text that starts with `URGENT:` has the same effect. For a producer, a showrunner or a unit, so does `URGENT:`, `FAULT:`, `OUTAGE:` or `BLOCKED:` in upper or lower case. |
 | `--summary <text>` | Accepted from old command lines and not used |
 | `--human` | A person wrote the message |
 | `--machine <alias>` | Find the recipient on this machine |
@@ -47,6 +48,7 @@ With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
 A `--to` address of `user`, `uds:` or `worker:` is refused.
+A `session:` or `codex:` address needs the ID of a conversation, which is a lower-case UUID. Each other ID, such as `session:undefined`, is refused.
 A value that is the name of an option of the command needs the form `--summary=--urgent`. Only `--text` takes such a value as the next word.
 
 ## Results of `send`
@@ -64,30 +66,43 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 | The stored urgent message can be at the recipient, and the receipt checks ended with no proof | `PENDING` | `uncertain` |
 | The direct message can be at the recipient, and no proof came in time | `PENDING` | `unknown` |
 | Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
-| Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
-| The limit of messages to the recipient is reached for a direct message. Nothing was sent, and the first line gives the time from which the next message can go | `FAILED` | `failed` |
+| Proof exists that the message was not stored and did not go to the recipient. After a lost reply or with `--id`, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
+| The command with `--id` failed, but an earlier one can have stored the message | `PENDING` | `unknown` |
+| The limit of messages to the recipient is reached for a direct message without `--id`. Nothing was sent, and the first line gives the time from which the next message can go | `FAILED` | `failed` |
 | The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
 | The repeat rule held the copy | `HELD` | none |
 
-`SENT` means that the session of the recipient has the message. `SEND_STATE` says if the conversation read it (`confirmed`) or if only its input queue is proved to have it (`submitted`).
+`SENT` means that the session of the recipient has the message. With `confirmed`, the conversation recorded it. With `submitted`, only the input queue of the session is proved to have it.
 `submitted` does not prove that the conversation read the message. A complete write alone proves nothing, and its result is `PENDING`.
 The receipt checks use the time that is left of `courier.urgent.total_seconds` after the write, and it can be zero.
-After `SENT` with `submitted`, the message waits in the input queue of the session. The session can end before it reads the message. Do not send the message again.
-After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
+After `SENT` with `submitted`, the message waits in the input queue of the session. The session can end before it reads the message. Do not send the message again. `status` has no record of direct mail.
+After `PENDING`, do what `SEND_ACTION` says and do not send the message again. Only a [repeat](#repeat-a-send) of stored mail is safe.
 `status` knows only stored mail. For direct mail, ask the recipient.
-A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
+A `send` that is stopped before its end prints no result. The message can be stored or delivered. With `--id`, ask `status` for stored mail. For direct mail, or without `--id`, ask the recipient before you send it again.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 `courier.urgent.total_seconds` is the time limit of urgent mail.
-A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, and nothing is sent or stored.
+A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
+
+### Repeat a `send`
+
+`--id` gives the message its ID, so a program can repeat a `send` whose result it lost, or whose result is `PENDING`. The mailbox stores one message for one ID, and the repeat prints the stored result.
+This is safe only for mail that a mailbox stores. No mailbox stores direct mail, so a repeat of a direct message delivers it again. Do not repeat an urgent message to a conversation of the same agent program on the same machine. Ask the recipient.
+
+1. Make a new lower-case UUID of version 7 for each message. Another value gives `REFUSED`. The message has the time of its ID as its time.
+2. Repeat the same command with the same recipient, sender, options and text. Another message with the same ID gives `REFUSED`. Use a `staff:<id>` address, because the owner of a name can change.
+3. Repeat it only from the same conversation, and only while the recipient has the same machine, agent program and role. These facts give the route, so another route can store a second copy. If one of them changed, ask the recipient.
+4. Repeat it less than `courier.receipt.keep_hours` after the time of the ID. After that, a message with no stored result gives `REFUSED`. So does an ID whose time is more than `courier.clock.skew_seconds` later than the clock.
+
+With `--id`, a failure of the command does not prove that an earlier one stored nothing, so it gives `PENDING`. `REFUSED` tells only about this command. Ask `status --id` before you send the text with a new ID. When `status` has no record, ask the recipient, because the message can be direct mail that arrived.
 
 ### Limit of messages to a Claude conversation
 
 A Claude session silently drops messages that come too fast from one sender address. Thus the program limits its messages before it writes them.
 24 messages can go at once from one sender address to one conversation. After that, one more message can go each 3 seconds.
 The limit counts direct mail and stored mail together, and each try that is about to write counts.
-At the limit, nothing goes out. A stored message stays in the mailbox and goes later, and this uses no try. A direct message gives `FAILED`, and you can send it again from the time in the first line.
+At the limit, nothing goes out. A stored message stays in the mailbox and goes later, and this uses no try. A direct message gives `FAILED`, or `PENDING` with `--id`. This command sent nothing, and the next message can go from the time in the first line.
 The program keeps the limit in the folder `send_limit/` of the state folder. When this folder cannot be used, nothing goes out.
 The limit uses the clock of the machine. A clock that goes forward can free places too early, and the session can then drop a message.
 
@@ -111,7 +126,7 @@ The limit uses the clock of the machine. A clock that goes forward can free plac
 - The sender has no known name, or its conversation is not known. `--from` gives a name.
 - The routing index is absent or does not fit the staff record.
 
-An address that the program does not deliver to, such as `user`, gives `REFUSED`.
+An address that the program does not deliver to, such as `user`, gives `REFUSED`. So does a `session:` or `codex:` address whose ID is no lower-case UUID.
 
 ## `receive`
 
@@ -123,8 +138,10 @@ When the routing index is absent or does not fit the staff record, the command b
 The build uses the time limit and the read limit of the request, and its bytes count in `bytes_read` of the reply.
 A staff record above the read limit that is left is not read, and the old index stays. A `new` request then gives `failed`. Run `staff-index build` on the receiver.
 The same request two times stores one message.
+A `session:` or `codex:` address whose ID is no lower-case UUID gives `refused`.
 A sender that repeats a request must give it the kind `retry`. The kind `new` is only for a message that no earlier request stored.
 The answer to a `retry` request is `kept`, a stored result, `in_progress`, `no_record` or `unknown` with a reason.
+The stored results are `saved`, `claimed`, `confirmed` and `delivery_failed`, which has the time of the failure. `failed` says only that this request stored nothing.
 A question for the result never gives `kept` or `in_progress`.
 The answer to a `retry` request never says that the message was refused or failed because of the repeated request itself.
 A header that the command cannot read gives `unknown`.
@@ -258,8 +275,8 @@ It reads the index in the folder of the record and writes nothing.
 | --- | --- |
 | `<name>` | The staff member with this current or former name, in upper or lower case |
 | `staff:<id>` | The staff member with this ID |
-| `session:<id>` | The Claude conversation with this ID |
-| `codex:<id>` | The Codex conversation with this ID |
+| `session:<id>` | The Claude conversation with this ID, which is a lower-case UUID |
+| `codex:<id>` | The Codex conversation with this ID, which is a lower-case UUID |
 
 `machine` is the machine in the staff record.
 A conversation that no staff member has can be on another machine or absent. Its line has `assumed_machine` in place of `machine`.
@@ -269,6 +286,7 @@ Each of these addresses gives `REFUSED`:
 - The address of a worker.
 - A staff member whose row gives no agent family or no known machine.
 - An address of a form that the program does not deliver to, such as `user`.
+- A conversation address whose ID is no lower-case UUID, such as `session:undefined`.
 
 An index that is absent or does not fit the record gives `FAILED`.
 
@@ -281,7 +299,7 @@ With no `XDG_RUNTIME_DIR`, it is `run` in the state folder `$XDG_STATE_HOME/carg
 
 A delivery searches the Claude session records for the process of the recipient. One search accepts at most 256 records with 131,072 bytes together.
 Above a limit, nothing goes out, and the cause names the limit. This does not mean that the recipient has no process.
-Direct mail then gives `FAILED`. Above the byte limit, stored mail stays in the mailbox and goes later, and this uses no try.
+Direct mail then gives `FAILED`, or `PENDING` with `--id`. Above the byte limit, stored mail stays in the mailbox and goes later, and this uses no try.
 
 ### `listen`
 
@@ -376,7 +394,7 @@ No mailbox stores a direct message. With no proof that the conversation read it 
 | --- | ---: | --- |
 | `SENT` | 0 | The session of the recipient has the message. `SEND_STATE` says if it is proved that the conversation read the message. |
 | `KEPT` | 0 | The mailbox has the complete message and a recovery deadline. |
-| `REFUSED` | 2 | Rejected before any write. Nothing is kept. |
+| `REFUSED` | 2 | Rejected before any write. This command kept nothing. |
 | `FAILED` | 3 | Proof exists that the destination did not accept the message. |
 | `HELD` | 4 | The repeat rule held this copy. |
 | `PENDING` | 5 | The program does not know the outcome. A second send can make a duplicate. |
@@ -466,6 +484,7 @@ Each run has one row for each command and one row for the sum. The processor tim
 - `Read` and `Written` are the counts of the system. They include the line with which the command gives its own count to `measure`, but not the bytes that it took from a socket.
 - `Counted` is the count of the program itself. It also has the bytes from a socket and the text of `--text`. The bytes that no reader counts are the unused input of `listen`, the error text of a timer program that failed, and the data that macOS gives about a process.
 
+`measure` gives each of its commands the variable `COURIER_MEASURE_FILE`. When it is set, each command adds one line to that file at its end: its process ID and its count of the bytes that it read.
 A count can be incomplete. The report then gives the reason and no number, and each sum with that count is incomplete too.
 
 - On macOS, `Read` and `Written` are always incomplete, because the system does not give them.
@@ -475,4 +494,5 @@ A count can be incomplete. The report then gives the reason and no number, and e
 ## Memory of a helper
 
 The memory of a helper is the memory that one idle `listen` process adds to the machine.
-On Linux it is `Pss` in `/proc/<pid>/smaps_rollup`. On macOS it is the physical footprint of the process.
+On Linux it is `Pss` in `/proc/<pid>/smaps_rollup`. `Pss` has no pages in swap, so the report gives `SwapPss` in its own column. The complete memory is the sum of both.
+On macOS it is the physical footprint of the process, which has the compressed pages and the pages in swap. The system does not give them apart, so the column gives that reason and no number.
