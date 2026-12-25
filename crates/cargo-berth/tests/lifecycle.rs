@@ -980,6 +980,21 @@ fn an_amend_that_drops_an_accepted_file_keeps_the_protected_checkpoint() {
 }
 
 #[test]
+fn an_amend_that_adds_an_unreserved_file_protects_it_until_it_lands() {
+    reanchoring::an_amend_that_adds_an_unreserved_file_protects_it_until_it_lands();
+}
+
+#[test]
+fn a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_file() {
+    reanchoring::a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_file();
+}
+
+#[test]
+fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
+    reanchoring::a_release_names_the_file_that_stops_the_move_to_an_amended_commit();
+}
+
+#[test]
 fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint() {
     reanchoring::a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint();
 }
@@ -1052,6 +1067,16 @@ fn transient_mapped_comparison_failure_preserves_the_rewrite_for_retry() {
 #[test]
 fn transient_old_phase_read_failure_preserves_the_rewrite_for_retry() {
     reanchoring::transient_old_phase_read_failure_preserves_the_rewrite_for_retry();
+}
+
+#[test]
+fn a_failed_read_of_the_rewritten_files_preserves_the_rewrite_for_retry() {
+    reanchoring::a_failed_read_of_the_rewritten_files_preserves_the_rewrite_for_retry();
+}
+
+#[test]
+fn a_failed_read_of_the_lower_commits_preserves_the_rewrite_for_retry() {
+    reanchoring::a_failed_read_of_the_lower_commits_preserves_the_rewrite_for_retry();
 }
 
 #[test]
@@ -2571,7 +2596,9 @@ mod merge_extent {
     use super::integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT;
     use super::integration_templates::LONE_PHASE_AFTER_TARGET_MERGES;
     use super::integration_templates::LONE_UNIT_AFTER_FIRST_RELEASE;
+    use super::integration_templates::LONE_UNIT_AFTER_SECOND_RELEASE;
     use super::integration_templates::LONE_UNIT_WITH_FOREIGN_FILE;
+    use super::integration_templates::LONE_UNIT_WITH_ONE_FILE_LANDED;
     use super::integration_templates::LONE_UNIT_WITH_PHASE_WORK;
     use super::integration_templates::MERGED_TRUNK_ONLY;
     use super::integration_templates::MERGED_TRUNK_WITH_OWN_WORK;
@@ -2593,6 +2620,7 @@ mod merge_extent {
     use super::integration_templates::TRUNK_CHECKPOINT_WITH_LATER_WORK;
     use super::integration_templates::TWO_OUTSTANDING_IN_ONE_CHECKOUT;
     use super::integration_templates::berth;
+    use super::loose_refs;
 
     /// The built binary is also the only berth executable git hooks may invoke.
     const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -7036,6 +7064,27 @@ mod merge_extent {
         });
     }
 
+    /// One commit has both files, and each file lands in its own commit of the target. The release
+    /// ends the reservation only after the second landing.
+    #[test]
+    fn a_release_ends_after_each_file_of_one_commit_landed_in_its_own_commit() {
+        let (repo, holder, id) = phase_fixture(LONE_UNIT_WITH_ONE_FILE_LANDED);
+        let has_ended = || {
+            events(repo.root())
+                .iter()
+                .any(|event| event["op"] == "release" && event["reservation_id"] == id)
+        };
+        open_release(&holder, &id);
+        assert!(!has_ended());
+
+        let take = ["checkout", "--quiet", CHECKPOINT_LANE, "--", "other.rs"];
+        repo.git(repo.root(), &take);
+        repo.git(repo.root(), &["commit", "--quiet", "-m", "other.rs"]);
+        repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
+        succeed(&berth(&holder, &["release", &id, "--json"], FIRST_RUN));
+        assert!(has_ended());
+    }
+
     /// The first unit committed the file, so its reservation waits for the file, although a
     /// different unit holds it.
     #[test]
@@ -7197,6 +7246,39 @@ mod merge_extent {
         assert_message_names(&open_release(&holder, &id), &[&release_later, &claim_next]);
     }
 
+    /// The release protects only the kept tip. A message names HEAD only while HEAD has commits
+    /// that did not land and that the tip does not contain.
+    #[test]
+    fn a_second_release_names_a_head_that_does_not_contain_the_protected_tip() {
+        let (repo, id, tip) = checkpoint_fixture(LONE_UNIT_AFTER_SECOND_RELEASE);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let retention_ref = format!("{RETENTION_REF_PREFIX}{id}");
+        let protected_tip = || loose_refs::read_loose_ref(repo.root(), &retention_ref);
+        for protected_head in ["HEAD~1", "main"] {
+            repo.git(&holder, &["switch", "--quiet", "--detach", protected_head]);
+            let response = open_release(&holder, &id);
+            assert_eq!(protected_tip(), tip);
+            assert!(
+                !response
+                    .to_string()
+                    .contains("does not contain protected tip"),
+                "{protected_head}: {response}"
+            );
+        }
+
+        commit(&holder, "later.rs", "work beside the protected tip\n");
+        let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let response = open_release(&holder, &id);
+        assert_eq!(protected_tip(), tip);
+        assert_message_names(
+            &response,
+            &[
+                &format!("HEAD {head} does not contain protected tip {tip}"),
+                &format!("put them directly on {tip}. Then run `cargo-berth release {id}`"),
+            ],
+        );
+    }
+
     /// The other branch is the first parent of the merge, and it left `main` before the claim.
     #[test]
     fn first_release_refuses_a_file_of_commits_that_do_not_continue_from_the_claim() {
@@ -7211,9 +7293,16 @@ mod merge_extent {
 
         let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
         assert_eq!(release.status.code(), Some(USAGE_ERROR_EXIT_CODE));
-        let cause = format!("commit {foreign} does not continue from the start commit");
-        assert_message_names(&json(&release), &[&cause, "early.rs"]);
         assert_stage(&repo, &id, "active");
+        assert_message_names(
+            &json(&release),
+            &[
+                &format!("commit {foreign} does not continue from the start commit"),
+                "early.rs",
+                &format!("run `cargo-berth release {id} --keep-work --why <why>`"),
+                &format!("run `cargo-berth release {id} --abandon --why <why>`"),
+            ],
+        );
     }
 
     /// A root commit has no first parent, so each file in it is a changed file.
@@ -10370,6 +10459,20 @@ mod merge_extent {
             assert_unlanded_work_is_kept(&fixture, &refused, &id, &saved);
         }
         assert_board_stage(&fixture, &id, "outstanding");
+    }
+
+    /// The stale checkpoint is the only reservation. It uses no slot, so a new claim fits the
+    /// limit, and the checkpoint keeps its work.
+    #[test]
+    fn a_claim_at_the_limit_is_granted_beside_a_stale_checkpoint() {
+        let fixture = Repository::new();
+        limit_to_one_reservation(&fixture);
+        let saved = save_checkpoint(&fixture);
+        delete_claim_branch(&fixture.holder);
+        age_claims(fixture.trunk());
+        let granted = claim(&fixture.outsider, "file:new.rs", SECOND_RUN);
+        assert_board_stage(&fixture, &granted, "active");
+        assert_board_stage(&fixture, &saved, "outstanding");
     }
 
     /// The target changed the landed line again, so only its history proves the landing. The file

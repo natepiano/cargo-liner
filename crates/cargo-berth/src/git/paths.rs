@@ -82,6 +82,7 @@ pub(crate) fn commit_range_touches_only(
             GIT_NAME_ONLY_ARG,
             GIT_NUL_TERMINATED_ARG,
             GIT_NO_RENAMES_ARG,
+            GIT_NO_SHOW_SIGNATURE_ARG,
             GIT_FIRST_PARENT_MERGE_DIFF_ARG,
             &range,
             GIT_PATHSPEC_SEPARATOR,
@@ -915,6 +916,7 @@ fn read_commit_paths<'argument>(
         GIT_NO_RENAMES_ARG,
         GIT_FIRST_PARENT_MERGE_DIFF_ARG,
         GIT_ROOT_ARG,
+        GIT_NO_SHOW_SIGNATURE_ARG,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1388,12 +1390,13 @@ pub(crate) fn incursion_path_log(
 ) -> Result<GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
-    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 8);
+    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 9);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
         GIT_DENSE_COMBINED_ARG.to_owned(),
         record_format,
         target.to_string(),
@@ -1473,11 +1476,14 @@ mod tests {
     use super::GitText;
     use super::checkout_imported_linear_candidate;
     use super::commit_range_touches_only;
+    use super::first_parent_commit_paths;
     use super::merge_bases;
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::unlanded_commit_paths_fit;
     use crate::git;
+    use crate::git::ScopedPatchComparison;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1486,6 +1492,7 @@ mod tests {
     use crate::git::reachability::MergeTreeReply;
     use crate::git::reachability::MergeTreeStatus;
     use crate::git::refs;
+    use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
 
@@ -1726,6 +1733,56 @@ mod tests {
         assert!(unowned_paths.iter().any(|finding| {
             finding.path == path && finding.check() == CheckpointOwnershipCheck::OrdinaryCommit
         }));
+        Ok(())
+    }
+
+    /// Git writes the reply of the signature program into each log when `log.showSignature` is set.
+    #[test]
+    fn a_signed_commit_does_not_change_the_reads_of_a_log() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        fixture.write(PRIMARY_PATH, "protected change\n")?;
+        let protected_tip = fixture.commit("protected change")?;
+        let git_text = |arguments: &[&str]| -> FixtureResult<String> {
+            let reply = git::command::query(root, arguments)?.success()?;
+            Ok(String::from_utf8(reply.output.stdout)?.trim().to_owned())
+        };
+        let tree_id = git_text(&["rev-parse", "HEAD^{tree}"])?;
+        let start = &fixture.phase_start_head;
+        let identity = "Test User <test@example.com> 0 +0000";
+        fixture.write(
+            "signed-commit",
+            &format!(
+                "tree {tree_id}\nparent {start}\nauthor {identity}\ncommitter {identity}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\nsigned commit\n"
+            ),
+        )?;
+        let signed: GitObjectId =
+            git_text(&["hash-object", "-t", "commit", "-w", "signed-commit"])?.parse()?;
+        fixture.git(&["config", "log.showSignature", "true"])?;
+        // `cat` refuses the options of a signature program, so it writes an error text.
+        fixture.git(&["config", "gpg.program", "cat"])?;
+
+        let commits = first_parent_commit_paths(root, start, &signed, &[])
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| (&commit.id, commit.paths.as_slice()))
+                .collect::<Vec<_>>(),
+            [(&signed, &[PRIMARY_PATH.as_bytes().to_vec()][..])]
+        );
+        let touches_only_primary = commit_range_touches_only(root, start, &signed, |path| {
+            Ok(path == PRIMARY_PATH.as_bytes())
+        });
+        assert!(matches!(touches_only_primary, Ok(true)));
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&[PRIMARY_PATH])?,
+                &protected_tip,
+                &signed
+            )?,
+            ScopedPatchComparison::Equivalent
+        );
         Ok(())
     }
 

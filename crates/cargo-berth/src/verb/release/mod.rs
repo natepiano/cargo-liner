@@ -524,9 +524,13 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                     Some(CheckpointEvidenceStep::PathScope) => Some(
                         "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
                     ),
-                    Some(CheckpointEvidenceStep::PhaseLine) => Some(
-                        "Put your own commits directly on the start commit, for example with `git rebase --onto`.",
-                    ),
+                    Some(CheckpointEvidenceStep::PhaseLine) => {
+                        let _ = write!(
+                            message,
+                            " Put your own commits directly on the start commit, for example with `git rebase --onto`. Then run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
+                        );
+                        None
+                    },
                     _ => Some("Restore the checkpoint evidence."),
                 },
                 CheckpointRefusal::UnsupportedGit { .. } => {
@@ -1803,16 +1807,23 @@ fn resnapshot_operation(
     let Ok(head) = repository.head_object_id() else {
         return SecondCheckpoint::UNCHANGED;
     };
-    let repository_root = repository.repository_root();
-    if head == protected_tip.as_ref()
-        || !matches!(
-            git::reachability(repository_root, protected_tip.as_ref(), head),
-            Ok(Reachability::Ancestor)
-        )
-    {
+    let reservation_id = reservation.id();
+    if head == protected_tip.as_ref() {
         return SecondCheckpoint::UNCHANGED;
     }
-    let reservation_id = reservation.id();
+    match git::reachability(repository.repository_root(), protected_tip.as_ref(), head) {
+        Ok(Reachability::Ancestor) => {},
+        Ok(Reachability::NotAncestor) => {
+            return separate_head_checkpoint(
+                release_repository_context,
+                reservation,
+                protected_tip,
+                head,
+                current_trunk,
+            );
+        },
+        Ok(Reachability::ObjectUnknown) | Err(_) => return SecondCheckpoint::UNCHANGED,
+    }
     let reservations = release_repository_context.reservations;
     let later = reservation::phase_boundary::later_checkpoint(
         repository,
@@ -1872,6 +1883,57 @@ fn resnapshot_operation(
     );
     append.prerequisites.extend(widen);
     SecondCheckpoint::Moved(Box::new(append))
+}
+
+/// Keep the protected tip when `head` does not contain it. A notice names `head` when it has
+/// commits that did not land and that the protected tip does not contain. If a rewrite of the
+/// protected commits waits, another notice names the cause.
+fn separate_head_checkpoint(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    head: &GitObjectId,
+    current_trunk: &GitObjectId,
+) -> SecondCheckpoint {
+    let ReleaseRepositoryContext {
+        repository,
+        repository_trunk,
+        reservations,
+        ..
+    } = release_repository_context;
+    let protected_tip_contains_head = matches!(
+        git::reachability(repository.repository_root(), head, protected_tip.as_ref()),
+        Ok(Reachability::Ancestor)
+    );
+    if protected_tip_contains_head
+        || !reservation::phase_boundary::has_unlanded_commits(
+            repository,
+            head,
+            current_trunk,
+            repository_trunk,
+        )
+    {
+        return SecondCheckpoint::UNCHANGED;
+    }
+    let reservation_id = reservation.id();
+    let waiting_rewrite = reconcile::waiting_rewrite_refusal(
+        repository,
+        reservations,
+        reservation,
+        current_trunk,
+        repository_trunk,
+    )
+    .map(|refusal| kept_tip::waiting_rewrite_notice(&refusal, reservation_id, protected_tip));
+    SecondCheckpoint::Kept {
+        notices: waiting_rewrite
+            .into_iter()
+            .chain([kept_tip::separate_head_notice(
+                head,
+                reservation_id,
+                protected_tip,
+            )])
+            .collect(),
+    }
 }
 
 fn released_evidence_plan(

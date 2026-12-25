@@ -10,8 +10,10 @@ use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::pending_markers;
 use serde_json::Value;
 use tempfile::TempDir;
 use tempfile::tempdir;
@@ -32,6 +34,9 @@ use super::reanchoring_templates::ACTIVE_BEFORE_OTHER_REBASE;
 use super::reanchoring_templates::APPLY_CONFLICTED_CHECKPOINT;
 use super::reanchoring_templates::APPLY_SIDE_BRANCH_CHECKPOINT;
 use super::reanchoring_templates::APPLY_UNINTERRUPTED_CHECKPOINT;
+use super::reanchoring_templates::CHECKPOINT_ABOVE_LATER_COMMIT;
+use super::reanchoring_templates::CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE;
+use super::reanchoring_templates::CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE;
 use super::reanchoring_templates::CHECKPOINT_BEFORE_OTHER_REBASE;
 use super::reanchoring_templates::CONFLICTING_TWO_HUNK_CHECKPOINT;
 use super::reanchoring_templates::CONTINUED_SPLIT_RETENTION;
@@ -44,7 +49,6 @@ use super::reanchoring_templates::DRAINED_SPLIT_SWITCHED_CHECKPOINT;
 use super::reanchoring_templates::DrainedSplitCheckpointState;
 use super::reanchoring_templates::LOWER_FIRST_SPLIT;
 use super::reanchoring_templates::ONE_HUNK_CHECKPOINT;
-use super::reanchoring_templates::PENDING_PREFIX;
 use super::reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
@@ -91,10 +95,15 @@ impl RewriteFixture {
 
     /// The recorded `ONE_HUNK_CHECKPOINT` and the id of its outstanding reservation.
     fn one_hunk_checkpoint() -> (Self, String) {
-        let fixture = Self::from_repository(ONE_HUNK_CHECKPOINT.instantiate());
-        let reanchoring_templates::SplitPhaseState { id, .. } =
-            reanchoring_templates::read_state(fixture.root());
-        (fixture, id)
+        let (fixture, state) = Self::released_phase(ONE_HUNK_CHECKPOINT);
+        (fixture, state.id)
+    }
+
+    /// Copy `template`. Return its outstanding reservation and the tip of the release.
+    fn released_phase(template: LedgerTemplate) -> (Self, reanchoring_templates::SplitPhaseState) {
+        let fixture = Self::from_repository(template.instantiate());
+        let state = reanchoring_templates::read_state(fixture.root());
+        (fixture, state)
     }
 
     fn root(&self) -> &Path { self.repository.path() }
@@ -128,7 +137,7 @@ impl RewriteFixture {
             "committed hook must not undo the amend: {}",
             String::from_utf8_lossy(&amended.stderr)
         );
-        let markers = reanchoring_templates::pending_markers(self.root());
+        let markers = pending_markers(self.root());
         assert_eq!(
             markers.len(),
             1,
@@ -250,6 +259,111 @@ pub(super) fn an_amend_that_drops_an_accepted_file_keeps_the_protected_checkpoin
     reanchoring_templates::board(fixture.root());
     assert_eq!(retained_tip(&fixture, &id), old_tip);
     assert_release_names_the_accepted_file(&fixture, &id);
+}
+
+/// The amend adds a file that the reservation does not hold. A landing without this file does not
+/// end the reservation, and the saved commit keeps the file after the user deletes the branch.
+pub(super) fn an_amend_that_adds_an_unreserved_file_protects_it_until_it_lands() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE);
+    assert_ne!(fixture.head(), old_tip);
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), fixture.head());
+    let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+    assert_reservation_open(&release);
+
+    GIT.run_without_hooks(
+        fixture.root(),
+        ["checkout", "--quiet", "holder", "--", "phase.txt"],
+    );
+    GIT.run_without_hooks(
+        fixture.root(),
+        ["commit", "--quiet", "-m", "land only the reserved file"],
+    );
+    GIT.run_without_hooks(&fixture.holder, ["switch", "--quiet", "--detach", "main"]);
+    let settled = reanchoring_templates::board(fixture.root());
+    assert_eq!(
+        reanchoring_templates::snapshot(&settled, &id)["lifecycle"]["stage"],
+        "outstanding",
+        "{settled}"
+    );
+    GIT.run_without_hooks(fixture.root(), ["branch", "--quiet", "-D", "holder"]);
+    let saved_file = format!("{RETENTION_REF_PREFIX}{id}:new.txt");
+    assert_eq!(
+        GIT.stdout(fixture.root(), ["show", &saved_file]).trim(),
+        "work without a reservation"
+    );
+    let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+    assert_reservation_open(&release);
+    let response = json_output(&release);
+    assert!(
+        response["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("new.txt")),
+        "{response}"
+    );
+}
+
+/// The rebase puts a later commit below the released commit. A landing of only the reserved file
+/// does not end the reservation. A later landing of the other file ends it.
+pub(super) fn a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_file() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, .. }) =
+        RewriteFixture::released_phase(CHECKPOINT_ABOVE_LATER_COMMIT);
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), fixture.head());
+
+    for (file, ends) in [("phase.txt", false), ("new.txt", true)] {
+        GIT.run_without_hooks(
+            fixture.root(),
+            ["checkout", "--quiet", "holder", "--", file],
+        );
+        GIT.run_without_hooks(fixture.root(), ["commit", "--quiet", "-m", file]);
+        GIT.run_without_hooks(&fixture.holder, ["switch", "--quiet", "--detach", "main"]);
+        let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+        if ends {
+            assert!(
+                release.status.success(),
+                "{file}: {}",
+                json_output(&release)
+            );
+        } else {
+            assert_reservation_open(&release);
+        }
+        let ended = journal_events(fixture.root())
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == id);
+        assert_eq!(ended, ends, "{file}");
+    }
+}
+
+/// The start of the latest checkpoint in the journal.
+fn latest_phase_start(fixture: &RewriteFixture, id: &str) -> Value {
+    journal_events(fixture.root())
+        .iter()
+        .rev()
+        .find(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
+        .expect("the checkpoint should move")["snapshot"]["phase_start_head"]
+        .clone()
+}
+
+/// A reservation cannot hold a name with a backslash, so the checkpoint cannot accept the file.
+pub(super) fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE);
+    assert_ne!(fixture.head(), old_tip);
+
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+    assert_reservation_open(&release);
+    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("release message");
+    let cause = format!("did not move reservation {id} to its rewritten commits");
+    assert!(
+        message.contains(&cause) && message.contains(r#""bad\\name.txt""#),
+        "{message}"
+    );
 }
 
 /// Two commits change the accepted file, and the rebase drops the last of them. The file is still a
@@ -378,7 +492,7 @@ pub(super) fn side_branch_creation_during_stopped_apply_rebase_preserves_checkpo
     let rewritten_first = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD^"]);
     assert_ne!(rewritten_tip, old_tip);
     assert_eq!(GIT.stdout(&fixture.holder, ["rev-parse", "HEAD^^"]), trunk);
-    let markers = reanchoring_templates::pending_markers(fixture.root());
+    let markers = pending_markers(fixture.root());
     assert_eq!(
         markers.len(),
         1,
@@ -459,10 +573,7 @@ fn create_side_branch_during_stopped_apply(
             .trim(),
         ""
     );
-    assert_eq!(
-        reanchoring_templates::pending_markers(fixture.root()),
-        [] as [PathBuf; 0]
-    );
+    assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
     fs::write(observation.join("hooks"), "").expect("branch observation should start empty");
     let created = observed_apply_command(fixture, observation)
         .args(["branch", "side"])
@@ -495,7 +606,7 @@ fn create_side_branch_during_stopped_apply(
         "side creation must not error a managed hook: {hooks}"
     );
     assert!(
-        reanchoring_templates::pending_markers(fixture.root()).is_empty(),
+        pending_markers(fixture.root()).is_empty(),
         "side creation must not capture a rewrite"
     );
 }
@@ -523,10 +634,7 @@ fn apply_rebase_reanchors_checkpoint(progress: ApplyRebaseProgress) {
     } = reanchoring_templates::read_state(fixture.root());
     reanchoring_templates::assert_unreserved_file_is_not_declared(fixture.root(), &id);
     assert_ne!(trunk, old_start);
-    assert_eq!(
-        reanchoring_templates::pending_markers(fixture.root()),
-        [] as [PathBuf; 0]
-    );
+    assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
 
     let observation = tempdir().expect("apply hook observation directory should exist");
     complete_observed_apply_rebase(&fixture, observation.path(), progress, &trunk);
@@ -547,7 +655,7 @@ fn apply_rebase_reanchors_checkpoint(progress: ApplyRebaseProgress) {
     let rewritten_tip = fixture.head();
     assert_ne!(rewritten_tip, old_tip);
     assert_eq!(GIT.stdout(&fixture.holder, ["rev-parse", "HEAD^"]), trunk);
-    let markers = reanchoring_templates::pending_markers(fixture.root());
+    let markers = pending_markers(fixture.root());
     assert_eq!(
         markers.len(),
         1,
@@ -613,10 +721,7 @@ fn complete_observed_apply_rebase(
                     .trim(),
                 trunk
             );
-            assert_eq!(
-                reanchoring_templates::pending_markers(fixture.root()),
-                [] as [PathBuf; 0]
-            );
+            assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
             fs::write(
                 fixture.holder.join("unreserved.txt"),
                 "trunk addition\nholder addition\n",
@@ -684,16 +789,10 @@ pub(super) fn aborted_rebase_does_not_leave_a_rewrite_marker() {
         old_tip: old_head,
     } = reanchoring_templates::read_state(fixture.root());
     fixture.stop_rebase();
-    assert_eq!(
-        reanchoring_templates::pending_markers(fixture.root()),
-        [] as [PathBuf; 0]
-    );
+    assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
     GIT.run(&fixture.holder, ["rebase", "--abort"]);
     assert_eq!(fixture.head(), old_head);
-    assert_eq!(
-        reanchoring_templates::pending_markers(fixture.root()),
-        [] as [PathBuf; 0]
-    );
+    assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
     assert!(
         !journal_events(fixture.root())
             .iter()
@@ -763,7 +862,7 @@ pub(super) fn pruned_unneeded_rewrite_pair_does_not_prevent_marker_retirement() 
     let fixture = RewriteFixture::from_repository(UNRESERVED_REBASE_PREFIX.instantiate());
     let old_tip: String = reanchoring_templates::read_state(fixture.root());
     GIT.run(&fixture.holder, ["rebase", "main"]);
-    let markers = reanchoring_templates::pending_markers(fixture.root());
+    let markers = pending_markers(fixture.root());
     assert_eq!(markers.len(), 1, "real rebase must capture its map");
     let marker: Value = serde_json::from_slice(&fs::read(&markers[0]).expect("marker should read"))
         .expect("marker should decode");
@@ -783,10 +882,7 @@ pub(super) fn pruned_unneeded_rewrite_pair_does_not_prevent_marker_retirement() 
         "fixture must actually prune the old mapped commit"
     );
     let observed = reanchoring_templates::board(fixture.root());
-    assert!(
-        reanchoring_templates::pending_markers(fixture.root()).is_empty(),
-        "{observed}"
-    );
+    assert!(pending_markers(fixture.root()).is_empty(), "{observed}");
     assert_eq!(
         observed["payload"]["data"]["recovered_bypasses_this_invocation"],
         serde_json::json!([])
@@ -1030,7 +1126,7 @@ fn assert_split_keeps_both_hunks(workflow: SplitWorkflow, stage: SplitReservatio
         expected_start,
         split_tip,
     } = reanchoring_templates::read_state(fixture.root());
-    let markers = reanchoring_templates::pending_markers(fixture.root());
+    let markers = pending_markers(fixture.root());
     assert_eq!(
         markers.len(),
         1,
@@ -1179,7 +1275,7 @@ fn assert_upper_checkpoint_survives_stacked_split(order: StackedBranchWriteOrder
         GIT.stdout(&fixture.holder, ["rev-parse", "lower"]),
         split_tip
     );
-    let mut markers = reanchoring_templates::pending_markers(fixture.root());
+    let mut markers = pending_markers(fixture.root());
     markers.sort();
     assert_eq!(markers.len(), 2, "each branch must capture its own event");
     let first: Value = serde_json::from_slice(&fs::read(&markers[0]).expect("marker should read"))
@@ -1401,6 +1497,31 @@ pub(super) fn transient_old_phase_read_failure_preserves_the_rewrite_for_retry()
     assert_transient_rewrite_failure_is_retryable(RewriteReadFailure::OldPhaseRange);
 }
 
+pub(super) fn a_failed_read_of_the_rewritten_files_preserves_the_rewrite_for_retry() {
+    assert_transient_rewrite_failure_is_retryable(RewriteReadFailure::RewrittenFiles);
+}
+
+pub(super) fn a_failed_read_of_the_lower_commits_preserves_the_rewrite_for_retry() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, .. }) =
+        RewriteFixture::released_phase(CHECKPOINT_ABOVE_LATER_COMMIT);
+    let markers = pending_markers(fixture.root());
+    assert_eq!(
+        markers.len(),
+        1,
+        "the rebase should leave one marker: {markers:?}"
+    );
+    assert_failed_rewrite_read_is_retried(
+        &fixture,
+        &id,
+        &markers[0],
+        RewriteReadFailure::LowerCommits,
+    );
+    assert_eq!(
+        latest_phase_start(&fixture, &id),
+        loose_refs::read_loose_ref(fixture.root(), "refs/heads/main")
+    );
+}
+
 pub(super) fn created_commit_read_failure_errors_capture_without_writing_a_marker() {
     assert_capture_read_failure_writes_no_marker(CaptureReadFailure::CreatedCommits);
 }
@@ -1486,7 +1607,7 @@ fn assert_capture_read_failure_writes_no_marker(failure: CaptureReadFailure) {
         String::from_utf8_lossy(&continued.stderr)
     );
     assert!(
-        reanchoring_templates::pending_markers(fixture.root()).is_empty(),
+        pending_markers(fixture.root()).is_empty(),
         "failed capture must not store an empty created set"
     );
     assert_eq!(retained_tip(&fixture, &id), old_tip);
@@ -1557,16 +1678,20 @@ exit "$result"
 enum RewriteReadFailure {
     MappedComparison,
     OldPhaseRange,
+    RewrittenFiles,
+    LowerCommits,
 }
 
 fn assert_transient_rewrite_failure_is_retryable(failure: RewriteReadFailure) {
     let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
-    let old_tip = retained_tip(&fixture, &id);
     let marker = fixture.deferred_amend("one", "base");
-    let wrapper_directory = tempdir().expect("Git wrapper directory should exist");
-    let wrapper = wrapper_directory.path().join("git");
-    let failure_log = wrapper_directory.path().join("failed-rewrite-read");
-    fs::write(&wrapper, r#"#!/bin/sh
+    assert_failed_rewrite_read_is_retried(&fixture, &id, &marker, failure);
+    reanchoring_templates::assert_latest_anchors(&fixture, &id, &fixture.head());
+}
+
+/// Write a `git` program that fails one selected read and passes the others to Git.
+fn write_git_with_failed_rewrite_read(wrapper: &Path) {
+    fs::write(wrapper, r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ]; then
     fail_read=false
     case "$CARGO_BERTH_TEST_REWRITE_READ_FAILURE" in
@@ -1580,6 +1705,16 @@ if [ "$1" = "--no-optional-locks" ]; then
                 fail_read=true
             fi
             ;;
+        rewritten_files)
+            case "$* " in
+                *cargo-berth-range-commit*"..$CARGO_BERTH_TEST_MAPPED_TIP "*) fail_read=true ;;
+            esac
+            ;;
+        lower_commits)
+            if [ "$2" = "rev-list" ] && [ "$4" = "^$CARGO_BERTH_TEST_OLD_PHASE_START" ]; then
+                fail_read=true
+            fi
+            ;;
     esac
     if [ "$fail_read" = true ]; then
         printf '%s\n' "$*" >> "$CARGO_BERTH_TEST_REWRITE_FAILURE_LOG"
@@ -1589,8 +1724,22 @@ if [ "$1" = "--no-optional-locks" ]; then
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#).expect("Git wrapper should write");
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+    fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755))
         .expect("Git wrapper should execute");
+}
+
+/// Run the board with one failed read. The checkpoint and `marker` stay. The next board moves the
+/// checkpoint.
+fn assert_failed_rewrite_read_is_retried(
+    fixture: &RewriteFixture,
+    id: &str,
+    marker: &Path,
+    failure: RewriteReadFailure,
+) {
+    let old_tip = retained_tip(fixture, id);
+    let wrapper_directory = tempdir().expect("Git wrapper directory should exist");
+    write_git_with_failed_rewrite_read(&wrapper_directory.path().join("git"));
+    let failure_log = wrapper_directory.path().join("failed-rewrite-read");
     let original_path = std::env::var_os("PATH").expect("PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(wrapper_directory.path().to_path_buf())
@@ -1601,6 +1750,8 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
     let failing_read = match failure {
         RewriteReadFailure::MappedComparison => "comparison",
         RewriteReadFailure::OldPhaseRange => "old_phase",
+        RewriteReadFailure::RewrittenFiles => "rewritten_files",
+        RewriteReadFailure::LowerCommits => "lower_commits",
     };
     let failed = berth_command(BERTH_EXECUTABLE)
         .args(["board", "--json"])
@@ -1612,6 +1763,7 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
             "CARGO_BERTH_TEST_OLD_PHASE_RANGE",
             format!("{old_start}..{old_tip}"),
         )
+        .env("CARGO_BERTH_TEST_OLD_PHASE_START", old_start)
         .env("CARGO_BERTH_TEST_REWRITE_READ_FAILURE", failing_read)
         .env("CARGO_BERTH_TEST_REWRITE_FAILURE_LOG", &failure_log)
         .env_remove("CARGO_BERTH_RUN")
@@ -1633,9 +1785,9 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
         marker.exists(),
         "an unavailable comparison must remain retryable"
     );
-    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    assert_eq!(retained_tip(fixture, id), old_tip);
     let pending: Value =
-        serde_json::from_slice(&fs::read(&marker).expect("deferred marker should read"))
+        serde_json::from_slice(&fs::read(marker).expect("deferred marker should read"))
             .expect("deferred marker should decode");
     assert!(
         pending.get("completed_subjects").is_none()
@@ -1647,7 +1799,6 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
         !marker.exists(),
         "successful retry must complete the marker"
     );
-    reanchoring_templates::assert_latest_anchors(&fixture, &id, &fixture.head());
 }
 
 /// Released subjects may stop consuming maps once a full actual-trunk proof exists.
@@ -1698,7 +1849,7 @@ pub(super) fn two_rebase_history_copies_keep_owners_and_drain_their_markers() {
     for fixture in [first_copy, second_copy] {
         let history: TwoRebaseHistoryState = reanchoring_templates::read_state(fixture.root());
         assert!(
-            !reanchoring_templates::pending_markers(fixture.root()).is_empty(),
+            !pending_markers(fixture.root()).is_empty(),
             "the copied rewrite must still need reconciliation"
         );
         let checked = super::run_berth_with_run(
@@ -1718,7 +1869,7 @@ pub(super) fn two_rebase_history_copies_keep_owners_and_drain_their_markers() {
             CheckpointPlacement::BesideTrunk,
         );
         assert_eq!(
-            reanchoring_templates::pending_markers(fixture.root()),
+            pending_markers(fixture.root()),
             [] as [std::path::PathBuf; 0]
         );
         reanchoring_templates::assert_latest_anchors(

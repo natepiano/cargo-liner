@@ -24,6 +24,7 @@ mod merge_settings;
 mod object;
 mod parent_graph;
 mod patch;
+mod path_patches;
 mod paths;
 mod protocol;
 mod reachability;
@@ -34,6 +35,7 @@ mod saved_merge;
 mod snapshot;
 #[cfg(not(test))]
 mod spawn_lock;
+mod target_introductions;
 mod trunk_merge_index;
 mod work;
 mod worktree;

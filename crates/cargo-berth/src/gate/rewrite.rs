@@ -344,6 +344,24 @@ pub(crate) fn rewrite_phase_commits(
     )
 }
 
+/// Read the commits that one of `commits` reaches and `phase_start` does not reach.
+pub(crate) fn rewrite_commits_after(
+    repository_root: &Path,
+    commits: &[&GitObjectId],
+    phase_start: &GitObjectId,
+) -> Result<Vec<GitObjectId>, GitError> {
+    let mut revisions = commits
+        .iter()
+        .copied()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    revisions.push(format!("^{phase_start}"));
+    read_rewrite_history(
+        repository_root,
+        &revisions.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+
 /// Read a rewritten tip's complete first-parent history, including its root base.
 pub(crate) fn rewritten_first_parent_history(
     repository_root: &Path,

@@ -45,6 +45,8 @@ pub(crate) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
 pub const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 /// The journal, relative to the repository root.
 pub(crate) const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+/// The start of the name of each pending marker in the common Git directory.
+pub const PENDING_PREFIX: &str = "cargo-berth-pending-bypass-";
 
 // reservations
 /// A valid reservation ID that no fixture journal records.

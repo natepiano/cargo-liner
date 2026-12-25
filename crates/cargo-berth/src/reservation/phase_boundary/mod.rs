@@ -7,8 +7,11 @@ mod phase_group;
 mod unprotected_files;
 
 pub(crate) use checkpoint::LaterCheckpoint;
+pub(crate) use checkpoint::RewrittenCheckpoint;
+pub(crate) use checkpoint::RewrittenRange;
 pub(crate) use checkpoint::UnreservedCheckpointFile;
 pub(crate) use checkpoint::first_checkpoint;
+pub(crate) use checkpoint::has_unlanded_commits;
 pub(crate) use checkpoint::later_checkpoint;
 pub(crate) use checkpoint::later_claim_owns_suffix;
 pub(crate) use checkpoint::later_claim_protects_paths;
@@ -16,6 +19,7 @@ pub(crate) use checkpoint::later_holder_claims;
 #[cfg(test)]
 pub(crate) use checkpoint::prove_later_claim_bounds_suffix;
 pub(crate) use checkpoint::recorded_claim_tip;
+pub(crate) use checkpoint::rewritten_checkpoint;
 pub(crate) use checkpoint::target_has_released_work;
 #[cfg(test)]
 pub(crate) use unprotected_files::HeldLaterFiles;
