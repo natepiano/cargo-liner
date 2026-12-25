@@ -632,7 +632,7 @@ pub(super) fn board_alerts(
 ) -> Result<Vec<BoardAlert>, BoardError> {
     let mut board_alerts = alerts
         .iter()
-        .map(|alert| board_alert(alert, &target_for))
+        .filter_map(|alert| board_alert(alert, &target_for).transpose())
         .collect::<Result<Vec<_>, BoardError>>()?;
     board_alerts.extend(reservation_snapshots.iter().filter_map(
         |snapshot| match &snapshot.freshness {
@@ -669,43 +669,46 @@ pub(super) fn board_alerts(
     Ok(board_alerts)
 }
 
+/// Convert one alert. Only `check` and `claim` state an unread holder, so the board has no such
+/// row.
 fn board_alert(
     alert: &Alert,
     target_for: &impl Fn(ReservationId) -> JudgedTargetTip,
-) -> Result<BoardAlert, BoardError> {
-    match alert {
+) -> Result<Option<BoardAlert>, BoardError> {
+    let board_alert = match alert {
         Alert::TargetMissing {
             reservation_id,
             target,
             commands,
-        } => Ok(BoardAlert::TargetMissing {
+        } => BoardAlert::TargetMissing {
             reservation_id: *reservation_id,
             target:         target.clone(),
             commands:       commands.clone(),
-        }),
+        },
         Alert::TargetUncovered {
             target,
             waiting_reservations,
-        } => Ok(BoardAlert::TargetUncovered {
+        } => BoardAlert::TargetUncovered {
             target:               target.clone(),
             waiting_reservations: waiting_reservations.clone(),
-        }),
+        },
         Alert::MergeExtentUnavailable {
             reservation_id,
             failure,
-        } => Ok(BoardAlert::MergeExtentUnavailable {
+        } => BoardAlert::MergeExtentUnavailable {
             reservation_id: *reservation_id,
             failure:        failure.clone(),
-        }),
-        Alert::LostIntegrationEvidence(lost_evidence) => Ok(BoardAlert::LostIntegrationEvidence {
+        },
+        Alert::HolderUnread { .. } => return Ok(None),
+        Alert::LostIntegrationEvidence(lost_evidence) => BoardAlert::LostIntegrationEvidence {
             reservation_id:  lost_evidence.reservation_id(),
             protected_tip:   lost_evidence.protected_tip().clone(),
             evidence_status: *lost_evidence.evidence_status(),
             recovery:        lost_evidence.recovery().clone(),
-        }),
+        },
         Alert::OrphanedOutstanding(orphan) => {
             let recoverability = orphan.recoverability();
-            Ok(BoardAlert::OrphanedOutstanding {
+            BoardAlert::OrphanedOutstanding {
                 reservation_id: orphan.reservation_id(),
                 protected_tip: orphan.protected_tip().clone(),
                 branch: board_branch_ref_status(orphan.branch_ref_status())?,
@@ -726,9 +729,10 @@ fn board_alert(
                     &target_for(orphan.reservation_id()),
                 )
                 .into(),
-            })
+            }
         },
-    }
+    };
+    Ok(Some(board_alert))
 }
 
 fn board_branch_ref_status(status: &BranchRefStatus) -> Result<BoardBranchRefStatus, BoardError> {

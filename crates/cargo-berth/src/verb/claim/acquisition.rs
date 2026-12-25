@@ -28,6 +28,7 @@ use super::request::ClaimReservationSelection;
 use super::request::ClaimRunValidation;
 use super::request::ClaimRunValidationError;
 use super::request::ClaimValidationContext;
+use crate::alert::Alert;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ClaimSequenceBinding;
@@ -117,6 +118,8 @@ use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
+use crate::unread_holder;
+use crate::unread_holder::UnreadHolderRefusal;
 use crate::verb::refusal;
 
 /// Maintenance committed while a claim retries a full ledger, reported by this invocation.
@@ -199,18 +202,42 @@ pub(crate) fn execute(
     let reservation_selection = *reservation_selection;
     let mut capacity_recovery = ClaimCapacityRecovery::default();
     let target_upstreams = reconciliation_report.target_upstreams.clone();
-    let answer = claim_acquisition_output(
-        acquire(claim_request, recovery_command_line, &mut capacity_recovery),
-        reservation_selection,
-        &answer_recovery,
-        recovery_command_line,
+    let answer = match judge_unread_holders(
+        &reconciliation_report,
         &invocation_directory,
-    )
+        &claim_request.declared_scopes,
+    ) {
+        Ok(alerts) => claim_acquisition_output(
+            acquire(claim_request, recovery_command_line, &mut capacity_recovery),
+            reservation_selection,
+            &answer_recovery,
+            recovery_command_line,
+            &invocation_directory,
+        )
+        .with_unread_holders(alerts),
+        Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Claim, refusal),
+    }
     .with_unconfirmed_merges(&reconciliation_report);
     let output = reconciliation_report.into_output(answer);
     capacity_recovery
         .into_output(output)
         .with_target_upstreams(&target_upstreams)
+}
+
+/// Judge the requested files in each holder worktree that the reconciliation did not read.
+fn judge_unread_holders(
+    report: &ReconciliationReport,
+    directory: &Path,
+    declared: &DeclaredReservationScopeSet,
+) -> Result<Vec<Alert>, UnreadHolderRefusal> {
+    if report.unread_holders.is_empty() {
+        return Ok(Vec::new());
+    }
+    // The acquisition reports a repository that it cannot discover.
+    RepositorySnapshot::discover(directory).map_or_else(
+        |_| Ok(Vec::new()),
+        |repository| unread_holder::judge(report, &repository, declared.clone()),
+    )
 }
 
 /// Render one acquisition result while preserving its blocked envelope contract.

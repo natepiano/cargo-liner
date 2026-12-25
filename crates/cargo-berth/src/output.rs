@@ -36,6 +36,7 @@ use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
+use crate::constants::HOLDER_UNREAD_SUMMARY;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
@@ -144,6 +145,7 @@ use crate::target_upstreams::UnreadTargetReason;
 use crate::target_upstreams::UnreadTargetUpstream;
 use crate::told_incursion::ToldIncursion;
 use crate::told_incursion::ToldIncursions;
+use crate::unread_holder::UnreadHolderRefusal;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -808,6 +810,8 @@ declare_output_contract_metadata! {
         InvalidInput => ("invalid_input", UsageError);
         /// Another mutation retained the ledger lock through the retry window.
         Contention => ("contention", BlockedByContention);
+        /// A worktree with a reservation was not readable, moved or changed a requested file.
+        HolderUnread => ("holder_unread", BlockedByContention);
         /// A `sequence` recorded one durable ordering edge.
         Sequenced => ("sequenced", Clear);
         /// The requested directed edge already exists.
@@ -3878,6 +3882,7 @@ impl OutputEnvelope {
             | OutputStatus::ContradictsLiveOrdering
             | OutputStatus::BlockedByOrdering
             | OutputStatus::InvalidInput
+            | OutputStatus::HolderUnread
             | OutputStatus::Sequenced
             | OutputStatus::DuplicateOrderingEdge
             | OutputStatus::OrderingCycle
@@ -3913,6 +3918,26 @@ impl OutputEnvelope {
                 command_verb,
                 &HookFacingCondition::Contention { diagnostic },
             ),
+            payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
+        }
+    }
+
+    /// Refuse a request because a worktree with a reservation could not be read safely.
+    pub(crate) fn holder_unread(command_verb: CommandVerb, refusal: UnreadHolderRefusal) -> Self {
+        Self {
+            output_contract_version:   OUTPUT_CONTRACT_VERSION,
+            maintenance_notice:        MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb:                      command_verb,
+            status:                    OutputStatus::HolderUnread,
+            exit_code:                 BerthExit::BlockedByContention,
+            reservations:              Vec::new(),
+            blocked_by:                refusal.reservations,
+            presentation:              engine_result_presentation(
+                HOLDER_UNREAD_SUMMARY,
+                &refusal.message,
+            ),
+            message:                   refusal.message,
             payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
         }
     }
@@ -4822,9 +4847,30 @@ impl OutputEnvelope {
         rendered_blocks_presentation(blocks)
     }
 
+    /// Show the agent each worktree that cargo-berth could not read for this request.
+    pub(crate) fn with_unread_holders(mut self, alerts: Vec<Alert>) -> Self {
+        if alerts.is_empty() {
+            return self;
+        }
+        let mut blocks = self.rendered_blocks();
+        blocks.extend(
+            alerts.iter().map(|alert| {
+                presentation::engine_message_block(&alert.summary(), &alert.to_string())
+            }),
+        );
+        self.presentation = rendered_blocks_presentation(blocks);
+        self.payload.alerts.extend(alerts);
+        self
+    }
+
     /// Attach alerts derived by the reconciliation that preceded this command.
+    ///
+    /// An `Alert::HolderUnread` of this command stays, because cargo-berth shows it one time.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
-        self.payload.alerts = alerts;
+        self.payload
+            .alerts
+            .retain(|alert| matches!(alert, Alert::HolderUnread { .. }));
+        self.payload.alerts.extend(alerts);
         if matches!(self.payload.facts, OutputFacts::Drift(_)) {
             self.refresh_post_tool_use_presentation();
         }

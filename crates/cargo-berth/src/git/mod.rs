@@ -163,6 +163,8 @@ pub(crate) use remote::UpstreamFetchError;
 pub(crate) use remote::fetch_upstream;
 pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;
+pub(crate) use snapshot::HolderFilesRead;
+pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::registration_directory;

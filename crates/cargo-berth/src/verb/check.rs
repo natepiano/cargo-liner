@@ -46,6 +46,7 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::unread_holder;
 
 /// A parsed edit check with lexically valid requested paths.
 pub(crate) struct CheckRequest {
@@ -313,25 +314,27 @@ fn reconcile_and_retry(
         },
     };
     // A configured default answer records itself under the lock before the edit is protected.
-    if retried_decision.conflicts.is_empty() || retried_decision.default_answer.is_some() {
-        render_acquisition(
-            acquire_first_touch(
+    let output = if retried_decision.conflicts.is_empty()
+        || retried_decision.default_answer.is_some()
+    {
+        match unread_holder::judge(&reconciliation_report, repository, declared_scopes.clone()) {
+            Ok(alerts) => render_acquisition(
+                acquire_first_touch(
+                    ledger,
+                    repository,
+                    declared_scopes,
+                    reservation_selection,
+                    FirstTouchObservation::Retained,
+                    recovery_command_line,
+                    capacity_recovery,
+                ),
+                retried_decision.approver,
+                retried_decision.requester,
                 ledger,
-                repository,
-                declared_scopes,
-                reservation_selection,
-                FirstTouchObservation::Retained,
-                recovery_command_line,
-                capacity_recovery,
-            ),
-            retried_decision.approver,
-            retried_decision.requester,
-            ledger,
-        )
-        .with_unconfirmed_merges(&reconciliation_report)
-        .with_alerts(reconciliation_report.alerts)
-        .with_retention_maintenance(&reconciliation_report.retention_maintenance)
-        .with_automatic_releases(&reconciliation_report.settlements)
+            )
+            .with_unread_holders(alerts),
+            Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Check, refusal),
+        }
     } else {
         refusal::record(
             ledger,
@@ -345,11 +348,12 @@ fn reconcile_and_retry(
             retried_decision.conflicts,
             retried_decision.approver,
         )
+    };
+    output
         .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)
-    }
 }
 
 fn acquire_first_touch(
@@ -615,6 +619,7 @@ mod cost_tests {
     use crate::session;
     use crate::session::HarnessSessionId;
     use crate::test_work::WorkCounter;
+    use crate::unread_holder;
 
     const TEST_COMPACTION_THRESHOLD_BYTES: u64 = 1;
     const HELD_PATH: &str = "held.rs";
@@ -1091,6 +1096,159 @@ mod cost_tests {
     }
 
     #[test]
+    fn edit_hook_refuses_a_reserved_file_of_a_holder_that_it_cannot_read()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_refuses_a_reserved_file_of_a_holder_that_it_cannot_read",
+            || {
+                let faults: [HolderFault; 2] = [
+                    |fixture| Ok(fixture.damage_holder_index()?),
+                    |fixture| run_git(fixture.root(), &["update-ref", "-d", "refs/heads/holder"]),
+                ];
+                for fault in faults {
+                    let fixture = EditCheckFixture::new()?;
+                    fixture.record_a_clean_holder()?;
+                    fault(&fixture)?;
+
+                    let refusal = serde_json::to_value(edit_check(fixture.root(), HELD_PATH)?)?;
+                    assert_eq!(refusal["status"], "holder_unread", "{refusal}");
+                    assert_eq!(refusal["exit_code"], 6);
+                    assert_eq!(refusal["blocked_by"], fixture.holder);
+                    let events = Ledger::open(fixture.root())?.journal_events_for_test()?;
+                    let claims = events
+                        .iter()
+                        .filter(|event| matches!(event.operation, JournalOperation::Claim { .. }))
+                        .count();
+                    assert_eq!(claims, 1, "a refused edit records no claim");
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn edit_hook_states_a_holder_that_it_cannot_read_one_time() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_states_a_holder_that_it_cannot_read_one_time",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                fixture.record_a_clean_holder()?;
+                fixture.damage_holder_index()?;
+
+                fixture.assert_unread_holder_alert(UNRESERVED_PATH)?;
+                assert_eq!(
+                    fixture.unread_holder_alerts("second.rs")?,
+                    Vec::<Value>::new()
+                );
+                Ok(())
+            },
+        )
+    }
+
+    /// The last extent still protects its files, but it says nothing about the other files.
+    #[test]
+    fn edit_hook_keeps_the_last_protection_of_a_holder_that_it_cannot_read()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_keeps_the_last_protection_of_a_holder_that_it_cannot_read",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                board_settlements(fixture.root())?;
+                fixture.damage_holder_index()?;
+
+                let refusal = serde_json::to_value(edit_check(fixture.root(), HELD_PATH)?)?;
+                assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+                fixture.assert_unread_holder_alert(UNRESERVED_PATH)
+            },
+        )
+    }
+
+    #[test]
+    fn edit_hook_passes_a_reserved_file_of_an_absent_clean_holder() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_passes_a_reserved_file_of_an_absent_clean_holder",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                fixture.record_a_clean_holder()?;
+                fs::remove_dir_all(&fixture.foreign)?;
+
+                assert_eq!(
+                    fixture.unread_holder_alerts(HELD_PATH)?,
+                    Vec::<Value>::new()
+                );
+                Ok(())
+            },
+        )
+    }
+
+    /// A commit of the holder during the pass stops only an edit of a file that has its work.
+    #[test]
+    fn a_second_read_judges_only_the_requested_files_of_a_moved_holder()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::a_second_read_judges_only_the_requested_files_of_a_moved_holder",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                fixture.record_a_clean_holder()?;
+                fs::write(fixture.root().join(HELD_PATH), "work of the target\n")?;
+                commit_tracked_files(fixture.root(), "change the held file in the target")?;
+                let repository = RepositorySnapshot::discover(fixture.root())?;
+                let ledger = Ledger::for_edit_check(repository.context());
+                let Enrollment::Enrolled(mut report) =
+                    crate::reconcile::reconcile_for_check(&repository, &ledger)?
+                else {
+                    return Err("expected an enrolled repository".into());
+                };
+                assert!(report.unread_holders.is_empty());
+                let holder = fixture.holder_reservation_id()?;
+                let worktree = report
+                    .journal_snapshot
+                    .reservations()
+                    .reservation(holder)?
+                    .actor()
+                    .worktree;
+                let target = report.repository_snapshot.recorded_target(holder).clone();
+                report
+                    .unread_holders
+                    .insert((worktree, target), "the HEAD changed".to_owned());
+                let refusal = |file: &str| -> Result<Option<String>, Box<dyn Error>> {
+                    let declared = DeclaredReservationScopeSet::parse(
+                        vec![PathBuf::from(file)],
+                        ScopeKind::File,
+                    )?;
+                    Ok(match unread_holder::judge(&report, &repository, declared) {
+                        Ok(alerts) => {
+                            assert!(alerts.is_empty(), "the second read must succeed");
+                            None
+                        },
+                        Err(refusal) => Some(refusal.message),
+                    })
+                };
+
+                assert_eq!(
+                    refusal(HELD_PATH)?,
+                    None,
+                    "only the target changed the held file"
+                );
+                fs::write(fixture.foreign.join(HELD_PATH), "work of the holder\n")?;
+                assert!(refusal(HELD_PATH)?.is_some_and(|text| text.contains("has work in")));
+                fixture.commit_holder()?;
+                assert!(refusal(HELD_PATH)?.is_some_and(|text| text.contains("has work in")));
+                assert_eq!(refusal(UNRESERVED_PATH)?, None);
+                run_git(
+                    &fixture.foreign,
+                    &["checkout", "--quiet", "--detach", "main"],
+                )?;
+                assert!(
+                    refusal(HELD_PATH)?.is_some_and(|text| text.contains("has work in")),
+                    "the claim branch still has the work"
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn edit_hook_fully_observes_non_ascii_edits_in_a_case_insensitive_checkout()
     -> Result<(), Box<dyn Error>> {
         run_edit_observation_test(
@@ -1390,6 +1548,9 @@ mod cost_tests {
         Ok(())
     }
 
+    /// A step that makes the holder worktree unreadable.
+    type HolderFault = fn(&EditCheckFixture) -> Result<(), Box<dyn Error>>;
+
     struct EditCheckFixture {
         directory:          TempDir,
         _foreign_directory: TempDir,
@@ -1473,19 +1634,55 @@ mod cost_tests {
         }
 
         fn commit_holder(&self) -> Result<(), Box<dyn Error>> {
-            run_git(
-                &self.foreign,
-                &[
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.com",
-                    "commit",
-                    "--quiet",
-                    "-am",
-                    "land holder work",
-                ],
+            commit_tracked_files(&self.foreign, "land holder work")
+        }
+
+        /// Restore the held file and let one pass record that the holder has no work.
+        fn record_a_clean_holder(&self) -> Result<(), Box<dyn Error>> {
+            run_git(&self.foreign, &["checkout", "--quiet", "--", HELD_PATH])?;
+            board_settlements(self.root())?;
+            let holder = self.holder_reservation_id()?;
+            let reservations = Ledger::open(self.root())?.read_validated_live_reservations()??;
+            assert!(
+                reservations.iter().any(|reservation| {
+                    reservation.id() == holder
+                        && matches!(reservation.merge_extent(), MergeExtent::Empty { .. })
+                }),
+                "the last extent of the holder must be empty"
+            );
+            Ok(())
+        }
+
+        fn damage_holder_index(&self) -> Result<(), std::io::Error> {
+            fs::write(
+                self.root().join(".git/worktrees/holder/index"),
+                "not an index",
             )
+        }
+
+        /// Assert that an edit passes, and return its alerts about unread holders.
+        fn unread_holder_alerts(&self, file: &str) -> Result<Vec<Value>, Box<dyn Error>> {
+            let answer = serde_json::to_value(edit_check(self.root(), file)?)?;
+            assert_eq!(answer["status"], "clear", "{answer}");
+            Ok(answer["payload"]["alerts"]
+                .as_array()
+                .ok_or("expected the alerts")?
+                .iter()
+                .filter(|alert| alert["kind"] == "holder_unread")
+                .map(|alert| alert["data"].clone())
+                .collect())
+        }
+
+        /// Assert that an edit passes with only the alert that names the unread holder.
+        fn assert_unread_holder_alert(&self, file: &str) -> Result<(), Box<dyn Error>> {
+            let alerts = self.unread_holder_alerts(file)?;
+            assert_eq!(alerts.len(), 1, "{alerts:?}");
+            assert_eq!(alerts[0]["reservations"], self.holder);
+            assert_eq!(
+                alerts[0]["worktree"].as_str().map(Path::new),
+                Some(self.foreign.canonicalize()?.as_path())
+            );
+            Ok(())
         }
 
         fn holder_reservation_id(&self) -> Result<ReservationId, Box<dyn Error>> {
@@ -1559,6 +1756,22 @@ mod cost_tests {
             },
             &recovery,
         ))
+    }
+
+    fn commit_tracked_files(root: &Path, message: &str) -> Result<(), Box<dyn Error>> {
+        run_git(
+            root,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "-am",
+                message,
+            ],
+        )
     }
 
     fn run_git(root: &Path, arguments: &[&str]) -> Result<(), Box<dyn Error>> {

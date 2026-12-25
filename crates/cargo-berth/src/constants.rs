@@ -18,6 +18,13 @@ pub(crate) const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 // gate timings
 pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 
+// holder reads
+/// The summary of a refusal because of a holder worktree that the reads did not settle.
+pub(crate) const HOLDER_UNREAD_SUMMARY: &str =
+    "cargo-berth could not read a worktree with a reservation and did not permit this change.";
+/// The number of files that one refusal of an unread holder names.
+pub(crate) const NAMED_UNREAD_HOLDER_FILES: usize = 3;
+
 // immediate stop
 /// The summary of `post_tool_use_feedback` for each stop, of the collision block in
 /// `drift_non_incursion_presentation`, and of the board block for outstanding incursions.

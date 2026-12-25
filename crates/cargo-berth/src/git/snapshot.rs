@@ -12,6 +12,7 @@ use std::sync::OnceLock;
 
 use super::command;
 use super::command::GitReply;
+use super::constants::COMPARE_FILE_NAMES;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_NUL_TERMINATED_ARG;
@@ -32,12 +33,15 @@ use super::reachability::MergeComparison;
 use super::reachability::ResolvedTrunkAncestry;
 use super::reachability::UnmergedBranchPaths;
 use super::read;
+use super::read::CommitRepositoryReader;
 use super::refs::HeadAttachment;
+use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
 use super::worktree;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::LedgerError;
+use crate::ledger::ReservationScope;
 use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
 
@@ -48,10 +52,46 @@ pub(crate) struct CheckoutStatus {
     pub(crate) porcelain: Vec<u8>,
 }
 
-/// Whether the scoped status found a change on the requested path.
+/// Whether a scoped read found a change on the requested paths.
 pub(crate) enum EditedPathStatus {
     Clean,
     Changed,
+}
+
+/// The files that [`RepositorySnapshot::holder_files`] reads in one holder worktree.
+pub(crate) struct HolderFilesRequest<'request> {
+    /// The folder of the holder worktree.
+    pub(crate) root:           &'request Path,
+    /// The target commit that the work of the holder is compared with.
+    pub(crate) target:         &'request GitObjectId,
+    /// The files that the caller wants to change.
+    pub(crate) scopes:         &'request [ReservationScope],
+    /// The claim branches whose reservations contain a requested file.
+    pub(crate) claim_branches: &'request [String],
+    pub(crate) path_case:      PathCase,
+}
+
+impl HolderFilesRequest<'_> {
+    /// Return whether the request contains this file.
+    pub(super) fn selects(&self, path: &ReservationScopePath) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), self.path_case))
+    }
+}
+
+/// The state of the requested files in one holder worktree.
+pub(crate) enum HolderFilesRead {
+    /// The holder has no work in the requested files.
+    Clean,
+    /// The folder of the holder does not exist.
+    Absent,
+    /// The holder has work in a requested file.
+    Changed,
+    /// The holder changed its HEAD during the read.
+    Moved,
+    /// The read failed, or it needs a Git process. The text gives the reason.
+    NotReadable(String),
 }
 
 /// Who made the files of a merge commit.
@@ -231,12 +271,7 @@ impl RepositorySnapshot {
         path: &ReservationScopePath,
         path_case: PathCase,
     ) -> Result<EditedPathStatus, GitError> {
-        let prefix = match path_case {
-            PathCase::Sensitive => GIT_LITERAL_TOP_PATHSPEC_PREFIX,
-            PathCase::Insensitive => ":(top,literal,icase)",
-        };
-        let pathspec = format!("{prefix}{path}");
-        let status = Self::read_checkout_status(checkout, &[pathspec])?;
+        let status = Self::read_checkout_status(checkout, &[literal_pathspec(path, path_case)])?;
         Ok(if status.porcelain.is_empty() {
             EditedPathStatus::Clean
         } else {
@@ -268,6 +303,78 @@ impl RepositorySnapshot {
             };
             Self::query_checkout_status(checkout, &pathspecs)
         })
+    }
+
+    /// Read the requested files of a holder again after its complete read failed.
+    ///
+    /// This read never starts a Git process, because the edit hook waits for it.
+    pub(crate) fn holder_files(&self, request: &HolderFilesRequest<'_>) -> HolderFilesRead {
+        match request.root.try_exists() {
+            Ok(true) => self
+                .read_holder_files(request)
+                .unwrap_or_else(|error| HolderFilesRead::NotReadable(error.to_string())),
+            Ok(false) => HolderFilesRead::Absent,
+            Err(error) => HolderFilesRead::NotReadable(error.to_string()),
+        }
+    }
+
+    fn read_holder_files(
+        &self,
+        request: &HolderFilesRequest<'_>,
+    ) -> Result<HolderFilesRead, GitError> {
+        let root = request.root;
+        if request.path_case == PathCase::Insensitive
+            && request
+                .scopes
+                .iter()
+                .any(|scope| !scope.path.as_str().is_ascii())
+        {
+            return Err(read::failure(
+                root,
+                COMPARE_FILE_NAMES,
+                "the name of one of the files has letters that are not ASCII",
+            ));
+        }
+        let head = Self::holder_head(root)?;
+        for scopes in request.scopes.chunks(MAXIMUM_STATUS_PATHSPECS) {
+            let pathspecs = scopes
+                .iter()
+                .map(|scope| literal_pathspec(&scope.path, request.path_case))
+                .collect::<Vec<_>>();
+            let status = read::status_for_pathspecs(root, &pathspecs)?.without_git(root)?;
+            if !status.porcelain.is_empty() {
+                return Ok(HolderFilesRead::Changed);
+            }
+        }
+        let mut commits = vec![head.clone()];
+        for branch in request.claim_branches {
+            if let ReferenceLookup::Present(tip) =
+                read::reference(root, branch)?.without_git(root)?
+                && tip != head
+            {
+                commits.push(tip);
+            }
+        }
+        for commit in &commits {
+            if matches!(
+                read::committed_files_status(request, commit, &self.merge_base_history)?,
+                EditedPathStatus::Changed
+            ) {
+                return Ok(HolderFilesRead::Changed);
+            }
+        }
+        Ok(if Self::holder_head(root)? == head {
+            HolderFilesRead::Clean
+        } else {
+            HolderFilesRead::Moved
+        })
+    }
+
+    fn holder_head(root: &Path) -> Result<GitObjectId, GitError> {
+        CommitRepositoryReader::new(root)
+            .commit(GIT_HEAD_REVISION)?
+            .without_git(root)?
+            .required(root, GIT_HEAD_REVISION)
     }
 
     fn query_checkout_status(
@@ -500,6 +607,15 @@ impl RepositorySnapshot {
 
     /// Retain this operation's object child through a prepared journal action.
     pub(crate) fn object_reader(&self) -> OperationObjectReader { self.objects.clone() }
+}
+
+/// Name one path literally from the root of the checkout, under the letter case rule.
+fn literal_pathspec(path: &ReservationScopePath, path_case: PathCase) -> String {
+    let prefix = match path_case {
+        PathCase::Sensitive => GIT_LITERAL_TOP_PATHSPEC_PREFIX,
+        PathCase::Insensitive => ":(top,literal,icase)",
+    };
+    format!("{prefix}{path}")
 }
 
 #[cfg(test)]

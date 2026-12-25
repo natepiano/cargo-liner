@@ -20,6 +20,7 @@ use crate::git::ReferenceLookup;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::output::EngineAnswerOccasion;
@@ -60,6 +61,17 @@ pub(crate) enum Alert {
         /// The failed observation reported by Git or holder validation.
         failure:        String,
     },
+    /// An edit or a claim passed although cargo-berth could not read a holder worktree.
+    ///
+    /// One repository gets this alert one time for each folder and error, and again after 24 hours.
+    HolderUnread {
+        /// The folder of the worktree that was not read.
+        worktree:     CanonicalWorktreeRoot,
+        /// The open reservations of that worktree.
+        reservations: Vec<ReservationId>,
+        /// The error of the read, in one line.
+        failure:      String,
+    },
     /// A released reservation no longer has affirmative integration evidence.
     LostIntegrationEvidence(LostIntegrationEvidenceAlert),
     /// A protected reservation has no validated worktree holder.
@@ -76,6 +88,7 @@ impl Alert {
                 waiting_reservations,
                 ..
             } => waiting_reservations[0],
+            Self::HolderUnread { reservations, .. } => reservations[0],
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
                 lost_integration_evidence_alert.reservation_id
             },
@@ -99,6 +112,7 @@ impl Alert {
                 waiting_reservations,
                 ..
             } => waiting_reservations.as_slice(),
+            Self::HolderUnread { reservations, .. } => reservations.as_slice(),
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
                 std::slice::from_ref(&lost_integration_evidence_alert.reservation_id)
             },
@@ -114,6 +128,7 @@ impl Alert {
             Self::TargetMissing { .. }
             | Self::TargetUncovered { .. }
             | Self::MergeExtentUnavailable { .. }
+            | Self::HolderUnread { .. }
             | Self::LostIntegrationEvidence(_) => 0,
             Self::OrphanedOutstanding(orphaned_outstanding_alert) => {
                 match orphaned_outstanding_alert.branch_ref_status {
@@ -143,6 +158,9 @@ impl Alert {
             Self::MergeExtentUnavailable { reservation_id, .. } => format!(
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
             ),
+            Self::HolderUnread { worktree, .. } => {
+                format!("cargo-berth could not read the worktree {worktree}")
+            },
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => format!(
                 "cargo-berth lost the integration evidence of released reservation {}",
                 lost_integration_evidence_alert.reservation_id
@@ -182,6 +200,12 @@ impl Display for Alert {
             } => write!(
                 formatter,
                 "Reservation {reservation_id} retains its previous merge protection: {failure}."
+            ),
+            Self::HolderUnread {
+                worktree, failure, ..
+            } => write!(
+                formatter,
+                "cargo-berth cannot read the worktree {worktree}: {failure}. The files that this worktree changed but did not reserve have no protection. Send this alert to your showrunner."
             ),
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
                 match &lost_integration_evidence_alert.recovery {

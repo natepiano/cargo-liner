@@ -341,6 +341,12 @@ pub(super) const RAW_ENTRY_START: u8 = b':';
 /// Start of a `--raw` entry of a merge, which has one more `RAW_ENTRY_START` for each more parent.
 pub(super) const RAW_MERGE_ENTRY_START: &[u8] = b"::";
 
+// Read steps that a failure names
+/// The step that compares file names after a read without letter case.
+pub(super) const COMPARE_FILE_NAMES: &str = "compare file names without letter case";
+/// The step of a read that must not start a Git process.
+pub(super) const READ_WITHOUT_GIT_PROCESS: &str = "read the repository without a Git process";
+
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.
 pub(super) const GIT_ANCESTOR_RANGE_INFIX: &str = "..";

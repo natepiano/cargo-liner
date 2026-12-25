@@ -11,6 +11,9 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::env::VarError;
 use std::ffi::OsStr;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
@@ -90,6 +93,7 @@ use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::MAXIMUM_HEAD_LOOKUPS;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::constants::READ_WITHOUT_GIT_PROCESS;
 use super::constants::RENAME_TRACKING_ENABLED;
 use super::error::GitError;
 use super::error::GitOutputSource;
@@ -104,6 +108,8 @@ use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::refs::RetentionRefMutation;
 use super::snapshot::CheckoutStatus;
+use super::snapshot::EditedPathStatus;
+use super::snapshot::HolderFilesRequest;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -185,7 +191,42 @@ impl GitReadRequirement {
     }
 }
 
+impl Display for GitReadRequirement {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::RepositoryEnvironment => "an environment variable selects a different repository",
+            Self::ConfigurationEnvironment => "the environment changes the Git configuration",
+            Self::Sha256Objects => "the repository uses SHA-256 objects",
+            Self::ReftableReferences => "the repository uses reftable references",
+            Self::FileSystemMonitor => "the worktree uses a file system monitor",
+            Self::SparseCheckout => "the worktree uses a sparse checkout",
+            Self::SplitIndex => "the worktree uses a split index",
+            Self::SubmoduleStatus => "the index has a submodule",
+            Self::UnmergedIndex => "the index has a merge conflict",
+            Self::IntentToAdd => "the index has an intent-to-add entry",
+            Self::FilterDriver => "the status can start a filter driver",
+            Self::ExtendedWorktreeRegistration => "a worktree registration is not readable",
+            Self::SymbolicReference => "a symbolic reference has no direct commit",
+            Self::AnnotatedTag => "a reference names an annotated tag",
+            Self::RevisionExpression => "a revision is not a full reference or a commit",
+            Self::HistoryOverrides => "the history is shallow or has grafts",
+            Self::MultipleUpstreamBranches => "a branch has more than one upstream branch",
+            Self::LocalUpstreamHead => "the upstream branch of a local branch is HEAD",
+        })
+    }
+}
+
 impl<T> RepositoryRead<T> {
+    /// Return an error for a read that needs Git, because the caller must not start a process.
+    pub(super) fn without_git(self, root: &Path) -> Result<T, GitError> {
+        match self {
+            Self::InProcess(value) => Ok(value),
+            Self::GitRequired(requirement) => {
+                Err(failure(root, READ_WITHOUT_GIT_PROCESS, requirement))
+            },
+        }
+    }
+
     pub(super) fn or_git(
         self,
         subprocess: impl FnOnce() -> Result<T, GitError>,
@@ -535,6 +576,13 @@ fn filter_drivers(
     if drivers.is_empty() {
         return Ok(RepositoryRead::InProcess(()));
     }
+    // Without the attributes, each file can select a driver. This read is before the read of the
+    // `pathspecs`, so a cause that stops both reads needs Git and is no error.
+    let Ok(mut stack) = attribute_stack(root, repository, index) else {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::FilterDriver,
+        ));
+    };
     let mut pathspec = repository
         .pathspec(
             false,
@@ -544,12 +592,6 @@ fn filter_drivers(
             attributes::Source::WorktreeThenIdMapping,
         )
         .map_err(|error| failure(root, "read status pathspecs", error))?;
-    // Without the attributes, each file can select a driver.
-    let Ok(mut stack) = attribute_stack(root, repository, index) else {
-        return Ok(RepositoryRead::GitRequired(
-            GitReadRequirement::FilterDriver,
-        ));
-    };
     let metadata = IndexedMetadata::new(root, repository, index)?;
     let entries = index
         .prefixed_entries(pathspec.search().common_prefix())
@@ -1023,20 +1065,28 @@ pub(crate) fn files_that_status_can_show(
     let Ok(mut stack) = attribute_stack(root, &repository, &index) else {
         return Ok(Vec::new());
     };
-    let attributes_are_known = files.iter().all(|file| {
-        Metadata::from_path_no_follow(&root.join(file.as_str())).map_or_else(
-            |error| is_absent(&error),
-            |_| {
-                stack
-                    .at_entry(BStr::new(file.as_str()), Some(Mode::FILE))
-                    .is_ok()
-            },
-        )
+    let attributes_are_known = attributes_are_known(root, &files, |file| {
+        stack
+            .at_entry(BStr::new(file.as_str()), Some(Mode::FILE))
+            .map(|_| ())
     });
-    if !attributes_are_known {
-        return Ok(Vec::new());
-    }
-    Ok(files)
+    Ok(if attributes_are_known {
+        files
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether `read_attributes` and the metadata read succeed for each of the `files` that is there.
+fn attributes_are_known<E>(
+    root: &Path,
+    files: &[ReservationScopePath],
+    mut read_attributes: impl FnMut(&ReservationScopePath) -> Result<(), E>,
+) -> bool {
+    files.iter().all(|file| {
+        Metadata::from_path_no_follow(&root.join(file.as_str()))
+            .map_or_else(|error| is_absent(&error), |_| read_attributes(file).is_ok())
+    })
 }
 
 /// Require Git for a history whose parent links the shallow file or [`GIT_GRAFTS_PATH`] replaces.
@@ -1266,6 +1316,21 @@ fn linear_merge_base(
     Err(MergeRequired)
 }
 
+/// Find the one merge base of two commits, first without the shared history.
+fn unique_merge_base(
+    repository: &Repository,
+    acting: ObjectId,
+    holder: ObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<ObjectId, MergeRequired> {
+    linear_merge_base(repository, acting, holder).or_else(|_| {
+        shared_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unique_merge_base(repository, acting, holder)
+    })
+}
+
 /// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
 pub(super) fn dirty_file_changes(
     root: &Path,
@@ -1285,12 +1350,7 @@ pub(super) fn dirty_file_changes(
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
-        shared_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unique_merge_base(&repository, local, foreign)
-    })?;
+    let base = unique_merge_base(&repository, local, foreign, shared_history)?;
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -1320,6 +1380,104 @@ pub(super) fn dirty_file_changes(
     Ok(changes)
 }
 
+/// Judge the requested files in one commit of a holder against the target of the holder.
+///
+/// This read compares trees and merges nothing, so it starts no Git process. A file that only the
+/// target changed is clean.
+pub(super) fn committed_files_status(
+    request: &HolderFilesRequest<'_>,
+    commit: &GitObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<EditedPathStatus, GitError> {
+    if commit == request.target {
+        return Ok(EditedPathStatus::Clean);
+    }
+    let root = request.root;
+    let repository = open(root)?.without_git(root)?;
+    history_overrides(&repository)?.without_git(root)?;
+    let object_id = |id: &GitObjectId| {
+        ObjectId::from_hex(id.to_string().as_bytes())
+            .map_err(|error| failure(root, "read exact object id", error))
+    };
+    let target = object_id(request.target)?;
+    let commit = object_id(commit)?;
+    let base = unique_merge_base(&repository, target, commit, shared_history).map_err(|_| {
+        failure(
+            root,
+            COMPARE_GIT_TREES,
+            "a branch of the worktree and its target do not have exactly one merge base",
+        )
+    })?;
+    let tree = |id: ObjectId| {
+        repository
+            .find_commit(id)
+            .and_then(|commit| commit.tree())
+            .map_err(|error| failure(root, "read a commit tree", error))
+    };
+    let [base, target, commit] = [tree(base)?, tree(target)?, tree(commit)?];
+    command::with_spawn_lock(|| {
+        let requested_changes = |from: &Tree<'_>| {
+            changed_tree_paths(root, from, &commit).map(|mut paths| {
+                paths.retain(|path| request.selects(path));
+                paths
+            })
+        };
+        let unmerged = requested_changes(&target)?;
+        if unmerged.is_empty() {
+            return Ok(EditedPathStatus::Clean);
+        }
+        let own = requested_changes(&base)?;
+        if unmerged.iter().any(|path| own.contains(path)) {
+            return Ok(EditedPathStatus::Changed);
+        }
+        for scope in request.scopes {
+            let is_in = |tree: &Tree<'_>| {
+                tree.lookup_entry_by_path(scope.path.as_str())
+                    .map(|entry| entry.is_some())
+                    .map_err(|error| failure(root, COMPARE_GIT_TREES, error))
+            };
+            // A rename in the target can move work of the holder to this new file.
+            if is_in(&target)? && !is_in(&base)? {
+                return Err(failure(
+                    root,
+                    COMPARE_GIT_TREES,
+                    "only the target of the worktree has one of the files",
+                ));
+            }
+        }
+        Ok(EditedPathStatus::Clean)
+    })
+    .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
+}
+
+/// Name the files that differ between two trees, with both sides of a rename.
+///
+/// The caller holds the spawn lock.
+fn changed_tree_paths(
+    root: &Path,
+    from: &Tree<'_>,
+    to: &Tree<'_>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let mut names = Vec::new();
+    from.changes()
+        .map_err(|error| failure(root, "prepare tree comparison", error))?
+        .options(|options| {
+            options.track_path().track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(to, |change| {
+            if !change.entry_mode().is_tree() {
+                names.push(change.location().to_vec());
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+        .map_err(|error| failure(root, COMPARE_GIT_TREES, error))?;
+    let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
+    names
+        .into_iter()
+        .map(|name| source.path(&source.text(name)?))
+        .collect()
+}
+
 /// Compare a commit tree with a merge-result tree, retaining both sides of a rename.
 pub(super) fn merge_result_paths(
     root: &Path,
@@ -1343,26 +1501,7 @@ pub(super) fn merge_result_paths(
         let result = repository
             .find_tree(object_id(result_tree, "parse merge result tree id")?)
             .map_err(|error| failure(root, "read merge result tree", error))?;
-        let mut names = Vec::new();
-        trunk
-            .changes()
-            .map_err(|error| failure(root, "prepare tree comparison", error))?
-            .options(|options| {
-                options.track_path().track_rewrites(None);
-            })
-            .for_each_to_obtain_tree(&result, |change| {
-                if !change.entry_mode().is_tree() {
-                    names.push(change.location().to_vec());
-                }
-                Ok(ControlFlow::Continue(()))
-            })
-            .map_err(|error| failure(root, "compare merge result tree", error))?;
-        let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
-        let paths = names
-            .into_iter()
-            .map(|name| source.path(&source.text(name)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(RepositoryRead::InProcess(paths))
+        changed_tree_paths(root, &trunk, &result).map(RepositoryRead::InProcess)
     })
     .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
 }
@@ -1527,14 +1666,17 @@ mod tests {
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use gix::config::Source;
 
+    use super::COMPARE_GIT_TREES;
     use super::CommitRepositoryReader;
     use super::DriverSelection;
     use super::GitOutputSource;
     use super::GitReadRequirement;
     use super::MAXIMUM_HEAD_LOOKUPS;
     use super::MAXIMUM_STATUS_PATHSPECS;
+    use super::READ_WITHOUT_GIT_PROCESS;
     use super::RepositoryRead;
     use super::SharedHistory;
+    use super::attributes_are_known;
     use super::dirty_file_changes;
     use super::filter_driver_read;
     use super::status;
@@ -1555,6 +1697,7 @@ mod tests {
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
+    use crate::ids::ReservationScopePath;
 
     /// The one modification time of the files that a test compares by their metadata.
     const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
@@ -1684,7 +1827,8 @@ mod tests {
         let path = std::path::Path::new("/repo");
         let error = Error::from(ErrorKind::PermissionDenied);
         for activity in [
-            "compare merge result tree",
+            COMPARE_GIT_TREES,
+            READ_WITHOUT_GIT_PROCESS,
             "configure status",
             "configure untracked files",
             "discover repository",
@@ -1707,6 +1851,7 @@ mod tests {
             "read branch object",
             "read branches for upstreams",
             "read branches for tip matching",
+            "read a commit tree",
             "read commit reference",
             "read common directory",
             "read current packed retention refs",
@@ -2584,6 +2729,33 @@ mod tests {
             filter_driver_read(Err(error), || false),
             RepositoryRead::InProcess(())
         ));
+    }
+
+    /// A status shows the deletion of an absent file without its attributes.
+    #[test]
+    fn one_present_file_with_unreadable_attributes_is_sufficient_to_know_nothing() -> FixtureResult
+    {
+        let folder = tempfile::tempdir()?;
+        for name in ["readable.rs", "unreadable.rs"] {
+            std::fs::write(folder.path().join(name), "")?;
+        }
+        let are_known = |names: &[&str]| -> FixtureResult<bool> {
+            let files = names
+                .iter()
+                .map(|name| name.parse())
+                .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+            Ok(attributes_are_known(folder.path(), &files, |file| {
+                if file.as_str() == "readable.rs" {
+                    Ok(())
+                } else {
+                    Err(Error::from(ErrorKind::PermissionDenied))
+                }
+            }))
+        };
+
+        assert!(are_known(&["readable.rs", "absent.rs"])?);
+        assert!(!are_known(&["readable.rs", "unreadable.rs"])?);
+        Ok(())
     }
 
     #[test]
