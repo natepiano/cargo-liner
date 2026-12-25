@@ -2,6 +2,7 @@ pub(super) use std::os::unix::fs::PermissionsExt;
 
 pub(super) use cargo_berth_test_support::FIRST_RUN;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 const FIXTURE_USER_NAME: &str = "Test User";
 
@@ -79,8 +80,6 @@ pub(super) const POST_COMMIT_SUBJECT_BRANCH: &str = "hook-subject";
 pub(super) const RETENTION_TRACE_BRANCH: &str = "retention-trace";
 
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 

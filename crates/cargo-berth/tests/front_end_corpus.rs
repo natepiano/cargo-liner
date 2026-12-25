@@ -11,6 +11,7 @@
 
 use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 
@@ -25,7 +26,6 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
-const CARGO_BERTH_SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 /// The one corpus entry this suite compares against the real binary itself.
 const AMBIGUOUS_FIRST_TOUCH_ENTRY: &str =
     "test_pre_edit_renders_an_ambiguous_first_touch_from_the_engine_message";
@@ -636,7 +636,7 @@ fn ambiguous_first_touch_envelope() -> ShellOracleResult<(Value, std::path::Path
         .args(["check", "file:shared/child.rs", "--json"])
         .current_dir(repository.path())
         .env_remove("CARGO_BERTH_RUN")
-        .env_remove(CARGO_BERTH_SESSION_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
         .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
         .output()?;
     if ambiguous.status.code() != Some(1) {
@@ -672,7 +672,7 @@ fn run_berth(repository: &Path, arguments: &[&str], session_id: &str) -> ShellOr
     Ok(berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
         .args(arguments)
         .current_dir(repository)
-        .env(CARGO_BERTH_SESSION_ENVIRONMENT, session_id)
+        .env(SESSION_ENVIRONMENT, session_id)
         .output()?)
 }
 

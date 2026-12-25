@@ -9,6 +9,7 @@ use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::deferring_run_scope;
@@ -31,7 +32,6 @@ use cargo_berth_test_support::berth_command;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 /// Released integration predecessor and its deferred main-target successor.
 pub const CROSS_TARGET_PAIR: LedgerTemplate = LedgerTemplate {

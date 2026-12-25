@@ -98,14 +98,8 @@ fn walk_parents(
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(*reason)),
     };
-    if repository
-        .is_shallow()
-        .map_err(|error| read::failure(repository.git_dir(), "read shallow boundary", error))?
-        || repository.common_dir().join("info/grafts").exists()
-    {
-        return Ok(RepositoryRead::GitRequired(
-            GitReadRequirement::HistoryOverrides,
-        ));
+    if let RepositoryRead::GitRequired(reason) = read::history_overrides(repository)? {
+        return Ok(RepositoryRead::GitRequired(reason));
     }
     let walk = repository
         .rev_walk(object_ids)

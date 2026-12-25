@@ -29,14 +29,13 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use crate::DirectorySnapshot;
+use crate::constants::JOURNAL_PATH;
 use crate::fixture_tempdir;
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
 /// The extension of the file written beside a build once the build is complete.
 const COMPLETE_EXTENSION: &str = "complete";
-/// The journal, relative to the repository root.
-const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 /// The ledger directory, relative to the repository root.
 const LEDGER_DIRECTORY: &str = ".git/cargo-berth";
 /// Rebuild recorded fixtures after 12 hours, well before reservations go stale at 24 hours.

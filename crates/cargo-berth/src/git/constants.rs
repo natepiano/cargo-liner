@@ -6,6 +6,12 @@ use std::time::Duration;
 /// Keep internally spawned hooks on this berth executable unless the caller selected another.
 pub(super) const BERTH_EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
 
+/// Selector that ignores the system attributes file.
+pub(super) const GIT_ATTR_NOSYSTEM_ENVIRONMENT: &str = "GIT_ATTR_NOSYSTEM";
+
+/// Selector for the tree that Git reads attributes from.
+pub(super) const GIT_ATTR_SOURCE_ENVIRONMENT: &str = "GIT_ATTR_SOURCE";
+
 /// Number of inherited configuration overlay entries.
 pub(super) const GIT_CONFIG_COUNT_ENVIRONMENT: &str = "GIT_CONFIG_COUNT";
 
@@ -40,8 +46,8 @@ pub(super) const GIT_INHERITED_READ_ENVIRONMENT: [&str; 20] = [
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
-    "GIT_ATTR_NOSYSTEM",
-    "GIT_ATTR_SOURCE",
+    GIT_ATTR_NOSYSTEM_ENVIRONMENT,
+    GIT_ATTR_SOURCE_ENVIRONMENT,
     "GIT_EXTERNAL_DIFF",
 ];
 
@@ -123,7 +129,9 @@ pub(super) const GIT_SPARSE_CHECKOUT_KEY: &str = "core.sparseCheckout";
 /// Split index configuration.
 pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 
-// File-mode bits: `GIT_FILE_TYPE_MASK`.
+// File-mode bits: `EXECUTE_PERMISSION_BITS` through `GIT_FILE_TYPE_MASK`.
+/// Execute permission of the owner, the group and the other users.
+pub(crate) const EXECUTE_PERMISSION_BITS: u32 = 0o111;
 /// Bits distinguishing regular files, symlinks, trees and gitlinks.
 pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 
@@ -293,6 +301,8 @@ pub(super) const GIT_COMMIT_PEEL_SUFFIX: &str = "^{commit}";
 pub(super) const GIT_EXCLUDE_REVISION_PREFIX: &str = "^";
 /// Suffix selecting a commit's nth first-parent ancestor.
 pub(super) const GIT_FIRST_PARENT_ANCESTOR_INFIX: &str = "~";
+/// Legacy file in the common directory that replaces the parent links of commits.
+pub(super) const GIT_GRAFTS_PATH: &str = "info/grafts";
 /// The current worktree commit.
 pub(super) const GIT_HEAD_REVISION: &str = "HEAD";
 /// Git's configured hook directory selector.
@@ -376,7 +386,15 @@ pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers.json";
 /// The first bytes of a script. A script can start any Git, so its own identity is not enough.
 pub(super) const SCRIPT_START: [u8; 2] = *b"#!";
 /// Settings of a merge that no file or configuration shows.
-pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] =
-    ["GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM", "GIT_GRAFT_FILE"];
+pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] = [
+    GIT_ATTR_SOURCE_ENVIRONMENT,
+    GIT_ATTR_NOSYSTEM_ENVIRONMENT,
+    "GIT_GRAFT_FILE",
+];
 /// Configuration sections that cannot change a merge. Each new branch writes a `branch` section.
-pub(super) const UNRELATED_SECTIONS: [&str; 4] = ["branch", "remote", "gc", "maintenance"];
+pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
+    GIT_BRANCH_CONFIGURATION_SECTION,
+    GIT_REMOTE_CONFIGURATION_SECTION,
+    "gc",
+    "maintenance",
+];

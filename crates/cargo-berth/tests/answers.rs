@@ -28,6 +28,7 @@ use answers_fixtures::json_output;
 use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 
@@ -74,7 +75,6 @@ const MIXED_ANSWER_REASON: &str = "the first holder landed and the second builds
 const PAUSED_GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const RERULED_ORDER_REASON: &str = "the holder must land first after all";
 
-const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";

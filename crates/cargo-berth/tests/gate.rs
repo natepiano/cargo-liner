@@ -13,6 +13,7 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
@@ -111,7 +112,6 @@ use gate_fixtures::RenamedTrunkRefusalNamesItsBranchState;
 use gate_fixtures::RepositoryTemplate;
 use gate_fixtures::RetentionRefPass;
 use gate_fixtures::SECOND_RUN;
-use gate_fixtures::SESSION_ENVIRONMENT;
 use gate_fixtures::SESSION_MAPPING_PATH;
 use gate_fixtures::STAGED_CONFIGURATION_REPOSITORY;
 use gate_fixtures::SettledPredecessorGateHistory;

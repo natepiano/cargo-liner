@@ -12,6 +12,7 @@ use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::TemplateBuildTiming;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::build_scratch_repository;
@@ -106,8 +107,6 @@ pub(super) const GIT: GitDriver = GitDriver {
 };
 
 pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) fn claim(repository_root: &Path, scope: &str, run: &str) -> TestResult<Output> {
     let output = run_berth(repository_root, &["claim", scope, "--run", run, "--json"])?;

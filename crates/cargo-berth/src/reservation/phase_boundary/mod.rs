@@ -1,6 +1,7 @@
 //! Commit ownership inferred from recorded phase boundaries.
 
 mod checkpoint;
+mod own_line;
 mod phase_group;
 
 pub(crate) use checkpoint::FirstCheckpoint;

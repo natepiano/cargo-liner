@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::identity::DriftScopeAcquisition;
+use crate::feedback_effect::FactEffect;
 use crate::feedback_effect::StopCause;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -107,58 +108,59 @@ impl DriftReport {
         ) || self.results.iter().any(ReservationDriftResult::blocks)
     }
 
-    /// Return each cause this report has to stop the run, except its incursion effects.
+    /// Return each cause this report has to stop the run, except its [`DriftEffect::Incursion`]
+    /// effects.
     ///
-    /// A later reconciliation decides whether an incursion effect still stops the run. The causes
-    /// come from these facts and not from the rendered lines, because one line can state several of
-    /// them.
-    /// The code names every field and variant, so a new fact cannot compile without a decision
-    /// here.
+    /// A later reconciliation decides whether a [`DriftEffect::Incursion`] still stops the run. The
+    /// causes come from these facts and not from the rendered lines, because one line can state
+    /// several of them.
+    /// The code names each field of [`DriftReport`] and each variant of [`ReservationDriftResult`],
+    /// and each `fact_effect` names each variant of its type. A new fact then cannot compile
+    /// without a decision about its [`FactEffect`].
     pub(crate) fn stop_causes_beside_incursion_effects(&self) -> BTreeSet<StopCause> {
         let Self {
             comparison: _,
             path_attribution,
             results,
-            scope_acquisition,
+            scope_acquisition: _,
             unreserved_files: _,
         } = self;
-        let mut stop_causes = BTreeSet::new();
-        match path_attribution {
-            DriftPathAttributionOutcome::IncursionDetected { .. } => {
-                stop_causes.insert(StopCause::Incursion);
-            },
-            DriftPathAttributionOutcome::Ambiguous { .. } => {
-                stop_causes.insert(StopCause::AttributionRequired);
-            },
-            DriftPathAttributionOutcome::NotNeeded
-            | DriftPathAttributionOutcome::Attributed { .. }
-            | DriftPathAttributionOutcome::FirstTouchReserved { .. } => {},
-        }
+        let mut fact_effects = vec![
+            path_attribution.fact_effect(),
+            self.scope_acquisition_effect(),
+        ];
         for result in results {
             match result {
-                ReservationDriftResult::Changed { effects, .. } => {
-                    for effect in effects.as_slice() {
-                        match effect {
-                            DriftEffect::Collision { .. } => {
-                                stop_causes.insert(StopCause::ScopeOverlap);
-                            },
-                            DriftEffect::Incursion { .. }
-                            | DriftEffect::Widened { .. }
-                            | DriftEffect::Narrowed { .. } => {},
-                        }
-                    }
-                },
+                ReservationDriftResult::Changed { effects, .. } => fact_effects.extend(
+                    effects
+                        .as_slice()
+                        .iter()
+                        .filter(|drift_effect| {
+                            !matches!(drift_effect, DriftEffect::Incursion { .. })
+                        })
+                        .map(DriftEffect::fact_effect),
+                ),
                 ReservationDriftResult::Unchanged { .. }
                 | ReservationDriftResult::PhaseStartObjectUnknown { .. } => {},
             }
         }
-        match scope_acquisition {
+        fact_effects
+            .into_iter()
+            .filter_map(|fact_effect| match fact_effect {
+                FactEffect::Stop(stop_cause) => Some(stop_cause),
+                FactEffect::Notice => None,
+            })
+            .collect()
+    }
+
+    /// Return whether [`Self::scope_acquisition`] stops the run.
+    pub(crate) const fn scope_acquisition_effect(&self) -> FactEffect {
+        match self.scope_acquisition {
             DriftScopeAcquisition::RefusedToSecondRun { .. } => {
-                stop_causes.insert(StopCause::ScopeAcquisitionRefused);
+                FactEffect::Stop(StopCause::ScopeAcquisitionRefused)
             },
-            DriftScopeAcquisition::Permitted => {},
+            DriftScopeAcquisition::Permitted => FactEffect::Notice,
         }
-        stop_causes
     }
 
     /// Return whether this report has a drift effect or unresolved attribution to render.
@@ -277,6 +279,19 @@ pub(crate) enum DriftPathAttributionOutcome {
         /// The exact paths left unassigned by this observation.
         paths:      UnattributedDriftPathSet,
     },
+}
+
+impl DriftPathAttributionOutcome {
+    /// Return whether this outcome stops the run.
+    pub(crate) const fn fact_effect(&self) -> FactEffect {
+        match self {
+            Self::IncursionDetected { .. } => FactEffect::Stop(StopCause::Incursion),
+            Self::Ambiguous { .. } => FactEffect::Stop(StopCause::AttributionRequired),
+            Self::NotNeeded | Self::Attributed { .. } | Self::FirstTouchReserved { .. } => {
+                FactEffect::Notice
+            },
+        }
+    }
 }
 
 /// The protection result for free paths observed alongside a post-write incursion.
@@ -419,6 +434,17 @@ pub(crate) enum DriftEffect {
         /// The paths that could not be widened.
         paths:                   CollisionPathSet,
     },
+}
+
+impl DriftEffect {
+    /// Return whether this effect stops the run.
+    pub(crate) const fn fact_effect(&self) -> FactEffect {
+        match self {
+            Self::Incursion { .. } => FactEffect::Stop(StopCause::Incursion),
+            Self::Collision { .. } => FactEffect::Stop(StopCause::ScopeOverlap),
+            Self::Widened { .. } | Self::Narrowed { .. } => FactEffect::Notice,
+        }
+    }
 }
 
 /// One commit in a reservation's phase range that introduced entered paths.

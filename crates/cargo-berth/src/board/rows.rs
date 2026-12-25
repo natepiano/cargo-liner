@@ -23,6 +23,7 @@ use super::answers::RecordedOverlapAnswer;
 use super::answers::ReleasedOverlapAnswerCount;
 use super::error::BoardError;
 use super::overview;
+use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
@@ -582,13 +583,13 @@ impl BoardModel {
         let mut immediate_stop_details = Vec::new();
         let mut ownerless_incursion_details = Vec::new();
         for incursion in &self.outstanding_incursions.entries {
-            let Some(statement) =
-                alert_routing.incursion_statement(incursion.straying_reservation_id())
+            let AlertDelivery::Delivered(incursion_statement) =
+                alert_routing.delivery(&[incursion.straying_reservation_id()])
             else {
                 continue;
             };
-            let detail = alerts::outstanding_incursion_detail(incursion, statement);
-            match statement {
+            let detail = alerts::outstanding_incursion_detail(incursion, incursion_statement);
+            match incursion_statement {
                 IncursionStatement::Stop => immediate_stop_details.push(detail),
                 IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
             }

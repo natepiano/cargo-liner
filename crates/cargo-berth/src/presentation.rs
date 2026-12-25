@@ -264,7 +264,7 @@ pub(crate) fn outstanding_board_incursion_block(
     foreign_reservation_ids: &[String],
     incident_id: &str,
     resolution: &IncursionResolutionGuidance<'_>,
-    statement: IncursionStatement,
+    incursion_statement: IncursionStatement,
 ) -> String {
     let incident = format!(
         "INCURSION: reservation {reservation_id} entered {}, held by {}; incident {incident_id}.",
@@ -279,7 +279,7 @@ pub(crate) fn outstanding_board_incursion_block(
         "Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}`",
         resolution.incident_action, resolution.every_action
     );
-    match statement {
+    match incursion_statement {
         IncursionStatement::Stop => format!(
             "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. {commands} before making more changes."
         ),

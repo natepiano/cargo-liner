@@ -303,7 +303,7 @@ impl OutstandingIncursion {
 
 pub(super) fn outstanding_incursion_detail(
     incursion: &OutstandingIncursion,
-    statement: IncursionStatement,
+    incursion_statement: IncursionStatement,
 ) -> String {
     let entered_paths = incursion
         .entered_paths
@@ -325,7 +325,7 @@ pub(super) fn outstanding_incursion_detail(
             incident_action:   &incursion.resolution.flag,
             every_action:      &incursion.resolution.every_flag,
         },
-        statement,
+        incursion_statement,
     )
 }
 
