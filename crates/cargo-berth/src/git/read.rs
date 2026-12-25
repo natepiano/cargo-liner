@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::env::VarError;
 use std::ffi::OsStr;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use gix::AttributeStack;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
@@ -31,6 +33,7 @@ use gix::filter::Pipeline;
 use gix::fs::Capabilities;
 use gix::index::Entry;
 use gix::index::entry::Flags;
+use gix::index::entry::Mode;
 use gix::index::entry::Stat;
 use gix::index::entry::stat::Options;
 use gix::index::fs::Metadata;
@@ -453,7 +456,7 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     if index
         .entries()
         .iter()
-        .any(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+        .any(|entry| entry.mode == Mode::COMMIT)
     {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::SubmoduleStatus,
@@ -462,11 +465,62 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     Ok(RepositoryRead::InProcess((repository, index)))
 }
 
+/// Open the attributes that a status applies to the files of the checkout.
+fn attribute_stack<'repository>(
+    root: &Path,
+    repository: &'repository Repository,
+    index: &Index,
+) -> Result<AttributeStack<'repository>, GitError> {
+    repository
+        .attributes_only(index, attributes::Source::WorktreeThenIdMapping)
+        .map_err(|error| failure(root, "configure attributes", error))
+}
+
+/// Whether a failed metadata read proves that nothing is at the path.
+fn is_absent(error: &Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Whether the `filter` attribute of a file names a configured filter driver.
+#[derive(Clone, Copy)]
+enum DriverSelection {
+    Selected,
+    Unselected,
+}
+
+impl From<bool> for DriverSelection {
+    fn from(selects_driver: bool) -> Self {
+        if selects_driver {
+            Self::Selected
+        } else {
+            Self::Unselected
+        }
+    }
+}
+
+/// Require Git if the status of one file can start a filter driver.
+///
+/// A file with unreadable attributes can select a driver, so an error counts as
+/// `DriverSelection::Selected`. An error of the status is not safe here: an edit check that gets
+/// no status can let the edit pass.
+fn filter_driver_read<E>(
+    driver_selection: Result<DriverSelection, E>,
+    content_read_is_possible: impl FnOnce() -> bool,
+) -> RepositoryRead<()> {
+    match driver_selection.unwrap_or(DriverSelection::Selected) {
+        DriverSelection::Selected if content_read_is_possible() => {
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        },
+        DriverSelection::Selected | DriverSelection::Unselected => RepositoryRead::InProcess(()),
+    }
+}
+
 /// Require Git if the status of the `pathspecs` can start a filter driver.
 ///
 /// `gix` starts the driver of a file when it reads the content of the file. Without a configured
 /// driver, this check reads no file. With one, it reads the attribute files for the tracked files
-/// that the `pathspecs` select. It reads the metadata only of a file that selects a driver.
+/// that the `pathspecs` select. It reads the metadata only of a file that selects a driver or whose
+/// attributes are not readable.
 fn filter_drivers(
     root: &Path,
     repository: &Repository,
@@ -481,44 +535,63 @@ fn filter_drivers(
     if drivers.is_empty() {
         return Ok(RepositoryRead::InProcess(()));
     }
-    let source = attributes::Source::WorktreeThenIdMapping;
     let mut pathspec = repository
-        .pathspec(false, pathspecs, true, index, source)
+        .pathspec(
+            false,
+            pathspecs,
+            true,
+            index,
+            attributes::Source::WorktreeThenIdMapping,
+        )
         .map_err(|error| failure(root, "read status pathspecs", error))?;
-    let mut stack = repository
-        .attributes_only(index, source)
-        .map_err(|error| failure(root, "configure attributes", error))?;
-    let mut selected = stack.selected_attribute_matches([GIT_FILTER_ATTRIBUTE]);
+    // Without the attributes, each file can select a driver.
+    let Ok(mut stack) = attribute_stack(root, repository, index) else {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::FilterDriver,
+        ));
+    };
     let metadata = IndexedMetadata::new(root, repository, index)?;
     let entries = index
         .prefixed_entries(pathspec.search().common_prefix())
         .unwrap_or_default();
+    let Some(first) = entries.first() else {
+        return Ok(RepositoryRead::InProcess(()));
+    };
+    // Make `selected` after the first `at_entry`, so that a macro in a root attribute file cannot
+    // hide a driver. `status_with_a_filter_driver_in_a_macro_uses_git` tests this case.
+    let mut driver_selection = stack
+        .at_entry(first.path(index), Some(first.mode))
+        .map(|_| DriverSelection::Unselected);
+    let mut selected = stack.selected_attribute_matches([GIT_FILTER_ATTRIBUTE]);
     for entry in entries {
         let relative_path = entry.path(index);
         if !pathspec.is_included(relative_path, Some(false)) {
             continue;
         }
-        let has_attribute = stack
-            .at_entry(relative_path, Some(entry.mode))
-            .map_err(|error| failure(root, "read attributes", error))?
-            .matching_attributes(&mut selected);
-        let selects_driver = has_attribute
-            && selected.iter_selected().any(|attribute| {
-                matches!(
-                    attribute.assignment.state,
-                    StateRef::Value(name)
-                        if drivers.iter().any(|driver| driver.name == name.as_bstr())
-                )
-            });
-        if !selects_driver {
-            continue;
+        // After an error, the state of `stack` is not known. The error then stays for each later
+        // file.
+        if driver_selection.is_ok() {
+            driver_selection = stack
+                .at_entry(relative_path, Some(entry.mode))
+                .map(|platform| {
+                    let selects_driver = platform.matching_attributes(&mut selected)
+                        && selected.iter_selected().any(|attribute| {
+                            matches!(
+                                attribute.assignment.state,
+                                StateRef::Value(name)
+                                    if drivers.iter().any(|driver| driver.name == name.as_bstr())
+                            )
+                        });
+                    selects_driver.into()
+                });
         }
         let path = gix::path::from_bstr(relative_path)
             .map_err(|error| failure(root, "read an index path", error))?;
-        if metadata.content_read_is_possible(&path, entry) {
-            return Ok(RepositoryRead::GitRequired(
-                GitReadRequirement::FilterDriver,
-            ));
+        let read = filter_driver_read(driver_selection.as_ref().copied(), || {
+            metadata.content_read_is_possible(&path, entry)
+        });
+        if matches!(read, RepositoryRead::GitRequired(_)) {
+            return Ok(read);
         }
     }
     Ok(RepositoryRead::InProcess(()))
@@ -651,9 +724,8 @@ impl<'read> IndexedMetadata<'read> {
     fn agrees(&mut self, file: &ReservationScopePath, entry: Option<&Entry>) -> bool {
         let path = Path::new(file.as_str());
         let Some(entry) = entry else {
-            return Metadata::from_path_no_follow(&self.root.join(path)).is_err_and(|error| {
-                matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-            });
+            return Metadata::from_path_no_follow(&self.root.join(path))
+                .is_err_and(|error| is_absent(&error));
         };
         self.entry_agrees(path, entry) && self.is_in_real_folder(file)
     }
@@ -921,19 +993,22 @@ fn porcelain_status(paths: BTreeMap<Vec<u8>, [u8; 2]>) -> Vec<u8> {
 ///
 /// A status is silent about an ignored file, and about a tracked file that the index marks as
 /// unchanged without a look at it. No file is in the result when only Git can read the status.
+///
+/// Without its attributes, a changed file can look unchanged. So no file is in the result when the
+/// metadata or the attributes of one of the other `files` are not readable. An absent file needs no
+/// attributes, because a status shows its deletion without its content.
 pub(crate) fn files_that_status_can_show(
     root: &Path,
     mut files: Vec<ReservationScopePath>,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
-    let RepositoryRead::InProcess((_, index)) = status_index(root)? else {
+    let RepositoryRead::InProcess((repository, index)) = status_index(root)? else {
         return Ok(Vec::new());
     };
     files.retain(|file| {
         index.entry_by_path(file.as_str().into()).map_or_else(
             || {
-                Metadata::from_path_no_follow(&root.join(file.as_str())).is_err_and(|error| {
-                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                })
+                Metadata::from_path_no_follow(&root.join(file.as_str()))
+                    .is_err_and(|error| is_absent(&error))
             },
             |entry| {
                 !entry
@@ -942,6 +1017,25 @@ pub(crate) fn files_that_status_can_show(
             },
         )
     });
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let Ok(mut stack) = attribute_stack(root, &repository, &index) else {
+        return Ok(Vec::new());
+    };
+    let attributes_are_known = files.iter().all(|file| {
+        Metadata::from_path_no_follow(&root.join(file.as_str())).map_or_else(
+            |error| is_absent(&error),
+            |_| {
+                stack
+                    .at_entry(BStr::new(file.as_str()), Some(Mode::FILE))
+                    .is_ok()
+            },
+        )
+    });
+    if !attributes_are_known {
+        return Ok(Vec::new());
+    }
     Ok(files)
 }
 
@@ -1418,6 +1512,7 @@ pub(super) fn branches_at(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Error;
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -1433,6 +1528,7 @@ mod tests {
     use gix::config::Source;
 
     use super::CommitRepositoryReader;
+    use super::DriverSelection;
     use super::GitOutputSource;
     use super::GitReadRequirement;
     use super::MAXIMUM_HEAD_LOOKUPS;
@@ -1440,12 +1536,15 @@ mod tests {
     use super::RepositoryRead;
     use super::SharedHistory;
     use super::dirty_file_changes;
+    use super::filter_driver_read;
     use super::status;
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
     use crate::git::command;
     use crate::git::constants::ATTRIBUTES_FILE;
+    use crate::git::constants::GIT_ATTRIBUTES_FILE_KEY;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
+    use crate::git::constants::GIT_CONFIG_COMMAND;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1583,7 +1682,7 @@ mod tests {
     #[test]
     fn read_failure_names_the_step_and_directory() {
         let path = std::path::Path::new("/repo");
-        let error = std::io::Error::from(ErrorKind::PermissionDenied);
+        let error = Error::from(ErrorKind::PermissionDenied);
         for activity in [
             "compare merge result tree",
             "configure status",
@@ -2440,6 +2539,59 @@ mod tests {
             RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
         ));
         assert_status_route(&fixture, GitReadRequirement::FilterDriver)
+    }
+
+    /// The user file and the repository define the same macro. The macro of the repository applies.
+    #[test]
+    fn status_with_a_filter_driver_in_a_macro_uses_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let user_attributes = ".git/user-attributes";
+        fixture.write(user_attributes, "[attr]media -text\n*.psd filter=fixture\n")?;
+        let user_file = fixture.root().join(user_attributes);
+        fixture.git(&[
+            GIT_CONFIG_COMMAND,
+            GIT_ATTRIBUTES_FILE_KEY,
+            user_file.to_str().ok_or("path encoding")?,
+        ])?;
+        let started = change_with_filter_driver(
+            &fixture,
+            &format!("[attr]media filter=fixture -text\n{PRIMARY_PATH} media\n"),
+        )?;
+
+        let complete = status(fixture.root())?;
+        assert!(!started.exists(), "the status started the filter driver");
+        assert!(matches!(
+            complete,
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+        Ok(())
+    }
+
+    /// If `filter_drivers` gives an error, the merge extent of the holder becomes `Unavailable` and
+    /// can protect nothing. The edit of a different worktree then passes. A file whose metadata
+    /// decides needs no Git, so its change stays visible.
+    #[test]
+    fn a_file_with_unreadable_attributes_needs_the_status_from_git() {
+        let error = Error::from(ErrorKind::PermissionDenied);
+
+        assert!(matches!(
+            filter_driver_read(Err(error), || true),
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+
+        let error = Error::from(ErrorKind::PermissionDenied);
+        assert!(matches!(
+            filter_driver_read(Err(error), || false),
+            RepositoryRead::InProcess(())
+        ));
+    }
+
+    #[test]
+    fn a_file_without_a_filter_driver_stays_in_process() {
+        assert!(matches!(
+            filter_driver_read(Ok::<_, Error>(DriverSelection::Unselected), || true),
+            RepositoryRead::InProcess(())
+        ));
     }
 
     /// `gix` reads such a file again although its metadata agrees with the entry.

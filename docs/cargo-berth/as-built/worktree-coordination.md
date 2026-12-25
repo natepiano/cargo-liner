@@ -728,7 +728,15 @@ pub(crate) fn execute(
 ) -> OutputEnvelope
 ```
 
-`decide` runs lock-free through `read_for_edit_check`; its only git processes are the containment reads, and target branch settings and tips come from loose ref, `packed-refs`, and config files. A `check` that reads the list of worktrees after `decide` reads it in process. `check` starts `git worktree list` for each such read while `.git/worktrees` has an entry with a name that is not valid in a Git reference. An unfinished removal can leave such an entry, for example `.removing-123-0123`. With no conflict, when the selected reservation's run already holds every requested path in this worktree, `check` answers `clear` / `already_held` from that snapshot: no lock, no reconcile, no write. When any reservation from another worktree is unreleased, `check` reconciles before it acquires. Otherwise, with no conflict, it calls `acquire_first_touch` with `FirstTouchConflictHandling::RefuseRequest` — a single `transact` that re-replays under the lock, re-validates against the same generation, and appends the `Claim` only if the answer is still clear. The decision and the record are one atomic step; there is no window between reading clear and writing the claim.
+`decide` runs lock-free through `read_for_edit_check`; its only git processes are the containment reads, and target branch settings and tips come from loose ref, `packed-refs`, and config files. A `check` that reads the list of worktrees after `decide` normally reads it in process. In these cases, `check` starts `git worktree list` for each such read:
+
+- `.git/worktrees` has an entry with a name that is not valid in a Git reference. An unfinished removal can leave such an entry, for example `.removing-123-0123`.
+- An entry has a `gitdir` file that is empty or not readable.
+- The `HEAD` of a worktree is absent, or it is a symbolic reference that `git/worktree.rs` does not read.
+- The repository uses reftable, SHA-256 or replacement refs.
+- The environment has `GIT_CONFIG_PARAMETERS`, or `GIT_CONFIG_COUNT` with a key other than `maintenance.auto` and `gc.auto`. The other cases of the environment are in `read::open`.
+
+With no conflict, when the selected reservation's run already holds every requested path in this worktree, `check` answers `clear` / `already_held` from that snapshot: no lock, no reconcile, no write. When any reservation from another worktree is unreleased, `check` reconciles before it acquires. Otherwise, with no conflict, it calls `acquire_first_touch` with `FirstTouchConflictHandling::RefuseRequest` — a single `transact` that re-replays under the lock, re-validates against the same generation, and appends the `Claim` only if the answer is still clear. The decision and the record are one atomic step; there is no window between reading clear and writing the claim.
 
 If the answer is blocked, `reconcile_and_retry` runs reconciliation once and checks the request again. If reconciliation fails, the caller returns `error.into_output(CommandVerb::Check)`. A lock timeout gives `contention` and exit code 6. A Git or marker failure gives `ledger_unreadable` and exit code 4. Neither failure reports an overlap without a holder. The caller must prove that a reservation is dead before it treats the reservation as dead.
 
@@ -883,7 +891,7 @@ An edge between reservations judged at the same branch uses that branch's integr
 
 If Git reports the registration at the recorded folder as prunable, its liveness stays `OrphanCandidate`.
 
-If two registrations have the same folder, the list from Git does not show which HEAD belongs to the checkout. `read_heads_of_shared_roots` then reads the HEAD from the checkout itself (List 6409). If this read fails, each of the two gets `WorktreeHead::Unavailable`. The liveness does not change.
+If two registrations have the same folder, the list from Git does not show which HEAD belongs to the checkout. `read_heads_of_shared_roots` then reads the HEAD from the checkout itself (List 6409). If this read fails, each of the two gets `WorktreeHead::Unavailable`. The liveness does not change. `CheckoutHead::read` takes the commit from the branch that `HEAD` names, so the commit and the branch agree when `HEAD` changes during the read. For a detached `HEAD`, it reads `HEAD` again for the commit. If `HEAD` changes between these two reads, the commit can be of a branch while the state is `Detached`. The check of the claim branch is not skipped then.
 
 ### Alerts and recovery
 
@@ -951,7 +959,7 @@ A cheap comparison examines only the files that changed since the last compariso
 
 The next edit adds a removed file again. The `PostToolUse` hook adds it when the file changes between clean and dirty. With two or more active reservations of the run in the worktree, that hook gets `Ambiguous` and adds nothing. A claim that names the reservation then adds the file.
 
-The file stays when a read gives no answer: Git fails, the history is not readable, or a status cannot show a change of the file. A status shows no change of an ignored file or of a file with `assume-unchanged` or `skip-worktree`. A repository in which only Git can read the status, for example one with a submodule, keeps all its files. This rule does not apply when only a changed file with a filter driver needs Git (`GitReadRequirement::FilterDriver`). The removal then uses the status from Git.
+The file stays when a read gives no answer: Git fails, the history is not readable, or a status cannot show a change of the file. A status shows no change of an ignored file or of a file with `assume-unchanged` or `skip-worktree`. A repository in which only Git can read the status, for example one with a submodule, keeps all its files. This rule does not apply when only a changed file with a filter driver needs Git (`GitReadRequirement::FilterDriver`). The removal then uses the status from Git. If the metadata or the attributes of one of the files to remove are not readable, all the files stay (`files_that_status_can_show`, List 6409). An absent file needs no attributes. Without its attributes, a changed file can look unchanged.
 
 The removal changes only the reservation. The protection against another worktree comes from the merge extent, which holds no unchanged file.
 

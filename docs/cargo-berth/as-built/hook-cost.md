@@ -143,11 +143,15 @@ A comparison also needs the complete status in these cases:
 - the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
 
 `status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules. If the read can need the content of a file that selects a filter driver, Git reads the status (`filter_drivers`, List 6409).
+If a driver is configured and the attributes of a file are not readable, the file counts as a file with a filter driver. After such an error, each later file of the check counts as one too. An error of the status is not safe here: the full pass of an edit check can let the edit pass when a status of the holder fails.
+Before drift removes files from a reservation, `files_that_status_can_show` reads the metadata of each file that a status can show. It also reads the attribute files for each of them that exists, with or without a configured driver. This starts no Git process.
 Metadata proves nothing for a file that changed in the second of the index file.
 
 Known limits of the check for filter drivers:
 
 - A file that selects a configured driver, or its attribute, can change after `filter_drivers` and before `gix` reads its status. `gix` can then start the driver, and that wait has no time limit.
+- If the observation of a holder fails in the full pass, an edit of its changed file can pass. This occurs when the merge extent of the holder is `Unavailable` with `RetainedMergeEvidence::Empty`, because the holder then protects nothing. One cause is a commit of the holder during the pass (`reject_moved_holders`). A different cause is the time limit error of Git when a filter driver does not end. This limit is older than List 6409. Only the time limit error of a driver is a new cause.
+- It is not proved that `gix` returns an error for a real attribute file without read permission. The tests give the decision a made error. If `gix` skips such a file without an error, `filter_drivers` sees no driver for the files below it, and `gix` can start the driver with no time limit. `files_that_status_can_show` then also sees no error, and drift can remove a changed file from a reservation.
 - A file with a driver that was written in the same second as the index needs a read of its content in each status that selects it. Berth does not update the index. Thus each such status starts Git, and Git starts the driver, until another Git command updates the index.
 
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
@@ -162,7 +166,7 @@ The next board, claim, release, gate, full drift or drift after a commit of the 
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
-Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver.
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver or whose attributes are not readable.
 
 | Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
 | --- | --- | --- | --- |

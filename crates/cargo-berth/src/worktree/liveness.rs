@@ -680,13 +680,18 @@ impl CheckoutHead {
             };
         };
         let checkout = RepositorySnapshot::new(context);
+        let head_attachment = checkout.head_attachment();
+        // A second read of HEAD can find a different branch. The commit thus comes from the branch
+        // that the first read names.
+        let head = match head_attachment {
+            Ok(HeadAttachment::Branch { full_ref }) => {
+                checkout.object_reader().commit(full_ref.as_str())
+            },
+            Ok(HeadAttachment::Detached) | Err(_) => checkout.head_object_id().cloned(),
+        };
         Self {
-            head:       checkout
-                .head_object_id()
-                .map_or(WorktreeHead::Unavailable, |head| {
-                    WorktreeHead::Resolved(head.clone())
-                }),
-            attachment: match checkout.head_attachment() {
+            head:       head.map_or(WorktreeHead::Unavailable, WorktreeHead::Resolved),
+            attachment: match head_attachment {
                 Ok(HeadAttachment::Branch { full_ref }) => {
                     WorktreeBranchAttachment::Attached(full_ref.clone())
                 },
@@ -1032,17 +1037,27 @@ mod tests {
             "worktree::liveness::tests::the_head_of_a_shared_root_needs_no_git_process";
         if let Some(root) = env::var_os(TRACED_REPOSITORY) {
             let root = PathBuf::from(root);
-            let snapshot = RepositorySnapshot::discover(&root).expect("open the repository");
-            let heads = WorktreeRegistry::read_heads(&snapshot).expect("read each HEAD");
-            assert!(matches!(
-                heads.get(&root.join(HOLDER_AT_RECORDED_ROOT.folder)),
-                Some(WorktreeHead::Resolved(_))
-            ));
+            let assert_head_of_shared_root = || {
+                let snapshot = RepositorySnapshot::discover(&root).expect("open the repository");
+                let heads = WorktreeRegistry::read_heads(&snapshot).expect("read each HEAD");
+                let head = heads.get(&root.join(HOLDER_AT_RECORDED_ROOT.folder));
+                assert!(matches!(head, Some(WorktreeHead::Resolved(_))));
+                assert_eq!(head, heads.get(&root));
+            };
+            // The fixture records a commit in `HEAD`. Then `HEAD` names a branch.
+            assert_head_of_shared_root();
+            let holder = LinkedCheckout {
+                head: "ref: refs/heads/phase",
+                ..HOLDER_AT_RECORDED_ROOT
+            };
+            register(&root, &root.join(".git"), &holder);
+            assert_head_of_shared_root();
             return;
         }
         let parent = tempdir().expect("create the repository parent");
         let root = fs::canonicalize(parent.path()).expect("resolve the repository");
         register_shared_root(&root);
+        run_git(&root, &["branch", "phase"]);
         let trace = root.join("trace");
         let output = cargo_berth_test_support::capture_git_trace(
             cargo_berth_test_support::berth_command(

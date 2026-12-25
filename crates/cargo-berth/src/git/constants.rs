@@ -469,6 +469,8 @@ pub(super) const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabl
 /// Tell how to remove an unused entry. When two entries have the same path, `git worktree prune`
 /// can remove the entry in use, so the dry run comes first.
 pub(crate) const UNUSED_ENTRY_REMOVAL_ADVICE: &str = "To remove an unused worktree entry, first run `git worktree prune --dry-run --verbose`. \
+     Before you run `git worktree prune`, make sure that no worktree removal is in progress. \
+     During a removal, the folder of the worktree can be absent for a short time only, and `git worktree prune` removes each entry that the dry run names. \
      If it names only unused entries, run `git worktree prune`. \
      If it names an entry in use, do not run `git worktree prune`. \
      If it does not name the unused entry, `git worktree prune` cannot remove that entry. \
