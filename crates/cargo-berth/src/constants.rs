@@ -18,6 +18,12 @@ pub(crate) const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 // gate timings
 pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 
+// immediate stop
+/// The summary of `post_tool_use_feedback` for each stop, of the collision block in
+/// `drift_non_incursion_presentation`, and of the board block for outstanding incursions.
+pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
+    "cargo-berth detected drift that requires an immediate stop.";
+
 // `OVERLAP_WHY_ARGUMENT`, `OVERLAP_WHY_ARGUMENT_ID` and `OVERLAP_WHY_VALUE_NAME` name claim-overlap
 // arguments.
 pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";

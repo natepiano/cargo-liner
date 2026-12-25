@@ -1107,6 +1107,11 @@ no higher-priority drift status is present, the envelope has
 `status = "object_unknown"` and `exit_code = 1`. It is never represented as an
 empty committed-path set, does not append a drift consequence to the journal,
 and does not publish a fingerprint cache entry.
+The `PostToolUse` hook states each such reservation and its phase start as a
+notice, also beside other drift results. The notice is no stop cause.
+When a result has an incursion, `presentation` does not state the incursion.
+It then has one block for the collisions and one block for the unreadable phase
+starts, if the report has them.
 
 A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
 "removed_scopes": [...] }` names files that drift added before and that hold no
