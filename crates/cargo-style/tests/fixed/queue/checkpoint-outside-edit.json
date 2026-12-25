@@ -1,0 +1,36 @@
+[
+  {
+    "exit_code": 0,
+    "name": "checkpoint-outside-edit",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "e9a3b1358d0abe3030609ee4495d52403d30c2bd",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "e9a3b1358d0abe3030609ee4495d52403d30c2bd",
+        "unit_tip": "e9a3b1358d0abe3030609ee4495d52403d30c2bd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

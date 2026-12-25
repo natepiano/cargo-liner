@@ -1,0 +1,260 @@
+[
+  {
+    "after": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/blocking-structure-with-unsynced-source/proposals/decision.md": {
+          "shared": "decision-16"
+        }
+      },
+      "findings": {
+        "4fde0a9b998c0bb5": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "4fde0a9b998c0bb5",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 1,
+          "path": "crates/beta/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:56.385145+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {
+        "1": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:56.394146+00:00",
+          "rule": "local:docs/style/values.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "2": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:56.400073+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "3": {
+          "path": "crates/beta/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.408032+00:00",
+          "rule": "local:docs/style/values.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "4": {
+          "path": "crates/beta/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.414753+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        }
+      },
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "structure",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/blocking-structure-with-unsynced-source/proposals/decision.md": {
+          "shared": "decision-16"
+        }
+      },
+      "findings": {
+        "4fde0a9b998c0bb5": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "4fde0a9b998c0bb5",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 1,
+          "path": "crates/beta/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:56.385145+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {
+        "1": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:56.394146+00:00",
+          "rule": "local:docs/style/values.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "2": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:56.400073+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "3": {
+          "path": "crates/beta/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.408032+00:00",
+          "rule": "local:docs/style/values.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        },
+        "4": {
+          "path": "crates/beta/src/lib.rs",
+          "recorded_at": "2026-12-23T04:44:56.414753+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "clean",
+          "verdict_detail": ""
+        }
+      },
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "advance_ticket_counter",
+        "value": 1
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "id": "1",
+          "kind": "structure",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "1"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "blocking-structure-with-unsynced-source",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "6e7d24d35cf7b063757d71b961f279db2e927462",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be",
+        "local:docs/style/values.md": "230312e00130d54705a468aa65f20074ffc9706d"
+      },
+      "synced_tip": "4cc78a60354ebbeabb554edb97de509a4a73391a",
+      "unit_tip": "6d2dc9d84ba806f90b7093620ee608ad35b2b125"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "6d2dc9d84ba806f90b7093620ee608ad35b2b125",
+        "cells": [
+          [
+            "local:docs/style/structure.md",
+            "crates/alpha/src/lib.rs"
+          ]
+        ],
+        "crate": "crates/alpha",
+        "family": "modules",
+        "files": [
+          "crates/alpha/src/lib.rs"
+        ],
+        "id": "1",
+        "kind": "structure",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {},
+          "held_findings": [],
+          "proposal_cells": [],
+          "read_windows": {},
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be",
+              "rule": "local:docs/style/structure.md",
+              "text": "---\ntier: D\nfamily: modules\ninput_scope: file\n---\n\nUse the fixture rule structure.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "rule": "",
+        "rules": [
+          "local:docs/style/structure.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

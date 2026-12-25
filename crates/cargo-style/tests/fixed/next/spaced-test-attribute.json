@@ -1,0 +1,272 @@
+[
+  {
+    "after": {
+      "decision_commands": [
+        [
+          "start",
+          "@FIXTURE@/spaced-test-attribute/proposals/decision.md"
+        ]
+      ],
+      "decision_files": {
+        "@FIXTURE@/spaced-test-attribute/proposals/decision.md": {
+          "shared": "decision-12"
+        }
+      },
+      "findings": {
+        "280aa8afdc5a57d4": {
+          "build_ticket": "1",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "280aa8afdc5a57d4",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 6,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2100-01-01T00:00:00.000001+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        },
+        "74c0510fb97fb0ed": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "74c0510fb97fb0ed",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "unfiled",
+          "updated_at": "2026-12-23T04:44:36.124994+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "values",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "280aa8afdc5a57d4"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/spaced-test-attribute/proposals/decision.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/no-magic-values.md": "84e19763aa5b4b8a7cc3b973833bf3fb5f0aa2ca"
+          },
+          "rules": [
+            "local:docs/style/no-magic-values.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/spaced-test-attribute/proposals/decision.md": {
+          "shared": "decision-12"
+        }
+      },
+      "findings": {
+        "280aa8afdc5a57d4": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "280aa8afdc5a57d4",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 6,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:36.119247+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        },
+        "74c0510fb97fb0ed": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "74c0510fb97fb0ed",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "unfiled",
+          "updated_at": "2026-12-23T04:44:36.124994+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "advance_ticket_counter",
+        "value": 1
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "values",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "280aa8afdc5a57d4"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/spaced-test-attribute/proposals/decision.md",
+          "proposals": [
+            "@FIXTURE@/spaced-test-attribute/proposals/decision.md"
+          ],
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/no-magic-values.md": "84e19763aa5b4b8a7cc3b973833bf3fb5f0aa2ca"
+          },
+          "rules": [
+            "local:docs/style/no-magic-values.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "1"
+      },
+      {
+        "issue": "@FIXTURE@/spaced-test-attribute/proposals/decision.md",
+        "kind": "start"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "spaced-test-attribute",
+    "notes": [
+      {
+        "higher_family": "types",
+        "kind": "rank_wait",
+        "path": "crates/alpha/src/lib.rs"
+      }
+    ],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "1a230824b0a9c6459eb6bfe80d6613d57bdf8a3e",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/no-magic-values.md": "84e19763aa5b4b8a7cc3b973833bf3fb5f0aa2ca",
+        "local:docs/style/types.md": "d4ed8b95cdb3c263edc7c6c6d3116be9c97de1d4"
+      },
+      "synced_tip": "1a230824b0a9c6459eb6bfe80d6613d57bdf8a3e",
+      "unit_tip": "1a230824b0a9c6459eb6bfe80d6613d57bdf8a3e"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "1a230824b0a9c6459eb6bfe80d6613d57bdf8a3e",
+        "cells": [],
+        "crate": "crates/alpha",
+        "family": "values",
+        "files": [
+          "crates/alpha/src/lib.rs"
+        ],
+        "finding_ids": [
+          "280aa8afdc5a57d4"
+        ],
+        "id": "1",
+        "kind": "proposal",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {
+            "280aa8afdc5a57d4": []
+          },
+          "held_findings": [
+            {
+              "after": "SAMPLE_VALUE",
+              "before": "42",
+              "finding_id": "280aa8afdc5a57d4",
+              "kind": "type",
+              "line": 6,
+              "path": "crates/alpha/src/lib.rs",
+              "proposal": "@FIXTURE@/spaced-test-attribute/proposals/decision.md",
+              "rename_block": null,
+              "rule": "local:docs/style/no-magic-values.md",
+              "text": "const SAMPLE: u32 = 42;"
+            }
+          ],
+          "proposal_cells": [
+            {
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/no-magic-values.md"
+            }
+          ],
+          "read_windows": {},
+          "review_scope": "test-only",
+          "rule_texts": [
+            {
+              "blob": "84e19763aa5b4b8a7cc3b973833bf3fb5f0aa2ca",
+              "rule": "local:docs/style/no-magic-values.md",
+              "text": "---\ntier: C\nfamily: values\ninput_scope: file\n---\n\nUse the fixture rule no-magic-values.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "proposal": "@FIXTURE@/spaced-test-attribute/proposals/decision.md",
+        "proposals": [
+          "@FIXTURE@/spaced-test-attribute/proposals/decision.md"
+        ],
+        "rule": "",
+        "rules": [
+          "local:docs/style/no-magic-values.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

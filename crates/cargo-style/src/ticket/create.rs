@@ -14,7 +14,7 @@ use serde_json::Value;
 use super::hash;
 use super::store;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

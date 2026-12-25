@@ -1,0 +1,202 @@
+[
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "84f7e93434a722c2fea133539196ec876cedaf23",
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rule": "global:rust/field-affixes.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/readable.rs",
+          "line": 1,
+          "site_id": "9277b926e5017ad1b2b228a1647dc68ac6d5f485e44a2888f1cdf25b238961f8",
+          "text": "struct Choice: shared prefix 'choice' on choice_left, choice_right"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "global:rust/field-affixes.md",
+    "rule": "global:rust/field-affixes.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "b09364da765edcddee466e7fa4b52cf8f48a8b9a",
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rule": "global:rust/field-type-stutter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/readable.rs",
+          "line": 2,
+          "site_id": "0bde747d6ad08a86316649c617c323959ee6cbff545ade11b661eddcaf174261",
+          "text": "struct Choice: field `choice_left` restates the struct name"
+        },
+        {
+          "file": "src/readable.rs",
+          "line": 3,
+          "site_id": "563ce78d8f91aa1e5d23d0dcc4b2ce7df437fc6c42ca856c632582b0578c95c6",
+          "text": "struct Choice: field `choice_right` restates the struct name"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "global:rust/field-type-stutter.md",
+    "rule": "global:rust/field-type-stutter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "d695135a03a6d4976fd961386bdbc93570f76cc0",
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rule": "global:rust/single-impl-traits.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/readable.rs",
+          "line": 8,
+          "site_id": "d7f70f8158ce339eca0a6d061f838b053244222c354f7494129a579c96797f5e",
+          "text": "trait Shared: 1 impl(s) project-wide"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "global:rust/single-impl-traits.md",
+    "rule": "global:rust/single-impl-traits.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rule": "global:rust/struct-fields.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/readable.rs",
+          "line": 2,
+          "site_id": "fc26dc21a2866750bc892d61e94a38ea27f2b2a29f79216cf35c05c5eb13adfe",
+          "text": "struct Choice: field `choice_left: Option<String>`"
+        },
+        {
+          "file": "src/readable.rs",
+          "line": 3,
+          "site_id": "d03c14f3367455490433b7a26a000417142b31ab0cfb137bc4e967ba259ae2dc",
+          "text": "struct Choice: field `choice_right: Option<String>`"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "global:rust/struct-fields.md",
+    "rule": "global:rust/struct-fields.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "8d67eb7faafa141dbbcaedb713e15f589444d0e7",
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rule": "global:rust/variant-stutter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/readable.rs",
+          "line": 6,
+          "site_id": "5f61b9a7f674616f3fd7076337af81ecf0da89316127eda03f8424d4535fd9c5",
+          "text": "enum Choices::ChoicesLast repeats 'choices'"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "global:rust/variant-stutter.md",
+    "rule": "global:rust/variant-stutter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pins": {
+          "global:rust/field-affixes.md": "84f7e93434a722c2fea133539196ec876cedaf23",
+          "global:rust/field-type-stutter.md": "b09364da765edcddee466e7fa4b52cf8f48a8b9a",
+          "global:rust/single-impl-traits.md": "d695135a03a6d4976fd961386bdbc93570f76cc0",
+          "global:rust/struct-fields.md": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+          "global:rust/variant-stutter.md": "8d67eb7faafa141dbbcaedb713e15f589444d0e7"
+        },
+        "tip": "289f9c0ab5a8dcdd904753eb8abf3451b9fbabce"
+      },
+      "rules": {
+        "global:rust/field-affixes.md": [
+          {
+            "file": "src/readable.rs",
+            "line": 1,
+            "site_id": "9277b926e5017ad1b2b228a1647dc68ac6d5f485e44a2888f1cdf25b238961f8",
+            "text": "struct Choice: shared prefix 'choice' on choice_left, choice_right"
+          }
+        ],
+        "global:rust/field-type-stutter.md": [
+          {
+            "file": "src/readable.rs",
+            "line": 2,
+            "site_id": "0bde747d6ad08a86316649c617c323959ee6cbff545ade11b661eddcaf174261",
+            "text": "struct Choice: field `choice_left` restates the struct name"
+          },
+          {
+            "file": "src/readable.rs",
+            "line": 3,
+            "site_id": "563ce78d8f91aa1e5d23d0dcc4b2ce7df437fc6c42ca856c632582b0578c95c6",
+            "text": "struct Choice: field `choice_right` restates the struct name"
+          }
+        ],
+        "global:rust/single-impl-traits.md": [
+          {
+            "file": "src/readable.rs",
+            "line": 8,
+            "site_id": "d7f70f8158ce339eca0a6d061f838b053244222c354f7494129a579c96797f5e",
+            "text": "trait Shared: 1 impl(s) project-wide"
+          }
+        ],
+        "global:rust/struct-fields.md": [
+          {
+            "file": "src/readable.rs",
+            "line": 2,
+            "site_id": "fc26dc21a2866750bc892d61e94a38ea27f2b2a29f79216cf35c05c5eb13adfe",
+            "text": "struct Choice: field `choice_left: Option<String>`"
+          },
+          {
+            "file": "src/readable.rs",
+            "line": 3,
+            "site_id": "d03c14f3367455490433b7a26a000417142b31ab0cfb137bc4e967ba259ae2dc",
+            "text": "struct Choice: field `choice_right: Option<String>`"
+          }
+        ],
+        "global:rust/variant-stutter.md": [
+          {
+            "file": "src/readable.rs",
+            "line": 6,
+            "site_id": "5f61b9a7f674616f3fd7076337af81ecf0da89316127eda03f8424d4535fd9c5",
+            "text": "enum Choices::ChoicesLast repeats 'choices'"
+          }
+        ]
+      },
+      "schema": 2
+    },
+    "ledger": "unreadable.sqlite",
+    "name": "every rule",
+    "rule": "--all"
+  }
+]

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
+use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -59,6 +60,8 @@ enum PlanFailure {
     Ledger(#[from] LedgerReadFailure),
     #[error("cannot read the supplied proposals")]
     Proposals(#[source] QueueError),
+    #[error("cannot read record {path}")]
+    Record { path: PathBuf, source: io::Error },
     #[error("cannot decode or encode the proposal withdrawal plan")]
     Json(#[from] serde_json::Error),
     #[error("cannot finish the proposal withdrawal plan")]
@@ -130,8 +133,15 @@ impl WithdrawalPlan {
         }
         for issue in issues {
             let rows: &[&DecisionFinding] = by_issue.get(issue).map_or(&[], Vec::as_slice);
-            if let Ok(proposal) = proposals.read(issue) {
-                plan.add_issue(issue, &proposal.header(), rows, pending);
+            match proposals.read(issue) {
+                Ok(proposal) => plan.add_issue(issue, &proposal.header(), rows, pending),
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(source) => {
+                    return Err(PlanFailure::Record {
+                        path: issue.to_owned(),
+                        source,
+                    });
+                },
             }
         }
         Ok(plan)
@@ -192,6 +202,7 @@ mod tests {
     use rusqlite::Connection;
     use serde_json::json;
 
+    use super::PlanFailure;
     use super::ProposalSource;
     use super::WithdrawalPlan;
     use crate::test_process;
@@ -308,6 +319,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             [&json!(closed)]
         );
+
+        // An absent file is skipped above. A file without UTF-8 text stops the plan.
+        fs::write(&close, b"---\nstatus: \xff\n---\n")?;
+        assert!(matches!(
+            WithdrawalPlan::read(&connection, &BTreeMap::new(), &ProposalSource::Files),
+            Err(PlanFailure::Record { path, .. }) if path == close
+        ));
         Ok(())
     }
 }

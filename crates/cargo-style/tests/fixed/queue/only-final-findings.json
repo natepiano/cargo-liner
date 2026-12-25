@@ -1,0 +1,36 @@
+[
+  {
+    "exit_code": 0,
+    "name": "final-findings-all-final",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "518e7d2b512c78a9647145d44c98184416e9da62",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "518e7d2b512c78a9647145d44c98184416e9da62",
+        "unit_tip": "518e7d2b512c78a9647145d44c98184416e9da62"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

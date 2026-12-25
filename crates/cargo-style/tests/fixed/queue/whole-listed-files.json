@@ -1,0 +1,3936 @@
+[
+  {
+    "exit_code": 0,
+    "name": "whole-listed-files-0",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "rule_pins": {
+          "local:docs/style/listed.md": "29d4869329af1bdfecde00b424a2503097c46cd2"
+        },
+        "synced_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "unit_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 101,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 102,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 103,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 104,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 105,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 106,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 107,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 108,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 109,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 110,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 111,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 112,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 113,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 114,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 115,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 116,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 117,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 118,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 119,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 120,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 121,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 122,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 123,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 124,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 125,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 126,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 127,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 128,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 129,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 130,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 131,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 132,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 133,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 134,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 135,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 136,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 137,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 138,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 139,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 140,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 141,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 142,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 143,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 144,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 145,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 146,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 147,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 148,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 149,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 150,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 151,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "whole-listed-files-1",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "rule_pins": {
+          "local:docs/style/listed.md": "29d4869329af1bdfecde00b424a2503097c46cd2"
+        },
+        "synced_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "unit_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/alpha/src/other.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 101,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 102,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 103,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 104,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 105,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 106,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 107,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 108,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 109,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 110,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 111,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 112,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 113,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 114,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 115,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 116,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 117,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 118,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 119,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 120,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 121,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 122,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 123,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 124,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 125,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 126,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 127,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 128,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 129,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 130,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 131,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 132,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 133,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 134,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 135,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 136,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 137,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 138,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 139,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 140,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 141,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 142,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 143,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 144,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 145,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 146,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 147,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 148,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 149,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 150,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 151,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "whole-listed-files-2",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "rule_pins": {
+          "local:docs/style/listed.md": "29d4869329af1bdfecde00b424a2503097c46cd2"
+        },
+        "synced_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f",
+        "unit_tip": "7a063aff537994c994e199f495c8b8b4b2b0f05f"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 2,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 3,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 4,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 5,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 6,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 7,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 8,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 9,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 10,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 11,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 12,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 13,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 14,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 15,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 16,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 17,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 18,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 19,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 20,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 21,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 22,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 23,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 24,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 25,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 26,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 27,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 28,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 29,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 30,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 31,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 32,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 33,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 34,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 35,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 36,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 37,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 38,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 39,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 40,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 41,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 42,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 43,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 44,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 45,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 46,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 47,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 48,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 49,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 50,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 51,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 52,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 53,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 54,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 55,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 56,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 57,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 58,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 59,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 60,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 61,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 62,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 63,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 64,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 65,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 66,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 67,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 68,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 69,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 70,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 71,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 72,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 73,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 74,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 75,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 76,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 77,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 78,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 79,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 80,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 81,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 82,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 83,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 84,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 85,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 86,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 87,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 88,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 89,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 90,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 91,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 92,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 93,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 94,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 95,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 96,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 97,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 98,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 99,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 100,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 101,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 102,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 103,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 104,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 105,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 106,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 107,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 108,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 109,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 110,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 111,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 112,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 113,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 114,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 115,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 116,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 117,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 118,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 119,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 120,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 121,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 122,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 123,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 124,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 125,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 126,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 127,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 128,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 129,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 130,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 131,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 132,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 133,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 134,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 135,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 136,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 137,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 138,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 139,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 140,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 141,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 142,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 143,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 144,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 145,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 146,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 147,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 148,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 149,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 150,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            },
+            {
+              "line": 151,
+              "path": "crates/beta/src/lib.rs",
+              "text": "pub fn hit() {}"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "whole-listed-files-3",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "422ffab778ca3e3b212ff28302fe29be477b6e2d",
+        "rule_pins": {
+          "local:docs/style/listed.md": "29d4869329af1bdfecde00b424a2503097c46cd2"
+        },
+        "synced_tip": "422ffab778ca3e3b212ff28302fe29be477b6e2d",
+        "unit_tip": "422ffab778ca3e3b212ff28302fe29be477b6e2d"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  }
+]

@@ -20,7 +20,6 @@ use crate::constants::IGNORE_FILES;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::fact_store::FollowMemo;
 use crate::fact_store::MemoUpdate;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeFile;
@@ -29,6 +28,7 @@ use crate::ledger_read::HeldSite;
 use crate::module_sites;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times::Miss;
+use crate::support::digest_encoding;
 use crate::tip_reads::ScopedReads;
 use crate::tip_reads::TipRead;
 use crate::tip_reads::TipReads;
@@ -293,7 +293,7 @@ fn name_check(
 fn digest(value: &impl Hash) -> String {
     let mut hasher = DigestHasher(Sha256::new());
     value.hash(&mut hasher);
-    facts::hexadecimal(&hasher.0.finalize())
+    digest_encoding::hexadecimal(&hasher.0.finalize())
 }
 
 /// A `Hasher` that feeds each written byte to SHA-256, so that a derived `Hash` gives a digest.

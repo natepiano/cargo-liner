@@ -18,6 +18,8 @@ mod coverage;
 #[path = "../create.rs"]
 mod create;
 mod decisions;
+#[path = "../../support/digest_encoding.rs"]
+mod digest_encoding;
 #[path = "../edits.rs"]
 mod edits;
 #[path = "../../facts/python_json.rs"]
@@ -25,6 +27,8 @@ mod facts;
 mod findings;
 #[path = "../fold.rs"]
 mod fold;
+#[path = "../../footprint/footprint_paths.rs"]
+mod footprint_paths;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
 mod handoff;
@@ -57,6 +61,8 @@ mod publication_check;
 mod record;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
+#[path = "../../coverage/refill_rows.rs"]
+mod refill_rows;
 mod reservation;
 mod schema;
 mod staff;
@@ -69,6 +75,8 @@ mod unfold;
 #[path = "../../line_boundaries.rs"]
 mod unicode_tables;
 mod withdrawal;
+#[path = "../write_error.rs"]
+mod write_error;
 #[path = "../yield_path.rs"]
 mod yield_path;
 
@@ -82,7 +90,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
-use store::WriteError;
+use write_error::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///

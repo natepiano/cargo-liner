@@ -12,8 +12,8 @@ use serde_json::json;
 
 use super::schema::has_table;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     let sql = match action {

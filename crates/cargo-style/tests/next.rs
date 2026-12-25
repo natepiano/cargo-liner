@@ -496,7 +496,8 @@ fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()>
     let directory = root.join(case.name);
     let path = directory.join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    state["wait_registered"] = json!(true);
+    state["board"] = state["board_pass"]["first"].take();
+    state["board_pass"] = json!("after_wait");
     fs::write(path, serde_json::to_vec(&state)?)?;
     let output = run_next(root, &directory, &case.unit, case.staff_source)?;
     let reply: Value = serde_json::from_slice(&output.stdout)?;
@@ -621,6 +622,13 @@ fn next_drops_extra_tickets_for_a_queued_proposal() -> TestResult<()> {
 #[test]
 fn next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
     compare_groups(["build-turn-saved-waits", "build-turn-queued-structure"])
+}
+
+/// The merged read is the newest ticket row, but its assigned structure successor was issued last.
+/// A coverage turn would take the free types read before the approved names decision.
+#[test]
+fn next_keeps_a_build_turn_after_a_late_predecessor_merge() -> TestResult<()> {
+    compare_group("build-turn-merged-predecessor")
 }
 
 #[test]
@@ -2086,7 +2094,7 @@ fn compare_case_with_work_tree(
     check_decisions_read(&name, &mut reply, decisions_read)?;
     // The saved selection cases contain only classified rules.
     if reply.get("status") == Some(&json!("selected")) {
-        assert_eq!(reply.remove("count"), Some(json!(0)), "{name}");
+        assert_eq!(reply.remove("unclassified"), Some(json!(0)), "{name}");
     }
     let observed = reply
         .remove("observed")

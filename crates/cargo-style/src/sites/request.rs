@@ -48,7 +48,7 @@ impl CheckoutSource {
 /// The rules that one request lists.
 enum RuleSelection {
     One(String),
-    /// Every listing rule, in one reply, as Python `_refresh_candidate_sites` lists them.
+    /// Every listing rule, in one reply.
     All,
 }
 

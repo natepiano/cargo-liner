@@ -1,0 +1,1143 @@
+[
+  {
+    "exit_code": 0,
+    "name": "ordering",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/beta/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/gamma/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/zeta/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/epsilon/src/lib.rs",
+          "reason": {
+            "higher_family": "types",
+            "kind": "rank_wait"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/theta/src/lib.rs",
+          "reason": {
+            "higher_family": "values",
+            "kind": "rank_wait"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "b39b0044b923f3e59948c4ced0d69d83d3179b43",
+        "rule_pins": {
+          "local:docs/epsilon/style/typed.md": "860db436ff497dbf140d580e7ed57a6106441106",
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "e9faefcce23df5a198b460716e1e10458758ca26",
+          "local:docs/theta/style/valued.md": "2bcfdfa36183741bd39b95a0956f3ae4e4b1e7f5"
+        },
+        "synced_tip": "b39b0044b923f3e59948c4ced0d69d83d3179b43",
+        "unit_tip": "b39b0044b923f3e59948c4ced0d69d83d3179b43"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/zeta/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/zeta",
+          "family": "modules",
+          "files": [
+            "crates/zeta/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/zeta/src/lib.rs",
+              "text": "// structure_marker"
+            }
+          ]
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/beta/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/beta",
+          "family": "modules",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/beta/src/lib.rs",
+              "text": "// structure_marker"
+            }
+          ]
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "// structure_marker"
+            }
+          ]
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/gamma/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/gamma",
+          "family": "modules",
+          "files": [
+            "crates/gamma/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/gamma/src/lib.rs",
+              "text": "// structure_marker"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": "crates/epsilon",
+          "family": "types",
+          "files": [
+            "crates/epsilon/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/epsilon/style/typed.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/theta",
+          "family": "values",
+          "files": [
+            "crates/theta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/theta/style/valued.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/delta",
+          "family": "names",
+          "files": [
+            "crates/delta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/zeta",
+          "family": "names",
+          "files": [
+            "crates/zeta/src/extra.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "first-files",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "820eab87c451bfb2dd2edc5b80c8b872ac8504ae",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "820eab87c451bfb2dd2edc5b80c8b872ac8504ae",
+        "unit_tip": "820eab87c451bfb2dd2edc5b80c8b872ac8504ae"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/z.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/a.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "listed",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "6e701b304cf26d2912e7f4b9b026fd80c0b09f0f",
+        "rule_pins": {
+          "local:docs/style/listed.md": "9fed906c820a5c85f6d5e9bfe9108975a721c475"
+        },
+        "synced_tip": "6e701b304cf26d2912e7f4b9b026fd80c0b09f0f",
+        "unit_tip": "6e701b304cf26d2912e7f4b9b026fd80c0b09f0f"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/a.rs",
+            "crates/alpha/src/b.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 0"
+            },
+            {
+              "line": 2,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 1"
+            },
+            {
+              "line": 3,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 2"
+            },
+            {
+              "line": 4,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 3"
+            },
+            {
+              "line": 5,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 4"
+            },
+            {
+              "line": 6,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 5"
+            },
+            {
+              "line": 7,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 6"
+            },
+            {
+              "line": 8,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 7"
+            },
+            {
+              "line": 9,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 8"
+            },
+            {
+              "line": 10,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 9"
+            },
+            {
+              "line": 11,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 10"
+            },
+            {
+              "line": 12,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 11"
+            },
+            {
+              "line": 13,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 12"
+            },
+            {
+              "line": 14,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 13"
+            },
+            {
+              "line": 15,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 14"
+            },
+            {
+              "line": 16,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 15"
+            },
+            {
+              "line": 17,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 16"
+            },
+            {
+              "line": 18,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 17"
+            },
+            {
+              "line": 19,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 18"
+            },
+            {
+              "line": 20,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 19"
+            },
+            {
+              "line": 21,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 20"
+            },
+            {
+              "line": 22,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 21"
+            },
+            {
+              "line": 23,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 22"
+            },
+            {
+              "line": 24,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 23"
+            },
+            {
+              "line": 25,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 24"
+            },
+            {
+              "line": 26,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 25"
+            },
+            {
+              "line": 27,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 26"
+            },
+            {
+              "line": 28,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 27"
+            },
+            {
+              "line": 29,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 28"
+            },
+            {
+              "line": 30,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 29"
+            },
+            {
+              "line": 31,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 30"
+            },
+            {
+              "line": 32,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 31"
+            },
+            {
+              "line": 33,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 32"
+            },
+            {
+              "line": 34,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 33"
+            },
+            {
+              "line": 35,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 34"
+            },
+            {
+              "line": 36,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 35"
+            },
+            {
+              "line": 37,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 36"
+            },
+            {
+              "line": 38,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 37"
+            },
+            {
+              "line": 39,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 38"
+            },
+            {
+              "line": 40,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 39"
+            },
+            {
+              "line": 41,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 40"
+            },
+            {
+              "line": 42,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 41"
+            },
+            {
+              "line": 43,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 42"
+            },
+            {
+              "line": 44,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 43"
+            },
+            {
+              "line": 45,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 44"
+            },
+            {
+              "line": 46,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 45"
+            },
+            {
+              "line": 47,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 46"
+            },
+            {
+              "line": 48,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 47"
+            },
+            {
+              "line": 49,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 48"
+            },
+            {
+              "line": 50,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 49"
+            },
+            {
+              "line": 51,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 50"
+            },
+            {
+              "line": 52,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 51"
+            },
+            {
+              "line": 53,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 52"
+            },
+            {
+              "line": 54,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 53"
+            },
+            {
+              "line": 55,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 54"
+            },
+            {
+              "line": 56,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 55"
+            },
+            {
+              "line": 57,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 56"
+            },
+            {
+              "line": 58,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 57"
+            },
+            {
+              "line": 59,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 58"
+            },
+            {
+              "line": 60,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 59"
+            },
+            {
+              "line": 61,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 60"
+            },
+            {
+              "line": 62,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 61"
+            },
+            {
+              "line": 63,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 62"
+            },
+            {
+              "line": 64,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 63"
+            },
+            {
+              "line": 65,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 64"
+            },
+            {
+              "line": 66,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 65"
+            },
+            {
+              "line": 67,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 66"
+            },
+            {
+              "line": 68,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 67"
+            },
+            {
+              "line": 69,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 68"
+            },
+            {
+              "line": 70,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 69"
+            },
+            {
+              "line": 71,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 70"
+            },
+            {
+              "line": 72,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 71"
+            },
+            {
+              "line": 73,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 72"
+            },
+            {
+              "line": 74,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 73"
+            },
+            {
+              "line": 75,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 74"
+            },
+            {
+              "line": 76,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 75"
+            },
+            {
+              "line": 77,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 76"
+            },
+            {
+              "line": 78,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 77"
+            },
+            {
+              "line": 79,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 78"
+            },
+            {
+              "line": 80,
+              "path": "crates/alpha/src/a.rs",
+              "text": "// list_marker 79"
+            },
+            {
+              "line": 1,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 0"
+            },
+            {
+              "line": 2,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 1"
+            },
+            {
+              "line": 3,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 2"
+            },
+            {
+              "line": 4,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 3"
+            },
+            {
+              "line": 5,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 4"
+            },
+            {
+              "line": 6,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 5"
+            },
+            {
+              "line": 7,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 6"
+            },
+            {
+              "line": 8,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 7"
+            },
+            {
+              "line": 9,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 8"
+            },
+            {
+              "line": 10,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 9"
+            },
+            {
+              "line": 11,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 10"
+            },
+            {
+              "line": 12,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 11"
+            },
+            {
+              "line": 13,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 12"
+            },
+            {
+              "line": 14,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 13"
+            },
+            {
+              "line": 15,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 14"
+            },
+            {
+              "line": 16,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 15"
+            },
+            {
+              "line": 17,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 16"
+            },
+            {
+              "line": 18,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 17"
+            },
+            {
+              "line": 19,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 18"
+            },
+            {
+              "line": 20,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 19"
+            },
+            {
+              "line": 21,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 20"
+            },
+            {
+              "line": 22,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 21"
+            },
+            {
+              "line": 23,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 22"
+            },
+            {
+              "line": 24,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 23"
+            },
+            {
+              "line": 25,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 24"
+            },
+            {
+              "line": 26,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 25"
+            },
+            {
+              "line": 27,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 26"
+            },
+            {
+              "line": 28,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 27"
+            },
+            {
+              "line": 29,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 28"
+            },
+            {
+              "line": 30,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 29"
+            },
+            {
+              "line": 31,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 30"
+            },
+            {
+              "line": 32,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 31"
+            },
+            {
+              "line": 33,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 32"
+            },
+            {
+              "line": 34,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 33"
+            },
+            {
+              "line": 35,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 34"
+            },
+            {
+              "line": 36,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 35"
+            },
+            {
+              "line": 37,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 36"
+            },
+            {
+              "line": 38,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 37"
+            },
+            {
+              "line": 39,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 38"
+            },
+            {
+              "line": 40,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 39"
+            },
+            {
+              "line": 41,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 40"
+            },
+            {
+              "line": 42,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 41"
+            },
+            {
+              "line": 43,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 42"
+            },
+            {
+              "line": 44,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 43"
+            },
+            {
+              "line": 45,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 44"
+            },
+            {
+              "line": 46,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 45"
+            },
+            {
+              "line": 47,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 46"
+            },
+            {
+              "line": 48,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 47"
+            },
+            {
+              "line": 49,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 48"
+            },
+            {
+              "line": 50,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 49"
+            },
+            {
+              "line": 51,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 50"
+            },
+            {
+              "line": 52,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 51"
+            },
+            {
+              "line": 53,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 52"
+            },
+            {
+              "line": 54,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 53"
+            },
+            {
+              "line": 55,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 54"
+            },
+            {
+              "line": 56,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 55"
+            },
+            {
+              "line": 57,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 56"
+            },
+            {
+              "line": 58,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 57"
+            },
+            {
+              "line": 59,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 58"
+            },
+            {
+              "line": 60,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 59"
+            },
+            {
+              "line": 61,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 60"
+            },
+            {
+              "line": 62,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 61"
+            },
+            {
+              "line": 63,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 62"
+            },
+            {
+              "line": 64,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 63"
+            },
+            {
+              "line": 65,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 64"
+            },
+            {
+              "line": 66,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 65"
+            },
+            {
+              "line": 67,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 66"
+            },
+            {
+              "line": 68,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 67"
+            },
+            {
+              "line": 69,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 68"
+            },
+            {
+              "line": 70,
+              "path": "crates/alpha/src/b.rs",
+              "text": "// list_marker 69"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/c.rs"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/listed.md",
+          "rules": [
+            "local:docs/style/listed.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/c.rs",
+              "text": "// list_marker 0"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "name-bindings",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "0713aa7bc5b54b50285caa5786b605962b725804",
+        "rule_pins": {
+          "local:docs/style/name-bindings-to-match-parameters.md": "156dd152d5032e0458f03576db6a66185f68e587",
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "0713aa7bc5b54b50285caa5786b605962b725804",
+        "unit_tip": "0713aa7bc5b54b50285caa5786b605962b725804"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/name-bindings-to-match-parameters.md#uncovered"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

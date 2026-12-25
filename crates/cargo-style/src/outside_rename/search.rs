@@ -267,7 +267,7 @@ fn finish_search(
             });
         }
         // OutsideSearch::map reads the Myers patch for this path.
-        // finish_search reuses that coordinate, as Python reuses the cached patch.
+        // finish_search reuses that coordinate.
         (
             RenameProof::MappedSiteProof {
                 site: mapped_site.clone(),

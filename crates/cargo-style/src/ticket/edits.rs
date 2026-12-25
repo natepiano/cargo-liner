@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use super::assignment;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 use crate::facts;
 
 #[derive(Deserialize)]

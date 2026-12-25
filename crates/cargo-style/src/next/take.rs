@@ -768,9 +768,9 @@ impl<'repo> TicketSelection<'_, 'repo> {
             })
         } else {
             Ok(NextOutcome::StructureWait {
-                crates:   self.work.blocked_crates.clone(),
-                count:    self.unclassified,
-                families: Vec::new(),
+                crates:       self.work.blocked_crates.clone(),
+                unclassified: self.unclassified,
+                families:     Vec::new(),
             })
         }
     }
@@ -914,8 +914,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
         .read()?;
         Ok(NextOutcome::Selected {
-            count:  self.unclassified,
-            ticket: Box::new(SelectedTicket {
+            unclassified: self.unclassified,
+            ticket:       Box::new(SelectedTicket {
                 id: id.to_owned(),
                 selection: TicketWithSiteRules(ticket),
                 base: base.to_owned(),

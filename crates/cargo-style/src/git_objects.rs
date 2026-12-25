@@ -101,7 +101,7 @@ pub(crate) fn blob(repo: &Path, id: ObjectId) -> io::Result<Option<Vec<u8>>> {
     Ok(result.map(<[u8]>::to_vec))
 }
 
-pub(crate) fn blob_batch(repo: &Path, ids: &[String]) -> io::Result<Output> {
+fn blob_batch(repo: &Path, ids: &[String]) -> io::Result<Output> {
     let mut input = tempfile::tempfile()?;
     {
         let mut batch = BufWriter::new(&mut input);
@@ -114,7 +114,7 @@ pub(crate) fn blob_batch(repo: &Path, ids: &[String]) -> io::Result<Output> {
     output(command(repo).args(["cat-file", "--batch"]).stdin(input))
 }
 
-pub(crate) fn next_blob<'a>(reply: &mut &'a [u8], id: &str) -> io::Result<Option<&'a [u8]>> {
+fn next_blob<'a>(reply: &mut &'a [u8], id: &str) -> io::Result<Option<&'a [u8]>> {
     let mut lines = reply.splitn(2, |&byte| byte == b'\n');
     let header = std::str::from_utf8(lines.next().unwrap_or_default()).map_err(io::Error::other)?;
     let mut fields = header.split(' ');

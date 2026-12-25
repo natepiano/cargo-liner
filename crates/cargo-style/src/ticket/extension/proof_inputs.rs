@@ -15,7 +15,7 @@ use super::proof_rows;
 use super::proof_rows::Evidence;
 use super::proof_rows::ProofRows;
 use super::reservation;
-use super::store::WriteError;
+use super::write_error::WriteError;
 use super::yield_path;
 use super::yield_path::PathYield;
 
