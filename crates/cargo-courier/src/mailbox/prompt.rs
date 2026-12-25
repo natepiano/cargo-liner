@@ -36,7 +36,7 @@ pub(crate) fn record_prompt(
 
 fn record(mailbox: &Mailbox, at: Timestamp, budget: &mut Budget) -> Result<(), MailboxError> {
     // This read has no lock. Mail that comes after it starts its own quiet period.
-    let StoredSchedule::Present(schedule) = stored_schedule(mailbox, budget)? else {
+    let StoredSchedule::Present(schedule) = mailbox.stored_schedule(budget)? else {
         return Ok(());
     };
     if with_prompt(*schedule, at).is_none() {
@@ -49,22 +49,6 @@ fn record(mailbox: &Mailbox, at: Timestamp, budget: &mut Budget) -> Result<(), M
         schedule.commit(&lock, read_version, budget)?;
     }
     Ok(())
-}
-
-/// The stored schedule. A mailbox with mail and no schedule is an error. It writes nothing.
-fn stored_schedule(mailbox: &Mailbox, budget: &mut Budget) -> Result<StoredSchedule, MailboxError> {
-    if let schedule @ StoredSchedule::Present(_) = StoredSchedule::read(mailbox, budget)? {
-        return Ok(schedule);
-    }
-    match mailbox.index_without_schedule(budget) {
-        // Another process can store the first schedule and then the first mail after the first
-        // read.
-        Err(MailboxError::ScheduleMissing) => match StoredSchedule::read(mailbox, budget)? {
-            StoredSchedule::Absent => Err(MailboxError::ScheduleMissing),
-            schedule @ StoredSchedule::Present(_) => Ok(schedule),
-        },
-        index => index.map(|_| StoredSchedule::Absent),
-    }
 }
 
 /// The schedule with the prompt time `at`, or `None` when `at` changes nothing for routine mail.

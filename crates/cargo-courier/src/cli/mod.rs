@@ -96,7 +96,7 @@ impl Command {
             Self::Wake => "Do the due work of a mailbox",
             Self::Timer => "Arm or fire the timer of a mailbox",
             Self::Repair => "Arm the timer of a mailbox after its last wake failed",
-            Self::Restore => "Arm the timers again after a restart",
+            Self::Restore => "Arm each timer that is missing or too late",
             Self::Prompt => "Record a user prompt (record, hold, settle)",
             Self::HookCheck => "Check one tool call before it sends",
             Self::Listen => "Wait for requests to the Claude Courier",

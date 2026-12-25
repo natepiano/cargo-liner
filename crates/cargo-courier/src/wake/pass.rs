@@ -11,6 +11,7 @@ use rustix::time::ClockId;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::agenda;
 use super::agenda::Agenda;
 use super::agenda::Undone;
 use super::agenda::Wait;
@@ -191,7 +192,10 @@ impl Pass<'_> {
     /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
         self.do_due_work(recipient).or_else(|error| {
-            match StoredSchedule::read(self.mailbox, &mut attempt_budget(self.settings)) {
+            match self
+                .mailbox
+                .stored_schedule(&mut attempt_budget(self.settings))
+            {
                 Ok(StoredSchedule::Absent) => Ok(()),
                 _ => Err(error),
             }
@@ -275,14 +279,15 @@ impl Pass<'_> {
         budget: &mut Budget,
     ) -> Result<VecDeque<Work>, MailboxError> {
         let lock = self.mailbox.lock(budget)?;
-        let books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
-        let claim_times = books.claim_times(budget.deadline)?;
-        let agenda = Agenda {
-            books:       &books,
-            claim_times: &claim_times,
-            hold:        recipient.hold,
-        };
-        Ok(agenda.due().into())
+        let terms = self.terms(recipient);
+        agenda::read(
+            self.mailbox,
+            &lock,
+            terms,
+            recipient.hold,
+            budget,
+            |agenda| agenda.due().into(),
+        )
     }
 
     /// Does one part of the work with its own budget.
@@ -417,6 +422,12 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
     };
     let text = format!("{:#}", anyhow::Error::from(error));
     if let Err(error) = repair::record_failure(&mailbox, version, &text, now, settings) {
+        cli::print_command_error(WAKE_COMMAND, error);
+    }
+    // The service manager starts a wake with a version again.
+    if version == WakeVersion::Unknown
+        && let Err(error) = repair::repair_after_pass(&mailbox, now, settings)
+    {
         cli::print_command_error(WAKE_COMMAND, error);
     }
     arguments.failure(text)

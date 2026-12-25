@@ -239,15 +239,16 @@ pub(crate) fn remove_record(lock: &MailboxLock, name: &str) -> Result<(), Durabl
 pub(crate) fn root() -> Result<PathBuf, HomeError> { Ok(state_root()?.join(MAILBOXES_FOLDER)) }
 
 impl Mailbox {
-    /// Opens the mailbox `id` in the folder `root`. A mailbox with no schedule is absent, because
-    /// it had no message yet or the cleanup removed its files. This creates nothing.
+    /// Opens the mailbox `id` in the folder `root`. A mailbox with no mail and no schedule is
+    /// absent, because it had no message yet or the cleanup removed its files. This creates
+    /// nothing.
     pub(crate) fn existing(
         root: &Path,
         id: &MailboxId,
         budget: &mut Budget,
     ) -> Result<Option<Self>, MailboxError> {
         let mailbox = Self::at(root, id);
-        Ok(match StoredSchedule::read(&mailbox, budget)? {
+        Ok(match mailbox.stored_schedule(budget)? {
             StoredSchedule::Absent => None,
             StoredSchedule::Present(_) => Some(mailbox),
         })
@@ -275,7 +276,7 @@ impl Mailbox {
     }
 
     /// The mailbox `id` as it is. Its files can be absent.
-    fn at(root: &Path, id: &MailboxId) -> Self {
+    pub(crate) fn at(root: &Path, id: &MailboxId) -> Self {
         Self {
             id:     id.clone(),
             folder: root.join(id.to_string()),
@@ -304,6 +305,26 @@ impl Mailbox {
             });
         }
         Ok((schedule, index))
+    }
+
+    /// The stored schedule. A mailbox with mail and no schedule is an error. This takes no lock and
+    /// writes nothing.
+    pub(crate) fn stored_schedule(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<StoredSchedule, MailboxError> {
+        if let schedule @ StoredSchedule::Present(_) = StoredSchedule::read(self, budget)? {
+            return Ok(schedule);
+        }
+        match self.index_without_schedule(budget) {
+            // Another process can store the first schedule and then the first mail after the first
+            // read.
+            Err(MailboxError::ScheduleMissing) => match StoredSchedule::read(self, budget)? {
+                StoredSchedule::Absent => Err(MailboxError::ScheduleMissing),
+                schedule @ StoredSchedule::Present(_) => Ok(schedule),
+            },
+            index => index.map(|_| StoredSchedule::Absent),
+        }
     }
 
     /// The index of a mailbox with no schedule, or `None` when the index is absent too. Such an

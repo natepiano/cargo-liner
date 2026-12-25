@@ -232,24 +232,25 @@ pub(crate) enum ScheduleError {
 /// What `schedule.json` of a mailbox gave.
 #[derive(Debug)]
 pub(crate) enum StoredSchedule {
-    /// The mailbox has no schedule, so it has no work.
+    /// The mailbox has no schedule. This says nothing about its mail, which
+    /// `Mailbox::stored_schedule` looks for.
     Absent,
     Present(Box<Schedule>),
 }
 
 /// Reads the schedule of the mailbox `id` in the folder `root`. It creates nothing and takes no
-/// lock.
+/// lock. Mail with no schedule is an error.
 pub(crate) fn stored_schedule(
     root: &Path,
     id: &MailboxId,
     budget: &mut Budget,
 ) -> Result<StoredSchedule, MailboxError> {
-    StoredSchedule::read(&Mailbox::at(root, id), budget)
+    Mailbox::at(root, id).stored_schedule(budget)
 }
 
 impl StoredSchedule {
     /// Reads the schedule of `mailbox`. A caller with the lock gets the last commit.
-    pub(crate) fn read(mailbox: &Mailbox, budget: &mut Budget) -> Result<Self, MailboxError> {
+    pub(super) fn read(mailbox: &Mailbox, budget: &mut Budget) -> Result<Self, MailboxError> {
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => Ok(Self::Absent),
             schedule => Ok(Self::Present(Box::new(schedule?))),
@@ -343,7 +344,7 @@ impl Schedule {
     }
 
     /// The time of the first work of any kind.
-    pub(crate) fn earliest_deadline(&self) -> Option<Timestamp> {
+    pub(super) fn earliest_deadline(&self) -> Option<Timestamp> {
         let Deadlines {
             delivery,
             receipt_check,
@@ -355,6 +356,22 @@ impl Schedule {
             .into_iter()
             .flatten()
             .min()
+    }
+
+    /// The first time of the mail, the receipt checks and the retries.
+    pub(crate) fn mail_due(&self) -> Option<Timestamp> {
+        let Deadlines {
+            delivery,
+            receipt_check,
+            retry,
+            ..
+        } = self.deadlines;
+        [delivery, receipt_check, retry].into_iter().flatten().min()
+    }
+
+    /// The first time of the work that a pass does. A pass does no notice.
+    pub(crate) fn pass_due(&self) -> Option<Timestamp> {
+        self.mail_due().into_iter().chain(self.cleanup_due()).min()
     }
 
     /// The time of the next cleanup.

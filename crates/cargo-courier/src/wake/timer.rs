@@ -9,7 +9,6 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
-use std::process::ChildStdout;
 use std::process::Command;
 use std::process::ExitCode;
 use std::process::ExitStatus;
@@ -48,7 +47,10 @@ use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_ACCURACY;
 use super::constants::TIMER_SUFFIX;
 use super::constants::UNIT_ABSENT_STATUS;
+use super::constants::UNIT_ANSWER_MARK;
 use super::constants::UNIT_COLLECTION;
+use super::constants::UNIT_ID_OPTION;
+use super::constants::UNIT_ID_PREFIX;
 use super::constants::UNIT_LOADED;
 use super::constants::UNIT_NAME_BYTES;
 use super::constants::UNIT_NOT_FOUND;
@@ -103,6 +105,37 @@ pub(super) enum UnitState {
     Absent,
 }
 
+/// The answer of the service manager to one question about some units.
+#[derive(Debug)]
+pub(super) struct UnitStates(String);
+
+impl UnitStates {
+    /// The state of `unit`, a name of the question. The name in the answer decides, and not the
+    /// place.
+    pub(super) fn of(&self, unit: &str) -> Result<UnitState, TimerError> {
+        let mut answers = self.0.split(UNIT_ANSWER_MARK).filter(|answer| {
+            answer
+                .lines()
+                .any(|line| line.strip_prefix(UNIT_ID_PREFIX) == Some(unit))
+        });
+        let (Some(answer), None) = (answers.next(), answers.next()) else {
+            return Err(TimerError::NoSingleState(unit.to_owned()));
+        };
+        let state = answer
+            .lines()
+            .find(|line| line.starts_with(LOAD_STATE_PREFIX))
+            .unwrap_or_default();
+        match state.strip_prefix(LOAD_STATE_PREFIX) {
+            Some(UNIT_LOADED) => Ok(UnitState::Loaded),
+            Some(UNIT_NOT_FOUND) => Ok(UnitState::Absent),
+            _ => Err(TimerError::UnexpectedState {
+                unit:  unit.to_owned(),
+                state: state.to_owned(),
+            }),
+        }
+    }
+}
+
 /// A timer that starts the next pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -114,6 +147,15 @@ pub(crate) struct ArmedWake {
     /// read all work before that version.
     pub(crate) version:   u64,
     pub(crate) state:     WakeState,
+}
+
+impl ArmedWake {
+    /// The name of the timer with its suffix.
+    pub(super) fn timer(&self) -> Result<String, TimerError> {
+        let timer = timer_name(&self.unit);
+        check_name_length(&timer)?;
+        Ok(timer)
+    }
 }
 
 impl WakeRequest {
@@ -164,6 +206,8 @@ pub(crate) enum TimerError {
     NameTooLong(String),
     #[error("the service manager does not know the unit `{0}`, which a failed wake needs")]
     NoFailureAction(String),
+    #[error("the service manager did not give exactly one state for the unit `{0}`")]
+    NoSingleState(String),
     #[error("`{unit}` has the unexpected state `{state}`")]
     UnexpectedState { unit: String, state: String },
     #[error("the output of `{program}` cannot be read")]
@@ -268,50 +312,80 @@ impl Timers {
             .chain(command.iter().copied())
             .collect();
         let limit = deadline.within(deadline.remaining()? / START_TIME_DIVISOR);
-        run_to_end(&self.systemd_run, &words, Stdio::null(), &limit).map(drop)
+        run_to_end(&self.systemd_run, &words, &limit)
     }
 
-    /// Whether the service manager knows the timer of `wake`.
-    pub(super) fn timer_state(
+    /// Starts the timer `unit` as `start` does. When the service manager has this timer or its
+    /// service, that one is sufficient. Another process can start the same timer after the first
+    /// question, so a start that fails asks again.
+    pub(super) fn start_once(
         &self,
-        wake: &ArmedWake,
+        unit: &str,
+        at: Timestamp,
+        service: &[String],
+        command: &[&str],
         budget: &mut Budget,
-    ) -> Result<UnitState, TimerError> {
-        self.state(&format!("{}{TIMER_SUFFIX}", wake.unit), budget)
+    ) -> Result<(), TimerError> {
+        if self.pair_state(unit, budget)? == UnitState::Loaded {
+            return Ok(());
+        }
+        self.start(unit, at, service, command, &budget.deadline)
+            .or_else(|error| match self.pair_state(unit, budget) {
+                Ok(UnitState::Loaded) => Ok(()),
+                // The first error is the cause.
+                Ok(UnitState::Absent) | Err(_) => Err(error),
+            })
+    }
+
+    /// Whether the service manager knows the timer `unit` or its service. The timer can be gone
+    /// while the service runs or waits for its next start.
+    fn pair_state(&self, unit: &str, budget: &mut Budget) -> Result<UnitState, TimerError> {
+        let timer = timer_name(unit);
+        let service = format!("{unit}{SERVICE_SUFFIX}");
+        check_name_length(&service)?;
+        let states = self.states(&[&timer, &service], budget)?;
+        match states.of(&timer)? {
+            UnitState::Loaded => Ok(UnitState::Loaded),
+            UnitState::Absent => states.of(&service),
+        }
     }
 
     /// Whether the service manager knows `unit`, a name with its suffix. For a template unit, the
     /// name must have an instance.
     pub(super) fn state(&self, unit: &str, budget: &mut Budget) -> Result<UnitState, TimerError> {
+        self.states(&[unit], budget)?.of(unit)
+    }
+
+    /// Asks for the states of all `units` with one process. The names have their suffixes. With no
+    /// unit it starts no process, because the service manager would then describe itself.
+    pub(super) fn states(
+        &self,
+        units: &[&str],
+        budget: &mut Budget,
+    ) -> Result<UnitStates, TimerError> {
+        if units.is_empty() {
+            return Ok(UnitStates(String::new()));
+        }
         let deadline = budget.deadline;
         let limit = deadline.within(deadline.remaining()? / START_TIME_DIVISOR);
-        let words = [USER_MANAGER, SHOW_COMMAND, LOAD_STATE_OPTION, unit];
-        let ended = run_to_end(&self.systemctl, &words, Stdio::piped(), &limit)?;
-        let output = ended
-            .stdout
-            .map_or_else(|| Ok(Vec::new()), |output| state_text(output, budget))
-            .map_err(|source| TimerError::Unreadable {
-                program: self.systemctl.clone(),
-                source,
-            })?;
-        let text = String::from_utf8_lossy(&output);
-        match text.trim().strip_prefix(LOAD_STATE_PREFIX) {
-            Some(UNIT_LOADED) => Ok(UnitState::Loaded),
-            Some(UNIT_NOT_FOUND) => Ok(UnitState::Absent),
-            _ => Err(TimerError::UnexpectedState {
-                unit:  unit.to_owned(),
-                state: text.trim().to_owned(),
-            }),
-        }
+        let options = [
+            USER_MANAGER,
+            SHOW_COMMAND,
+            UNIT_ID_OPTION,
+            LOAD_STATE_OPTION,
+        ];
+        let words: Vec<_> = options.iter().chain(units).copied().collect();
+        let cap = units.len().saturating_mul(UNIT_STATE_BYTES);
+        let output = output_of(&self.systemctl, &words, cap, &limit, budget)?;
+        Ok(UnitStates(String::from_utf8_lossy(&output).into_owned()))
     }
 
     /// Stops the timer `unit`. A pass that runs continues. A timer that does not exist is stopped.
     pub(crate) fn retire(&self, unit: &str, deadline: &Deadline) -> Result<(), TimerError> {
-        let timer = format!("{unit}{TIMER_SUFFIX}");
+        let timer = timer_name(unit);
         match run_to_end(
             &self.systemctl,
             &[USER_MANAGER, STOP_COMMAND, &timer],
-            Stdio::null(),
             deadline,
         ) {
             Err(TimerError::Refused { status, .. })
@@ -319,7 +393,7 @@ impl Timers {
             {
                 Ok(())
             },
-            result => result.map(drop),
+            result => result,
         }
     }
 }
@@ -335,6 +409,9 @@ const fn require_this_machine(place: TimerPlace) -> Result<(), TimerError> {
 pub(super) fn unit_name(owner: &MachineName, mailbox: &MailboxId, version: u64) -> String {
     format!("{WAKE_UNIT_PREFIX}{owner}-{mailbox}-{version}")
 }
+
+/// The name of the timer `unit` with its suffix.
+fn timer_name(unit: &str) -> String { format!("{unit}{TIMER_SUFFIX}") }
 
 /// Refuses `unit`, a name with its suffix, when it is too long for the service manager.
 fn check_name_length(unit: &str) -> Result<(), TimerError> {
@@ -388,25 +465,71 @@ pub(super) fn calendar(at: Timestamp) -> String {
     at.to_string().replace('T', " ").replace('Z', " UTC")
 }
 
-/// Runs a program to its end before `deadline`, and gives the ended process.
-fn run_to_end(
+/// Runs a program to its end before `deadline`.
+fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result<(), TimerError> {
+    let child = start_program(program, arguments, Stdio::null(), deadline)?;
+    wait_for_end(program, child, deadline)
+}
+
+/// Runs a program to its end before `deadline`, and gives what it wrote to its output. An output of
+/// more than `cap` bytes is an error.
+fn output_of(
+    program: &Path,
+    arguments: &[&str],
+    cap: usize,
+    deadline: &Deadline,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, TimerError> {
+    let mut child = start_program(program, arguments, Stdio::piped(), deadline)?;
+    let output = child.stdout.take().map_or_else(
+        || Ok(Vec::new()),
+        |output| {
+            rustix::io::ioctl_fionbio(&output, true).map_err(Error::from)?;
+            let output = ProgramOutput {
+                child: &mut child,
+                output,
+                deadline,
+            };
+            bounded::read_capped(output, cap, budget)
+        },
+    );
+    let ended = wait_for_end(program, child, deadline);
+    match (output, ended) {
+        // The end of the read closes the pipe, and that can stop the program with an error.
+        (Err(source), Ok(()) | Err(TimerError::Refused { .. })) => Err(TimerError::Unreadable {
+            program: program.to_owned(),
+            source,
+        }),
+        (_, Err(error)) => Err(error),
+        (Ok(output), Ok(())) => Ok(output),
+    }
+}
+
+fn start_program(
     program: &Path,
     arguments: &[&str],
     output: Stdio,
     deadline: &Deadline,
 ) -> Result<Child, TimerError> {
     deadline.remaining()?;
-    let failed = |source| TimerError::Run {
-        program: program.to_owned(),
-        source,
-    };
-    let mut child = Command::new(program)
+    Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
         .stdout(output)
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(failed)?;
+        .map_err(|source| TimerError::Run {
+            program: program.to_owned(),
+            source,
+        })
+}
+
+/// Waits until the program `child` ends, and stops it at the `deadline`.
+fn wait_for_end(program: &Path, mut child: Child, deadline: &Deadline) -> Result<(), TimerError> {
+    let failed = |source| TimerError::Run {
+        program: program.to_owned(),
+        source,
+    };
     let status = loop {
         if let Some(status) = child.try_wait().map_err(failed)? {
             break status;
@@ -421,44 +544,56 @@ fn run_to_end(
         }
     };
     if status.success() {
-        return Ok(child);
+        return Ok(());
     }
     Err(TimerError::Refused {
         program: program.to_owned(),
         status,
-        text: error_text(child).map_err(failed)?,
+        text: error_text(child, deadline).map_err(failed)?,
     })
 }
 
-/// What a program that ended wrote to its output.
-fn state_text(output: ChildStdout, budget: &mut Budget) -> Result<Vec<u8>, ReadError> {
-    rustix::io::ioctl_fionbio(&output, true).map_err(Error::from)?;
-    bounded::read_capped(EndedOutput(output), UNIT_STATE_BYTES, budget)
+/// The output of a program that can still run. The read during the run keeps the pipe free, because
+/// a full pipe stops the program. A child of the program can keep the pipe open, so the output ends
+/// with the program.
+struct ProgramOutput<'a, R> {
+    child:    &'a mut Child,
+    /// Its reads do not wait.
+    output:   R,
+    deadline: &'a Deadline,
 }
 
-/// The output of a program that ended, so its text is in the pipe. A child of the program can keep
-/// the pipe open, so an empty pipe is the end of the text. Its reads do not wait.
-struct EndedOutput(ChildStdout);
-
-impl Read for EndedOutput {
+impl<R: Read> Read for ProgramOutput<'_, R> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self.0.read(buffer) {
-            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(0),
-            result => result,
+        loop {
+            // The text of a program that ended before the read is in the pipe.
+            let status = self.child.try_wait()?;
+            match self.output.read(buffer) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {},
+                result => return result,
+            }
+            if status.is_some() {
+                return Ok(0);
+            }
+            let left = self.deadline.remaining().map_err(Error::other)?;
+            thread::sleep(left.min(EXIT_RETRY));
         }
     }
 }
 
-/// The start of what the program wrote to its error output. The program ended, so its text is in
-/// the pipe. A child of the program can keep the pipe open, so the read does not wait for its end.
-fn error_text(child: Child) -> io::Result<String> {
+/// The start of what the program `child`, which ended, wrote to its error output.
+fn error_text(mut child: Child, deadline: &Deadline) -> io::Result<String> {
     let mut text = Vec::new();
-    if let Some(errors) = child.stderr {
+    if let Some(errors) = child.stderr.take() {
         rustix::io::ioctl_fionbio(&errors, true)?;
-        match errors.take(ERROR_TEXT_BYTES as u64).read_to_end(&mut text) {
-            Err(error) if error.kind() != ErrorKind::WouldBlock => return Err(error),
-            _ => {},
-        }
+        let errors = ProgramOutput {
+            child: &mut child,
+            output: errors,
+            deadline,
+        };
+        errors
+            .take(ERROR_TEXT_BYTES as u64)
+            .read_to_end(&mut text)?;
     }
     Ok(String::from_utf8_lossy(&text).trim().to_owned())
 }

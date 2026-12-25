@@ -17,7 +17,7 @@ Each other command prints a `REFUSED` line and returns 2.
 | `wake` | Do the due work of a mailbox |
 | `timer` | Arm or fire the timer of a mailbox |
 | `repair` | Arm the timer of a mailbox after its last wake failed |
-| `restore` | Arm the timers again after a restart |
+| `restore` | Arm each timer that is missing or too late |
 | `prompt` | Record a user prompt (`record`, `hold`, `settle`) |
 | `hook-check` | Check one tool call before it sends |
 | `listen` | Wait for requests to the Claude Courier |
@@ -148,7 +148,7 @@ The command does the work in this order:
 A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
 When the files of the route are near all of their limits, the attempt can end before the write. Nothing is then sent, and the mail waits for the same time. The error text names the bytes that the attempt permits or has left, and the bytes that it read or still needs.
 A hold of the recipient keeps the routine mail. Urgent mail still goes.
-The end of a pause starts no wake. The program that ends the pause must run `wake --mailbox staff-<id>`. It must also run `wake` for the `session-<id>` or `codex-<id>` mailbox of the conversation, because the pause also holds the routine mail there.
+The end of a pause starts no wake. The next `restore` finds the mail that waits. For a delivery at once, the program that ends the pause must run `wake --mailbox staff-<id>`. It must also run `wake` for the `session-<id>` or `codex-<id>` mailbox of the conversation, because the pause also holds the routine mail there.
 A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
 `courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
@@ -158,14 +158,14 @@ At its end, the command makes sure that a timer exists for the first work that r
 After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 The name of the timer is `cargo-courier-wake-<owner>-<mailbox>-<version>`. `<owner>` is the alias of the machine of the mailbox in `machines.conf`. A name that is too long for a unit starts no timer and gives a failure.
-An absent mailbox or a mailbox with no work starts no timer and gives success.
-A recipient that cannot be read at the start gives a failure, and no deadline changes.
+An absent mailbox or a mailbox with no work starts no timer and gives success. A mailbox whose `schedule.json` is absent while `index.json` holds mail is not absent. It gives a failure.
+A recipient that cannot be read at the start gives a failure, and no deadline of the mail changes.
 A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr.
 
 If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file. The program does not send the notice yet, so only a new send of the same message frees the place now.
 
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
-A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`. If no timer started the command, run `wake` for the mailbox again.
+A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3. Run `staff-index build`. A later start of `wake` then delivers the mail.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
 A route that refuses a delivery is no failure, and a rejected message is no failure. The cause goes to stderr, and the mail stays.
 
@@ -180,11 +180,18 @@ Description=Repair the wake of a mailbox
 [Service]
 Type=oneshot
 ExecStart=<absolute path of cargo-courier> repair --instance %i
+TimeoutStartSec=150
+MemoryMax=128M
+MemorySwapMax=0
 ```
 
 The template needs the same `PATH` and the same variables for the folders as the other commands.
+
+When a `wake` without `--version` fails, nothing starts it again. The command then makes sure that a timer covers the work. When no timer does, it arms a new one for `courier.repair.interval_seconds` from now or later. When it cannot arm this timer, it starts one timer that runs `repair`, or keeps the one that exists. The command still returns 3.
+When none of these timers can start, the command opens the alert in the repair request.
+
 Each failure of `wake` stores its error text in the repair request of the mailbox. A `wake` with no failure removes the request.
-A machine whose name is not known has no repair request.
+A machine whose name is not known has no repair request and no timer. The command then only names the error on stderr and returns 3.
 
 After the deliveries, `wake` removes what expired in the mailbox: old temporary files and reservations of stopped commands after `courier.temporary.expire_minutes`, and receipts after their end.
 One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
@@ -202,21 +209,24 @@ The command sends no message and resets no limit of a delivery.
 
 With a version, the command first opens the alert in the repair request `repairs/<machine>-<mailbox>.json` in the state folder. An alert that is open or sent stays as it is.
 It writes a damaged request again.
-Without a version, the command has no work when the request is absent or has no alert.
-Then the command asks the service manager for the timer of the mailbox. When the timer is missing or used, it arms a new one. The new time is `courier.repair.interval_seconds` from now or later.
+Without a version, the command does not open the alert first. An absent request changes nothing, because the store of a request can fail, for example on a full disk.
+Then the command asks the service manager for the timer of the mailbox. When the timer is missing, used or too late for the work, it arms a new one. The new time is `courier.repair.interval_seconds` from now or later. `restore` has the rule for a timer that is too late. A mailbox with no work or with a timer that covers the work needs no new timer, and the command returns 0.
 A request that cannot be read does not stop this step, and the command returns 3 at the end. The same is true for a damaged request without a version.
 The request stays until a `wake` ends with no failure.
 
-When the timer cannot be armed, the command returns 3 and starts one timer that runs `repair` again after `courier.repair.interval_seconds`. The name of this timer is `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`.
+When the timer cannot be armed, the command opens the alert, returns 3 and starts one timer that runs `repair` again.
+The name of this timer is `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`. `<time>` is a multiple of `courier.repair.interval_seconds` since 1970: the first one that is more than 10 seconds after the start of the command. When the service manager already has this timer or its service, the command starts no other one. Thus one mailbox has one sequence of these timers, also after many failures.
 For a mailbox of another machine, the command keeps the request and returns 3, because a timer on another machine is not built.
 
 ## `restore`
 
-`restore` looks at each mailbox of this machine and arms each timer that the service manager does not have, for example after a restart of the machine.
+`restore` looks at each mailbox of this machine and arms each timer that is missing or too late. A restart of the machine loses all timers.
+A timer covers the work when it starts at most `courier.repair.interval_seconds` after the time of the work. For work that is already due, this interval starts now.
+When a timer does not cover the work, the command reads the recipient one time. A hold keeps the routine mail, so that mail needs no timer. The mailbox then has only a timer for its cleanup, or no timer when no cleanup is due. When the recipient cannot be read, the command names the error on stderr and arms the timer as if there is no hold.
 It reads no message and starts no delivery. Work that is already due gets a timer that starts at once.
 Each mailbox has its own time limit and read limit, so a mailbox whose lock another process holds does not use the limits of the others.
-One group has at most `courier.wake.cleanup_entries` mailboxes.
-After each group, the command stores its position in `restore.json` in the state folder. A call after a stop checks the mailboxes after this position first. Then it checks the mailboxes up to and with the position, because a restart of the machine loses their timers too.
+One group has at most `courier.wake.cleanup_entries` mailboxes. One `systemctl` process gives the states of all timers of a group. When it fails, each mailbox of the group that has work has an error.
+After a group in which it armed a timer or found an error, the command stores its position in `restore.json` in the state folder. A run that finds nothing to do writes no file. A call after a stop checks the mailboxes after this position first. Then it checks the mailboxes up to and with the position, because a restart of the machine loses their timers too.
 An error of `restore.json` does not stop the command. The command names the error on stderr, checks each mailbox and then returns 3.
 An error of one mailbox does not stop the others. The command names the mailbox on stderr and then returns 3.
 
@@ -224,8 +234,55 @@ An error of one mailbox does not stop the others. The command names the mailbox 
 
 | Line | Meaning |
 | --- | --- |
-| `verified` | The service manager has the timer, another command changed the wake during the check, or the mailbox needs no timer |
-| `armed` | The timer was missing, and the command armed a new one |
+| `verified` | A timer covers the work, another command changed the wake during the check, or the mailbox needs no timer |
+| `armed` | The timer was missing or too late, and the command armed a new one |
+
+When `restore` returns 3, it starts one timer that runs `restore` with the same options after `courier.repair.interval_seconds`. After a failure, the service manager starts this service again after each interval, until a run succeeds.
+The name of this timer is `cargo-courier-restore-again-<owner>`. For one mailbox, `-<mailbox>` follows. When the service manager already has this timer or its service, the command starts no other one.
+An error of this start goes to stderr. A machine whose name is not known starts no such timer.
+
+Each failure of a `restore` for all mailboxes stores its error text in `restore-failure.json` in the state folder. The second failure in sequence opens one alert in this file. The first `restore` for all mailboxes with no error removes the file. A `restore` that the service manager stops at its time limit stores no failure.
+`restore --mailbox` does not read or change this file and opens no alert. The regular `restore` for all mailboxes finds the same failure and opens the alert. A machine whose name is not known has no such file.
+
+Two units of the systemd user manager run `restore` regularly. They also find work when no program of `cargo-courier` ran. `cargo-courier-restore.service` has this text:
+
+```ini
+[Unit]
+Description=Arm the missing wakes of the mailboxes
+
+[Service]
+Type=oneshot
+ExecStart=<absolute path of cargo-courier> restore
+TimeoutStartSec=150
+MemoryMax=128M
+MemorySwapMax=0
+```
+
+`cargo-courier-restore.timer` starts it at the start of the user manager and then each 15 minutes:
+
+```ini
+[Unit]
+Description=Arm the missing wakes of the mailboxes regularly
+
+[Timer]
+OnStartupSec=0
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+```
+
+The service needs the same `PATH` and the same variables for the folders as the other commands. Put both files in `~/.config/systemd/user/`. Then run these commands:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now --no-reload cargo-courier-restore.timer
+loginctl enable-linger
+```
+
+The second command starts the timer now and at each start of the user manager. The third one starts the user manager at each boot, also when the user does not log in.
+To remove the units, run `systemctl --user disable --now --no-reload cargo-courier-restore.timer`, remove both files, and run `systemctl --user daemon-reload`.
+Without `--no-reload`, `enable` and `disable` each reload the user manager one more time.
 
 ## `prompt record`
 
