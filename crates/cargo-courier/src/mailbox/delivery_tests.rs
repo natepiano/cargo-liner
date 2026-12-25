@@ -96,6 +96,8 @@ use crate::wake::timer::Timers;
 
 pub(crate) const QUIET: Duration = Duration::from_mins(15);
 pub(crate) const REFUSED: SubmitResult = SubmitResult::Rejected(RejectionReason::Refused);
+/// The result of a complete write, which proves no arrival.
+pub(crate) const WRITTEN: SubmitResult = SubmitResult::Uncertain(UncertainReason::Unproven);
 
 /// How a transport asks before it writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,8 +114,8 @@ pub(crate) enum Proof {
     Refused,
 }
 
-/// A transport that follows a script. With an empty script, a submission is accepted and a check
-/// finds nothing.
+/// A transport that follows a script. With an empty script, the write of a submission is complete
+/// and a check finds nothing.
 pub(crate) struct ScriptedTransport<'a> {
     pub(crate) submits:       Mutex<VecDeque<SubmitResult>>,
     pub(crate) checks:        Mutex<VecDeque<ReceiptCheck>>,
@@ -193,7 +195,7 @@ impl Transport for ScriptedTransport<'_> {
         }
         (self.on_permission)();
         let result = self.submits.lock().unwrap().pop_front();
-        let result = result.unwrap_or(SubmitResult::Submitted);
+        let result = result.unwrap_or(WRITTEN);
         self.submitted.lock().unwrap().push(submission.clone());
         if !matches!(result, SubmitResult::Rejected(_)) {
             (self.on_write)();
@@ -1927,7 +1929,7 @@ fn a_failed_message_stays_and_later_mail_goes() {
 
 #[test]
 fn a_mailbox_at_its_fixed_limit_still_ends_each_delivery() {
-    for (result, freed) in [(REFUSED, 0), (SubmitResult::Submitted, 1)] {
+    for (result, freed) in [(REFUSED, 0), (WRITTEN, 1)] {
         let fixture = Fixture::new();
         let mut scene = Scene::open(fixture.root());
         scene.settings.delivery.retry_delays = Vec::new();

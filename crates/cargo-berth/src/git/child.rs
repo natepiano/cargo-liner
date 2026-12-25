@@ -32,22 +32,15 @@ use rustix::process::WaitId;
 
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_BINARY;
+#[cfg(test)]
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIR_PREFIX;
+use super::constants::OUTPUT_END;
 use super::constants::OUTPUT_READ_BUFFER_SIZE;
-
-/// Repository history walks and hooks may need seconds on a loaded host.
-pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
-/// Adopted fixture children may have pipe writers outside a group we own.
-pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
-/// Git removes its lock files on SIGTERM, so a late command gets this time before SIGKILL.
-const TERMINATION_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup is bounded independently of the operation that failed.
-const REAP_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup checks exit without allocating descriptors or workers.
-const REAP_CHECK_INTERVAL: Duration = Duration::from_millis(1);
-/// The pending work that a late output pipe names in its error.
-const OUTPUT_END: &str =
-    "the end of the child output; a process outside the child's group can hold the pipe open";
+use super::constants::PIPE_EOF_DEADLINE;
+use super::constants::REAP_CHECK_INTERVAL;
+use super::constants::REAP_DEADLINE;
+use super::constants::TERMINATION_DEADLINE;
 use super::with_spawn_lock;
 
 #[cfg(test)]

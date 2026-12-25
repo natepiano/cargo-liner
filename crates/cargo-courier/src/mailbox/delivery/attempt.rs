@@ -141,10 +141,7 @@ impl DeliveryContext<'_> {
             },
             // The permission to write came before `SubmitResult::Later`, so only a check can show
             // what the recipient has.
-            (
-                Stage::Begun(claim),
-                SubmitResult::Submitted | SubmitResult::Uncertain(_) | SubmitResult::Later(_),
-            ) => {
+            (Stage::Begun(claim), SubmitResult::Uncertain(_) | SubmitResult::Later(_)) => {
                 let awaited = Awaited {
                     facts: claim.facts,
                     sent: claim.sent,
@@ -154,7 +151,7 @@ impl DeliveryContext<'_> {
                 self.look_for_proof(awaited, budget)
             },
             // The transport wrote and did not ask before. The claim is never submitted again.
-            (Stage::Waiting(ready), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
+            (Stage::Waiting(ready), SubmitResult::Uncertain(_)) => {
                 let budget = &mut settlement::budget(self.settings);
                 let lock = self.mailbox.lock(budget)?;
                 let books = self.held_books(&lock, quiet, generation, budget)?;

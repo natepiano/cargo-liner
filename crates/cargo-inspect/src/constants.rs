@@ -1,3 +1,10 @@
+#[cfg(test)]
+use std::time::Duration;
+
+// Wait between checks for the end of a child that closed its pipes.
+#[cfg(test)]
+pub(crate) const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
 // Names of the programs that this crate starts.
 pub(crate) const BASH: &str = "bash";
 pub(crate) const CARGO: &str = "cargo";

@@ -1,0 +1,282 @@
+{
+  "cases": [
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000011",
+        "reason": "no judging ticket for source anchor",
+        "status": "needs_judgment"
+      },
+      "case": "judging ticket without revisions"
+    },
+    {
+      "answer": {
+        "id": "ffffffffffffffff",
+        "status": "unknown_finding"
+      },
+      "case": "unknown"
+    },
+    {
+      "answer": {
+        "commit": "7ad66cd0e7967eccaa24f3b28d2e06e81b4a2289",
+        "footprint": {
+          "files": [
+            "src/replaced-affix.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000010",
+        "line": 2,
+        "path": "src/replaced-affix.rs",
+        "status": "anchored"
+      },
+      "case": "finding anchor follows a replacement blob"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000f",
+        "reason": "no source anchor matches the stored coordinate",
+        "status": "needs_judgment"
+      },
+      "case": "skip undecodable tree"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/patch.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000e",
+        "reason": "source anchor is ambiguous between base and checkpoint",
+        "status": "needs_judgment"
+      },
+      "case": "vertical tab in patch header"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/comment-removal.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000d",
+        "reason": "source anchor is ambiguous between base and checkpoint",
+        "status": "needs_judgment"
+      },
+      "case": "deleted comment with a second hunk"
+    },
+    {
+      "answer": {
+        "commit": "7ad66cd0e7967eccaa24f3b28d2e06e81b4a2289",
+        "footprint": {
+          "files": [
+            "src/invalid.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000c",
+        "line": 2,
+        "path": "src/invalid.rs",
+        "status": "anchored"
+      },
+      "case": "skip undecodable checkpoint"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000b",
+        "reason": "no source anchor matches the stored coordinate",
+        "status": "needs_judgment"
+      },
+      "case": "no source match"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/moved.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "000000000000000a",
+        "reason": "source anchor is ambiguous between base and checkpoint",
+        "status": "needs_judgment"
+      },
+      "case": "moved line"
+    },
+    {
+      "answer": {
+        "commit": "7ad66cd0e7967eccaa24f3b28d2e06e81b4a2289",
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000009",
+        "line": 2,
+        "path": "src/stable.rs",
+        "status": "anchored"
+      },
+      "case": "unchanged line"
+    },
+    {
+      "answer": {
+        "commit": "7ad66cd0e7967eccaa24f3b28d2e06e81b4a2289",
+        "footprint": {
+          "files": [
+            "src/base.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000008",
+        "line": 2,
+        "path": "src/base.rs",
+        "status": "anchored"
+      },
+      "case": "base only"
+    },
+    {
+      "answer": {
+        "commit": "edcdab0dd7dd68cf23904fb92f7265fa464c9911",
+        "footprint": {
+          "files": [
+            "src/checkpoint.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000007",
+        "line": 2,
+        "path": "src/checkpoint.rs",
+        "status": "anchored"
+      },
+      "case": "checkpoint only"
+    },
+    {
+      "answer": {
+        "commit": "7ad66cd0e7967eccaa24f3b28d2e06e81b4a2289",
+        "footprint": {
+          "files": [
+            "src/same.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000006",
+        "line": 2,
+        "path": "src/same.rs",
+        "status": "anchored"
+      },
+      "case": "same blob"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000005",
+        "reason": "no judging ticket for source anchor",
+        "status": "needs_judgment"
+      },
+      "case": "no judging ticket"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000004",
+        "reason": "recorded anchor commit is missing",
+        "status": "needs_judgment"
+      },
+      "case": "missing recorded anchor"
+    },
+    {
+      "answer": {
+        "commit": "edcdab0dd7dd68cf23904fb92f7265fa464c9911",
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000003",
+        "line": 2,
+        "path": "src/stable.rs",
+        "status": "anchored"
+      },
+      "case": "recorded"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000002",
+        "reason": "last follow commit is missing",
+        "status": "needs_judgment"
+      },
+      "case": "missing follow"
+    },
+    {
+      "answer": {
+        "commit": "edcdab0dd7dd68cf23904fb92f7265fa464c9911",
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000001",
+        "line": 2,
+        "path": "src/stable.rs",
+        "status": "anchored"
+      },
+      "case": "followed"
+    },
+    {
+      "answer": {
+        "footprint": {
+          "files": [
+            "src/stable.rs"
+          ],
+          "uncertain": []
+        },
+        "id": "0000000000000011",
+        "reason": "no judging ticket for source anchor",
+        "status": "needs_judgment"
+      },
+      "case": "judging ticket without revisions"
+    }
+  ],
+  "invalid_id": "0000000000000011",
+  "revision": 19,
+  "synced_tip": "edcdab0dd7dd68cf23904fb92f7265fa464c9911"
+}

@@ -58,6 +58,9 @@ fn scan_file(
     parsed_sources: &ParsedSources,
     module: &[String],
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
+    if parsed_sources.is_included(path) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let parsed_source = parsed_sources
         .source(path)
         .with_context(|| format!("failed to read {}", path.display()))?;

@@ -1,0 +1,608 @@
+[
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/unsupported generator",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "unsupported generator refuses local:docs/style/names.md",
+    "result": {
+      "diagnostic": "has no generator in candidate_generators.py",
+      "kind": "refused"
+    },
+    "rules": "unsupported generator.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/unsupported generator"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "unsupported generator refuses whole coverage",
+    "result": {
+      "diagnostic": "has no generator in candidate_generators.py",
+      "kind": "refused"
+    },
+    "rules": "unsupported generator.json"
+  },
+  {
+    "command": "sites",
+    "flags": [
+      "--checkout",
+      "@FIXTURE@/unsupported generator",
+      "local:docs/style/partial.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "direct sites lists the requested generator despite an unsupported sibling",
+    "result": {
+      "body": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "b401046fabb076ab01e2e08a155863c3c2b93d6f",
+          "tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "rule": "local:docs/style/partial.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 2,
+            "site_id": "1d4ceda3395da9bcaec3e006aa79eff7751e08aca2ae7fe1680aa1ac9b9b2b45",
+            "text": "// coverage_marker first"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 3,
+            "site_id": "5de5c2fd7e906a27f2d4144a167ed44ec05994ba2077b94f7cdf6d90155252c8",
+            "text": "// coverage_marker second"
+          }
+        ],
+        "status": "listed"
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "command": "sites",
+    "flags": [
+      "--checkout",
+      "@FIXTURE@/unsupported generator",
+      "local:docs/style/sites-b.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "direct sites keeps a typed unsupported generator",
+    "result": {
+      "body": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "d8b353a6fdeb3cfb7e3a162329065f6cb5496044",
+          "tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "reason": "unsupported_generator",
+        "rule": "local:docs/style/sites-b.md",
+        "schema": 2,
+        "status": "unavailable"
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/invalid regex generator",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid regex generator refuses local:docs/style/names.md",
+    "result": {
+      "diagnostic": "unclosed group",
+      "kind": "refused"
+    },
+    "rules": "invalid regex generator.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/invalid regex generator"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid regex generator refuses whole coverage",
+    "result": {
+      "diagnostic": "unclosed group",
+      "kind": "refused"
+    },
+    "rules": "invalid regex generator.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/invalid sibling prefilter",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid sibling prefilter refuses local:docs/style/names.md",
+    "result": {
+      "diagnostic": "invalid pre_filter: missing ), unterminated subpattern",
+      "kind": "refused"
+    },
+    "rules": "invalid sibling prefilter.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--checkout",
+      "@FIXTURE@/invalid sibling prefilter"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid sibling prefilter refuses whole coverage",
+    "result": {
+      "diagnostic": "invalid pre_filter: missing ), unterminated subpattern",
+      "kind": "refused"
+    },
+    "rules": "invalid sibling prefilter.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "TOML 1.1 root manifest.sqlite",
+    "name": "TOML 1.1 root manifest fails before selected coverage",
+    "result": {
+      "diagnostic": "Cargo.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "TOML 1.1 member manifest.sqlite",
+    "name": "TOML 1.1 member manifest fails before selected coverage",
+    "result": {
+      "diagnostic": "crates/alpha/Cargo.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "TOML 1.1 ignore file.sqlite",
+    "name": "TOML 1.1 ignore file fails before selected coverage",
+    "result": {
+      "diagnostic": "rustfmt.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/alpha/style/prefilter.md",
+      "--checkout",
+      "@FIXTURE@/TOML 1.1 checkout"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "TOML 1.1 member manifest in the rule checkout fails with a valid synced manifest",
+    "result": {
+      "diagnostic": "crates/alpha/Cargo.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md"
+    ],
+    "ledger": "non-UTF-8 ignore file.sqlite",
+    "name": "coverage refuses a non-UTF-8 comment in rustfmt.toml",
+    "result": {
+      "diagnostic": "rustfmt.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "command": "sites",
+    "flags": [
+      "local:docs/style/sites-b.md"
+    ],
+    "ledger": "non-UTF-8 ignore file.sqlite",
+    "name": "sites refuses a non-UTF-8 comment in rustfmt.toml",
+    "result": {
+      "diagnostic": "rustfmt.toml",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "reversed range.sqlite",
+    "name": "coverage ignore class matches a literal hyphen after a removed range",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/b-glob.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "awaiting merge",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "awaiting merge",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/ignored.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "current",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "names",
+              "path": "crates/beta/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": ".",
+              "family": "names",
+              "path": "r\u00e9serve.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 2,
+              "current": 1,
+              "family": "names",
+              "held": 1,
+              "open": 10,
+              "stale": 4
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 2,
+              "current": 1,
+              "held": 1,
+              "input_scope": "file",
+              "open": 10,
+              "rule_id": "local:docs/style/names.md",
+              "stale": 4,
+              "tier": "C"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "c0bf38580ecab3ecde5bc3aa2f9a828f4d9984c1"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "command": "sites",
+    "flags": [
+      "--checkout",
+      "@FIXTURE@/replacement rules",
+      "local:docs/style/replace-affixes.md"
+    ],
+    "ledger": "replace blob.sqlite",
+    "name": "sites follows a replace ref and removes the changed affix site",
+    "result": {
+      "body": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "14339228647b3f51fb63e7cc3aa4ba6ffbcb4041",
+          "tip": "b4e44a03219a5207f7ce62b100c67e78f342d3e1"
+        },
+        "rule": "local:docs/style/replace-affixes.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/kept-affix.rs",
+            "line": 1,
+            "site_id": "0762ac48d36311a018aa41436496aba9dcbada2f0818b3a0d4df14475abc2cb3",
+            "text": "struct KeptAffix: shared prefix 'shared' on shared_left, shared_right"
+          }
+        ],
+        "status": "listed"
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/replace-affixes.md",
+      "--checkout",
+      "@FIXTURE@/replacement rules"
+    ],
+    "ledger": "replace blob.sqlite",
+    "name": "coverage follows a replace ref and removes the changed affix cell",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/kept-affix.rs",
+              "rule": "local:docs/style/replace-affixes.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 1,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/replace-affixes.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "b4e44a03219a5207f7ce62b100c67e78f342d3e1"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "replacement rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "missing sync.sqlite",
+    "name": "coverage reports no synced tip when the sync row is missing",
+    "result": {
+      "diagnostic": "no synced tip",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md#uncovered"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid component sites-b#uncovered",
+    "result": {
+      "diagnostic": "unknown rule",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/alpha/style/prefilter.md#uncovered"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid component alpha/prefilter#uncovered",
+    "result": {
+      "diagnostic": "unknown rule",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-d.md#uncovered"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid component sites-d#uncovered",
+    "result": {
+      "diagnostic": "unknown rule",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/absent.md#uncovered"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "invalid component absent#uncovered",
+    "result": {
+      "diagnostic": "unknown rule",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md"
+    ],
+    "ledger": "unreadable source.sqlite",
+    "name": "unreadable source refuses local:docs/style/names.md",
+    "result": {
+      "diagnostic": "pre_filter source is not UTF-8: \"crates/alpha/src/unreadable.rs\"",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells"
+    ],
+    "ledger": "unreadable source.sqlite",
+    "name": "unreadable source refuses whole coverage",
+    "result": {
+      "diagnostic": "pre_filter source is not UTF-8: \"crates/alpha/src/unreadable.rs\"",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  }
+]

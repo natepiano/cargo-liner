@@ -1,0 +1,69 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [
+        "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      ],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 2,
+    "effects": [
+      {
+        "kind": "wait_for_sync",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "unsynced-unit-file",
+    "notes": [
+      {
+        "commit": "351d6b58e7e86805ef78add094f97682ed38cd97",
+        "kind": "unsynced_change",
+        "path": "crates/alpha/src/lib.rs",
+        "synced_tip": "cea45d299df183d500ec52951f4a99bcd3d4edc4",
+        "ticket": "read crates/alpha"
+      },
+      {
+        "commit": "351d6b58e7e86805ef78add094f97682ed38cd97",
+        "kind": "unsynced_change",
+        "path": "crates/alpha/src/lib.rs",
+        "synced_tip": "cea45d299df183d500ec52951f4a99bcd3d4edc4",
+        "ticket": "read crates/alpha"
+      }
+    ],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "cea45d299df183d500ec52951f4a99bcd3d4edc4",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "cea45d299df183d500ec52951f4a99bcd3d4edc4",
+      "unit_tip": "351d6b58e7e86805ef78add094f97682ed38cd97"
+    },
+    "outcome": {
+      "families": [
+        {
+          "family": "names",
+          "reason": "no available work"
+        }
+      ],
+      "reason": "",
+      "status": "sync_wait",
+      "unclassified": 0
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

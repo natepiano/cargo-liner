@@ -13,8 +13,8 @@ use super::create::TicketDraft;
 use super::paths;
 use super::schema::RuleCatalog;
 use super::schema::cell_scope;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -23,7 +23,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 serde_json::from_str(input)?;
             super::candidate::record(db, &ticket, &path, line, &idea)
         },
-        "decide-record-latest-held" => latest_held(db),
         "decide-record-source" => source(db, input),
         "decide-record-begin" => begin(input),
         "decide-record-deletion-scope" => deletion_scope(input),
@@ -38,7 +37,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(super::candidates::listed(&tier, has)))
         },
         "decide-record-draft" => draft_fields(input),
-        "decide-record-site-paths" => site_paths(input),
         "decide-record-paths" => check_paths(input),
         "decide-record-rules" => select_rules(input),
         "decide-record-pins" => record_pins(input),
@@ -357,17 +355,6 @@ fn cell_revision(
 }
 
 type Component = (String, String, String, String, bool);
-type SitePath = (String, String, bool);
-fn latest_held(db: &Connection) -> Result<Value, WriteError> {
-    let mut query=db.prepare(r#"SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict='held'
-                AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path
-                ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1)"#)?;
-    let rows = query
-        .query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?]))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(rows))
-}
-
 fn source(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (rule, repo, stack): (String, String, Vec<String>) = serde_json::from_str(input)?;
     if rule.starts_with("global:") {
@@ -488,27 +475,6 @@ fn draft_fields(input: &str) -> Result<Value, WriteError> {
         &serde_json::from_str::<Vec<String>>(&draft.rules)?,
         showrunner
     )?))
-}
-
-fn site_paths(input: &str) -> Result<Value, WriteError> {
-    let (paths, mut patterns, dirs, reach): (Vec<SitePath>, Vec<String>, Vec<String>, String) =
-        serde_json::from_str(input)?;
-    let mut owners = Vec::with_capacity(paths.len());
-    let mut ignored = None;
-    for (raw, path, exists) in paths {
-        super::create::check_path(&raw)?;
-        if !exists {
-            owners.push(None);
-            continue;
-        }
-        let filters = match &ignored {
-            Some(filters) => filters,
-            None => ignored.insert(super::schema::Ignore::new(std::mem::take(&mut patterns))?),
-        };
-        let include = !filters.matches(&path) && paths::under(&path, &reach);
-        owners.push(include.then(|| super::schema::owner(&dirs, &path).to_owned()));
-    }
-    Ok(json!(owners))
 }
 
 fn check_paths(input: &str) -> Result<Value, WriteError> {

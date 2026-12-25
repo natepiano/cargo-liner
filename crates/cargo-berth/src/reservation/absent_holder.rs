@@ -251,9 +251,9 @@ impl Reservation {
             .last_observed_key()
             .and_then(|key| key.left_branch.as_ref());
         if let Some(left_branch) = recorded {
-            let recorded_tip = git::reachability(repository_root, &left_branch.tip, target)?;
-            if !matches!(recorded_tip, Reachability::Ancestor) {
-                return Ok(recorded_tip);
+            let reachability = git::reachability(repository_root, &left_branch.tip, target)?;
+            if !matches!(reachability, Reachability::Ancestor) {
+                return Ok(reachability);
             }
         }
         self.claim_branch_at_target(repository_root, target)

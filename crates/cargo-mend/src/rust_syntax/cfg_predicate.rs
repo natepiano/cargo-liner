@@ -68,8 +68,8 @@ impl CfgPredicate {
             Self::Name(_) | Self::NameValue { .. } | Self::Function(_) | Self::Opaque(_) => {
                 PredicateValue::Varies
             },
-            Self::All(operands) => PredicateValue::all(operands),
-            Self::Any(operands) => PredicateValue::any(operands),
+            Self::All(operands) => PredicateValue::combined(operands, PredicateValue::Always),
+            Self::Any(operands) => PredicateValue::combined(operands, PredicateValue::Never),
             Self::Not(operand) => operand.value().negated(),
         }
     }
@@ -166,22 +166,6 @@ impl Parse for CfgPredicate {
     }
 }
 
-/// The predicates inside a `cfg(...)` list.
-pub(crate) fn parse_cfg_predicates(list: &MetaList) -> Result<Punctuated<CfgPredicate, Token![,]>> {
-    list.parse_args_with(Punctuated::parse_terminated)
-}
-
-/// The predicate of a `cfg_attr(...)` list and the attributes that it applies.
-pub(crate) fn parse_cfg_attr(
-    list: &MetaList,
-) -> Result<(CfgPredicate, Punctuated<Meta, Token![,]>)> {
-    list.parse_args_with(|input: ParseStream<'_>| {
-        let predicate = input.parse()?;
-        input.parse::<Option<Token![,]>>()?;
-        Ok((predicate, Punctuated::parse_terminated(input)?))
-    })
-}
-
 /// The value of a `cfg` predicate across all builds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PredicateValue {
@@ -199,25 +183,36 @@ impl PredicateValue {
         }
     }
 
-    fn all(operands: &[CfgPredicate]) -> Self {
+    /// The value of operands that `all` or `any` combines.
+    /// `neutral` is the value without operands: `Always` for `all` and `Never` for `any`.
+    /// One operand with the opposite value decides the result.
+    fn combined(operands: &[CfgPredicate], neutral: Self) -> Self {
+        let deciding = neutral.negated();
         operands
             .iter()
             .map(CfgPredicate::value)
-            .fold(Self::Always, |value, operand| match (value, operand) {
-                (Self::Never, _) | (_, Self::Never) => Self::Never,
-                (Self::Always, Self::Always) => Self::Always,
-                (Self::Varies, _) | (_, Self::Varies) => Self::Varies,
+            .fold(neutral, |value, operand| {
+                if value == neutral || operand == deciding {
+                    operand
+                } else {
+                    value
+                }
             })
     }
+}
 
-    fn any(operands: &[CfgPredicate]) -> Self {
-        operands
-            .iter()
-            .map(CfgPredicate::value)
-            .fold(Self::Never, |value, operand| match (value, operand) {
-                (Self::Always, _) | (_, Self::Always) => Self::Always,
-                (Self::Never, Self::Never) => Self::Never,
-                (Self::Varies, _) | (_, Self::Varies) => Self::Varies,
-            })
-    }
+/// The predicates inside a `cfg(...)` list.
+pub(crate) fn parse_cfg_predicates(list: &MetaList) -> Result<Punctuated<CfgPredicate, Token![,]>> {
+    list.parse_args_with(Punctuated::parse_terminated)
+}
+
+/// The predicate of a `cfg_attr(...)` list and the attributes that it applies.
+pub(crate) fn parse_cfg_attr(
+    list: &MetaList,
+) -> Result<(CfgPredicate, Punctuated<Meta, Token![,]>)> {
+    list.parse_args_with(|input: ParseStream<'_>| {
+        let predicate = input.parse()?;
+        input.parse::<Option<Token![,]>>()?;
+        Ok((predicate, Punctuated::parse_terminated(input)?))
+    })
 }

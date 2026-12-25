@@ -1,4 +1,8 @@
 //! Enrolled overlapping lanes, prepared before the gate tests start.
+
+#[path = "gate_mode.rs"]
+mod gate_mode;
+
 use std::fs;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -6,6 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
+use cargo_berth_test_support::CONFIGURATION_PATH;
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::CrossTargetOrdering;
 use cargo_berth_test_support::DirectorySnapshot;
@@ -24,13 +29,13 @@ use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::deferring_run_scope;
 use cargo_berth_test_support::json;
 use cargo_berth_test_support::write_file;
+pub use gate_mode::set_gate_mode;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
     optional_locks:      OptionalLocks::Refused,
     cleared_environment: &["CARGO_BERTH_BYPASS"],
 };
-const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
 const FIXTURE_USER_NAME: &str = "Test User";
 /// Two committed lanes, before dirty work causes berth to enroll either checkout.
@@ -224,27 +229,6 @@ pub fn build_scratch_repository(repository_root: &Path) {
     fs::write(repository_root.join("tests/base.rs"), "// base\n").expect("base test should write");
     git(repository_root, &["add", "."]);
     git(repository_root, &["commit", "--quiet", "-m", "initial"]);
-}
-
-/// Rewrite the fixture’s configured gate mode.
-///
-/// # Panics
-/// Panics when the fixture configuration cannot be read or written.
-pub fn set_gate_mode(repository_root: &Path, mode: &str) {
-    let configuration_path = repository_root.join(CONFIGURATION_PATH);
-    let configuration = fs::read_to_string(&configuration_path).expect("configuration should read");
-    let updated = configuration
-        .lines()
-        .map(|line| {
-            if line.starts_with("gate_mode") {
-                format!("gate_mode = \"{mode}\"")
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    fs::write(configuration_path, format!("{updated}\n")).expect("configuration should write");
 }
 
 fn add_worktree(repository_root: &Path, parent: &Path, branch: &str) -> PathBuf {

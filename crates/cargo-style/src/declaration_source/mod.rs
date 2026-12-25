@@ -22,7 +22,6 @@ pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
 use crate::constants::DECLARATION_SOURCE_BYTES;
-use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -113,7 +112,6 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
-        refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)
@@ -209,7 +207,7 @@ impl DeclarationFile {
     fn item_index(&self, item: &DeclaredItem) -> Option<usize> {
         self.item_indexes
             .get_or_init(|| {
-                // Python selects the first equal declaration.
+                // Equal declarations share the index of the first one.
                 let mut first_indexes = HashMap::new();
                 self.items()
                     .iter()

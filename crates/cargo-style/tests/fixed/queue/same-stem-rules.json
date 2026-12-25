@@ -1,0 +1,52 @@
+[
+  {
+    "exit_code": 0,
+    "name": "same-stem-rules",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "103e1e4f87472e9a296cef8c2a2e3dd600944728",
+        "rule_pins": {
+          "local:docs/alpha/style/same.md": "1ef79b55cf7f4fe83b56aef9407e190dd4cc7847",
+          "local:docs/style/same.md": "1ef79b55cf7f4fe83b56aef9407e190dd4cc7847"
+        },
+        "synced_tip": "103e1e4f87472e9a296cef8c2a2e3dd600944728",
+        "unit_tip": "103e1e4f87472e9a296cef8c2a2e3dd600944728"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/alpha/style/same.md",
+            "local:docs/style/same.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/same.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

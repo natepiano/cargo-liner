@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::collections::hash_map::Entry;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Component;
@@ -20,7 +19,9 @@ use syn::Lit;
 use syn::LitStr;
 use syn::Macro;
 use syn::Meta;
+use syn::Token;
 use syn::ext::IdentExt;
+use syn::parse::ParseStream;
 use syn::visit;
 use syn::visit::Visit;
 
@@ -282,10 +283,7 @@ impl ModuleDirectories {
 /// compiling.
 pub(crate) struct ModuleMap {
     path_keys:    Rc<SourcePathKeys>,
-    declarations: FxHashMap<SourcePathKey, DeclaredFile>,
-    /// Files that a module declaration with a false `cfg` reaches.
-    /// Another declaration can still build the same file, so `declarations` takes priority.
-    switched_off: FxHashSet<SourcePathKey>,
+    declarations: FxHashMap<SourcePathKey, FileDeclaration>,
 }
 
 impl ModuleMap {
@@ -341,7 +339,6 @@ impl ModuleMap {
         let mut merged = Self {
             path_keys:    Rc::clone(&sources.path_keys),
             declarations: FxHashMap::default(),
-            switched_off: FxHashSet::default(),
         };
         for (crate_root_id, crate_root) in crate_roots.iter().enumerate() {
             merged.absorb(Self::walk_crate_root(crate_root, crate_root_id, sources));
@@ -360,12 +357,11 @@ impl ModuleMap {
             sources,
             crate_root_id,
             declarations: FxHashMap::default(),
-            switched_off: FxHashSet::default(),
             visiting: FxHashSet::default(),
         };
         let root = Declared {
-            module_path: Vec::new(),
-            reach:       ModuleReach::Built(DeclaredBuilds::AllBuilds),
+            module_path:  Vec::new(),
+            module_reach: ModuleReach::Built(DeclaredBuilds::AllBuilds),
         };
         walk.declare(crate_root, &root);
         walk.walk_file(
@@ -376,20 +372,27 @@ impl ModuleMap {
         Self {
             path_keys:    Rc::clone(&sources.path_keys),
             declarations: walk.declarations,
-            switched_off: walk.switched_off,
         }
     }
 
     fn absorb(&mut self, other_module_map: Self) {
-        self.switched_off.extend(other_module_map.switched_off);
-        for (file, declared) in other_module_map.declarations {
-            match self.declarations.entry(file) {
-                Entry::Vacant(entry) => {
-                    entry.insert(declared);
-                },
-                Entry::Occupied(mut entry) => entry.get_mut().merge(declared),
-            }
+        for (file, file_declaration) in other_module_map.declarations {
+            self.declarations
+                .entry(file)
+                .or_insert(FileDeclaration::SwitchedOff)
+                .merge(file_declaration);
         }
+    }
+
+    /// The files that a build compiles, without each `FileDeclaration::SwitchedOff` file.
+    fn built_files(&self) -> impl Iterator<Item = (&SourcePathKey, &DeclaredFile)> {
+        self.declarations
+            .iter()
+            .filter_map(|(file, file_declaration)| Some((file, file_declaration.built()?)))
+    }
+
+    fn built_file(&self, file: &SourcePathKey) -> Option<&DeclaredFile> {
+        self.declarations.get(file).and_then(FileDeclaration::built)
     }
 
     /// The module path suggestions in `file` may be written against.
@@ -416,7 +419,7 @@ impl ModuleMap {
 
     /// Declared paths retain the directories used by relative source resolution.
     pub(crate) fn declared_files(&self) -> impl Iterator<Item = (&Path, FileModulePath)> {
-        self.declarations.values().flat_map(|declared| {
+        self.built_files().flat_map(|(_, declared)| {
             declared
                 .paths
                 .iter()
@@ -440,8 +443,7 @@ impl ModuleMap {
         module_path: &'a [String],
     ) -> impl Iterator<Item = (&'a Path, &'a [String])> {
         let crate_root = self
-            .declarations
-            .get(&self.path_keys.key(file))
+            .built_file(&self.path_keys.key(file))
             .and_then(|declared| declared.mounts.unique_crate_root());
         self.matching_ancestors(module_path, move |mount| {
             crate_root.is_some_and(|id| mount.crate_roots.contains(&id))
@@ -453,7 +455,7 @@ impl ModuleMap {
         module_path: &'a [String],
         includes: impl Fn(&DeclaredMount) -> bool + Copy + 'a,
     ) -> impl Iterator<Item = (&'a Path, &'a [String])> {
-        self.declarations.iter().flat_map(move |(file, declared)| {
+        self.built_files().flat_map(move |(file, declared)| {
             declared
                 .mounts
                 .iter()
@@ -467,8 +469,7 @@ impl ModuleMap {
     /// file compiles only under test. `false` for a file no chain declares.
     pub(crate) fn is_test_only(&self, file: &Path) -> bool {
         let file = self.path_keys.key(file);
-        self.declarations
-            .get(&file)
+        self.built_file(&file)
             .is_some_and(|declared| matches!(declared.builds, DeclaredBuilds::TestOnly))
     }
 
@@ -477,7 +478,10 @@ impl ModuleMap {
     /// `false` for a file no chain declares.
     pub(crate) fn is_switched_off(&self, file: &Path) -> bool {
         let file = self.path_keys.key(file);
-        self.switched_off.contains(&file) && !self.declarations.contains_key(&file)
+        matches!(
+            self.declarations.get(&file),
+            Some(FileDeclaration::SwitchedOff)
+        )
     }
 
     /// The module path `file` occupies.
@@ -493,8 +497,7 @@ impl ModuleMap {
         file: &Path,
     ) -> Option<FileModulePath> {
         let file = self.path_keys.key(file);
-        self.declarations
-            .get(&file)
+        self.built_file(&file)
             .map(|declared| declared.mounts.module_path())
             .or_else(|| {
                 file_module_path(self.path_keys.key(source_root).as_path(), file.as_path())
@@ -591,6 +594,34 @@ impl DeclaredFile {
     }
 }
 
+/// The result of every module declaration that names one file.
+enum FileDeclaration {
+    /// At least one declaration builds the file.
+    Built(DeclaredFile),
+    /// A constant false `cfg` stops every declaration, so no build compiles the file.
+    SwitchedOff,
+}
+
+impl FileDeclaration {
+    const fn built(&self) -> Option<&DeclaredFile> {
+        match self {
+            Self::Built(declared) => Some(declared),
+            Self::SwitchedOff => None,
+        }
+    }
+
+    /// `FileDeclaration::Built` takes priority, because another declaration can still build
+    /// a file that a false `cfg` switches off.
+    fn merge(&mut self, other: Self) {
+        if let Self::Built(other_file) = other {
+            match self {
+                Self::Built(declared) => declared.merge(other_file),
+                Self::SwitchedOff => *self = Self::Built(other_file),
+            }
+        }
+    }
+}
+
 /// The builds that compile a module the walk reached.
 /// An attribute on an ancestor's declaration limits its child modules too.
 #[derive(Clone, Copy)]
@@ -618,15 +649,14 @@ impl ModuleReach {
 
 /// A module the walk reached: its path, and the builds that compile it.
 struct Declared {
-    module_path: Vec<String>,
-    reach:       ModuleReach,
+    module_path:  Vec<String>,
+    module_reach: ModuleReach,
 }
 
 struct ModuleWalk<'a> {
     sources:       &'a ParsedSources,
     crate_root_id: usize,
-    declarations:  FxHashMap<SourcePathKey, DeclaredFile>,
-    switched_off:  FxHashSet<SourcePathKey>,
+    declarations:  FxHashMap<SourcePathKey, FileDeclaration>,
     /// The `(file, module path)` pairs already being walked, so a `#[path]`
     /// cycle terminates while a file declared at two paths still records both.
     visiting:      FxHashSet<(SourcePathKey, Vec<String>)>,
@@ -634,35 +664,21 @@ struct ModuleWalk<'a> {
 
 impl ModuleWalk<'_> {
     fn declare(&mut self, file: &Path, module: &Declared) {
-        let key = self.sources.path_key(file);
-        let ModuleReach::Built(builds) = module.reach else {
-            self.switched_off.insert(key);
-            return;
+        let file_declaration = match module.module_reach {
+            ModuleReach::Built(builds) => FileDeclaration::Built(DeclaredFile {
+                paths: BTreeSet::from([file.to_path_buf()]),
+                mounts: DeclaredMounts {
+                    first:      DeclaredMount::new(module.module_path.clone(), self.crate_root_id),
+                    additional: Vec::new(),
+                },
+                builds,
+            }),
+            ModuleReach::SwitchedOff => FileDeclaration::SwitchedOff,
         };
-        match self.declarations.entry(key) {
-            Entry::Vacant(entry) => {
-                entry.insert(DeclaredFile {
-                    paths: BTreeSet::from([file.to_path_buf()]),
-                    mounts: DeclaredMounts {
-                        first:      DeclaredMount::new(
-                            module.module_path.clone(),
-                            self.crate_root_id,
-                        ),
-                        additional: Vec::new(),
-                    },
-                    builds,
-                });
-            },
-            Entry::Occupied(mut entry) => {
-                let declared = entry.get_mut();
-                declared.paths.insert(file.to_path_buf());
-                declared.builds = declared.builds.merge(builds);
-                declared.mounts.insert(DeclaredMount::new(
-                    module.module_path.clone(),
-                    self.crate_root_id,
-                ));
-            },
-        }
+        self.declarations
+            .entry(self.sources.path_key(file))
+            .or_insert(FileDeclaration::SwitchedOff)
+            .merge(file_declaration);
     }
 
     fn walk_file(
@@ -678,9 +694,41 @@ impl ModuleWalk<'_> {
         if let Ok(parsed_source) = self.sources.source(file)
             && let Ok(syntax) = parsed_source.syntax()
         {
+            self.record_includes(file);
             self.walk_items(&syntax.items, module_directories, module);
         }
         self.visiting.remove(&visit);
+    }
+
+    /// Record in `ParsedSources` each file that a literal `include!` in `file` names,
+    /// and each file that such an included file names in turn.
+    fn record_includes(&self, file: &Path) {
+        let mut pending = vec![file.to_path_buf()];
+        while let Some(including_file) = pending.pop() {
+            let Ok(parsed_source) = self.sources.source(&including_file) else {
+                continue;
+            };
+            // Most files have no include, so the text decides before a syntax visit.
+            if !parsed_source.text().contains("include") {
+                continue;
+            }
+            let (Ok(syntax), Some(directory)) = (parsed_source.syntax(), including_file.parent())
+            else {
+                continue;
+            };
+            let mut includes = SourceReachEdges::default();
+            includes.visit_file(syntax);
+            for include in includes.targets {
+                let SourceReachEdge::LiteralInclude(literal) = include else {
+                    continue;
+                };
+                let included_file = directory.join(literal);
+                if !self.sources.is_included(&included_file) {
+                    self.sources.record_included(&included_file);
+                    pending.push(included_file);
+                }
+            }
+        }
     }
 
     fn walk_items(
@@ -698,7 +746,7 @@ impl ModuleWalk<'_> {
             module_path.push(module_name);
             let child = Declared {
                 module_path,
-                reach: module.reach.child(declaration),
+                module_reach: module.module_reach.child(declaration),
             };
 
             if let Some((_, inline_items)) = &declaration.content {
@@ -754,10 +802,14 @@ impl<'ast> Visit<'ast> for SourceReachEdges {
             .is_some_and(|segment| segment.ident.unraw() == "include")
         {
             self.targets.push(
-                syn::parse2::<LitStr>(node.tokens.clone())
-                    .map_or(SourceReachEdge::Unresolved, |literal| {
-                        SourceReachEdge::LiteralInclude(literal.value())
-                    }),
+                node.parse_body_with(|input: ParseStream<'_>| -> syn::Result<LitStr> {
+                    let literal = input.parse()?;
+                    input.parse::<Option<Token![,]>>()?;
+                    Ok(literal)
+                })
+                .map_or(SourceReachEdge::Unresolved, |literal| {
+                    SourceReachEdge::LiteralInclude(literal.value())
+                }),
             );
         }
         visit::visit_macro(self, node);
@@ -856,34 +908,36 @@ mod tests {
             sources:       &sources,
             crate_root_id: 0,
             declarations:  rustc_hash::FxHashMap::default(),
-            switched_off:  rustc_hash::FxHashSet::default(),
             visiting:      rustc_hash::FxHashSet::default(),
         };
         let file = Path::new("/repo/src/shared.rs");
         let root = super::Declared {
-            module_path: Vec::new(),
-            reach:       super::ModuleReach::Built(super::DeclaredBuilds::TestOnly),
+            module_path:  Vec::new(),
+            module_reach: super::ModuleReach::Built(super::DeclaredBuilds::TestOnly),
         };
         walk.declare(file, &root);
         walk.declare(file, &root);
-        let mut map = ModuleMap {
+        let mut module_map = ModuleMap {
             path_keys:    std::rc::Rc::clone(&sources.path_keys),
             declarations: walk.declarations,
-            switched_off: walk.switched_off,
         };
-        assert!(map.is_test_only(file));
-        assert!(!map.is_test_only(Path::new("/repo/src/undeclared.rs")));
+        assert!(module_map.is_test_only(file));
+        assert!(!module_map.is_test_only(Path::new("/repo/src/undeclared.rs")));
         assert_eq!(
-            map.declared_files().collect::<Vec<_>>(),
+            module_map.declared_files().collect::<Vec<_>>(),
             vec![(file, FileModulePath::Known(Vec::new()))],
         );
         assert_eq!(
-            map.file_module_path(Path::new("/repo/src"), file),
+            module_map.file_module_path(Path::new("/repo/src"), file),
             Some(FileModulePath::Known(Vec::new())),
         );
-        let declared = map
+        let declared = module_map
             .declarations
             .get_mut(&sources.path_key(file))
+            .and_then(|file_declaration| match file_declaration {
+                super::FileDeclaration::Built(declared) => Some(declared),
+                super::FileDeclaration::SwitchedOff => None,
+            })
             .expect("declared root");
         declared
             .mounts
@@ -893,7 +947,7 @@ mod tests {
             .insert(super::DeclaredMount::new(vec!["second".to_string()], 0));
         assert_eq!(declared.mounts.additional.len(), 1);
         assert_eq!(
-            map.declared_files().collect::<Vec<_>>(),
+            module_map.declared_files().collect::<Vec<_>>(),
             vec![(file, FileModulePath::SeveralParents)],
         );
     }
@@ -910,25 +964,25 @@ mod tests {
         fs::write(&plain, "#[path = \"shared.rs\"] mod shared;").expect("write plain root");
         fs::write(&shared, "").expect("write shared module");
         let sources = ParsedSources::default();
-        let gated_map = ModuleMap::for_crate_roots(&[gated.clone(), gated.clone()], &sources);
-        assert!(gated_map.is_test_only(&shared));
+        let gated_module_map =
+            ModuleMap::for_crate_roots(&[gated.clone(), gated.clone()], &sources);
+        assert!(gated_module_map.is_test_only(&shared));
         for roots in [
             [gated.clone(), plain.clone()],
             [plain.clone(), gated],
             [plain.clone(), plain],
         ] {
-            let map = ModuleMap::for_crate_roots(&roots, &sources);
-            assert!(!map.is_test_only(&shared));
+            let module_map = ModuleMap::for_crate_roots(&roots, &sources);
+            assert!(!module_map.is_test_only(&shared));
             assert_eq!(
-                map.file_module_path(source_root, &shared),
+                module_map.file_module_path(source_root, &shared),
                 Some(FileModulePath::Known(vec!["shared".to_string()])),
             );
             assert_eq!(
-                map.declarations[&sources.path_key(&shared)]
-                    .mounts
-                    .additional
-                    .len(),
-                0
+                module_map
+                    .built_file(&sources.path_key(&shared))
+                    .map(|declared| declared.mounts.additional.len()),
+                Some(0)
             );
         }
     }
@@ -1004,9 +1058,9 @@ mod tests {
         )
         .expect("write crate root");
         fs::write(&file, "").expect("write child module");
-        let map = ModuleMap::resolve(source_root, &ParsedSources::default());
+        let module_map = ModuleMap::resolve(source_root, &ParsedSources::default());
         assert_eq!(
-            map.file_module_path(source_root, &file),
+            module_map.file_module_path(source_root, &file),
             Some(FileModulePath::Known(vec!["child".to_string()])),
         );
     }
@@ -1081,9 +1135,9 @@ mod tests {
         )
         .expect("write inline test mount");
         fs::write(source_root.join("parent/x.rs"), "").expect("write test child");
-        let map = ModuleMap::resolve(&source_root, &ParsedSources::default());
+        let module_map = ModuleMap::resolve(&source_root, &ParsedSources::default());
         assert_eq!(
-            map.file_module_path(&source_root, &source_root.join("parent/x.rs")),
+            module_map.file_module_path(&source_root, &source_root.join("parent/x.rs")),
             Some(FileModulePath::Known(vec![
                 "parent".to_string(),
                 "scan".to_string(),
@@ -1091,7 +1145,7 @@ mod tests {
                 "x".to_string(),
             ]))
         );
-        assert!(map.is_test_only(&source_root.join("parent/x.rs")));
+        assert!(module_map.is_test_only(&source_root.join("parent/x.rs")));
     }
 
     #[test]
@@ -1300,6 +1354,34 @@ fn main() {}
                     .scannable_module_path(&source_root, &file)
                     .expect("resolve switched-off file"),
                 None
+            );
+        }
+    }
+
+    /// The order of the crate roots must not decide whether a built file stays built.
+    #[test]
+    fn a_built_declaration_takes_priority_over_a_switched_off_one_in_each_merge_order() {
+        let crate_dir = tempdir().expect("create merged switched-off crate");
+        let source_root = crate_dir.path();
+        let built = source_root.join("built.rs");
+        let switched_off = source_root.join("switched_off.rs");
+        let shared = source_root.join("shared.rs");
+        fs::write(&built, "mod shared;").expect("write building root");
+        fs::write(&switched_off, "#[cfg(false)] mod shared;").expect("write switched-off root");
+        fs::write(&shared, "").expect("write shared module");
+        let sources = ParsedSources::default();
+        for (crate_roots, is_switched_off) in [
+            (vec![built.clone(), switched_off.clone()], false),
+            (vec![switched_off.clone(), built], false),
+            (vec![switched_off], true),
+        ] {
+            let module_map = ModuleMap::for_crate_roots(&crate_roots, &sources);
+            assert_eq!(module_map.is_switched_off(&shared), is_switched_off);
+            assert_eq!(
+                module_map
+                    .declared_files()
+                    .any(|(declared, _)| declared == shared),
+                !is_switched_off
             );
         }
     }

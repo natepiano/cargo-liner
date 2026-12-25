@@ -12,8 +12,8 @@ use super::catalog::Generator;
 use super::catalog::Reach;
 use super::regex_sites;
 use super::regex_sites::RegexTool;
-use crate::facts;
 use crate::outside_reads;
+use crate::support::digest_encoding;
 
 /// The key of a stored summary, or the reason that no key exists.
 pub(crate) enum SummaryKey {
@@ -52,7 +52,9 @@ impl PythonUse {
         let python = regex_sites::python_identity().ok()?;
         let mut identity = Sha256::new();
         update_executable(&mut identity, &python).ok()?;
-        Some(Self::Selected(facts::hexadecimal(&identity.finalize())))
+        Some(Self::Selected(digest_encoding::hexadecimal(
+            &identity.finalize(),
+        )))
     }
 }
 
@@ -79,7 +81,7 @@ pub(super) fn key(tree: &str, catalog: &Catalog, tools: &GeneratorTools<'_>) -> 
         PythonUse::Unused => update_part(&mut digest, b""),
         PythonUse::Selected(identity) => update_part(&mut digest, identity.as_bytes()),
     }
-    facts::hexadecimal(&digest.finalize())
+    digest_encoding::hexadecimal(&digest.finalize())
 }
 
 /// Add one length-prefixed part, so that two part lists never share a digest input.

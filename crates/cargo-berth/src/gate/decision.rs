@@ -65,6 +65,7 @@ use crate::reconcile::GateReconciliationAction;
 use crate::reconcile::GateReconciliationError;
 use crate::reconcile::GateReconciliationPurpose;
 use crate::reconcile::GenerationBoundReconciliation;
+use crate::reservation::ProtectedReservationTip;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 
@@ -77,15 +78,48 @@ pub(crate) enum IntegrationRequest {
     ForceOnce(ForcedIntegrationReason),
 }
 
-/// A violation identifies the entering reservation and every hold that blocks it.
+/// Which work of an entering reservation the update brings.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum EnteringWork {
+    /// The `IntegrationSubject::Commit` enters, or `GateReconciliation::deferred_rewrite_enters`
+    /// finds a rewritten tip, or the subject is `IntegrationSubject::WorktreeHeadUnavailable`.
+    /// `entering_for_purpose` also gives this value to the reservation of
+    /// `GatePurpose::Integrate` when a hold applies to it, also when no commit of it enters.
+    #[default]
+    Current,
+    /// Only this tip of `Reservation::replaced_protected_tips` enters. It counts for the order
+    /// alone.
+    ReplacedTip(ProtectedReservationTip),
+}
+
+impl EnteringWork {
+    /// Whether `hold` applies to this work.
+    const fn is_held_by(&self, hold: &IntegrationHold) -> bool {
+        match self {
+            Self::Current => true,
+            Self::ReplacedTip(_) => hold.awaits_predecessor_landing(),
+        }
+    }
+}
+
+/// A violation identifies the entering reservation and each hold that applies to its entering work.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(crate) struct IntegrationViolation {
     /// Facts needed to identify the reservation, plan, phase, and footprint.
     pub(crate) reservation:           IntegrationReservationFacts,
     /// The exact counterpart facts needed to identify every named blocker.
     pub(crate) blocking_reservations: Vec<IntegrationReservationFacts>,
-    /// Every edge and unresolved deferral currently holding this reservation.
+    /// Each edge and unresolved deferral that applies to the entering work.
     pub(crate) holds:                 Vec<IntegrationHold>,
+    /// Which work enters; presentation only. The refusal text names a replaced tip.
+    #[serde(skip)]
+    pub(crate) entering_work:         EnteringWork,
+}
+
+/// A reservation whose work a proposed target update brings to the target.
+pub(super) struct EnteringReservation {
+    reservation_id: ReservationId,
+    entering_work:  EnteringWork,
 }
 
 /// A decision made against one proposed target update at one journal generation.
@@ -487,12 +521,13 @@ fn validate_gate_identity(
         })
 }
 
+/// Find each open reservation whose current work or replaced protected tip enters the target.
 pub(super) fn entering_reservations(
     gate_reconciliation: &GateReconciliation,
     newly_reachable: &[GitObjectId],
     proposed_target: &IntegrationTarget,
     repository_trunk: &IntegrationTarget,
-) -> Vec<ReservationId> {
+) -> Vec<EnteringReservation> {
     gate_reconciliation
         .constraints()
         .reservations
@@ -504,17 +539,29 @@ pub(super) fn entering_reservations(
         .filter(|reservation| {
             !matches!(reservation.lifecycle, ReservationLifecycle::Released { .. })
         })
-        .filter_map(|reservation| match &reservation.subject {
-            _ if gate_reconciliation
-                .deferred_rewrite_enters(reservation.reservation_id, newly_reachable) =>
-            {
-                Some(reservation.reservation_id)
-            },
-            IntegrationSubject::Commit { object_id } if newly_reachable.contains(object_id) => {
-                Some(reservation.reservation_id)
-            },
-            IntegrationSubject::WorktreeHeadUnavailable => Some(reservation.reservation_id),
-            IntegrationSubject::Commit { .. } | IntegrationSubject::NotApplicable => None,
+        .filter_map(|reservation| {
+            let reservation_id = reservation.reservation_id;
+            let entering_work = match &reservation.subject {
+                _ if gate_reconciliation
+                    .deferred_rewrite_enters(reservation_id, newly_reachable) =>
+                {
+                    EnteringWork::Current
+                },
+                IntegrationSubject::Commit { object_id } if newly_reachable.contains(object_id) => {
+                    EnteringWork::Current
+                },
+                IntegrationSubject::WorktreeHeadUnavailable => EnteringWork::Current,
+                IntegrationSubject::Commit { .. } => EnteringWork::ReplacedTip(
+                    gate_reconciliation
+                        .entering_replaced_tip(reservation_id, newly_reachable)?
+                        .clone(),
+                ),
+                IntegrationSubject::NotApplicable => return None,
+            };
+            Some(EnteringReservation {
+                reservation_id,
+                entering_work,
+            })
         })
         .collect()
 }
@@ -525,47 +572,64 @@ fn entering_for_purpose(
     purpose: &GatePurpose,
     proposed_target: &IntegrationTarget,
     repository_trunk: &IntegrationTarget,
-) -> Vec<ReservationId> {
+) -> Vec<EnteringReservation> {
     let mut entering = entering_reservations(
         reconciliation,
         newly_reachable,
         proposed_target,
         repository_trunk,
     );
-    if let GatePurpose::Integrate { reservation_id, .. } = purpose
-        && (proposed_target == repository_trunk || reconciliation.judges(*reservation_id))
-        && reconciliation
-            .constraints()
-            .holds_for(*reservation_id)
-            .next()
-            .is_some()
-        && !entering.contains(reservation_id)
-    {
-        entering.push(*reservation_id);
+    if let GatePurpose::Integrate { reservation_id, .. } = purpose {
+        // `GatePurpose::Integrate` answers "integrated" for this reservation, so an
+        // `EnteringWork::ReplacedTip` cannot stand for its current work.
+        entering.retain(|entering_reservation| {
+            entering_reservation.reservation_id != *reservation_id
+                || entering_reservation.entering_work == EnteringWork::Current
+        });
+        if (proposed_target == repository_trunk || reconciliation.judges(*reservation_id))
+            && reconciliation
+                .constraints()
+                .holds_for(*reservation_id)
+                .next()
+                .is_some()
+            && !contains_reservation(&entering, *reservation_id)
+        {
+            entering.push(EnteringReservation {
+                reservation_id: *reservation_id,
+                entering_work:  EnteringWork::Current,
+            });
+        }
     }
     entering
+}
+
+fn contains_reservation(entering: &[EnteringReservation], reservation_id: ReservationId) -> bool {
+    entering
+        .iter()
+        .any(|entering_reservation| entering_reservation.reservation_id == reservation_id)
 }
 
 pub(super) fn decide(
     repository_root: &Path,
     events: &[JournalEvent],
     integration_constraint_projection: &IntegrationConstraintProjection,
-    entering: &[ReservationId],
+    entering: &[EnteringReservation],
     gate_purpose: &GatePurpose,
     gate_mode: GateMode,
     integration: HookMoveIntegration,
 ) -> Result<(GateDecision, Vec<JournalOperation>), GateTransactionRejection> {
     let mut violations = Vec::new();
-    for reservation_id in entering {
+    for entering_reservation in entering {
         let holds = integration_constraint_projection
-            .holds_for(*reservation_id)
+            .holds_for(entering_reservation.reservation_id)
+            .filter(|hold| entering_reservation.entering_work.is_held_by(hold))
             .cloned()
             .collect::<Vec<_>>();
         if holds.is_empty() {
             continue;
         }
         let reservation = integration_constraint_projection
-            .reservation(*reservation_id)
+            .reservation(entering_reservation.reservation_id)
             .map_err(|fact| {
                 GateTransactionRejection::MissingConstraintFact(ReadinessError::at(
                     repository_root,
@@ -576,13 +640,14 @@ pub(super) fn decide(
         let blocking_reservations = blocking_reservations(
             repository_root,
             integration_constraint_projection,
-            *reservation_id,
+            entering_reservation.reservation_id,
             &holds,
         )?;
         violations.push(IntegrationViolation {
             reservation,
             blocking_reservations,
             holds,
+            entering_work: entering_reservation.entering_work.clone(),
         });
     }
     match gate_purpose {
@@ -749,11 +814,11 @@ fn decide_integration(
     generation: ProjectionGeneration,
     reservation_id: ReservationId,
     request: &IntegrationRequest,
-    entering: &[ReservationId],
+    entering: &[EnteringReservation],
     violations: Vec<IntegrationViolation>,
     gate_mode: GateMode,
 ) -> Result<(GateDecision, Vec<JournalOperation>), GateTransactionRejection> {
-    if !entering.contains(&reservation_id) {
+    if !contains_reservation(entering, reservation_id) {
         return Err(GateTransactionRejection::ReservationNotEntering(
             reservation_id,
         ));

@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FixtureCommand as Command;
+use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -24,6 +26,8 @@ use super::json_output;
 use super::loose_refs;
 use super::reanchoring_templates;
 use super::reanchoring_templates::ABORTABLE_CHECKPOINT;
+use super::reanchoring_templates::ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT;
+use super::reanchoring_templates::ACCEPTED_FILE_CHECKPOINT;
 use super::reanchoring_templates::ACTIVE_BEFORE_OTHER_REBASE;
 use super::reanchoring_templates::APPLY_CONFLICTED_CHECKPOINT;
 use super::reanchoring_templates::APPLY_SIDE_BRANCH_CHECKPOINT;
@@ -54,6 +58,7 @@ use super::reanchoring_templates::SplitRefChange;
 use super::reanchoring_templates::SplitReservationStage;
 use super::reanchoring_templates::SplitWorkflow;
 use super::reanchoring_templates::StackedBranchWriteOrder;
+use super::reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
 use super::reanchoring_templates::TWO_REBASE_HISTORY;
 use super::reanchoring_templates::TwoRebaseHistoryState;
 use super::reanchoring_templates::UNRESERVED_REBASE_PREFIX;
@@ -230,6 +235,106 @@ pub(super) fn conflicted_apply_rebase_reanchors_only_the_checkpoint_commit() {
     apply_rebase_reanchors_checkpoint(ApplyRebaseProgress::Conflicted);
 }
 
+/// The amend has no conflict, so the user removed the change of the accepted file.
+pub(super) fn an_amend_that_drops_an_accepted_file_keeps_the_protected_checkpoint() {
+    let fixture = RewriteFixture::from_repository(APPLY_CONFLICTED_CHECKPOINT.instantiate());
+    let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
+        reanchoring_templates::read_state(fixture.root());
+    GIT.run(&fixture.holder, ["rm", "--quiet", "unreserved.txt"]);
+    GIT.run(
+        &fixture.holder,
+        ["commit", "--amend", "--quiet", "-m", "holder phase"],
+    );
+    assert_ne!(fixture.head(), old_tip);
+
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    assert_release_names_the_accepted_file(&fixture, &id);
+}
+
+/// Two commits change the accepted file, and the rebase drops the last of them. The file is still a
+/// changed file of the new range.
+pub(super) fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint() {
+    let fixture =
+        RewriteFixture::from_repository(ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT.instantiate());
+    let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
+        reanchoring_templates::read_state(fixture.root());
+
+    GIT.run(
+        &fixture.holder,
+        ["rebase", "--quiet", "--onto", "HEAD~2", "HEAD~1"],
+    );
+    assert_ne!(fixture.head(), old_tip);
+
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    assert_release_names_the_accepted_file(&fixture, &id);
+}
+
+/// The new range does not change the accepted file, because the user skipped its commit.
+pub(super) fn a_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
+    assert_rebase_keeps_the_checkpoint(ACCEPTED_FILE_CHECKPOINT, |holder| {
+        GIT.run(holder, ["rebase", "--skip"]);
+    });
+}
+
+/// The user skips the first commit and resolves the second, so the new range still changes the
+/// accepted file.
+pub(super) fn one_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
+    assert_rebase_keeps_the_checkpoint(TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT, |holder| {
+        let skipped = GIT.output(holder, ["rebase", "--skip"]);
+        assert!(
+            !skipped.status.success(),
+            "the second commit should conflict"
+        );
+        fs::write(
+            holder.join("unreserved.txt"),
+            "trunk addition\nlater addition\n",
+        )
+        .expect("resolution should keep both additions");
+        GIT.run(holder, ["add", "unreserved.txt"]);
+        GIT.run(holder, ["-c", "core.editor=true", "rebase", "--continue"]);
+    });
+}
+
+/// Rebase the `checkpoint` on a trunk that added the accepted file too. Assert that the protected
+/// tip stays after `finish_rebase`, and that the release names the file.
+fn assert_rebase_keeps_the_checkpoint(
+    checkpoint: LedgerTemplate,
+    finish_rebase: impl FnOnce(&Path),
+) {
+    let fixture = RewriteFixture::from_repository(checkpoint.instantiate());
+    let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
+        reanchoring_templates::read_state(fixture.root());
+
+    let stopped = GIT.output(&fixture.holder, ["rebase", "main"]);
+    assert!(
+        !stopped.status.success(),
+        "the first commit should conflict"
+    );
+    finish_rebase(&fixture.holder);
+    assert_ne!(fixture.head(), old_tip);
+
+    reanchoring_templates::board(fixture.root());
+    assert_eq!(retained_tip(&fixture, &id), old_tip);
+    assert_release_names_the_accepted_file(&fixture, &id);
+}
+
+/// Release `id`. Assert that it stays open, and that the message names the accepted file and the
+/// command that ends the reservation.
+#[track_caller]
+fn assert_release_names_the_accepted_file(fixture: &RewriteFixture, id: &str) {
+    let release = run_berth(&fixture.holder, &["release", id, "--json"]);
+    assert_reservation_open(&release);
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("release message");
+    let abandon = format!("run `cargo-berth release {id} --abandon --why <why>`");
+    assert!(
+        message.contains("unreserved.txt") && message.contains(&abandon),
+        "{message}"
+    );
+}
+
 /// Creating another branch during stopped apply must leave the holder's map usable.
 pub(super) fn side_branch_creation_during_stopped_apply_rebase_preserves_checkpoint_capture() {
     let fixture = RewriteFixture::from_repository(APPLY_SIDE_BRANCH_CHECKPOINT.instantiate());
@@ -240,15 +345,14 @@ pub(super) fn side_branch_creation_during_stopped_apply_rebase_preserves_checkpo
         trunk,
         ..
     } = reanchoring_templates::read_state(fixture.root());
-    assert!(
-        !journal_events(fixture.root())
-            .iter()
-            .any(|event| event["op"] == "widen" && event["reservation_id"] == id)
-    );
+    reanchoring_templates::assert_unreserved_file_is_not_declared(fixture.root(), &id);
     let observation = tempdir().expect("apply observation should exist");
     create_side_branch_during_stopped_apply(&fixture, observation.path(), &trunk, &old_tip);
-    fs::write(fixture.holder.join("unreserved.txt"), "trunk addition\n")
-        .expect("resolution should preserve trunk content");
+    fs::write(
+        fixture.holder.join("unreserved.txt"),
+        "trunk addition\nholder addition\n",
+    )
+    .expect("resolution should keep both additions");
     GIT.run(&fixture.holder, ["add", "unreserved.txt"]);
     let continued = observed_apply_command(&fixture, observation.path())
         .args(["rebase", "--continue"])
@@ -417,12 +521,7 @@ fn apply_rebase_reanchors_checkpoint(progress: ApplyRebaseProgress) {
         trunk,
         ..
     } = reanchoring_templates::read_state(fixture.root());
-    assert!(
-        !journal_events(fixture.root())
-            .iter()
-            .any(|event| { event["op"] == "widen" && event["reservation_id"] == id }),
-        "the conflicting path must remain outside the protected scope"
-    );
+    reanchoring_templates::assert_unreserved_file_is_not_declared(fixture.root(), &id);
     assert_ne!(trunk, old_start);
     assert_eq!(
         reanchoring_templates::pending_markers(fixture.root()),
@@ -518,8 +617,11 @@ fn complete_observed_apply_rebase(
                 reanchoring_templates::pending_markers(fixture.root()),
                 [] as [PathBuf; 0]
             );
-            fs::write(fixture.holder.join("unreserved.txt"), "trunk addition\n")
-                .expect("resolution should preserve the unrelated trunk change");
+            fs::write(
+                fixture.holder.join("unreserved.txt"),
+                "trunk addition\nholder addition\n",
+            )
+            .expect("resolution should keep both additions");
             GIT.run(&fixture.holder, ["add", "unreserved.txt"]);
             let continued = observed_apply_command(fixture, observation)
                 .args(["rebase", "--continue"])

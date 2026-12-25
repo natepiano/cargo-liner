@@ -1,0 +1,91 @@
+[
+  {
+    "exit_code": 0,
+    "name": "partial-structure-False",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "3790defaa53847f97615f51642358db1b14c37d1",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "7b3cfbd9519725e893bc0063e5621f2fdcb39d59"
+        },
+        "synced_tip": "3790defaa53847f97615f51642358db1b14c37d1",
+        "unit_tip": "3790defaa53847f97615f51642358db1b14c37d1"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/lib.rs",
+              "text": "fn sample() {}"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "partial-structure-True",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "5f3f33a484b9b636e41ba1c16e2d4ff35fcfd6c0",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "7b3cfbd9519725e893bc0063e5621f2fdcb39d59"
+        },
+        "synced_tip": "5f3f33a484b9b636e41ba1c16e2d4ff35fcfd6c0",
+        "unit_tip": "5f3f33a484b9b636e41ba1c16e2d4ff35fcfd6c0"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

@@ -11,20 +11,11 @@ use super::held;
 use super::maintenance;
 use super::merge;
 use super::publication;
+use super::write_error::WriteError;
 
-pub(super) const PROTOCOL: i64 = 4;
+pub(super) const PROTOCOL: i64 = 5;
 const LEDGER_SCHEMA: i64 = 54;
 const LEGACY_IDS: &str = "legacy ticket ids remain; run migrate-staff-ids before creating tickets";
-
-#[derive(Debug, thiserror::Error)]
-pub(super) enum WriteError {
-    #[error("{0}")]
-    Refused(String),
-    #[error(transparent)]
-    Database(#[from] rusqlite::Error),
-    #[error(transparent)]
-    Json(#[from] serde_json::Error),
-}
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]

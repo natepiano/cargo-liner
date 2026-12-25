@@ -1,0 +1,44 @@
+[
+  {
+    "exit_code": 0,
+    "name": "relative-proposal",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/held.rs",
+          "reason": {
+            "kind": "held_unchanged_site"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "cf8d17900719f6ad980380437d5acd48f0b6a575",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "cf8d17900719f6ad980380437d5acd48f0b6a575",
+        "unit_tip": "cf8d17900719f6ad980380437d5acd48f0b6a575"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

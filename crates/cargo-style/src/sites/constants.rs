@@ -8,7 +8,7 @@ pub(super) const BOILERPLATE_LINTS: &[(&str, &str)] = &[
 ];
 
 // command
-/// The flag that lists every listing rule in one reply, as Python `_refresh_candidate_sites` does.
+/// The flag that lists every listing rule in one reply.
 pub(super) const ALL_FLAG: &str = "--all";
 pub(crate) const SITES_SUBCOMMAND: &str = "sites";
 /// The flag that names the listed commit in place of the ledger's synced commit.
@@ -18,7 +18,8 @@ pub(super) const TIP_FLAG: &str = "--tip";
 pub(super) const SITES_REPLY_SCHEMA: u32 = 2;
 
 // display text
-/// Python keeps the first 200 characters of a site's stripped display text.
+/// The maximum number of characters that a site's display text keeps, from the start of the
+/// stripped line.
 pub(super) const DISPLAY_LIMIT: usize = 200;
 
 // Python regex interpreter
@@ -75,12 +76,12 @@ pub(super) const MIN_STRING_LITERAL_CHARACTERS: usize = 2;
 
 // manifests
 pub(super) const BEVY_DEPENDENCY: &str = "bevy";
+/// The path that stands for the root of the committed tree in the site generators.
+pub(super) const COMMITTED_TREE_ROOT: &str = "/export";
 pub(super) const DEPENDENCY_SECTIONS: [&str; 3] =
     ["dependencies", "dev-dependencies", "build-dependencies"];
 pub(super) const KANA_DEPENDENCY: &str = "hana_kana";
 pub(super) const KANA_LEAK_TYPES: &str = "Position|Displacement|Velocity|ToF32|ToI32|ToU32|ToUsize";
-/// The root that Python uses for the committed tree.
-pub(super) const PYTHON_INPUT_ROOT: &str = "/export";
 
 // module structure
 pub(super) const ANTI_PATTERN_MODULE_STEMS: &[&str] = &[

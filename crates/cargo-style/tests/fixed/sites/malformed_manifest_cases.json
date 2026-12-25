@@ -1,0 +1,22 @@
+[
+  {
+    "expected": {
+      "refusal": [
+        "cannot parse committed root manifest \"Cargo.toml\""
+      ]
+    },
+    "ledger": "invalid root manifest.sqlite",
+    "name": "malformed committed manifest without generators",
+    "rule": "local:docs/style/a-marker.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "cannot parse committed root manifest \"Cargo.toml\""
+      ]
+    },
+    "ledger": "invalid root manifest.sqlite",
+    "name": "malformed committed manifest refuses a tier A rule",
+    "rule": "local:docs/style/format.md"
+  }
+]

@@ -77,7 +77,7 @@
 - `tests/ticket.rs` passes a `FixtureCommand` to `tests/support/process.rs`. That file and `tests/support/git_command.rs` serve almost all other test roots. One change therefore moves all of them.
 - Delete `tests/support/process.rs`. Its callers use `test_process`. Keep `TestResult` in `tests/support/mod.rs` or beside its users.
 - `next_directory` in `tests/next.rs` keeps its `/dev/shm` choice and uses `private_directory` for the other case.
-- The builders in `tests/support/parity_checkout.rs` and `tests/support/fixed.rs` return a `Command`. Their callers in `src/footprint/reservations_tests.rs` and `tests/coverage.rs` then use the runner, not `Command::output`.
+- The builder in `tests/support/fixed.rs` returns a `Command`. Its callers in `src/footprint/reservations_tests.rs` and `tests/coverage.rs` then use the runner, not `Command::output`.
 - Remove the `cargo-berth-test-support` line from `Cargo.toml`.
 
 **Files:**
@@ -113,7 +113,6 @@
 - `crates/cargo-style/tests/support/fixed.rs` — uses the runner
 - `crates/cargo-style/tests/support/git_command.rs` — uses the runner
 - `crates/cargo-style/tests/support/parity.rs` — uses the runner
-- `crates/cargo-style/tests/support/parity_checkout.rs` — uses the runner
 - `crates/cargo-style/tests/support/process.rs` — deleted
 - `crates/cargo-style/tests/support/test_files.rs` — uses the runner
 - `crates/cargo-style/tests/support/ticket_proofs.rs` — uses the runner

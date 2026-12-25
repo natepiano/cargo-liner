@@ -44,7 +44,6 @@ use lint::LintCoverage;
 use membership::CellMembership;
 use membership::CoverageComponent;
 use membership::CoveredPath;
-use reply::CellPresentation;
 use reply::CellProjection;
 use reply::CoverageAnswer;
 use reply::CoverageReply;
@@ -371,6 +370,9 @@ impl CoverageFilter {
             RuleFilter::Named(requested) => {
                 let base = rule_snapshot::base_rule(requested);
                 let current = native.rule(base)?;
+                if current.policy.tier == Tier::Unclassified && requested == base {
+                    return Ok(Vec::new());
+                }
                 let (identity, rule) = catalog
                     .rules
                     .get_key_value(base)
@@ -379,12 +381,16 @@ impl CoverageFilter {
                 if requested.ends_with(UNCOVERED) && !rule.has_uncovered() {
                     return Err(CoverageError::UnknownRule(requested.clone()));
                 }
-                Ok(if rule.policy.tier == Tier::Unclassified {
-                    Vec::new()
-                } else {
-                    vec![(identity.as_str(), rule)]
-                })
+                Ok(vec![(identity.as_str(), rule)])
             },
+        }
+    }
+
+    /// A request that names the uncovered part of a rule reports only that part.
+    fn includes(&self, component: &CoverageComponent<'_>) -> bool {
+        match &self.rule_filter {
+            RuleFilter::Named(id) if id.ends_with(UNCOVERED) => id == component.id(),
+            RuleFilter::All | RuleFilter::Named(_) => true,
         }
     }
 
@@ -443,13 +449,10 @@ impl CoverageFilter {
             let uncovered = rule
                 .has_uncovered()
                 .then(|| CoverageComponent::uncovered(identity));
-            for component in std::iter::once(base).chain(uncovered) {
-                let presentation = match &self.rule_filter {
-                    RuleFilter::Named(id) if id.ends_with(UNCOVERED) && id != component.id() => {
-                        CellPresentation::CountOnly
-                    },
-                    _ => CellPresentation::Show,
-                };
+            let components = std::iter::once(base)
+                .chain(uncovered)
+                .filter(|component| self.includes(component));
+            for component in components {
                 let paths = discoveries.iter().flat_map(|definition| {
                     membership.paths(&component, &definition.reach, rule.policy.input_scope)
                 });
@@ -472,7 +475,7 @@ impl CoverageFilter {
                             judgments.cell(&mut ledger, source, policy, path.path)?
                         },
                     };
-                    totals.record(&mut tally, &component, path, state, held, presentation);
+                    totals.record(&mut tally, &component, path, state, held);
                 }
             }
             totals.finish_rule(tally, discoveries.len());
@@ -677,3 +680,39 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 pub(crate) use self::superseding::NewerJudgment;
 pub(crate) use self::superseding::SupersedingJudgment;
 pub(crate) use self::superseding::SupersedingJudgments;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use super::Catalog;
+    use super::CoverageCatalog;
+    use super::CoverageFilter;
+    use super::CrateFilter;
+    use super::ReplyDetail;
+    use super::RuleFilter;
+    use crate::test_process;
+
+    #[test]
+    fn a_named_rule_without_a_tier_selects_nothing() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("cargo-style-coverage-filter-");
+        let checkout = directory.path();
+        let global = checkout.join("global");
+        fs::create_dir_all(checkout.join("docs/style"))?;
+        fs::create_dir_all(global.join("rust"))?;
+        fs::write(global.join("rust/names.md"), "# Names\n")?;
+        let native = Catalog::read_at(&global, Some(checkout))?;
+        let catalog = CoverageCatalog::from_native(&native);
+        let filter = |rule: &str| CoverageFilter {
+            rule_filter:  RuleFilter::Named(rule.to_owned()),
+            crate_filter: CrateFilter::WholeRepository,
+            detail:       ReplyDetail::CountsOnly,
+        };
+        let rule = "global:rust/names.md";
+        assert!(filter(rule).selected_rules(&catalog, &native)?.is_empty());
+        let part = filter(&format!("{rule}#uncovered"));
+        assert!(part.selected_rules(&catalog, &native).is_err());
+        Ok(())
+    }
+}

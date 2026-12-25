@@ -1,0 +1,1054 @@
+[
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "84f7e93434a722c2fea133539196ec876cedaf23",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/field-affixes.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 2,
+          "site_id": "48f91f07bed715d6bead42edc194ab3e41c113e7103a5769c539f516b23fd1bc",
+          "text": "struct HttpServer: shared prefix 'http' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 2,
+          "site_id": "fd43ce0536c6828bd10ca132fa31a39236495f0829692e4d81cae0907dc95cd2",
+          "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 39,
+          "site_id": "395cb8d226291e542adcfeb42cbb7b1bfb8c7a69777628d2da5f8956072dd4ba",
+          "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 2,
+          "site_id": "400cdab449af23375ee08764710c83a0c03a1a3d4daa18533642201eeb2b0fa2",
+          "text": "struct HttpServer: shared prefix 'http' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 2,
+          "site_id": "d04446c8bd222208404fdc15f3846d16b6a889eba959b1432c9add9bd3a2cf0c",
+          "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 39,
+          "site_id": "ea9ab085353e39d4950f213b23b740d597adc687c67d3483edd8d97c52118910",
+          "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+        },
+        {
+          "file": "src/masked.rs",
+          "line": 30,
+          "site_id": "888f89ef3707e35f41015cdd9dfe48f80d075724299bb6656495dc72d826d103",
+          "text": "struct Visible: shared prefix 'visible' on visible_left, visible_right"
+        },
+        {
+          "file": "src/open_comment.rs",
+          "line": 1,
+          "site_id": "b3a19e5533aaadd0ac3c37feda42cf1e265b7b0cbad226c7cf5a8393b4c8b214",
+          "text": "struct Before: shared prefix 'before' on before_left, before_right"
+        },
+        {
+          "file": "src/open_raw.rs",
+          "line": 1,
+          "site_id": "7add18e6cfa9c61863bff4f37746522eee39cd2c715b0b4806708dbd0276380a",
+          "text": "struct Before: shared prefix 'before' on before_left, before_right"
+        },
+        {
+          "file": "src/open_string.rs",
+          "line": 1,
+          "site_id": "3265f93130733f4775a4b4692416ca006b0095229115c6dad17e6f05283d28ff",
+          "text": "struct Before: shared prefix 'before' on before_left, before_right"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "global:rust/field-affixes.md",
+    "rule": "global:rust/field-affixes.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "8d67eb7faafa141dbbcaedb713e15f589444d0e7",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/variant-stutter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 27,
+          "site_id": "e1cd85a0780ba1d6d13c115af0a2caaa2fa6e885a71f0c883edf298dcf88f35b",
+          "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 28,
+          "site_id": "2aefacfb59c41d438563b32a7a3a1200208d725ae4abd1eefeb4d5c08b6c69d1",
+          "text": "enum HTTPRequest::HttpOk repeats 'http'"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 27,
+          "site_id": "a8a1a7dfc51b83b27e98ff9e4fa5fb89efea9675c5e45ffd4f2f5fdebca1dbf0",
+          "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 28,
+          "site_id": "ee694600a5c22d8e052a61001f20fbf69820f309f6562a1ab06c4b74f21e1558",
+          "text": "enum HTTPRequest::HttpOk repeats 'http'"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "global:rust/variant-stutter.md",
+    "rule": "global:rust/variant-stutter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "b09364da765edcddee466e7fa4b52cf8f48a8b9a",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/field-type-stutter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 6,
+          "site_id": "2c3dedf08185bcef8f6a834decbbb332ca9e2297768e7e39575621e409d59a72",
+          "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 7,
+          "site_id": "7295090674a82fe5be838eebd8436c1849ac1178ccc50285b836c0c353231399",
+          "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 8,
+          "site_id": "925e9c44262415ca751a234e72b0dd79f2cf7d9db338df16be3f2bfb25151f70",
+          "text": "struct HttpServer: field `http_retries_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 12,
+          "site_id": "4b03fc94603dbf0499e16f8a7e7b89edc562382c4499c8e8c1d85e2da0c198f5",
+          "text": "struct Choice: field `choice_valid` restates the struct name"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 40,
+          "site_id": "413006d952f7732fb80fa83b260df382940d5ee96c3b18d3a8742f33e894f15e",
+          "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 41,
+          "site_id": "6928a0a70a0195a7e5fe2e75a7b6bd0e5ac225418b9e09d43976e8cf71496c94",
+          "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 6,
+          "site_id": "098b5509b1e45ae69cfb3b7de2e06c6db5f6211a9a33b263f2cdb42ab326084a",
+          "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 7,
+          "site_id": "9cd2b4278647eac1f2c78aadea63b54810f5eaac75f1a12e1aa9fae26c3e8b85",
+          "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 8,
+          "site_id": "cc964572bcc1dccd8f2e9d65d81bc65f880dddae181f4d9145acbb1bf0398217",
+          "text": "struct HttpServer: field `http_retries_caf\u00e9` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 12,
+          "site_id": "56344ad8c31abd99a41a6dfba01d2b5c7d98459b4ac18f87d75769061d73f632",
+          "text": "struct Choice: field `choice_valid` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 40,
+          "site_id": "c2129aeceebbcf0a698c1cf6ada076b35d903f7d7b3500cbdb0e485699f951fc",
+          "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 41,
+          "site_id": "6e468f8c73031f376cce8bf8a799ed3dd7533d0b298199f800e8ea1482184ff1",
+          "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+        },
+        {
+          "file": "src/masked.rs",
+          "line": 31,
+          "site_id": "a95e246944a5188c48c7290a36bdc7de75796c36699eb75bb7944141ec527d61",
+          "text": "struct Visible: field `visible_left` restates the struct name"
+        },
+        {
+          "file": "src/masked.rs",
+          "line": 32,
+          "site_id": "4ca3b4a402f044eff2ea7c0f3bc9b558a8ef5830338d6e09db51a1cc7b32d5a0",
+          "text": "struct Visible: field `visible_right` restates the struct name"
+        },
+        {
+          "file": "src/open_comment.rs",
+          "line": 2,
+          "site_id": "5ebc57ccaf1e755973f78568d04c0b86962349abb41c3f9e3dc6472e08741e5a",
+          "text": "struct Before: field `before_left` restates the struct name"
+        },
+        {
+          "file": "src/open_comment.rs",
+          "line": 3,
+          "site_id": "2485e268471f13792596c3da5f247dede0fabba7b0afac6a29772b4879b2e91b",
+          "text": "struct Before: field `before_right` restates the struct name"
+        },
+        {
+          "file": "src/open_raw.rs",
+          "line": 2,
+          "site_id": "795614b1f332738e239d1fd7f256a049f5924be1cb8e824d8e4f692684d98833",
+          "text": "struct Before: field `before_left` restates the struct name"
+        },
+        {
+          "file": "src/open_raw.rs",
+          "line": 3,
+          "site_id": "980c0a43bdcd5a2b9dff5c1c900485e95c7fa33950adce85cee5e7cfd7570c39",
+          "text": "struct Before: field `before_right` restates the struct name"
+        },
+        {
+          "file": "src/open_string.rs",
+          "line": 2,
+          "site_id": "0cef81a566a2160de102f32c7ac46077ffb9d3a7af28f6d5409f4857450ccca2",
+          "text": "struct Before: field `before_left` restates the struct name"
+        },
+        {
+          "file": "src/open_string.rs",
+          "line": 3,
+          "site_id": "7cee3b929b9d3579e58532fbee76d464d318b7fa56bbc1a21f510c7b739ff514",
+          "text": "struct Before: field `before_right` restates the struct name"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "global:rust/field-type-stutter.md",
+    "rule": "global:rust/field-type-stutter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/struct-fields.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 6,
+          "site_id": "7f0cf9a111776ec8380e972810bc4ddabd7fba83383596ecb485c10aaecbd70f",
+          "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 7,
+          "site_id": "2ccabd30b03d7ac574539c135208064687c18e5bd32a490b108bf1a7e20fb8cd",
+          "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 11,
+          "site_id": "061846702cc82c90a0d15f57068a0585a49aedba2125b67f25b715bec16c4c74",
+          "text": "struct Choice: field `choice: Choice`"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 6,
+          "site_id": "cea9a736f497eb4197950c9cc57eadd2ff15bc112f24cb9d5f9d2dbc7838afa8",
+          "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 7,
+          "site_id": "07e99512eef26406c00c34f5f4b97cd63ed68b6d44d322358739f1a6fc24beae",
+          "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/beta/src/types.rs",
+          "line": 11,
+          "site_id": "16bd3f6debd2fa784ed309fe9d330f2193d559a089542ca3b231b83bcd6d622f",
+          "text": "struct Choice: field `choice: Choice`"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "global:rust/struct-fields.md",
+    "rule": "global:rust/struct-fields.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "d695135a03a6d4976fd961386bdbc93570f76cc0",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/single-impl-traits.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 1,
+          "site_id": "0e4f18c38dd7f098746f4f0bd9d185517c276659c0febe792717facb57fcad5b",
+          "text": "trait Shared: 1 impl(s) project-wide"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 3,
+          "site_id": "fbc831adbe174a745167e4456f774b3d6847d800196a63b58218cde34c211f9a",
+          "text": "trait Once: 1 impl(s) project-wide"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 4,
+          "site_id": "fc87524f5dd36bf9fc8a423436d89553a8c26b997ded0e9dc256193d9887f822",
+          "text": "trait Zero: 0 impl(s) project-wide"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 7,
+          "site_id": "0873db4771b8eeb2d1b4f1505e980f6ece7589006f7f1a8e2ea3dec90764d81b",
+          "text": "trait Conditional: 0 impl(s) project-wide"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 8,
+          "site_id": "a277ec1c1a3f7827e2eea575eb79a87cdcab38336b733fe40bca24b39a093810",
+          "text": "trait First: 0 impl(s) project-wide"
+        },
+        {
+          "file": "crates/beta/src/lib.rs",
+          "line": 1,
+          "site_id": "7cbbb9b85010142d5e9e1ff0fe72d4c3cbab015d322924049ef510a4e6e9e9b0",
+          "text": "trait Shared: 1 impl(s) project-wide"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "global:rust/single-impl-traits.md",
+    "rule": "global:rust/single-impl-traits.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "local:docs/focus/style/fields.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 6,
+          "site_id": "27a146a11398e53069c689b724e29201a8e5e29fb86486d93de68c35d90a946b",
+          "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 7,
+          "site_id": "42b7042dc3b2556c37a886b8b6c38a46355130bd4eeccc2090ebad576fe21912",
+          "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+        },
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 11,
+          "site_id": "52d6295a3e4a55344f0a19a28b7fa667bfcd2a03fbc5bbabe7682db9c847093e",
+          "text": "struct Choice: field `choice: Choice`"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "local:docs/focus/style/fields.md",
+    "rule": "local:docs/focus/style/fields.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "1238ec3b2efc20bb1e68fcfe9e5ebd7df9482451",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [],
+      "status": "listed"
+    },
+    "ledger": "types.sqlite",
+    "name": "prefilter with no matches lists no sites",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "84f7e93434a722c2fea133539196ec876cedaf23",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/field-affixes.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 2,
+          "site_id": "fd43ce0536c6828bd10ca132fa31a39236495f0829692e4d81cae0907dc95cd2",
+          "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "legacy types.sqlite",
+    "name": "schema 51 legacy marker preserves stored affixes",
+    "rule": "global:rust/field-affixes.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "84f7e93434a722c2fea133539196ec876cedaf23",
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rule": "global:rust/field-affixes.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/types.rs",
+          "line": 2,
+          "site_id": "fd43ce0536c6828bd10ca132fa31a39236495f0829692e4d81cae0907dc95cd2",
+          "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "schema 47 types.sqlite",
+    "name": "schema 47 legacy marker preserves stored affixes",
+    "rule": "global:rust/field-affixes.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pins": {
+          "global:rust/field-affixes.md": "84f7e93434a722c2fea133539196ec876cedaf23",
+          "global:rust/field-type-stutter.md": "b09364da765edcddee466e7fa4b52cf8f48a8b9a",
+          "global:rust/prefilter.md": "1238ec3b2efc20bb1e68fcfe9e5ebd7df9482451",
+          "global:rust/single-impl-traits.md": "d695135a03a6d4976fd961386bdbc93570f76cc0",
+          "global:rust/struct-fields.md": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+          "global:rust/variant-stutter.md": "8d67eb7faafa141dbbcaedb713e15f589444d0e7",
+          "local:docs/focus/style/fields.md": "4f8d24368c656c0615fc81347f59d4131e434fcf"
+        },
+        "tip": "d92b67c090cc220d968677efe384f47ce291055f"
+      },
+      "rules": {
+        "global:rust/field-affixes.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 2,
+            "site_id": "48f91f07bed715d6bead42edc194ab3e41c113e7103a5769c539f516b23fd1bc",
+            "text": "struct HttpServer: shared prefix 'http' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 2,
+            "site_id": "fd43ce0536c6828bd10ca132fa31a39236495f0829692e4d81cae0907dc95cd2",
+            "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 39,
+            "site_id": "395cb8d226291e542adcfeb42cbb7b1bfb8c7a69777628d2da5f8956072dd4ba",
+            "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 2,
+            "site_id": "400cdab449af23375ee08764710c83a0c03a1a3d4daa18533642201eeb2b0fa2",
+            "text": "struct HttpServer: shared prefix 'http' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 2,
+            "site_id": "d04446c8bd222208404fdc15f3846d16b6a889eba959b1432c9add9bd3a2cf0c",
+            "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 39,
+            "site_id": "ea9ab085353e39d4950f213b23b740d597adc687c67d3483edd8d97c52118910",
+            "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+          },
+          {
+            "file": "src/masked.rs",
+            "line": 30,
+            "site_id": "888f89ef3707e35f41015cdd9dfe48f80d075724299bb6656495dc72d826d103",
+            "text": "struct Visible: shared prefix 'visible' on visible_left, visible_right"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 1,
+            "site_id": "b3a19e5533aaadd0ac3c37feda42cf1e265b7b0cbad226c7cf5a8393b4c8b214",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 1,
+            "site_id": "7add18e6cfa9c61863bff4f37746522eee39cd2c715b0b4806708dbd0276380a",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 1,
+            "site_id": "3265f93130733f4775a4b4692416ca006b0095229115c6dad17e6f05283d28ff",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          }
+        ],
+        "global:rust/field-type-stutter.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "2c3dedf08185bcef8f6a834decbbb332ca9e2297768e7e39575621e409d59a72",
+            "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 7,
+            "site_id": "7295090674a82fe5be838eebd8436c1849ac1178ccc50285b836c0c353231399",
+            "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 8,
+            "site_id": "925e9c44262415ca751a234e72b0dd79f2cf7d9db338df16be3f2bfb25151f70",
+            "text": "struct HttpServer: field `http_retries_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 12,
+            "site_id": "4b03fc94603dbf0499e16f8a7e7b89edc562382c4499c8e8c1d85e2da0c198f5",
+            "text": "struct Choice: field `choice_valid` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 40,
+            "site_id": "413006d952f7732fb80fa83b260df382940d5ee96c3b18d3a8742f33e894f15e",
+            "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 41,
+            "site_id": "6928a0a70a0195a7e5fe2e75a7b6bd0e5ac225418b9e09d43976e8cf71496c94",
+            "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 6,
+            "site_id": "098b5509b1e45ae69cfb3b7de2e06c6db5f6211a9a33b263f2cdb42ab326084a",
+            "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 7,
+            "site_id": "9cd2b4278647eac1f2c78aadea63b54810f5eaac75f1a12e1aa9fae26c3e8b85",
+            "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 8,
+            "site_id": "cc964572bcc1dccd8f2e9d65d81bc65f880dddae181f4d9145acbb1bf0398217",
+            "text": "struct HttpServer: field `http_retries_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 12,
+            "site_id": "56344ad8c31abd99a41a6dfba01d2b5c7d98459b4ac18f87d75769061d73f632",
+            "text": "struct Choice: field `choice_valid` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 40,
+            "site_id": "c2129aeceebbcf0a698c1cf6ada076b35d903f7d7b3500cbdb0e485699f951fc",
+            "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 41,
+            "site_id": "6e468f8c73031f376cce8bf8a799ed3dd7533d0b298199f800e8ea1482184ff1",
+            "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+          },
+          {
+            "file": "src/masked.rs",
+            "line": 31,
+            "site_id": "a95e246944a5188c48c7290a36bdc7de75796c36699eb75bb7944141ec527d61",
+            "text": "struct Visible: field `visible_left` restates the struct name"
+          },
+          {
+            "file": "src/masked.rs",
+            "line": 32,
+            "site_id": "4ca3b4a402f044eff2ea7c0f3bc9b558a8ef5830338d6e09db51a1cc7b32d5a0",
+            "text": "struct Visible: field `visible_right` restates the struct name"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 2,
+            "site_id": "5ebc57ccaf1e755973f78568d04c0b86962349abb41c3f9e3dc6472e08741e5a",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 3,
+            "site_id": "2485e268471f13792596c3da5f247dede0fabba7b0afac6a29772b4879b2e91b",
+            "text": "struct Before: field `before_right` restates the struct name"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 2,
+            "site_id": "795614b1f332738e239d1fd7f256a049f5924be1cb8e824d8e4f692684d98833",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 3,
+            "site_id": "980c0a43bdcd5a2b9dff5c1c900485e95c7fa33950adce85cee5e7cfd7570c39",
+            "text": "struct Before: field `before_right` restates the struct name"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 2,
+            "site_id": "0cef81a566a2160de102f32c7ac46077ffb9d3a7af28f6d5409f4857450ccca2",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 3,
+            "site_id": "7cee3b929b9d3579e58532fbee76d464d318b7fa56bbc1a21f510c7b739ff514",
+            "text": "struct Before: field `before_right` restates the struct name"
+          }
+        ],
+        "global:rust/prefilter.md": [],
+        "global:rust/single-impl-traits.md": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "0e4f18c38dd7f098746f4f0bd9d185517c276659c0febe792717facb57fcad5b",
+            "text": "trait Shared: 1 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 3,
+            "site_id": "fbc831adbe174a745167e4456f774b3d6847d800196a63b58218cde34c211f9a",
+            "text": "trait Once: 1 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 4,
+            "site_id": "fc87524f5dd36bf9fc8a423436d89553a8c26b997ded0e9dc256193d9887f822",
+            "text": "trait Zero: 0 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 7,
+            "site_id": "0873db4771b8eeb2d1b4f1505e980f6ece7589006f7f1a8e2ea3dec90764d81b",
+            "text": "trait Conditional: 0 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 8,
+            "site_id": "a277ec1c1a3f7827e2eea575eb79a87cdcab38336b733fe40bca24b39a093810",
+            "text": "trait First: 0 impl(s) project-wide"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "7cbbb9b85010142d5e9e1ff0fe72d4c3cbab015d322924049ef510a4e6e9e9b0",
+            "text": "trait Shared: 1 impl(s) project-wide"
+          }
+        ],
+        "global:rust/struct-fields.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "7f0cf9a111776ec8380e972810bc4ddabd7fba83383596ecb485c10aaecbd70f",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 7,
+            "site_id": "2ccabd30b03d7ac574539c135208064687c18e5bd32a490b108bf1a7e20fb8cd",
+            "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 11,
+            "site_id": "061846702cc82c90a0d15f57068a0585a49aedba2125b67f25b715bec16c4c74",
+            "text": "struct Choice: field `choice: Choice`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 6,
+            "site_id": "cea9a736f497eb4197950c9cc57eadd2ff15bc112f24cb9d5f9d2dbc7838afa8",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 7,
+            "site_id": "07e99512eef26406c00c34f5f4b97cd63ed68b6d44d322358739f1a6fc24beae",
+            "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 11,
+            "site_id": "16bd3f6debd2fa784ed309fe9d330f2193d559a089542ca3b231b83bcd6d622f",
+            "text": "struct Choice: field `choice: Choice`"
+          }
+        ],
+        "global:rust/variant-stutter.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 27,
+            "site_id": "e1cd85a0780ba1d6d13c115af0a2caaa2fa6e885a71f0c883edf298dcf88f35b",
+            "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 28,
+            "site_id": "2aefacfb59c41d438563b32a7a3a1200208d725ae4abd1eefeb4d5c08b6c69d1",
+            "text": "enum HTTPRequest::HttpOk repeats 'http'"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 27,
+            "site_id": "a8a1a7dfc51b83b27e98ff9e4fa5fb89efea9675c5e45ffd4f2f5fdebca1dbf0",
+            "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 28,
+            "site_id": "ee694600a5c22d8e052a61001f20fbf69820f309f6562a1ab06c4b74f21e1558",
+            "text": "enum HTTPRequest::HttpOk repeats 'http'"
+          }
+        ],
+        "local:docs/focus/style/fields.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "27a146a11398e53069c689b724e29201a8e5e29fb86486d93de68c35d90a946b",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 7,
+            "site_id": "42b7042dc3b2556c37a886b8b6c38a46355130bd4eeccc2090ebad576fe21912",
+            "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 11,
+            "site_id": "52d6295a3e4a55344f0a19a28b7fa667bfcd2a03fbc5bbabe7682db9c847093e",
+            "text": "struct Choice: field `choice: Choice`"
+          }
+        ]
+      },
+      "schema": 2
+    },
+    "ledger": "types.sqlite",
+    "name": "every rule at the first tip",
+    "rule": "--all"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pins": {
+          "global:rust/field-affixes.md": "84f7e93434a722c2fea133539196ec876cedaf23",
+          "global:rust/field-type-stutter.md": "b09364da765edcddee466e7fa4b52cf8f48a8b9a",
+          "global:rust/prefilter.md": "1238ec3b2efc20bb1e68fcfe9e5ebd7df9482451",
+          "global:rust/single-impl-traits.md": "d695135a03a6d4976fd961386bdbc93570f76cc0",
+          "global:rust/struct-fields.md": "4f8d24368c656c0615fc81347f59d4131e434fcf",
+          "global:rust/variant-stutter.md": "8d67eb7faafa141dbbcaedb713e15f589444d0e7",
+          "local:docs/focus/style/fields.md": "4f8d24368c656c0615fc81347f59d4131e434fcf"
+        },
+        "tip": "e8df7c3feaa516a5301a4bfbae2418e2d78ceada"
+      },
+      "rules": {
+        "global:rust/field-affixes.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 39,
+            "site_id": "4a26f0cc3ca511265451445dc48a643baddc7ebb5b2510704e16b6402ec28692",
+            "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 2,
+            "site_id": "400cdab449af23375ee08764710c83a0c03a1a3d4daa18533642201eeb2b0fa2",
+            "text": "struct HttpServer: shared prefix 'http' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 2,
+            "site_id": "d04446c8bd222208404fdc15f3846d16b6a889eba959b1432c9add9bd3a2cf0c",
+            "text": "struct HttpServer: shared suffix 'caf\u00e9' on http_read_caf\u00e9, http_write_caf\u00e9, http_retries_caf\u00e9"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 39,
+            "site_id": "ea9ab085353e39d4950f213b23b740d597adc687c67d3483edd8d97c52118910",
+            "text": "struct CharGuard: shared prefix 'char' on char_guard_left, char_guard_right"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 1,
+            "site_id": "b3a19e5533aaadd0ac3c37feda42cf1e265b7b0cbad226c7cf5a8393b4c8b214",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 1,
+            "site_id": "7add18e6cfa9c61863bff4f37746522eee39cd2c715b0b4806708dbd0276380a",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 1,
+            "site_id": "3265f93130733f4775a4b4692416ca006b0095229115c6dad17e6f05283d28ff",
+            "text": "struct Before: shared prefix 'before' on before_left, before_right"
+          }
+        ],
+        "global:rust/field-type-stutter.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "38adbed6354aea68dd5fb0b08424f7a126d29178073ee0dc97ea8b8ebe427c0b",
+            "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 7,
+            "site_id": "01d0357665129757de02b09d8964cc8e03169227a36edf47d5dd83fd82d9dbc8",
+            "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 40,
+            "site_id": "e1da359e45a4470880248491b2ddf545a6e00e76363fb9b528a32a72a76ac110",
+            "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 41,
+            "site_id": "304a31e6b44cab2ce7da71720572feb9c6772c3187856bdcd0bdbd4809346922",
+            "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 6,
+            "site_id": "098b5509b1e45ae69cfb3b7de2e06c6db5f6211a9a33b263f2cdb42ab326084a",
+            "text": "struct HttpServer: field `http_read_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 7,
+            "site_id": "9cd2b4278647eac1f2c78aadea63b54810f5eaac75f1a12e1aa9fae26c3e8b85",
+            "text": "struct HttpServer: field `http_write_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 8,
+            "site_id": "cc964572bcc1dccd8f2e9d65d81bc65f880dddae181f4d9145acbb1bf0398217",
+            "text": "struct HttpServer: field `http_retries_caf\u00e9` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 12,
+            "site_id": "56344ad8c31abd99a41a6dfba01d2b5c7d98459b4ac18f87d75769061d73f632",
+            "text": "struct Choice: field `choice_valid` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 40,
+            "site_id": "c2129aeceebbcf0a698c1cf6ada076b35d903f7d7b3500cbdb0e485699f951fc",
+            "text": "struct CharGuard: field `char_guard_left` restates the struct name"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 41,
+            "site_id": "6e468f8c73031f376cce8bf8a799ed3dd7533d0b298199f800e8ea1482184ff1",
+            "text": "struct CharGuard: field `char_guard_right` restates the struct name"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 2,
+            "site_id": "5ebc57ccaf1e755973f78568d04c0b86962349abb41c3f9e3dc6472e08741e5a",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_comment.rs",
+            "line": 3,
+            "site_id": "2485e268471f13792596c3da5f247dede0fabba7b0afac6a29772b4879b2e91b",
+            "text": "struct Before: field `before_right` restates the struct name"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 2,
+            "site_id": "795614b1f332738e239d1fd7f256a049f5924be1cb8e824d8e4f692684d98833",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_raw.rs",
+            "line": 3,
+            "site_id": "980c0a43bdcd5a2b9dff5c1c900485e95c7fa33950adce85cee5e7cfd7570c39",
+            "text": "struct Before: field `before_right` restates the struct name"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 2,
+            "site_id": "0cef81a566a2160de102f32c7ac46077ffb9d3a7af28f6d5409f4857450ccca2",
+            "text": "struct Before: field `before_left` restates the struct name"
+          },
+          {
+            "file": "src/open_string.rs",
+            "line": 3,
+            "site_id": "7cee3b929b9d3579e58532fbee76d464d318b7fa56bbc1a21f510c7b739ff514",
+            "text": "struct Before: field `before_right` restates the struct name"
+          }
+        ],
+        "global:rust/prefilter.md": [],
+        "global:rust/single-impl-traits.md": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "0e4f18c38dd7f098746f4f0bd9d185517c276659c0febe792717facb57fcad5b",
+            "text": "trait Shared: 1 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 4,
+            "site_id": "1ce2edc249d1fb5ce6de3f1e287bdf300a9e8ba0e2690ee3e1c4471ded545d26",
+            "text": "trait Zero: 1 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 7,
+            "site_id": "0873db4771b8eeb2d1b4f1505e980f6ece7589006f7f1a8e2ea3dec90764d81b",
+            "text": "trait Conditional: 0 impl(s) project-wide"
+          },
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 8,
+            "site_id": "a277ec1c1a3f7827e2eea575eb79a87cdcab38336b733fe40bca24b39a093810",
+            "text": "trait First: 0 impl(s) project-wide"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "7cbbb9b85010142d5e9e1ff0fe72d4c3cbab015d322924049ef510a4e6e9e9b0",
+            "text": "trait Shared: 1 impl(s) project-wide"
+          }
+        ],
+        "global:rust/struct-fields.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "c7bb8ea78b78d8522a45462cc6bafef2f16ea3f9896857a1f7bad2612d30482c",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 11,
+            "site_id": "2e38b404fc26c5630cc2c00676bef562a9433088364be684a5a0cc01421951c7",
+            "text": "struct Choice: field `choice: Choice`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 6,
+            "site_id": "cea9a736f497eb4197950c9cc57eadd2ff15bc112f24cb9d5f9d2dbc7838afa8",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 7,
+            "site_id": "07e99512eef26406c00c34f5f4b97cd63ed68b6d44d322358739f1a6fc24beae",
+            "text": "struct HttpServer: field `http_write_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 11,
+            "site_id": "16bd3f6debd2fa784ed309fe9d330f2193d559a089542ca3b231b83bcd6d622f",
+            "text": "struct Choice: field `choice: Choice`"
+          }
+        ],
+        "global:rust/variant-stutter.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 27,
+            "site_id": "61081bb4ae400969a73324edfbc7b62e74225bd7effdeca47bc09efe1583617b",
+            "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 27,
+            "site_id": "a8a1a7dfc51b83b27e98ff9e4fa5fb89efea9675c5e45ffd4f2f5fdebca1dbf0",
+            "text": "enum HTTPRequest::HTTPRequestError repeats 'http'"
+          },
+          {
+            "file": "crates/beta/src/types.rs",
+            "line": 28,
+            "site_id": "ee694600a5c22d8e052a61001f20fbf69820f309f6562a1ab06c4b74f21e1558",
+            "text": "enum HTTPRequest::HttpOk repeats 'http'"
+          }
+        ],
+        "local:docs/focus/style/fields.md": [
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 6,
+            "site_id": "2e3f7c19515853f6af45f3b14663fe40f8c39b06f57e38483fe339fe307f770e",
+            "text": "struct HttpServer: field `http_read_caf\u00e9: Option<&'a str>`"
+          },
+          {
+            "file": "crates/alpha/src/types.rs",
+            "line": 11,
+            "site_id": "2b23295c30356a619eb3a70ad1aacb9bca4629ed6053d8b4efcf9508538b5b59",
+            "text": "struct Choice: field `choice: Choice`"
+          }
+        ]
+      },
+      "schema": 2
+    },
+    "ledger": "types changed.sqlite",
+    "name": "every rule at the changed tip",
+    "rule": "--all"
+  }
+]

@@ -1,0 +1,678 @@
+{
+  "base": "ffae832871bf82c01f613b779f19cd18930a9737",
+  "broken_base": "8315fc7420f7f4ca5f763b47d08f3274cf56e589",
+  "byte_path_regression": {
+    "case": "restructure beside a byte path",
+    "footprint": {
+      "files": [
+        "app/src/layout.rs",
+        "app/src/lib.rs",
+        "app/src/escaped.rs",
+        "app/src/unread.rs"
+      ],
+      "uncertain": []
+    },
+    "id": "0000000000000009"
+  },
+  "changed_library": [
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/local.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000003"
+    }
+  ],
+  "fifo_manifest": {
+    "available": [
+      {
+        "case": "file move",
+        "footprint": {
+          "files": [
+            "app/src/lock.rs",
+            "app/src/guard.rs",
+            "app/src/comments.rs",
+            "app/src/conditional.rs",
+            "app/src/imports.rs",
+            "app/src/inline.rs",
+            "app/src/lib.rs",
+            "app/src/unread_tokens.rs",
+            "integration/attribute.rs",
+            "app/src/escaped.rs",
+            "app/src/unread.rs"
+          ],
+          "uncertain": [
+            "app/src/conditional.rs",
+            "app/src/inline.rs",
+            "app/src/escaped.rs",
+            "app/src/unread.rs"
+          ]
+        },
+        "id": "0000000000000003"
+      }
+    ]
+  },
+  "file_move_regression": {
+    "case": "file move with a second pair",
+    "footprint": {
+      "files": [
+        "app/src/old.rs",
+        "app/src/escaped.rs",
+        "app/src/unread.rs"
+      ],
+      "uncertain": []
+    },
+    "id": "0000000000000008"
+  },
+  "malformed_qualified": {
+    "case": "triple colon",
+    "footprint": {
+      "files": [
+        "app/src/qualified.rs"
+      ],
+      "uncertain": []
+    },
+    "id": "000000000000000a"
+  },
+  "missing_blob": "ffffffffffffffffffffffffffffffffffffffff",
+  "missing_finding": "0000000000000006",
+  "missing_owner": {
+    "base": "ab56b93bd99dd5d40a3a1a6c5fa8cc707204b065",
+    "diagnostic": "no blob for app/src/owner\rcopy.rs",
+    "finding": "0000000000000003"
+  },
+  "no_root": [
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/elsewhere.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "app/src/versioned.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "integration/local.rs",
+          "integration/package.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000003"
+    }
+  ],
+  "plain": "0000000000000001",
+  "synced": [
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000003"
+    },
+    {
+      "case": "unknown",
+      "footprint": null,
+      "id": "ffffffffffffffff"
+    },
+    {
+      "case": "qualified",
+      "footprint": {
+        "files": [
+          "app/src/qualified.rs",
+          "app/src/bytes.rs",
+          "app/src/uses_shared.rs",
+          "docs/shared.md",
+          "docs/word\rboundary.md",
+          "vendor/case.rs",
+          "planned/z.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000002"
+    },
+    {
+      "case": "unsupported move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000005"
+    },
+    {
+      "case": "recorded needs",
+      "footprint": {
+        "files": [
+          "app/src/qualified.rs",
+          "planned/a.rs",
+          "planned/z.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000001"
+    },
+    {
+      "case": "restructure",
+      "footprint": {
+        "files": [
+          "app/src/layout.rs",
+          "app/src/lib.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000004"
+    },
+    {
+      "case": "dotless i file move",
+      "footprint": {
+        "files": [
+          "app/src/\u0131tem.rs",
+          "app/src/newer.rs",
+          "app/src/item_owner.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000007"
+    },
+    {
+      "case": "trailing sentence",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "000000000000000b"
+    },
+    {
+      "case": "quoted files",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000c"
+    },
+    {
+      "case": "companion pair",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/old.rs",
+          "app/src/fresh.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000d"
+    },
+    {
+      "case": "reference update",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000e"
+    },
+    {
+      "case": "rename after a combining mark",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "000000000000000f"
+    },
+    {
+      "case": "rename after a superscript digit",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000010"
+    },
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000003"
+    }
+  ],
+  "tip": "3f9f54b6848451f9c5d14104f5a3296677653aa0",
+  "warning_match": [
+    {
+      "case": "qualified",
+      "footprint": {
+        "files": [
+          "app/src/qualified.rs",
+          "app/src/bytes.rs",
+          "app/src/uses_shared.rs",
+          "docs/shared.md",
+          "docs/word\rboundary.md",
+          "vendor/case.rs",
+          "only_with_unreadable_blob.md",
+          "planned/z.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000002"
+    }
+  ],
+  "with_base": [
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/base_only.rs",
+          "app/src/versioned.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000003"
+    },
+    {
+      "case": "unknown",
+      "footprint": null,
+      "id": "ffffffffffffffff"
+    },
+    {
+      "case": "qualified",
+      "footprint": {
+        "files": [
+          "app/src/qualified.rs",
+          "app/src/bytes.rs",
+          "app/src/uses_shared.rs",
+          "docs/shared.md",
+          "docs/word\rboundary.md",
+          "vendor/case.rs",
+          "docs/legacy.md",
+          "planned/z.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000002"
+    },
+    {
+      "case": "unsupported move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000005"
+    },
+    {
+      "case": "recorded needs",
+      "footprint": {
+        "files": [
+          "app/src/qualified.rs",
+          "planned/a.rs",
+          "planned/z.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000001"
+    },
+    {
+      "case": "restructure",
+      "footprint": {
+        "files": [
+          "app/src/layout.rs",
+          "app/src/lib.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000004"
+    },
+    {
+      "case": "dotless i file move",
+      "footprint": {
+        "files": [
+          "app/src/\u0131tem.rs",
+          "app/src/newer.rs",
+          "app/src/item_owner.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000007"
+    },
+    {
+      "case": "trailing sentence",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "000000000000000b"
+    },
+    {
+      "case": "quoted files",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/base_only.rs",
+          "app/src/versioned.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000c"
+    },
+    {
+      "case": "companion pair",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/old.rs",
+          "app/src/fresh.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/base_only.rs",
+          "app/src/versioned.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000d"
+    },
+    {
+      "case": "reference update",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/base_only.rs",
+          "app/src/versioned.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "000000000000000e"
+    },
+    {
+      "case": "rename after a combining mark",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "000000000000000f"
+    },
+    {
+      "case": "rename after a superscript digit",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs"
+        ],
+        "uncertain": []
+      },
+      "id": "0000000000000010"
+    },
+    {
+      "case": "file move",
+      "footprint": {
+        "files": [
+          "app/src/lock.rs",
+          "app/src/guard.rs",
+          "app/src/comments.rs",
+          "app/src/conditional.rs",
+          "app/src/imports.rs",
+          "app/src/inline.rs",
+          "app/src/lib.rs",
+          "app/src/unread_tokens.rs",
+          "integration/attribute.rs",
+          "integration/committed.rs",
+          "app/src/base_only.rs",
+          "app/src/versioned.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ],
+        "uncertain": [
+          "app/src/conditional.rs",
+          "app/src/inline.rs",
+          "app/src/escaped.rs",
+          "app/src/unread.rs"
+        ]
+      },
+      "id": "0000000000000003"
+    }
+  ]
+}

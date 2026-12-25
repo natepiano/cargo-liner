@@ -15,6 +15,7 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::constants::BASELINE_FILE;
 use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -28,11 +29,6 @@ struct Observation {
     files:  Files,
 }
 
-/// The saved files from before a Bash call. Drift can observe one call more than once, and each
-/// observation must compare with these files.
-#[derive(Default)]
-pub(crate) struct PriorBaseline(BaselineRead);
-
 #[derive(Default)]
 enum BaselineRead {
     #[default]
@@ -41,6 +37,11 @@ enum BaselineRead {
     Missing,
     Saved(Observation),
 }
+
+/// The saved files from before a Bash call. Drift can observe one call more than once, and each
+/// observation must compare with these files.
+#[derive(Default)]
+pub(crate) struct PriorBaseline(BaselineRead);
 
 impl PriorBaseline {
     /// Whether an observation of this call replaced the saved files.
@@ -131,19 +132,6 @@ impl Content {
     }
 }
 
-/// The worktree's own Git file that holds the baseline.
-fn baseline_path(administrative_directory: &Path) -> PathBuf {
-    administrative_directory.join("cargo-berth-bash.json")
-}
-
-/// Whether the worktree has a baseline, so that the next call compares only its own files.
-///
-/// A call that discarded its baseline compared nothing, and the next call must check each file.
-pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
-    fs::metadata(baseline_path(administrative_directory))
-        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-}
-
 /// Serialize marks and comparisons on the worktree's own Git file.
 struct Storage(File);
 
@@ -170,6 +158,18 @@ impl Storage {
         self.0.set_len(0).ok()?;
         self.0.write_all(&bytes).ok()
     }
+}
+
+fn baseline_path(administrative_directory: &Path) -> PathBuf {
+    administrative_directory.join(BASELINE_FILE)
+}
+
+/// Whether the worktree has a baseline, so that the next call compares only its own files.
+///
+/// A call that discarded its baseline compared nothing, and the next call must check each file.
+pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
+    fs::metadata(baseline_path(administrative_directory))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 /// Let the next call retry a failed observation or claim.
@@ -212,20 +212,20 @@ pub(crate) fn mark_hooked(
 
 /// Publish the new baseline before excluding any paths from drift.
 ///
-/// `prior` keeps the baseline that the first observation of a Bash call read. Each later
+/// `prior_baseline` keeps the baseline that the first observation of a Bash call read. Each later
 /// observation of the call also compares with it.
 pub(crate) fn unchanged_files(
     repository: &RepositorySnapshot,
     current: &WorkingTreeFingerprint,
-    prior: &mut PriorBaseline,
+    prior_baseline: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
 ) -> Option<HashSet<ReservationScopePath>> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
-    prior.observe(saved);
+    prior_baseline.observe(saved);
     storage.save(&next)?;
-    let BaselineRead::Saved(before) = &prior.0 else {
+    let BaselineRead::Saved(before) = &prior_baseline.0 else {
         return None;
     };
     Some(
@@ -266,7 +266,7 @@ fn snapshot(
     hooked: HashMap<ReservationScopePath, CoordinationRunId>,
 ) -> Observation {
     let mut files = Files::new();
-    for path in current.tracked_paths.iter().chain(&current.untracked_paths) {
+    for path in current.uncommitted_paths() {
         let previous = saved.and_then(|before| before.files.get(path));
         let content = Content::read(&repository.repository_root().join(path.as_str()), previous)
             .unwrap_or(Content::Unknown);
@@ -327,16 +327,16 @@ mod tests {
     fn a_later_observation_adds_marks_and_keeps_the_first_files() {
         let edited = "edited.rs".parse().expect("parse the edited path");
         let written = "written.rs".parse().expect("parse the written path");
-        let mut prior = PriorBaseline::default();
-        prior.observe(Some(Observation {
+        let mut prior_baseline = PriorBaseline::default();
+        prior_baseline.observe(Some(Observation {
             hooked: HashMap::new(),
             files:  Files::new(),
         }));
-        prior.observe(Some(Observation {
+        prior_baseline.observe(Some(Observation {
             hooked: HashMap::from([(edited, CoordinationRunId::new())]),
             files:  Files::from([(written, Content::Absent)]),
         }));
-        let before = match &prior.0 {
+        let before = match &prior_baseline.0 {
             BaselineRead::Saved(before) => Some((before.hooked.len(), before.files.len())),
             BaselineRead::NotYet | BaselineRead::Missing => None,
         };
@@ -345,14 +345,14 @@ mod tests {
 
     #[test]
     fn a_later_observation_does_not_replace_a_missing_baseline() {
-        let mut prior = PriorBaseline::default();
-        assert!(!prior.was_replaced());
-        prior.observe(None);
-        prior.observe(Some(Observation {
+        let mut prior_baseline = PriorBaseline::default();
+        assert!(!prior_baseline.was_replaced());
+        prior_baseline.observe(None);
+        prior_baseline.observe(Some(Observation {
             hooked: HashMap::new(),
             files:  Files::new(),
         }));
-        assert!(prior.was_replaced());
-        assert!(matches!(prior.0, BaselineRead::Missing));
+        assert!(prior_baseline.was_replaced());
+        assert!(matches!(prior_baseline.0, BaselineRead::Missing));
     }
 }

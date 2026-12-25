@@ -19,6 +19,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
@@ -88,7 +89,6 @@ const RECORDED_INCIDENT_COORDINATION_RUN_ID: &str = "01a03f60-2e87-7b93-b933-e3d
 const RECORDED_INCIDENT_WORKTREE_ID: &str = "01a03f1f-6d9c-7383-8389-a6fd541e79d5";
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
 const RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
-const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const UNKNOWN_RESERVATION_ID: &str = "01a03f08-e197-7a83-9b7c-bc7c555d0c01";
 const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 

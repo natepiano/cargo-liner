@@ -639,7 +639,7 @@ mod tests {
     use super::Path;
     #[cfg(target_os = "linux")]
     use super::inspect_git_lock_holders;
-    use crate::drift::DriftOutcome;
+    use crate::drift::test_support;
     use crate::git::RetentionMaintenance;
     use crate::output::CommandVerb;
     use crate::output::PostToolUseRendering;
@@ -981,7 +981,8 @@ mod tests {
             2,
             "the primary answer is independent of the single attached maintenance outcome"
         );
-        let PostToolUseRendering::Feedback { detail, .. } = output.post_tool_use_rendering() else {
+        let Ok(PostToolUseRendering::Feedback { detail, .. }) = output.post_tool_use_rendering()
+        else {
             return Err("expected hook feedback".into());
         };
         assert_eq!(
@@ -1001,14 +1002,13 @@ mod tests {
                 .count(),
             1
         );
-        let report = serde_json::from_value(serde_json::json!({
-            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
-            "results": [], "scope_acquisition": {"status": "permitted"}
-        }))?;
-        let refreshed =
-            crate::output::OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)))
-                .with_retention_maintenance(&maintenance)
-                .with_alerts(Vec::new());
+        let report = test_support::permitted_report(
+            &serde_json::json!({"status": "not_needed"}),
+            &serde_json::json!([]),
+        )?;
+        let refreshed = test_support::drift_envelope(report)
+            .with_retention_maintenance(&maintenance)
+            .with_alerts(Vec::new());
         let published = serde_json::to_value(&refreshed)?;
         assert_eq!(
             published["presentation"]["blocks"]

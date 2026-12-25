@@ -7,6 +7,8 @@
 //! pending worktree operations.
 //! This root declares them and re-exports the names the rest of the crate uses.
 
+mod accepted_files;
+mod ancestor_set;
 mod checkpoint_evidence;
 mod child;
 mod command;
@@ -20,6 +22,7 @@ mod installation;
 mod merge_base;
 mod merge_settings;
 mod object;
+mod parent_graph;
 mod patch;
 mod paths;
 mod protocol;
@@ -39,12 +42,17 @@ mod worktree_operation;
 #[cfg(test)]
 mod fixture;
 
+pub(crate) use accepted_files::UnlandedAcceptedFiles;
+pub(crate) use accepted_files::differing_files;
+pub(crate) use accepted_files::has_same_content;
+pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
 pub(crate) use command::GitReply;
 #[cfg(test)]
 pub(crate) use command::command_fixture;
 pub(crate) use command::query;
 pub(crate) use command::with_spawn_lock;
+pub(crate) use constants::EXECUTE_PERMISSION_BITS;
 pub(crate) use constants::FAILED_MERGES_FILE;
 pub(crate) use constants::GIT_DIR_PREFIX;
 pub(crate) use constants::SAVED_MERGES_FILE;
@@ -52,6 +60,14 @@ pub(crate) use discovery::hooks_directory;
 pub(crate) use error::GitError;
 pub(crate) use error::GitOutputSource;
 pub(crate) use error::bounded_git_stderr;
+#[cfg(test)]
+pub(crate) use fixture::HistoryCommit;
+#[cfg(test)]
+pub(crate) use fixture::import_commits;
+#[cfg(test)]
+pub(crate) use fixture::import_line;
+#[cfg(test)]
+pub(crate) use fixture::path_log;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
@@ -65,6 +81,8 @@ pub(crate) use paths::CheckpointOwnershipCheck;
 pub(crate) use paths::CheckpointPathOwnership;
 pub(crate) use paths::CheckpointRangeIntersection;
 pub(crate) use paths::CheckpointRefusal;
+pub(crate) use paths::CommitPathCheck;
+pub(crate) use paths::CommitPaths;
 pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;

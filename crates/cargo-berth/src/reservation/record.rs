@@ -6,6 +6,7 @@
 //! holder activity, evidence state, and the lifecycle snapshot the board and output contract
 //! serialize.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -26,6 +27,7 @@ use super::merge_extent::MergeExtent;
 use super::merge_extent::ReservationProtection;
 use super::replay::ReservationReplayError;
 use super::retention::IntegrationTrunkSnapshot;
+use super::retention::ProtectedTips;
 use super::retention::RetainedProtectedTip;
 use super::scoped_patch_evaluation::IntegrationProofSubjectRevision;
 use super::scoped_patch_evaluation::RetainedScopedPatchTargetVerdicts;
@@ -42,6 +44,7 @@ use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationRevision;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
@@ -76,6 +79,8 @@ pub(crate) struct Reservation {
     pub(super) race_scopes:                                       ReservationScopeSet,
     /// The files of `race_scopes` that a drift check added and that the unit did not declare.
     pub(super) drift_added:                                       Vec<ReservationScope>,
+    /// The files of the released commits that this reservation did not hold at that time.
+    pub(super) accepted_files:                                    Vec<ReservationScope>,
     /// Independently derived branch protection; widening never mutates this field.
     pub(super) merge_extent:                                      MergeExtent,
     pub(super) authorizations:                                    Vec<ConflictAuthorization>,
@@ -90,7 +95,7 @@ pub(crate) struct Reservation {
     pub(super) actor:                                             JournalActor,
     pub(super) coordination_identity_provenance:                  CoordinationIdentityProvenance,
     pub(super) lifecycle:                                         ReservationLifecycle,
-    pub(super) retained_protected_tip:                            RetainedProtectedTip,
+    pub(super) protected_tips:                                    ProtectedTips,
     pub(super) integration_trunk_snapshot:                        IntegrationTrunkSnapshot,
     pub(super) integration_status:                                IntegrationEvidenceStatus,
     /// The work head and its integration commit when there is no checkpoint.
@@ -251,8 +256,21 @@ impl Reservation {
     pub(crate) const fn id(&self) -> ReservationId { self.id }
 
     /// The retained checkpoint stays through Outstanding and Released.
-    pub(crate) const fn protected_checkpoint(&self) -> &RetainedProtectedTip {
-        &self.retained_protected_tip
+    pub(crate) const fn protected_checkpoint(&self) -> RetainedProtectedTip<'_> {
+        self.protected_tips.current()
+    }
+
+    /// The protected tips that a later release or a rewrite replaced, oldest first.
+    ///
+    /// Another branch can still hold their commits. A released reservation has none.
+    pub(crate) fn replaced_protected_tips(&self) -> &[ProtectedReservationTip] {
+        self.protected_tips.replaced()
+    }
+
+    /// Record a checkpoint or a replacement of the protected tip.
+    pub(super) fn record_protected_tip(&mut self, protected_tip: &ProtectedReservationTip) {
+        self.protected_tips
+            .record(protected_tip, self.phase_start_head.as_ref());
     }
 
     pub(super) fn advance_revision(&mut self) -> Result<(), ReservationReplayError> {
@@ -428,6 +446,49 @@ impl Reservation {
 
     /// Borrow the historical run declaration used by widening and checkpoint evidence.
     pub(crate) const fn scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
+
+    /// The files of the released commits that this reservation did not hold at that time, or `None`
+    /// when there are none.
+    pub(crate) fn accepted_file_scopes(&self) -> Option<ReservationScopeSet> {
+        ReservationScopeSet::try_from(self.accepted_files.clone()).ok()
+    }
+
+    /// Add the files that a checkpoint accepts to `accepted_files`.
+    pub(super) fn accept_files(&mut self, paths: &[ReservationScopePath]) {
+        for path in paths {
+            let file = ReservationScope::file(path.clone());
+            if !self.accepted_files.contains(&file) {
+                self.accepted_files.push(file);
+            }
+        }
+    }
+
+    /// The `race_scopes` and the `accepted_files`. The target must have all their work before the
+    /// reservation ends as integrated, or before a stale checkpoint ends as `UnchangedScopes`.
+    pub(crate) fn landing_scopes(&self) -> Cow<'_, ReservationScopeSet> {
+        if self.accepted_files.is_empty() {
+            return Cow::Borrowed(&self.race_scopes);
+        }
+        Cow::Owned(self.race_scopes.with_added(&self.accepted_files))
+    }
+
+    /// The `race_scopes` without the `accepted_files`.
+    ///
+    /// A rebase can resolve a conflict in an accepted file, so `git::rewritten_accepted_files`
+    /// decides for that file whether the rewritten commits replace the protected tip.
+    pub(crate) fn scopes_without_accepted_files(&self) -> Cow<'_, ReservationScopeSet> {
+        if self.accepted_files.is_empty() {
+            return Cow::Borrowed(&self.race_scopes);
+        }
+        let reserved = self
+            .race_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| !self.accepted_files.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        ReservationScopeSet::try_from(reserved).map_or(Cow::Borrowed(&self.race_scopes), Cow::Owned)
+    }
 
     /// Borrow this run's declaration when acquiring additional editing paths.
     pub(crate) const fn declared_race_scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
@@ -648,7 +709,7 @@ impl Reservation {
                     integration_status: self.integration_status.clone(),
                 })
             },
-            ReservationLifecycle::Released { disposition } => match &self.retained_protected_tip {
+            ReservationLifecycle::Released { disposition } => match self.protected_checkpoint() {
                 RetainedProtectedTip::Retained(_) => {
                     let (protected_tip, trunk_snapshot) = self.checkpoint_evidence()?;
                     Ok(ReservationEvidenceState::Released {
@@ -696,7 +757,7 @@ impl Reservation {
     fn checkpoint_evidence(
         &self,
     ) -> Result<(ProtectedReservationTip, GitObjectId), ReservationReplayError> {
-        let RetainedProtectedTip::Retained(protected_tip) = &self.retained_protected_tip else {
+        let RetainedProtectedTip::Retained(protected_tip) = self.protected_checkpoint() else {
             return Err(ReservationReplayError::MissingProtectedTip(self.id));
         };
         let IntegrationTrunkSnapshot::AtCheckpoint(trunk_snapshot) =

@@ -7,12 +7,14 @@ mod execution;
 mod fingerprint;
 mod git_output;
 mod identity;
-mod narrowing;
 mod observation;
 mod ordering;
 mod provenance;
 mod report;
 mod selection;
+#[cfg(test)]
+pub(crate) mod test_support;
+mod unchanged_files;
 mod widening;
 mod writes;
 

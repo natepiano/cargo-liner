@@ -311,17 +311,6 @@ fn kept_work_can_expire(
         })
 }
 
-/// What a compaction plan needs from one complete journal record.
-pub(super) struct RecordFacts {
-    /// The byte length of the record, newline included.
-    bytes:      u64,
-    operation:  Discriminant<JournalOperation>,
-    kind:       RecordKind,
-    /// Each identity in the operation that can be a reservation. An edge or an event has the same
-    /// form, so [`Self::references`] keeps only the known reservations.
-    identities: BTreeSet<ReservationId>,
-}
-
 /// The records that a compaction plan treats differently.
 enum RecordKind {
     /// A later observation can supersede this record.
@@ -337,6 +326,17 @@ enum RecordKind {
 pub(super) enum RecordRetention {
     Keep,
     Remove,
+}
+
+/// What a compaction plan needs from one complete journal record.
+pub(super) struct RecordFacts {
+    /// The byte length of the record, newline included.
+    bytes:      u64,
+    operation:  Discriminant<JournalOperation>,
+    kind:       RecordKind,
+    /// Each identity in the operation that can be a reservation. An edge or an event has the same
+    /// form, so [`Self::references`] keeps only the known reservations.
+    identities: BTreeSet<ReservationId>,
 }
 
 impl RecordFacts {
@@ -396,12 +396,12 @@ pub(super) struct ExpiredHistory {
 
 impl ExpiredHistory {
     /// Keep all live/recent reservations, open evidence alerts, and their transitive references.
-    /// Unknown/global facts are kept. `records` and `kept_extents` describe each complete record,
-    /// in journal order.
+    /// Unknown/global facts are kept. `records` and `extent_retentions` describe each complete
+    /// record, in journal order.
     pub(super) fn of(
         replay: &JournalReplay,
         records: &[RecordFacts],
-        kept_extents: &[RecordRetention],
+        extent_retentions: &[RecordRetention],
         now: &RecordedAt,
         repository_root: &Path,
         session_roots: &BTreeSet<ReservationId>,
@@ -456,7 +456,7 @@ impl ExpiredHistory {
         }
         loop {
             let before = retained.len();
-            for (refs, extent) in references.iter().zip(kept_extents) {
+            for (refs, extent) in references.iter().zip(extent_retentions) {
                 if matches!(extent, RecordRetention::Keep) && !refs.is_disjoint(&retained) {
                     retained.extend(refs);
                 }

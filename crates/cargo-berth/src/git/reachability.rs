@@ -29,12 +29,14 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::ancestor_set::AncestorSet;
 use super::child;
 use super::child::ChildDeadline;
 use super::child::ChildProcess;
 use super::command;
 use super::command::GitReply;
 use super::constants::GIT_ANCESTOR_RANGE_INFIX;
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_HEAD_REVISION;
@@ -55,12 +57,14 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
+use super::constants::MAXIMUM_BOUNDARY_COMMITS;
 use super::constants::MAXIMUM_JUDGED_MERGES;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
+use super::parent_graph::ParentGraph;
 use super::patch::HistoricalIntegrationCandidateDiscovery;
 use super::patch::ScopedPatchTargetHistory;
 use super::read;
@@ -342,150 +346,8 @@ impl PhaseStartTargetFirstParentHistories {
 #[derive(Default)]
 struct CommitAncestryGraph {
     ancestors_by_tip:  Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>,
-    commit_numbers:    OnceLock<Arc<CommitNumbers>>,
+    parent_graph:      OnceLock<Arc<ParentGraph<GitObjectId>>>,
     parents_by_commit: HashMap<GitObjectId, Vec<GitObjectId>>,
-}
-
-/// The most commits that one path log names with `^`. The system limits the length of a command
-/// line, so a longer list could stop the log with an error.
-const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
-
-/// The number of commits that one word of an [`AncestorSet`] holds.
-const COMMITS_PER_WORD: usize = 64;
-
-/// One number for each commit that the parent links of a [`CommitAncestryGraph`] name.
-///
-/// A parent can have no links of its own, as at the edge of a shallow history. It also has a
-/// number, because it is an ancestor of its child.
-struct CommitNumbers {
-    by_commit: HashMap<GitObjectId, usize>,
-    commits:   Vec<GitObjectId>,
-    parents:   Vec<Vec<usize>>,
-}
-
-impl CommitNumbers {
-    fn new(parents_by_commit: &HashMap<GitObjectId, Vec<GitObjectId>>) -> Self {
-        let mut by_commit = HashMap::with_capacity(parents_by_commit.len());
-        let mut commits = Vec::with_capacity(parents_by_commit.len());
-        for commit in parents_by_commit
-            .iter()
-            .flat_map(|(commit, parents)| std::iter::once(commit).chain(parents))
-        {
-            by_commit.entry(commit.clone()).or_insert_with(|| {
-                commits.push(commit.clone());
-                commits.len() - 1
-            });
-        }
-        let parents = commits
-            .iter()
-            .map(|commit| {
-                parents_by_commit
-                    .get(commit)
-                    .into_iter()
-                    .flatten()
-                    .map(|parent| by_commit[parent])
-                    .collect()
-            })
-            .collect();
-        Self {
-            by_commit,
-            commits,
-            parents,
-        }
-    }
-}
-
-/// One tip and all its ancestors, with one bit for each commit of the graph.
-///
-/// A graph keeps one set for each tip that a caller compares. A repository can have hundreds of
-/// worktrees and thousands of commits, so a set must not hold the commit ids.
-#[derive(Clone)]
-struct AncestorSet {
-    commit_numbers: Arc<CommitNumbers>,
-    words:          Vec<u64>,
-    /// The tip, when the graph does not name it. The set then has no other commit.
-    unnumbered_tip: Option<GitObjectId>,
-}
-
-impl AncestorSet {
-    fn new(commit_numbers: &Arc<CommitNumbers>) -> Self {
-        Self {
-            commit_numbers: Arc::clone(commit_numbers),
-            words:          vec![0; commit_numbers.commits.len().div_ceil(COMMITS_PER_WORD)],
-            unnumbered_tip: None,
-        }
-    }
-
-    /// Add the commit with this number. Return `false` if the set has it.
-    fn insert(&mut self, number: usize) -> bool {
-        let word = &mut self.words[number / COMMITS_PER_WORD];
-        let bit = 1_u64 << (number % COMMITS_PER_WORD);
-        let is_new = *word & bit == 0;
-        *word |= bit;
-        is_new
-    }
-
-    fn contains(&self, commit: &GitObjectId) -> bool {
-        self.commit_numbers.by_commit.get(commit).map_or_else(
-            || self.unnumbered_tip.as_ref() == Some(commit),
-            |number| {
-                (self.words[number / COMMITS_PER_WORD] >> (number % COMMITS_PER_WORD)) & 1 == 1
-            },
-        )
-    }
-
-    /// Keep only the commits that `other`, a set of the same graph, also has.
-    fn retain_common(&mut self, other: &Self) {
-        for (word, other_word) in self.words.iter_mut().zip(&other.words) {
-            *word &= other_word;
-        }
-        self.unnumbered_tip = self.unnumbered_tip.take().filter(|tip| other.contains(tip));
-    }
-
-    /// The commits of this set that `other`, a set of the same graph, does not have.
-    fn difference<'set>(&'set self, other: &'set Self) -> impl Iterator<Item = &'set GitObjectId> {
-        self.numbered_commits(other, |word, other_word| word & !other_word)
-            .chain(
-                self.unnumbered_tip
-                    .as_ref()
-                    .filter(|&tip| !other.contains(tip)),
-            )
-    }
-
-    /// The commits that this set and `other`, a set of the same graph, have.
-    fn intersection<'set>(
-        &'set self,
-        other: &'set Self,
-    ) -> impl Iterator<Item = &'set GitObjectId> {
-        self.numbered_commits(other, |word, other_word| word & other_word)
-            .chain(
-                self.unnumbered_tip
-                    .as_ref()
-                    .filter(|&tip| other.contains(tip)),
-            )
-    }
-
-    fn is_disjoint(&self, other: &Self) -> bool { self.intersection(other).next().is_none() }
-
-    fn numbered_commits<'set>(
-        &'set self,
-        other: &'set Self,
-        combine: fn(u64, u64) -> u64,
-    ) -> impl Iterator<Item = &'set GitObjectId> {
-        self.words
-            .iter()
-            .zip(&other.words)
-            .map(move |(&word, &other_word)| combine(word, other_word))
-            .zip(self.commit_numbers.commits.chunks(COMMITS_PER_WORD))
-            .filter(|(word, _)| *word != 0)
-            .flat_map(|(word, commits)| {
-                commits
-                    .iter()
-                    .enumerate()
-                    .filter(move |(bit, _)| (word >> bit) & 1 == 1)
-                    .map(|(_, commit)| commit)
-            })
-    }
 }
 
 struct ResolvedTargetCommitHistory {
@@ -700,24 +562,10 @@ impl CommitAncestryGraph {
 
     fn compute_ancestors(&self, tip: &GitObjectId) -> AncestorSet {
         work::record_ancestor_set();
-        let commit_numbers = self
-            .commit_numbers
-            .get_or_init(|| Arc::new(CommitNumbers::new(&self.parents_by_commit)));
-        let mut ancestors = AncestorSet::new(commit_numbers);
-        let Some(&tip_number) = commit_numbers.by_commit.get(tip) else {
-            ancestors.unnumbered_tip = Some(tip.clone());
-            return ancestors;
-        };
-        let mut pending = vec![tip_number];
-        while let Some(number) = pending.pop() {
-            if !ancestors.insert(number) {
-                continue;
-            }
-            #[cfg(test)]
-            test_work::record(Work::AncestryParents);
-            pending.extend(&commit_numbers.parents[number]);
-        }
-        ancestors
+        let parent_graph = self
+            .parent_graph
+            .get_or_init(|| Arc::new(ParentGraph::new(&self.parents_by_commit)));
+        AncestorSet::new(parent_graph, tip)
     }
 
     fn first_parent_commits_after(
@@ -826,7 +674,7 @@ pub(crate) fn head_commit_record<'commits>(
     checkpoints: impl IntoIterator<Item = &'commits GitObjectId>,
 ) -> Result<HeadCommitRecord, GitError> {
     let objects = repository_snapshot.object_reader();
-    let attachment = repository_snapshot.head_attachment()?;
+    let head_attachment = repository_snapshot.head_attachment()?;
     let mut arguments = vec![
         GIT_REV_LIST_COMMAND.to_owned(),
         GIT_IGNORE_MISSING_ARG.to_owned(),
@@ -844,7 +692,7 @@ pub(crate) fn head_commit_record<'commits>(
             ));
         }
         let local = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-        if !matches!(attachment, HeadAttachment::Branch { full_ref } if full_ref.as_str() == local)
+        if !matches!(head_attachment, HeadAttachment::Branch { full_ref } if full_ref.as_str() == local)
         {
             arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{local}"));
         }
@@ -866,20 +714,21 @@ pub(crate) fn head_commit_record<'commits>(
         })
         .collect::<Result<Vec<_>, _>>()?;
     // An ordinary commit is work, so Git merges nothing when there is one.
-    if commits.len() > MAXIMUM_JUDGED_MERGES
-        || commits
-            .iter()
-            .any(|commit_and_parents| commit_and_parents.len() != 3)
-    {
+    let Ok(merges) = commits
+        .into_iter()
+        .map(<[GitObjectId; 3]>::try_from)
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Ok(HeadCommitRecord::Incomplete);
+    };
+    if merges.len() > MAXIMUM_JUDGED_MERGES {
         return Ok(HeadCommitRecord::Incomplete);
     }
-    for commit_and_parents in &commits {
-        if let [commit, ours, theirs] = commit_and_parents.as_slice() {
-            match repository_snapshot.merge_commit_origin(commit, [ours, theirs])? {
-                MergeCommitOrigin::Git => {},
-                MergeCommitOrigin::Hand => return Ok(HeadCommitRecord::Incomplete),
-                MergeCommitOrigin::Unknown => return Ok(HeadCommitRecord::Unknown),
-            }
+    for [commit, ours, theirs] in &merges {
+        match repository_snapshot.merge_commit_origin(commit, [ours, theirs])? {
+            MergeCommitOrigin::Git => {},
+            MergeCommitOrigin::Hand => return Ok(HeadCommitRecord::Incomplete),
+            MergeCommitOrigin::Unknown => return Ok(HeadCommitRecord::Unknown),
         }
     }
     Ok(HeadCommitRecord::Complete)
@@ -1065,7 +914,7 @@ pub(super) enum BranchMergeSession {
 }
 
 impl BranchMergeSession {
-    /// The messages that a merge for paths asks for.
+    /// The [`MergeTreeMessages`] that [`BranchMergeSession::paths`] asks for.
     pub(super) const MESSAGES: MergeTreeMessages = MergeTreeMessages::Omit;
 
     /// Return the paths that differ between the merge result and the compared commit, plus every
@@ -1115,8 +964,8 @@ pub(super) enum MergeTreeMessages {
 }
 
 impl MergeTreeMessages {
-    /// The arguments of the merge call. A saved answer names them, so a changed argument starts
-    /// a new merge.
+    /// The arguments of the `merge-tree` call. `AnswerForm::arguments` puts them in the
+    /// `MergeSettings` of a saved answer, so a changed argument starts a new merge.
     pub(super) const fn arguments(self) -> [&'static str; 6] {
         [
             GIT_MERGE_TREE_COMMAND,
@@ -1221,11 +1070,8 @@ impl MergeTreeProcess {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<MergeTreeReply, GitError> {
-        let deadline = ChildDeadline::new(
-            self.child.command(),
-            "batch reply",
-            child::GIT_COMMAND_DEADLINE,
-        );
+        let deadline =
+            ChildDeadline::new(self.child.command(), "batch reply", GIT_COMMAND_DEADLINE);
         let response = self
             .requests
             .send(format!("{trunk} {head}"))
@@ -1241,7 +1087,7 @@ impl MergeTreeProcess {
             {
                 let status = self
                     .child
-                    .wait(child::GIT_COMMAND_DEADLINE)
+                    .wait(GIT_COMMAND_DEADLINE)
                     .map_err(|error| self.child.git_error(error))?;
                 self.child.stop();
                 let diagnostics = self
@@ -2063,6 +1909,7 @@ mod tests {
 
     use super::AheadBehind;
     use super::CandidateHeadReachability;
+    use super::MAXIMUM_BOUNDARY_COMMITS;
     use super::MergeTreeMessages;
     use super::MergeTreeProcess;
     use super::ProtectedTipSuccessorHeadClassification;
@@ -2071,9 +1918,14 @@ mod tests {
     use super::ahead_behind_for_heads;
     use super::command;
     use super::descendant_commits;
+    use super::head_commit_reachability;
+    use super::incursion_range_commits;
     use super::reachability;
     use crate::git::GitError;
+    use crate::git::RepositorySnapshot;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
+    use crate::git::fixture::HistoryCommit;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::SECONDARY_PATH;
@@ -2389,8 +2241,10 @@ mod tests {
     /// Each new commit merges one more old commit, so the boundary names every old commit.
     #[test]
     fn a_long_boundary_gives_no_limit() -> FixtureResult {
-        let maximum = super::MAXIMUM_BOUNDARY_COMMITS;
-        for (count, named) in [(maximum, maximum), (maximum + 1, 0)] {
+        for (count, named) in [
+            (MAXIMUM_BOUNDARY_COMMITS, MAXIMUM_BOUNDARY_COMMITS),
+            (MAXIMUM_BOUNDARY_COMMITS + 1, 0),
+        ] {
             let ids = commit_ids(2 * count)?;
             let (old, new) = ids.split_at(count);
             let start = &old[count - 1];
@@ -2418,6 +2272,60 @@ mod tests {
         Ok(())
     }
 
+    /// Commit 4 is a merge below the limits, and commit 9 starts a branch at an old commit. The
+    /// merge 8 keeps its own text of `f`, and the merge 11 takes back the `f` of the old commit 5.
+    #[test]
+    fn a_limited_path_log_selects_the_commits_of_the_complete_walk() -> FixtureResult {
+        let commits: [HistoryCommit<'_>; 14] = [
+            (&[], &[("f", "0"), ("g", "0"), ("h", "0")]),
+            (&[1], &[("f", "1")]),
+            (&[1], &[("g", "1")]),
+            (&[2, 3], &[("g", "1")]),
+            (&[4], &[("h", "1")]),
+            (&[5], &[("f", "2")]),
+            (&[5], &[("g", "2")]),
+            (&[7, 6], &[]),
+            (&[3], &[("f", "9")]),
+            (&[8, 9], &[("f", "1 and 9")]),
+            (&[10, 5], &[("f", "1")]),
+            (&[11], &[("h", "2")]),
+            (&[11], &[("g", "3")]),
+            (&[12, 13], &[("g", "3")]),
+        ];
+        let checkout = tempfile::tempdir()?;
+        let commits = fixture::import_commits(checkout.path(), &commits)?;
+        let root = checkout.path();
+        let (target, first_parent) = (&commits[13], &commits[11]);
+        let ancestry =
+            head_commit_reachability(&RepositorySnapshot::discover(root)?, &commits[..13])?
+                .target_histories;
+        for paths in [&["f"][..], &["g"], &["h"], &["f", "g"]] {
+            let complete = fixture::path_log(root, target, &[], paths)?;
+            for start in [2, 5, 7, 8, 10, 11, 12, 14].map(|mark| &commits[mark - 1]) {
+                let ranges =
+                    incursion_range_commits(root, &[start.clone(), first_parent.clone()], target)?;
+                let expected = complete
+                    .iter()
+                    .filter(|(commit, _)| ranges.iter().any(|range| range.contains(commit)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let boundary = ancestry.path_log_boundary(std::slice::from_ref(start));
+                let limited = fixture::path_log(root, target, &boundary, paths)?;
+                assert_eq!(limited, expected, "{paths:?} after {start}");
+            }
+        }
+        // The merge 11 has the old parent 5. Without its name in the limit, Git ignores it.
+        let starts = &commits[5..7];
+        assert_ne!(
+            fixture::path_log(root, target, starts, &["f"])?,
+            fixture::path_log(root, target, &ancestry.path_log_boundary(starts), &["f"])?
+        );
+        // An unknown start gives no limit.
+        let unknown = UNAVAILABLE_OBJECT_ID.parse()?;
+        assert_eq!(ancestry.path_log_boundary(&[unknown]), Vec::new());
+        Ok(())
+    }
+
     /// A set of commit ids for each of 200 worktrees would hold more than a million ids.
     #[test]
     fn an_ancestor_set_holds_one_bit_for_each_commit() -> FixtureResult {
@@ -2436,7 +2344,7 @@ mod tests {
         for tip in ids.iter().rev().take(200) {
             let ancestors = graph.ancestors_including(tip);
             assert!(ancestors.contains(&ids[0]));
-            assert!(ancestors.words.capacity() * size_of::<u64>() <= 6_000 / 8 + size_of::<u64>());
+            assert!(ancestors.capacity_in_bytes() <= 6_000 / 8 + size_of::<u64>());
         }
         Ok(())
     }

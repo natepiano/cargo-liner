@@ -172,7 +172,7 @@ pub(in crate::next) struct DecisionCandidate {
     pub(in crate::next) kind:   TicketKind,
     pub(in crate::next) family: Family,
     pub(in crate::next) member: String,
-    /// The decision and its catalog rule, as Python `BuildableDecision.issue` and `definition`.
+    /// The decision and its catalog rule.
     pub(super) issue:           PathBuf,
     pub(super) rule:            String,
     /// The buildable finding ids of `member`, in path order.

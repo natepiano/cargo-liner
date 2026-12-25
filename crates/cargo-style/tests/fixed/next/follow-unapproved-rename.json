@@ -1,0 +1,541 @@
+[
+  {
+    "after": {
+      "decision_commands": [
+        [
+          "refresh",
+          "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+          "--parent",
+          "fixture parent"
+        ],
+        [
+          "start",
+          "@FIXTURE@/rename-awaiting-approval/proposals/moving.md"
+        ]
+      ],
+      "decision_files": {
+        "@FIXTURE@/rename-awaiting-approval/proposals/decision.md": {
+          "shared": "decision-7"
+        },
+        "@FIXTURE@/rename-awaiting-approval/proposals/moving.md": {
+          "shared": "decision-4"
+        }
+      },
+      "findings": {
+        "2fa0f17c1be2e13d": {
+          "build_ticket": "8",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "2fa0f17c1be2e13d",
+          "followed_at": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99",
+          "followed_from": "crates/alpha/src/other.rs",
+          "followed_from_commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
+          "followed_from_line": 2,
+          "line": 2,
+          "path": "crates/alpha/src/moved.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2100-01-01T00:00:00.000004+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        },
+        "759b4cb4ed773f6b": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "759b4cb4ed773f6b",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 1,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.542509+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 8,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "7": {
+          "branch": "",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "759b4cb4ed773f6b"
+          ],
+          "id": "7",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/decision.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "8": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/moved.rs"
+          ],
+          "finding_ids": [
+            "2fa0f17c1be2e13d"
+          ],
+          "id": "8",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/rename-awaiting-approval/proposals/decision.md": {
+          "shared": "decision-7"
+        },
+        "@FIXTURE@/rename-awaiting-approval/proposals/moving.md": {
+          "shared": "decision-1"
+        }
+      },
+      "findings": {
+        "2fa0f17c1be2e13d": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "2fa0f17c1be2e13d",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/other.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.522605+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        },
+        "759b4cb4ed773f6b": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "759b4cb4ed773f6b",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 1,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.542509+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 2,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "7": {
+          "branch": "",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "759b4cb4ed773f6b"
+          ],
+          "id": "7",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/decision.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "queued",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "finding_ids": [
+          "2fa0f17c1be2e13d",
+          "759b4cb4ed773f6b"
+        ],
+        "kind": "follow_declarations",
+        "outcomes": [
+          {
+            "anchor": {
+              "commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "status": "anchored"
+            },
+            "approvals": [],
+            "declaration": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "Moving",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/alpha/src/moved.rs",
+              "status": "declaration_moved"
+            },
+            "finding_id": "2fa0f17c1be2e13d",
+            "site_evidence": {
+              "anchor": {
+                "commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
+                "line": 2,
+                "path": "crates/alpha/src/other.rs"
+              },
+              "site": {
+                "line": 2,
+                "path": "crates/alpha/src/moved.rs"
+              },
+              "status": "unchanged"
+            }
+          },
+          {
+            "anchor": {
+              "commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
+              "line": 1,
+              "path": "crates/alpha/src/lib.rs",
+              "status": "anchored"
+            },
+            "approvals": [
+              {
+                "answer": "unanswered",
+                "path": "@FIXTURE@/rename-awaiting-approval/proposals/decision.md"
+              }
+            ],
+            "declaration": {
+              "status": "rename_awaiting_approval"
+            },
+            "finding_id": "759b4cb4ed773f6b",
+            "site_evidence": {
+              "reason": "existing declaration proof refused this transition",
+              "status": "needs_judgment"
+            }
+          }
+        ],
+        "tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99"
+      },
+      {
+        "issue": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+        "kind": "refresh",
+        "parent": "fixture parent"
+      },
+      {
+        "kind": "ticket_drop",
+        "reason": "files busy",
+        "ticket": "7"
+      },
+      {
+        "kind": "advance_ticket_counter",
+        "value": 8
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/moved.rs"
+          ],
+          "finding_ids": [
+            "2fa0f17c1be2e13d"
+          ],
+          "id": "8",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+          "proposals": [
+            "@FIXTURE@/rename-awaiting-approval/proposals/moving.md"
+          ],
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "8"
+      },
+      {
+        "issue": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+        "kind": "start"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "rename-awaiting-approval",
+    "notes": [
+      {
+        "finding_id": "2fa0f17c1be2e13d",
+        "kind": "follow",
+        "line": 2,
+        "outcome": {
+          "approvals": [],
+          "declaration": {
+            "declaration": {
+              "keyword": "struct",
+              "name": "Moving",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "line": 2,
+            "path": "crates/alpha/src/moved.rs",
+            "status": "declaration_moved"
+          },
+          "site_evidence": {
+            "anchor": {
+              "commit": "91efa392133b95c4a0e20c49d8909c9f92578141",
+              "line": 2,
+              "path": "crates/alpha/src/other.rs"
+            },
+            "site": {
+              "line": 2,
+              "path": "crates/alpha/src/moved.rs"
+            },
+            "status": "unchanged"
+          }
+        },
+        "outside_refusal": {
+          "status": "none"
+        },
+        "path": "crates/alpha/src/other.rs",
+        "rule": "local:docs/style/names.md",
+        "tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99"
+      }
+    ],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99",
+      "unit_tip": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "40af6cba8410c7518798bfb5bc9d5e45f2d3be99",
+        "cells": [],
+        "crate": "crates/alpha",
+        "family": "names",
+        "files": [
+          "crates/alpha/src/moved.rs"
+        ],
+        "finding_ids": [
+          "2fa0f17c1be2e13d"
+        ],
+        "id": "8",
+        "kind": "proposal",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {
+            "2fa0f17c1be2e13d": []
+          },
+          "held_findings": [
+            {
+              "after": "u64",
+              "before": "u32",
+              "finding_id": "2fa0f17c1be2e13d",
+              "kind": "type",
+              "line": 2,
+              "path": "crates/alpha/src/moved.rs",
+              "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+              "rename_block": null,
+              "rule": "local:docs/style/names.md",
+              "text": "old: u32,"
+            }
+          ],
+          "proposal_cells": [
+            {
+              "path": "crates/alpha/src/moved.rs",
+              "rule": "local:docs/style/names.md"
+            }
+          ],
+          "read_windows": {},
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+              "rule": "local:docs/style/names.md",
+              "text": "---\ntier: C\nfamily: names\ninput_scope: file\n---\n\nUse the fixture rule names.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "proposal": "@FIXTURE@/rename-awaiting-approval/proposals/moving.md",
+        "proposals": [
+          "@FIXTURE@/rename-awaiting-approval/proposals/moving.md"
+        ],
+        "rule": "",
+        "rules": [
+          "local:docs/style/names.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

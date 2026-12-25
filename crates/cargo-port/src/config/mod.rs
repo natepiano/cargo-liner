@@ -6,10 +6,10 @@ mod crates_io;
 mod http_config;
 mod lint;
 mod lint_command;
+mod non_rust_inclusion;
 mod path_resolution;
 mod scan_config;
 mod support;
-mod tui_config;
 mod watcher_config;
 
 pub(crate) use tui_pane::BackgroundTransparency as Transparency;
@@ -35,6 +35,7 @@ pub use self::lint_command::LintCommandConfig;
 #[cfg(test)]
 pub(crate) use self::lint_command::default_clippy_lint_command;
 pub(crate) use self::lint_command::normalize_lint_commands;
+pub use self::non_rust_inclusion::NonRustInclusion;
 pub(crate) use self::path_resolution::CargoPortConfigurationPathResolution;
 #[cfg(test)]
 pub(crate) use self::path_resolution::ConfigPathOverrideGuard;
@@ -43,5 +44,4 @@ pub(crate) use self::path_resolution::config_path;
 #[cfg(test)]
 pub(crate) use self::path_resolution::override_config_path_for_test;
 pub use self::scan_config::ScanConfig;
-pub use self::tui_config::NonRustInclusion;
 pub use self::watcher_config::WatcherConfig;

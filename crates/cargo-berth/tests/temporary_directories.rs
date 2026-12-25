@@ -28,6 +28,8 @@ use cargo_berth_test_support::copy_git_repository_seed;
 use cargo_berth_test_support::fixture_cache_root;
 use cargo_berth_test_support::fixture_git_command;
 
+/// `ps` starts the state of a process that ended but is not collected with this letter.
+const ENDED_PROCESS_STATE: char = 'Z';
 const EXPECTED_SCRATCH_PARENT: &str = "CARGO_BERTH_SCRATCH_EXPECTED_PARENT";
 const FIXTURE_EXIT_ENVIRONMENT: &str = "CARGO_BERTH_TEMPORARY_FIXTURE_EXIT";
 const FIXTURE_PANIC: &str = "exercise repository cleanup while unwinding";
@@ -330,7 +332,7 @@ wait
         thread::sleep(Duration::from_millis(5));
     }
     assert!(ready.exists(), "shim should reach the FIFO pause");
-    let members_before = process_group_members(group);
+    let members_before = living_process_group_members(group);
     assert!(
         members_before.len() >= 3,
         "parent, shim and descendant should exist: {members_before:?}"
@@ -355,10 +357,10 @@ wait
             .bounded_status();
     }
     let deadline = Instant::now() + Duration::from_millis(250);
-    let mut remaining = process_group_members(group);
+    let mut remaining = living_process_group_members(group);
     while !remaining.is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
-        remaining = process_group_members(group);
+        remaining = living_process_group_members(group);
     }
     // A broken guard must fail without leaving the negative-proof fixture running.
     if !remaining.is_empty() {
@@ -378,24 +380,48 @@ wait
     assert_eq!(
         remaining,
         Vec::<String>::new(),
-        "all group members must be reaped after drop"
+        "all group members must end after drop"
     );
 }
 
-fn process_group_members(group: u32) -> Vec<String> {
+#[test]
+fn living_members_exclude_ended_processes_and_other_groups() {
+    let process_table =
+        "  101    42 S\n  102    42 R+\n  103    42 Z\n  104    42 Z+\n  105    43 S\n";
+    assert_eq!(
+        living_members_in(process_table, 42),
+        ["  101    42 S", "  102    42 R+"]
+    );
+}
+
+/// List the processes of `group` that did not end.
+fn living_process_group_members(group: u32) -> Vec<String> {
     let output = Command::new("ps")
         .args(["-e", "-o", "pid=,pgid=,stat="])
         .bounded_output()
         .expect("process table should read");
     assert!(output.status.success());
-    String::from_utf8(output.stdout)
-        .expect("process table should be UTF-8")
+    let process_table = String::from_utf8(output.stdout).expect("process table should be UTF-8");
+    living_members_in(&process_table, group)
+}
+
+/// Select the living members of `group` from `ps` lines of pid, pgid and stat.
+///
+/// A process in state `Z` ended, but its parent did not collect it yet. After
+/// `TestProcessGroup` ends the group, the parent of a descendant can be the init process,
+/// and `TestProcessGroup` cannot control when init collects it. `TestProcessGroup` collects
+/// its direct child itself, but it stops the wait at a deadline. This filter removes each
+/// process in state `Z`, so it does not show if that child was collected.
+fn living_members_in(process_table: &str, group: u32) -> Vec<String> {
+    process_table
         .lines()
         .filter(|line| {
-            line.split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<u32>().ok())
-                == Some(group)
+            let mut fields = line.split_whitespace().skip(1);
+            let line_group = fields.next().and_then(|value| value.parse::<u32>().ok());
+            let ended = fields
+                .next()
+                .is_some_and(|stat| stat.starts_with(ENDED_PROCESS_STATE));
+            line_group == Some(group) && !ended
         })
         .map(str::to_owned)
         .collect()
@@ -490,10 +516,10 @@ fn collecting_test_process_output_drains_both_pipes_and_ends_descendants() {
             .bounded_status();
     }
     let deadline = Instant::now() + Duration::from_millis(250);
-    let mut remaining = process_group_members(group);
+    let mut remaining = living_process_group_members(group);
     while !remaining.is_empty() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
-        remaining = process_group_members(group);
+        remaining = living_process_group_members(group);
     }
     let captured = collected
         .expect("normal output collection must not wait for a surviving descendant")

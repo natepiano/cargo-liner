@@ -1,0 +1,1535 @@
+[
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "committed regex rows with a dirty checkout",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "schema 47.sqlite",
+    "name": "schema 47",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "81c8d5f9aaf46f8456737e614f01b513ba4c49b3",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "local:docs/focus/style/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "fc4c25928cfe083688cdc82831c13f3695b12ea464b1abddcc8e51829fcddc69",
+            "text": "// marker member"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "repository catalog member",
+    "rule": "local:docs/focus/style/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "checkout",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "81c8d5f9aaf46f8456737e614f01b513ba4c49b3",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "local:docs/focus/style/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "5d5757a4e45f56279f1fe25d5a79accf0852cc97e44648281c2b6cd97002ae5a",
+            "text": "// marker member"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "external catalog member differs from committed member",
+    "rule": "local:docs/focus/style/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "python-exclusion",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "5c3bcdb0730b6a2090d0f4b77dadc1e320984023",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "local:docs/style/lookbehind.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "c57c7ed3acfe6f27a2cd3d0a021115d134b7417c7398adfc7727871ce42c3473",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "c65dc0c88309eef8a148d0d5ab099ac85765c9d5375d48229b1264099c99a960",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "891f6253cd8bd76df72be7c9291b2e519d1f57c507b3bd04dabec3ace9949193",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "faab21cb9c125e0ee684a1a97e33505c23543f6d573b635eb1b68095538eee56",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0903a08562c46881c619af390d099113fc9260e4f8acb1c2f392d637addd0969",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "effa47da851be7b453cac72c73bdabd5aa7ff4e30a3cffd422707493ff9f2af7",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "3bf77a396a5b7fef33f78d013d19fc8ebfa22f69dc97dfa2c2f14819c656f4a6",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "84b4b9e0481bdaa4d8e7eda9e7362cd8a3d6eb04de5f18a4211a941d5b22b78a",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "217dd23de1082a4fe6d6f42d5c56b3f4db6b1e4ee304b93b3f4a0b91b9607234",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "exclusion uses the Python re dialect",
+    "rule": "local:docs/style/lookbehind.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "bad-exclusion",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "an invalid rule does not block another rule",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/committed-ignore.md",
+            "line": 1,
+            "site_id": "1e0b05633f11b59d3b932614de74519cbdad367a5ff3517c09bfda5ef6962918",
+            "text": "marker committed ignore"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "changed committed ignore with reversed ranges",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "3ed535cbf4560fdf4e5440c907ea6af0acddfa9ec39c5e26d60932ad05fc9532",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "f5233b8caabe28607156e8746f724b486c8c84935d773d5929150234770c7dcc",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "ffdccbbb24652d03dea7b9badb1bab58d1f2a9b655e2990ccd4674ddedf02c04",
+            "text": "10:  marker marker"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "26cbf88e99287b35a86762a965dcdf7564d238ae07e802e6746e35b63d6f0520",
+            "text": "3:  marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "5b3461b3a136ee01b41c600c58c7b91314f9ccebd6bdc5c5498b9743b9dfddda",
+            "text": "1:marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "e1860cb28a6270afe7eb5b35e3969b12a46df2eb042f4b7d8035916440c9887d",
+            "text": "1:marker caf\u00e9"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 2,
+            "site_id": "39e399102a0251922ae661b651f0a52f911165528a03666dfba80472d5cf8b89",
+            "text": "1:MARKER capitalized"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "c8a170fa8e6029a9636050de9fde187cd55bc6fc2ce7cafa051f132f5f3d03c4",
+            "text": "2:\u001fmarker unit separator"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "df54155bfde8f671279ae119dddd7cf7e322bc15108f5067b66f188349e58b50",
+            "text": "4:// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "e52676a3ab341bb13f21193a0d4b251918d5960a75a09c8ce5216cc46d5b8dd6",
+            "text": "4:// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "rg uses configured case and ignore options",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "config": "--vimgrep\n--ignore-case\n--ignore-file\n@FIXTURE@/rg.ignore\n",
+      "ignore": "src/tool-ignore.md\n",
+      "kind": "configured"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "3ed535cbf4560fdf4e5440c907ea6af0acddfa9ec39c5e26d60932ad05fc9532",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "f5233b8caabe28607156e8746f724b486c8c84935d773d5929150234770c7dcc",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "ffdccbbb24652d03dea7b9badb1bab58d1f2a9b655e2990ccd4674ddedf02c04",
+            "text": "10:  marker marker"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "26cbf88e99287b35a86762a965dcdf7564d238ae07e802e6746e35b63d6f0520",
+            "text": "3:  marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "5b3461b3a136ee01b41c600c58c7b91314f9ccebd6bdc5c5498b9743b9dfddda",
+            "text": "1:marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "e1860cb28a6270afe7eb5b35e3969b12a46df2eb042f4b7d8035916440c9887d",
+            "text": "1:marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "c8a170fa8e6029a9636050de9fde187cd55bc6fc2ce7cafa051f132f5f3d03c4",
+            "text": "2:\u001fmarker unit separator"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "df54155bfde8f671279ae119dddd7cf7e322bc15108f5067b66f188349e58b50",
+            "text": "4:// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "e52676a3ab341bb13f21193a0d4b251918d5960a75a09c8ce5216cc46d5b8dd6",
+            "text": "4:// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "rg reads changed configuration bytes",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "config": "--vimgrep\n--ignore-file\n@FIXTURE@/rg.ignore\n",
+      "ignore": "src/tool-ignore.md\n",
+      "kind": "configured"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "3ed535cbf4560fdf4e5440c907ea6af0acddfa9ec39c5e26d60932ad05fc9532",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "f5233b8caabe28607156e8746f724b486c8c84935d773d5929150234770c7dcc",
+            "text": "4:// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "ffdccbbb24652d03dea7b9badb1bab58d1f2a9b655e2990ccd4674ddedf02c04",
+            "text": "10:  marker marker"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "26cbf88e99287b35a86762a965dcdf7564d238ae07e802e6746e35b63d6f0520",
+            "text": "3:  marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "5b3461b3a136ee01b41c600c58c7b91314f9ccebd6bdc5c5498b9743b9dfddda",
+            "text": "1:marker next ignore"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "c8a170fa8e6029a9636050de9fde187cd55bc6fc2ce7cafa051f132f5f3d03c4",
+            "text": "2:\u001fmarker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "abc57bf501c8ed4ef62caa200b4acbd93fd3f6794b1f75859d61f5ca804d6fdd",
+            "text": "1:marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "df54155bfde8f671279ae119dddd7cf7e322bc15108f5067b66f188349e58b50",
+            "text": "4:// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "e52676a3ab341bb13f21193a0d4b251918d5960a75a09c8ce5216cc46d5b8dd6",
+            "text": "4:// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "rg reads changed external ignore bytes",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "config": "--vimgrep\n--ignore-file\n@FIXTURE@/rg.ignore\n",
+      "ignore": "src/notes.md\n",
+      "kind": "configured"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "rg reads a relative tree ignore file",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "config": "--ignore-file=./src/.myignore\n",
+      "ignore": "",
+      "kind": "configured"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "legacy.sqlite",
+    "name": "pinned legacy marker preserves listed rows",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "schema 47 legacy.sqlite",
+    "name": "schema 47 legacy marker preserves listed rows",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rule": "global:rust/marker.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+            "text": "// marker member"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+            "text": "marker marker"
+          },
+          {
+            "file": "src/next-ignore.md",
+            "line": 1,
+            "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+            "text": "marker next ignore"
+          },
+          {
+            "file": "src/notes.md",
+            "line": 1,
+            "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+            "text": "marker caf\u00e9"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+            "text": "marker unit separator"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "incomplete markers.sqlite",
+    "name": "incomplete legacy markers regenerate listed rows",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pins": {
+            "global:rust/filter.md": "e803ad9fc26f74d8cc139bed265c0c89143c8c9e",
+            "global:rust/marker.md": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+            "global:rust/types.md": "b9a040188350c26b130e8bd79e8c849114b6adce",
+            "local:docs/focus/style/marker.md": "81c8d5f9aaf46f8456737e614f01b513ba4c49b3"
+          },
+          "tip": "d0255dfb12c328ee3f1951d7bdde3116a028a6ac"
+        },
+        "rules": {
+          "global:rust/filter.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "fa98b1324f38ccd168c8a6f328095f16f959a58e766c19697078df50aa0f861a",
+              "text": "// marker member"
+            },
+            {
+              "file": "crates/beta/src/lib.rs",
+              "line": 1,
+              "site_id": "8a370f7cc052d88a5f41637d4b38e39fcb3ee75535860c66437a4fb0ee80a9eb",
+              "text": "// marker member"
+            },
+            {
+              "file": "outside.rs",
+              "line": 1,
+              "site_id": "8e55ebdfad23b83c6d0be5a6d3a8b49983d2b30805f15b57ac12ba0462e53d91",
+              "text": "marker outside roots"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 2,
+              "site_id": "bf95dea9c6b9b4c3fd4c0a3e65a8b2f05f6f1cf220f02f2ed9fe3a879baa9aa5",
+              "text": "  marker marker"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 3,
+              "site_id": "288be47b6e85eeb0d13ed570527aab7d89793d4ffcdd6f116ac7dc93317406d6",
+              "text": "marker approved"
+            },
+            {
+              "file": "src/generated/output.rs",
+              "line": 1,
+              "site_id": "42da045bc3326e624d5dcbdac496c37f7082a9123c78e9ccb040ece2c39d28c8",
+              "text": "marker exempt path"
+            },
+            {
+              "file": "src/next-ignore.md",
+              "line": 1,
+              "site_id": "9085f68202942c8111699fdc9b28a4f5651535d4410a3d218e7db276ad740fb8",
+              "text": "marker next ignore"
+            },
+            {
+              "file": "src/notes.md",
+              "line": 1,
+              "site_id": "1c7cd24c643ff76606660c38a5858c985305599afb0e243372b378b27bae0863",
+              "text": "marker caf\u00e9"
+            },
+            {
+              "file": "src/separator.rs",
+              "line": 1,
+              "site_id": "3a4ea5f3751533870be9a744e67b759727b37cd2443d885b0acabc79bc4add08",
+              "text": "\u001fmarker unit separator\u001f"
+            },
+            {
+              "file": "src/tool-ignore.md",
+              "line": 1,
+              "site_id": "36f7cef022b7a5117f0d5c81a4faf5186da2b2fed6668911798b87c77022675c",
+              "text": "marker tool ignore"
+            },
+            {
+              "file": "src/z.rs",
+              "line": 1,
+              "site_id": "4439fd469d8306792fdfebac7160e7062bb17bc3573d75265f79b0627198b5bc",
+              "text": "// marker duplicate source"
+            },
+            {
+              "file": "src/zz.rs",
+              "line": 1,
+              "site_id": "57e758714db5a727e40bd7c2a7265ddb0584d631357d40df0e388a6a751a298c",
+              "text": "// marker duplicate source"
+            }
+          ],
+          "global:rust/marker.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+              "text": "// marker member"
+            },
+            {
+              "file": "crates/beta/src/lib.rs",
+              "line": 1,
+              "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+              "text": "// marker member"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 2,
+              "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+              "text": "marker marker"
+            },
+            {
+              "file": "src/next-ignore.md",
+              "line": 1,
+              "site_id": "b513e9dd440ad2cacf7e655440c43e33a533cdaa0655f4bfb61ca3bcabfa5d30",
+              "text": "marker next ignore"
+            },
+            {
+              "file": "src/notes.md",
+              "line": 1,
+              "site_id": "0bfb11d9da642689f077aeb80dea0f39f14844b937cc243849cdc5622d199a40",
+              "text": "marker caf\u00e9"
+            },
+            {
+              "file": "src/separator.rs",
+              "line": 1,
+              "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+              "text": "marker unit separator"
+            },
+            {
+              "file": "src/tool-ignore.md",
+              "line": 1,
+              "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+              "text": "marker tool ignore"
+            },
+            {
+              "file": "src/z.rs",
+              "line": 1,
+              "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+              "text": "// marker duplicate source"
+            },
+            {
+              "file": "src/zz.rs",
+              "line": 1,
+              "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+              "text": "// marker duplicate source"
+            }
+          ],
+          "global:rust/types.md": [],
+          "local:docs/focus/style/marker.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "fc4c25928cfe083688cdc82831c13f3695b12ea464b1abddcc8e51829fcddc69",
+              "text": "// marker member"
+            }
+          ]
+        },
+        "schema": 2
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "all listing rules at the synced tip",
+    "rule": "--all",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pins": {
+            "global:rust/filter.md": "e803ad9fc26f74d8cc139bed265c0c89143c8c9e",
+            "global:rust/marker.md": "0039af76efe67aec6946d82f08bf6dc8cddb128d",
+            "global:rust/types.md": "b9a040188350c26b130e8bd79e8c849114b6adce",
+            "local:docs/focus/style/marker.md": "81c8d5f9aaf46f8456737e614f01b513ba4c49b3"
+          },
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rules": {
+          "global:rust/filter.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "fa98b1324f38ccd168c8a6f328095f16f959a58e766c19697078df50aa0f861a",
+              "text": "// marker member"
+            },
+            {
+              "file": "crates/beta/src/lib.rs",
+              "line": 1,
+              "site_id": "8a370f7cc052d88a5f41637d4b38e39fcb3ee75535860c66437a4fb0ee80a9eb",
+              "text": "// marker member"
+            },
+            {
+              "file": "outside.rs",
+              "line": 1,
+              "site_id": "8e55ebdfad23b83c6d0be5a6d3a8b49983d2b30805f15b57ac12ba0462e53d91",
+              "text": "marker outside roots"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 2,
+              "site_id": "bf95dea9c6b9b4c3fd4c0a3e65a8b2f05f6f1cf220f02f2ed9fe3a879baa9aa5",
+              "text": "  marker marker"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 3,
+              "site_id": "288be47b6e85eeb0d13ed570527aab7d89793d4ffcdd6f116ac7dc93317406d6",
+              "text": "marker approved"
+            },
+            {
+              "file": "src/committed-ignore.md",
+              "line": 1,
+              "site_id": "046a7ec52cc0b47a59a6ac0bec5c0545f36611d8ab9366cde66d18e313078f46",
+              "text": "marker committed ignore"
+            },
+            {
+              "file": "src/generated/output.rs",
+              "line": 1,
+              "site_id": "42da045bc3326e624d5dcbdac496c37f7082a9123c78e9ccb040ece2c39d28c8",
+              "text": "marker exempt path"
+            },
+            {
+              "file": "src/separator.rs",
+              "line": 1,
+              "site_id": "3a4ea5f3751533870be9a744e67b759727b37cd2443d885b0acabc79bc4add08",
+              "text": "\u001fmarker unit separator\u001f"
+            },
+            {
+              "file": "src/tool-ignore.md",
+              "line": 1,
+              "site_id": "36f7cef022b7a5117f0d5c81a4faf5186da2b2fed6668911798b87c77022675c",
+              "text": "marker tool ignore"
+            },
+            {
+              "file": "src/z.rs",
+              "line": 1,
+              "site_id": "4439fd469d8306792fdfebac7160e7062bb17bc3573d75265f79b0627198b5bc",
+              "text": "// marker duplicate source"
+            },
+            {
+              "file": "src/zz.rs",
+              "line": 1,
+              "site_id": "57e758714db5a727e40bd7c2a7265ddb0584d631357d40df0e388a6a751a298c",
+              "text": "// marker duplicate source"
+            }
+          ],
+          "global:rust/marker.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "26713b87bd773c24e0504f10902f59ed040a0478d3af5b606ea39b58c163ad56",
+              "text": "// marker member"
+            },
+            {
+              "file": "crates/beta/src/lib.rs",
+              "line": 1,
+              "site_id": "23c96c1ee19b838bbe3cd329bd944f7b7db2f9e3df5ef0679f9d48b827dd9db0",
+              "text": "// marker member"
+            },
+            {
+              "file": "src/a.rs",
+              "line": 2,
+              "site_id": "1f5ddc6057bc8ac6e1ab2985c977d0db94b64170a90182493b89157988f5d9b3",
+              "text": "marker marker"
+            },
+            {
+              "file": "src/committed-ignore.md",
+              "line": 1,
+              "site_id": "1e0b05633f11b59d3b932614de74519cbdad367a5ff3517c09bfda5ef6962918",
+              "text": "marker committed ignore"
+            },
+            {
+              "file": "src/separator.rs",
+              "line": 1,
+              "site_id": "69b8c4c81bfba410523a5c397e57b4c1be047639e6a1545359ffbdd8f942c34a",
+              "text": "marker unit separator"
+            },
+            {
+              "file": "src/tool-ignore.md",
+              "line": 1,
+              "site_id": "73ebfd01312d30b0946d61f4482094881161d1374b02e76748fc032acc3108fe",
+              "text": "marker tool ignore"
+            },
+            {
+              "file": "src/z.rs",
+              "line": 1,
+              "site_id": "cc67805b21e8fd91d3a2145da958e47c5f6853d792322f25daf5803045f5858e",
+              "text": "// marker duplicate source"
+            },
+            {
+              "file": "src/zz.rs",
+              "line": 1,
+              "site_id": "418f3db87ce8bd864fc89cb4e571d210e0c3ea36134bde3229fce5941f3f7dec",
+              "text": "// marker duplicate source"
+            }
+          ],
+          "global:rust/types.md": [],
+          "local:docs/focus/style/marker.md": [
+            {
+              "file": "crates/alpha/src/lib.rs",
+              "line": 1,
+              "site_id": "fc4c25928cfe083688cdc82831c13f3695b12ea464b1abddcc8e51829fcddc69",
+              "text": "// marker member"
+            }
+          ]
+        },
+        "schema": 2
+      }
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "all listing rules at a named commit",
+    "rule": "--all",
+    "settings": {
+      "kind": "default"
+    },
+    "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "fragments": [
+        "commit 0000000000000000000000000000000000000000 is unavailable"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "a named commit that does not resolve",
+    "rule": "--all",
+    "settings": {
+      "kind": "default"
+    },
+    "tip": "0000000000000000000000000000000000000000"
+  },
+  {
+    "checkout": "unsupported",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "bab3d163440b9078843f0dac6648cadafcf4dbb6",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "reason": "unsupported_generator",
+        "rule": "local:docs/style/types.md",
+        "schema": 2,
+        "status": "unavailable"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "unsupported_generator",
+    "rule": "local:docs/style/types.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "e803ad9fc26f74d8cc139bed265c0c89143c8c9e",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rule": "global:rust/filter.md",
+        "schema": 2,
+        "sites": [
+          {
+            "file": "crates/alpha/src/lib.rs",
+            "line": 1,
+            "site_id": "fa98b1324f38ccd168c8a6f328095f16f959a58e766c19697078df50aa0f861a",
+            "text": "// marker member"
+          },
+          {
+            "file": "crates/beta/src/lib.rs",
+            "line": 1,
+            "site_id": "8a370f7cc052d88a5f41637d4b38e39fcb3ee75535860c66437a4fb0ee80a9eb",
+            "text": "// marker member"
+          },
+          {
+            "file": "outside.rs",
+            "line": 1,
+            "site_id": "8e55ebdfad23b83c6d0be5a6d3a8b49983d2b30805f15b57ac12ba0462e53d91",
+            "text": "marker outside roots"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 2,
+            "site_id": "bf95dea9c6b9b4c3fd4c0a3e65a8b2f05f6f1cf220f02f2ed9fe3a879baa9aa5",
+            "text": "  marker marker"
+          },
+          {
+            "file": "src/a.rs",
+            "line": 3,
+            "site_id": "288be47b6e85eeb0d13ed570527aab7d89793d4ffcdd6f116ac7dc93317406d6",
+            "text": "marker approved"
+          },
+          {
+            "file": "src/committed-ignore.md",
+            "line": 1,
+            "site_id": "046a7ec52cc0b47a59a6ac0bec5c0545f36611d8ab9366cde66d18e313078f46",
+            "text": "marker committed ignore"
+          },
+          {
+            "file": "src/generated/output.rs",
+            "line": 1,
+            "site_id": "42da045bc3326e624d5dcbdac496c37f7082a9123c78e9ccb040ece2c39d28c8",
+            "text": "marker exempt path"
+          },
+          {
+            "file": "src/separator.rs",
+            "line": 1,
+            "site_id": "3a4ea5f3751533870be9a744e67b759727b37cd2443d885b0acabc79bc4add08",
+            "text": "\u001fmarker unit separator\u001f"
+          },
+          {
+            "file": "src/tool-ignore.md",
+            "line": 1,
+            "site_id": "36f7cef022b7a5117f0d5c81a4faf5186da2b2fed6668911798b87c77022675c",
+            "text": "marker tool ignore"
+          },
+          {
+            "file": "src/z.rs",
+            "line": 1,
+            "site_id": "4439fd469d8306792fdfebac7160e7062bb17bc3573d75265f79b0627198b5bc",
+            "text": "// marker duplicate source"
+          },
+          {
+            "file": "src/zz.rs",
+            "line": 1,
+            "site_id": "57e758714db5a727e40bd7c2a7265ddb0584d631357d40df0e388a6a751a298c",
+            "text": "// marker duplicate source"
+          }
+        ],
+        "status": "listed"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "prefilter lists the shared universe",
+    "rule": "global:rust/filter.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "eaed0078c12066a0dad8c3254fd294d0e7ac8282",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rule": "global:rust/format.md",
+        "schema": 2,
+        "sites": [],
+        "status": "listed"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "tier A rule lists no sites",
+    "rule": "global:rust/format.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "a3e996642ca44cdd694471fe0b52828e1e1ecf74",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rule": "global:rust/review.md",
+        "schema": 2,
+        "sites": [],
+        "status": "listed"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "tier C rule lists no sites",
+    "rule": "global:rust/review.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "kind": "reply",
+      "value": {
+        "observed": {
+          "ledger_revision": "absent",
+          "rule_pin": "8f61b6ded6edf039da5b6baa5f0f7c6db71d48e0",
+          "tip": "073cdde7d7288310e07a9eb1dd6fcd12bf4a149a"
+        },
+        "rule": "global:rust/judgment.md",
+        "schema": 2,
+        "sites": [],
+        "status": "listed"
+      }
+    },
+    "ledger": "ignore change.sqlite",
+    "name": "tier E rule lists no sites",
+    "rule": "global:rust/judgment.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "bad-pattern",
+    "expected": {
+      "fragments": [
+        "candidates regex for",
+        "rg exit",
+        "unclosed group"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "invalid ripgrep pattern",
+    "rule": "local:docs/style/bad.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "bad-exclusion",
+    "expected": {
+      "fragments": [
+        "local:docs/style/bad.md",
+        "unterminated subpattern"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "invalid exclusion pattern",
+    "rule": "local:docs/style/bad.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "bad-catalog",
+    "expected": {
+      "fragments": [
+        "docs/style/bad.md",
+        "candidates.surface must be whole or partial"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "invalid rule frontmatter",
+    "rule": "local:docs/style/bad.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "bad-tier",
+    "expected": {
+      "fragments": [
+        "docs/style/bad.md",
+        "tier must be A, B, C, D or E"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "tier is checked before the candidates surface",
+    "rule": "local:docs/style/bad.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "fragments": [
+        "unknown rule",
+        "global:rust/unknown.md"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "fresh ledger.sqlite",
+    "name": "unknown rule",
+    "rule": "global:rust/unknown.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "fragments": [
+        "candidate input object is unavailable",
+        "ffffffffffffffffffffffffffffffffffffffff"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "missing.sqlite",
+    "name": "missing committed blob",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  },
+  {
+    "checkout": "repo",
+    "expected": {
+      "fragments": [
+        "cannot read the rg configuration or output as UTF-8"
+      ],
+      "kind": "failure"
+    },
+    "ledger": "not utf8.sqlite",
+    "name": "matching source that is not UTF-8",
+    "rule": "global:rust/marker.md",
+    "settings": {
+      "kind": "default"
+    }
+  }
+]

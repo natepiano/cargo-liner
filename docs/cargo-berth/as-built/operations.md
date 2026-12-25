@@ -186,11 +186,15 @@ The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE
 
 The local copy of the upstream also decides which paths a reservation protects.
 A merge that is only in the local target branch therefore keeps its files
-reserved. A refused `check`, `claim` or edit adds the reason:
+reserved. When the merged work is a commit of the holder, a refused `check`,
+`claim` or edit adds the reason:
 
 ```text
 Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If <remote> already has the merge, run `git fetch <remote>`. Then try again.
 ```
+
+The text gives the configured name of the remote. The name of the copy comes
+from the fetch refspec, so it can start with a different name.
 
 If this repository has no copy of the remote branch, the answer is:
 
@@ -200,9 +204,28 @@ Reservation <id>: a merge into <name> is not confirmed, because this repository 
 
 After the push or the fetch, the files are free without an additional command.
 
-Known limit: a remote can lose a commit after this repository read it, for
-example through a force push. The local copy still contains the commit until the
-next fetch. Until then, the files of that work are free.
+The refusal has neither line when one of the requested files that the
+reservation blocks has an uncommitted or untracked change in the holder's
+worktree. A push or a fetch is then not sufficient. A change in a different file
+does not remove the line. A holder with no commit after its claim also gets no
+line. The refusal always names the reservation that holds the files.
+
+Known limits:
+
+- When a holder has no commit after its claim, the line is also absent for a file
+  of the unpushed commits below its claim, although a push frees that file.
+- When a holder moves forward to a newer unpushed target commit, the push line can
+  appear without a commit of the holder, because Git does not show who
+  made the commits.
+- When the holder has a later commit that the local target branch does not
+  contain, the push line is absent for each file, although a push can free some
+  of them.
+- When a checkpointed holder makes a later commit on its claim branch and then
+  changes to a branch without the checkpoint, the push line can appear, although
+  a push does not free the files of the later commit.
+- A remote can lose a commit after this repository read it, for example through a
+  force push. The local copy still contains the commit until the next fetch.
+  Until then, the files of that work are free.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -486,22 +509,43 @@ branch it is judged at.
 A stale reservation with no change left against its target also needs no
 command. A reservation is stale after 24 hours with no owner activity. When no
 path in its scopes differs between its live holder worktree and its judged
-target, reconciliation releases it with disposition `unchanged_scopes`.
-Commits since the merge base, staged, unstaged, and untracked paths (both sides
-of a rename) count as differences. A failed Git read keeps the reservation. An
-unmerged path in these scopes on the claim branch also keeps it. A
-reservation that waits for an upstream read also stays open.
-This scan runs on a hand-run `board`, and when a `claim`, `check`, or first-touch
-claim reaches `maximum_reservations`: the scan runs first, and the claim then
-retries once. Hook-driven boards do not scan. The disposition cancels the
-reservation's ordering constraints and claims no integration.
+target, reconciliation releases it with disposition `unchanged_scopes`. Commits
+since the merge base, staged, unstaged, and untracked paths (both sides of a
+rename) count as differences. A failed Git read keeps the reservation. An
+unmerged path in these scopes on the claim branch also keeps it. An outstanding
+reservation also stays while the target does not have the work of its protected
+commit. This work is in the reserved files and in the files that the checkpoint
+accepted. The reservation also stays after someone deletes or resets the claim
+branch. The target has the work when its content is the same. If the content is
+different, the target must contain the protected commit. A commit in its history
+with the same change, for example a squash, is also sufficient. A later change
+of the target thus does not keep the reservation. A reservation that waits for
+an upstream read also stays open. This scan runs on a hand-run `board`, and when
+a `claim`, `check`, or first-touch claim reaches `maximum_reservations`: the
+scan runs first, and the claim then retries once. An outstanding reservation
+with an empty merge extent stays open but does not use a slot. The extent is
+empty when Git shows no unmerged work of the reservation in the holder worktree
+or on the claim branch. Hook-driven boards do not scan. The disposition cancels
+the reservation's ordering constraints and claims no integration.
+
+When this scan keeps an outstanding reservation for its released work, the answer of
+`board`, `claim` or `check` has this notice:
+
+```text
+Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
+```
 
 `release` also records two explicit decisions for a reservation that is active
 or outstanding:
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
   stays on its branch for a later phase. The branch and files stay unchanged.
-- `release <id> --abandon --why <text>` records `abandoned` for discarded work.
+  A ref keeps one commit. If the claim branch can have other work of the
+  reservation, the message names the branch. Do not delete that branch until the
+  integration target has the work.
+- `release <id> --abandon --why <text>` records `abandoned` for work that the owner
+  dropped. It is also for work that later work replaced, when each file of the
+  reservation is on the target with its final content.
 
 Both stop blocking, free a `maximum_reservations` slot, and cancel the
 reservation's ordering constraints. Neither claims integration.
@@ -598,7 +642,8 @@ records and bytes of each journal operation, with the operation that has the mos
 bytes first.
 
 Each complete compaction plan, automatic or on demand, replaces
-`journal-operations.json` beside the journal with the same counts. A refused plan
+`journal-operations.json` beside the journal with the same counts. If another file
+replaced the journal that the plan read, the plan stores no counts. A refused plan
 keeps the earlier file. `init --reinitialize-after-review` removes it. To see
 which records make the journal large, read that file:
 

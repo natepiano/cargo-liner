@@ -23,6 +23,7 @@ use super::constants::MAXIMUM_SAVED_MERGES;
 use super::constants::SAVED_MERGES_FILE;
 use super::error::GitError;
 use super::merge_settings::MergeSettings;
+use super::merge_settings::UncertainSetting;
 use super::reachability::MergeComparison;
 use super::reachability::UnmergedBranchPaths;
 use crate::ids::GitObjectId;
@@ -32,14 +33,15 @@ use crate::ledger::publication;
 /// One finished merge and the paths that it gave.
 #[derive(Clone, Deserialize, Serialize)]
 struct SavedMerge {
-    settings:   MergeSettings,
-    comparison: MergeComparison,
-    paths:      Vec<ReservationScopePath>,
+    settings:         MergeSettings,
+    #[serde(rename = "comparison")]
+    merge_comparison: MergeComparison,
+    paths:            Vec<ReservationScopePath>,
 }
 
 impl SavedMerge {
-    fn answers(&self, settings: MergeSettings, comparison: &MergeComparison) -> bool {
-        self.settings == settings && self.comparison == *comparison
+    fn answers(&self, settings: MergeSettings, merge_comparison: &MergeComparison) -> bool {
+        self.settings == settings && self.merge_comparison == *merge_comparison
     }
 
     /// The bytes of this answer and its separator in the file. An answer that has no saved form is
@@ -47,19 +49,6 @@ impl SavedMerge {
     fn saved_bytes(&self) -> usize {
         serde_json::to_vec(self).map_or(MAXIMUM_SAVED_BYTES, |bytes| bytes.len() + 1)
     }
-}
-
-/// The settings of one checkout, read one time.
-type SettingsCell = Arc<OnceLock<Option<MergeSettings>>>;
-
-/// The saved merges that one operation reads, and the merges that it adds.
-///
-/// The operation writes the file one time, when the last user of its observations ends.
-pub(super) struct SavedMerges {
-    file:     PathBuf,
-    state:    Mutex<OperationMerges>,
-    /// Each checkout has its own cell, so a slow read of one does not stop another.
-    settings: Mutex<HashMap<PathBuf, SettingsCell>>,
 }
 
 /// What one operation knows about the saved merges.
@@ -78,24 +67,37 @@ impl OperationMerges {
         &mut self,
         file: &Path,
         settings: MergeSettings,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
     ) -> Option<Vec<ReservationScopePath>> {
-        self.used_compared.insert(comparison.compared.clone());
+        self.used_compared.insert(merge_comparison.compared.clone());
         self.saved
             .get_or_insert_with(|| read_saved(file))
             .iter()
             .chain(self.added.iter().map(|(_, merge)| merge))
-            .find(|merge| merge.answers(settings, comparison))
+            .find(|merge| merge.answers(settings, merge_comparison))
             .map(|merge| merge.paths.clone())
     }
+}
+
+/// The settings of one checkout, read one time.
+type SettingsCell = Arc<OnceLock<Result<MergeSettings, UncertainSetting>>>;
+
+/// The saved merges that one operation reads, and the merges that it adds.
+///
+/// The operation writes the file one time, when the last user of its observations ends.
+pub(super) struct SavedMerges {
+    file:             PathBuf,
+    operation_merges: Mutex<OperationMerges>,
+    /// Each checkout has its own [`SettingsCell`], so a slow read of one does not stop another.
+    settings:         Mutex<HashMap<PathBuf, SettingsCell>>,
 }
 
 impl SavedMerges {
     pub(super) fn new(ledger_directory: &Path) -> Self {
         Self {
-            file:     ledger_directory.join(SAVED_MERGES_FILE),
-            state:    Mutex::default(),
-            settings: Mutex::default(),
+            file:             ledger_directory.join(SAVED_MERGES_FILE),
+            operation_merges: Mutex::default(),
+            settings:         Mutex::default(),
         }
     }
 
@@ -106,24 +108,24 @@ impl SavedMerges {
     pub(super) fn paths(
         &self,
         checkout: &Path,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
         merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
     ) -> Result<UnmergedBranchPaths, GitError> {
-        let Some(settings) = self.settings(checkout, MergeSettings::present) else {
+        let Ok(settings) = self.settings(checkout, MergeSettings::present) else {
             return merge();
         };
-        if let Some(paths) = self.known_paths(settings, comparison) {
+        if let Some(paths) = self.known_paths(settings, merge_comparison) {
             return Ok(UnmergedBranchPaths {
                 paths,
                 git_queries: 0,
             });
         }
         let answer = merge()?;
-        self.state().added.push((
+        self.operation_merges().added.push((
             checkout.to_owned(),
             SavedMerge {
                 settings,
-                comparison: comparison.clone(),
+                merge_comparison: merge_comparison.clone(),
                 paths: answer.paths.clone(),
             },
         ));
@@ -131,37 +133,40 @@ impl SavedMerges {
     }
 
     /// Whether the paths of this comparison are known without a merge.
-    pub(super) fn contains(&self, checkout: &Path, comparison: &MergeComparison) -> bool {
+    pub(super) fn contains(&self, checkout: &Path, merge_comparison: &MergeComparison) -> bool {
         self.settings(checkout, MergeSettings::present)
-            .is_some_and(|settings| self.known_paths(settings, comparison).is_some())
+            .is_ok_and(|settings| self.known_paths(settings, merge_comparison).is_some())
     }
 
     fn known_paths(
         &self,
         settings: MergeSettings,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
     ) -> Option<Vec<ReservationScopePath>> {
-        self.state().known_paths(&self.file, settings, comparison)
+        self.operation_merges()
+            .known_paths(&self.file, settings, merge_comparison)
     }
 
-    fn state(&self) -> MutexGuard<'_, OperationMerges> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn operation_merges(&self) -> MutexGuard<'_, OperationMerges> {
+        self.operation_merges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The lock of the map ends before the read starts.
+    /// The lock of the `SavedMerges::settings` map ends before `read` starts.
     fn settings(
         &self,
         checkout: &Path,
-        read: impl FnOnce(&Path) -> Option<MergeSettings>,
-    ) -> Option<MergeSettings> {
-        let cell = self
+        read: impl FnOnce(&Path) -> Result<MergeSettings, UncertainSetting>,
+    ) -> Result<MergeSettings, UncertainSetting> {
+        let settings_cell = self
             .settings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(checkout.to_owned())
             .or_default()
             .clone();
-        *cell.get_or_init(|| read(checkout))
+        *settings_cell.get_or_init(|| read(checkout))
     }
 }
 
@@ -173,7 +178,7 @@ impl Drop for SavedMerges {
             added,
             used_compared,
             ..
-        } = std::mem::take(&mut *self.state());
+        } = std::mem::take(&mut *self.operation_merges());
         let mut settings = HashMap::new();
         let certain = added
             .into_iter()
@@ -181,7 +186,7 @@ impl Drop for SavedMerges {
                 *settings
                     .entry(checkout.clone())
                     .or_insert_with(|| MergeSettings::present(checkout))
-                    == Some(merge.settings)
+                    == Ok(merge.settings)
             })
             .map(|(_, merge)| merge)
             .collect::<Vec<_>>();
@@ -215,9 +220,9 @@ fn save(file: &Path, mut added: Vec<SavedMerge>, used_compared: &HashSet<GitObje
     merges.retain(|saved| {
         !added
             .iter()
-            .any(|merge| saved.answers(merge.settings, &merge.comparison))
+            .any(|merge| saved.answers(merge.settings, &merge.merge_comparison))
     });
-    merges.sort_by_key(|merge| used_compared.contains(&merge.comparison.compared));
+    merges.sort_by_key(|merge| used_compared.contains(&merge.merge_comparison.compared));
     merges.extend(added);
     let mut bytes = 0;
     let kept = merges
@@ -252,6 +257,7 @@ mod tests {
     use super::SAVED_MERGES_FILE;
     use super::SavedMerge;
     use super::SavedMerges;
+    use super::UncertainSetting;
     use super::read_saved;
     use super::save;
     use crate::git::RepositorySnapshot;
@@ -260,6 +266,17 @@ mod tests {
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
+
+    /// The checks of these worktrees fill the file more than one time.
+    const ACTING: [usize; 5] = [10, 11, 12, 13, 14];
+    const FIRST_HEAD: usize = 1000;
+    const HOLDERS: usize = 110;
+    const OLD_TARGET: usize = 1;
+    /// The longest wait for the settings of another checkout.
+    const OTHER_READ_LIMIT: Duration = Duration::from_secs(5);
+    const TARGET: usize = 2;
+    const WRITER_PATH_LENGTH: usize = 1000;
+    const WRITER_ROUNDS: usize = 40;
 
     /// A branch commit beside a trunk commit, in a repository with a ledger directory.
     struct Branches {
@@ -416,22 +433,22 @@ mod tests {
         let slow = MergeSettings([1; 32]);
         let other = MergeSettings([2; 32]);
         let directory = tempfile::tempdir()?;
-        let saved = &SavedMerges::new(directory.path());
+        let saved_merges = &SavedMerges::new(directory.path());
         let (completed, completions) = mpsc::channel();
         std::thread::scope(|scope| {
-            let read = saved.settings(Path::new("/slow"), |_| {
+            let read = saved_merges.settings(Path::new("/slow"), |_| {
                 scope.spawn(move || {
-                    completed.send(saved.settings(Path::new("/other"), |_| Some(other)))
+                    completed.send(saved_merges.settings(Path::new("/other"), |_| Ok(other)))
                 });
-                let answer = completions.recv_timeout(Duration::from_secs(5));
-                assert_eq!(answer, Ok(Some(other)), "the other read waited");
-                Some(slow)
+                let answer = completions.recv_timeout(OTHER_READ_LIMIT);
+                assert_eq!(answer, Ok(Ok(other)), "the other read waited");
+                Ok(slow)
             });
-            assert_eq!(read, Some(slow));
+            assert_eq!(read, Ok(slow));
         });
         assert_eq!(
-            saved.settings(Path::new("/slow"), |_| None),
-            Some(slow),
+            saved_merges.settings(Path::new("/slow"), |_| Err(UncertainSetting)),
+            Ok(slow),
             "one read for each checkout"
         );
         Ok(())
@@ -551,9 +568,9 @@ mod tests {
     /// A merge of a numbered head into a numbered trunk, with one path of this length.
     fn merge(trunk: usize, head: usize, path_length: usize) -> FixtureResult<SavedMerge> {
         Ok(SavedMerge {
-            settings:   MergeSettings([0; 32]),
-            comparison: MergeComparison::into_trunk(&commit(trunk)?, &commit(head)?),
-            paths:      vec!["p".repeat(path_length).parse()?],
+            settings:         MergeSettings([0; 32]),
+            merge_comparison: MergeComparison::into_trunk(&commit(trunk)?, &commit(head)?),
+            paths:            vec!["p".repeat(path_length).parse()?],
         })
     }
 
@@ -563,28 +580,23 @@ mod tests {
         let trunk = commit(trunk)?;
         Ok(read_saved(file)
             .iter()
-            .filter(|merge| merge.comparison.compared == trunk)
+            .filter(|merge| merge.merge_comparison.compared == trunk)
             .count())
     }
 
     #[test]
     fn the_merges_into_the_present_target_stay() -> FixtureResult {
-        const HOLDERS: usize = 110;
-        const OLD_TARGET: usize = 1;
-        const TARGET: usize = 2;
-        // The checks of these worktrees fill the file more than one time.
-        const ACTING: [usize; 5] = [10, 11, 12, 13, 14];
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(SAVED_MERGES_FILE);
         for target in [OLD_TARGET, TARGET] {
-            let merges = (1000..1000 + HOLDERS)
+            let merges = (FIRST_HEAD..FIRST_HEAD + HOLDERS)
                 .map(|head| merge(target, head, 1))
                 .collect::<FixtureResult<Vec<_>>>()?;
             save(&file, merges, &HashSet::from([commit(target)?]));
         }
         // Each complete check uses the target and compares its own worktree with other worktrees.
         for acting in ACTING {
-            let merges = (1000..1000 + HOLDERS)
+            let merges = (FIRST_HEAD..FIRST_HEAD + HOLDERS)
                 .map(|head| merge(acting, head, 1))
                 .collect::<FixtureResult<Vec<_>>>()?;
             save(
@@ -612,7 +624,7 @@ mod tests {
         let saved = fs::read(&file)?;
         assert_eq!(read_saved(&file).len(), MAXIMUM_SAVED_MERGES);
         assert!(
-            read_saved(&file)[0].comparison
+            read_saved(&file)[0].merge_comparison
                 == MergeComparison::into_trunk(&commit(1)?, &commit(1)?)
         );
 
@@ -638,13 +650,19 @@ mod tests {
     /// A writer shares only the file with another writer, so a thread shows the same as a process.
     #[test]
     fn two_writers_lose_at_most_one_answer_and_a_reader_sees_no_half_file() -> FixtureResult {
-        const ROUNDS: usize = 40;
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(SAVED_MERGES_FILE);
-        save(&file, vec![merge(1, 0, 1000)?], &HashSet::new());
-        for round in 1..=ROUNDS {
+        save(
+            &file,
+            vec![merge(1, 0, WRITER_PATH_LENGTH)?],
+            &HashSet::new(),
+        );
+        for round in 1..=WRITER_ROUNDS {
             let before = read_saved(&file).len();
-            let merges = [merge(1, 2 * round, 1000)?, merge(1, 2 * round + 1, 1000)?];
+            let merges = [
+                merge(1, 2 * round, WRITER_PATH_LENGTH)?,
+                merge(1, 2 * round + 1, WRITER_PATH_LENGTH)?,
+            ];
             let start = &Barrier::new(merges.len() + 1);
             let file = &file;
             std::thread::scope(|scope| {

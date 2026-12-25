@@ -122,12 +122,6 @@ pub(super) struct CoverageReport<'a> {
     families:         Vec<FamilyCounts>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum CellPresentation {
-    Show,
-    CountOnly,
-}
-
 pub(super) struct CoverageTotals<'a> {
     cells:    CellProjection,
     rules:    Vec<RuleCounts<'a>>,
@@ -166,12 +160,9 @@ impl<'a> CoverageTotals<'a> {
         path: CoveredPath<'_>,
         state: CellState,
         held: HeldCoverage,
-        presentation: CellPresentation,
     ) {
         tally.counts.record(state, held);
-        if let (CellPresentation::Show, CellProjection::IncludeCells(cells)) =
-            (presentation, &mut self.cells)
-        {
+        if let CellProjection::IncludeCells(cells) = &mut self.cells {
             cells.push(Cell {
                 rule: component.id().to_owned(),
                 path: path.path.to_owned(),

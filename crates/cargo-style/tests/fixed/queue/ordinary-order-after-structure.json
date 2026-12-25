@@ -1,0 +1,60 @@
+[
+  {
+    "exit_code": 0,
+    "name": "ordinary-order-after-structure",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "blocked_by_structure"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "b0cb42bc8754a2551b2d7460beb41871fe816233",
+        "rule_pins": {
+          "local:docs/alpha/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be",
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/types.md": "d4ed8b95cdb3c263edc7c6c6d3116be9c97de1d4"
+        },
+        "synced_tip": "b0cb42bc8754a2551b2d7460beb41871fe816233",
+        "unit_tip": "b0cb42bc8754a2551b2d7460beb41871fe816233"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/gamma",
+          "family": "names",
+          "files": [
+            "crates/gamma/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

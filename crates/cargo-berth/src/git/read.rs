@@ -5,8 +5,6 @@ const OPEN_GIT_REPOSITORY: &str = "open the Git repository";
 
 const COMPARE_GIT_TREES: &str = "compare Git trees";
 
-const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";
-
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -40,6 +38,7 @@ use gix::progress::Discard;
 use gix::remote::Direction;
 use gix::sec::Permission;
 use gix::status::Item;
+use gix::status::Platform;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::iter::Summary;
 use gix::status::tree_index::TrackRenames;
@@ -64,6 +63,7 @@ use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
+use super::constants::GIT_GRAFTS_PATH;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_INHERITED_READ_ENVIRONMENT;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
@@ -83,6 +83,7 @@ use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::MAXIMUM_HEAD_LOOKUPS;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::constants::RENAME_TRACKING_ENABLED;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::error::GitText;
@@ -454,6 +455,24 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     Ok(RepositoryRead::InProcess((repository, index)))
 }
 
+/// Configure a status that names each untracked file and finds no renames in the worktree.
+fn status_platform<'repository>(
+    root: &Path,
+    repository: &'repository Repository,
+    index: Index,
+) -> Result<Platform<'repository, Discard>, GitError> {
+    let dirwalk = repository
+        .dirwalk_options()
+        .map_err(|error| failure(root, "configure untracked files", error))?;
+    Ok(repository
+        .status(Discard)
+        .map_err(|error| failure(root, "configure status", error))?
+        .index(IndexPersistedOrInMemory::Persisted(index))
+        .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
+        .untracked_files(UntrackedFiles::Files)
+        .index_worktree_rewrites(None))
+}
+
 /// Read the no-renames porcelain columns that drift uses.
 pub(super) fn status_for_pathspecs(
     root: &Path,
@@ -463,16 +482,7 @@ pub(super) fn status_for_pathspecs(
         RepositoryRead::InProcess(read) => read,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
-    let dirwalk = repository
-        .dirwalk_options()
-        .map_err(|error| failure(root, "configure untracked files", error))?;
-    let changes = repository
-        .status(Discard)
-        .map_err(|error| failure(root, "configure status", error))?
-        .index(IndexPersistedOrInMemory::Persisted(index))
-        .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
-        .untracked_files(UntrackedFiles::Files)
-        .index_worktree_rewrites(None)
+    let changes = status_platform(root, &repository, index)?
         .tree_index_track_renames(TrackRenames::Disabled)
         .into_iter(
             pathspecs
@@ -512,6 +522,14 @@ pub(super) fn status_for_pathspecs(
     Ok(RepositoryRead::InProcess(columns.into_status(root)))
 }
 
+/// Whether a symbolic link is in the path from the checkout root to a folder.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FolderPath {
+    Real,
+    /// The path has a symbolic link, or the folder is not available.
+    Linked,
+}
+
 /// Proves from file metadata alone that the worktree agrees with the index.
 struct IndexedMetadata<'read> {
     root:         &'read Path,
@@ -519,8 +537,7 @@ struct IndexedMetadata<'read> {
     index:        &'read Index,
     stat:         Options,
     filesystem:   Capabilities,
-    /// Whether each parent folder is reached without a symbolic link.
-    real_folders: HashMap<PathBuf, bool>,
+    folder_paths: HashMap<PathBuf, FolderPath>,
 }
 
 impl<'read> IndexedMetadata<'read> {
@@ -541,7 +558,7 @@ impl<'read> IndexedMetadata<'read> {
             filesystem: repository
                 .filesystem_options()
                 .map_err(|error| failure(root, "configure the file system", error))?,
-            real_folders: HashMap::new(),
+            folder_paths: HashMap::new(),
         })
     }
 
@@ -585,16 +602,21 @@ impl<'read> IndexedMetadata<'read> {
         let Some(folder) = Path::new(file.as_str()).parent() else {
             return true;
         };
-        if let Some(real) = self.real_folders.get(folder) {
-            return *real;
+        if let Some(folder_path) = self.folder_paths.get(folder) {
+            return *folder_path == FolderPath::Real;
         }
-        let real = self
+        let is_real = self
             .root
             .join(folder)
             .canonicalize()
             .is_ok_and(|actual| actual == self.actual_root.join(folder));
-        self.real_folders.insert(folder.to_owned(), real);
-        real
+        let folder_path = if is_real {
+            FolderPath::Real
+        } else {
+            FolderPath::Linked
+        };
+        self.folder_paths.insert(folder.to_owned(), folder_path);
+        is_real
     }
 }
 
@@ -667,16 +689,7 @@ pub(super) fn status_for_files(
     if unproven.len() > MAXIMUM_STATUS_PATHSPECS {
         return status_for_pathspecs(root, &[]);
     }
-    let dirwalk = repository
-        .dirwalk_options()
-        .map_err(|error| failure(root, "configure untracked files", error))?;
-    let changes = repository
-        .status(Discard)
-        .map_err(|error| failure(root, "configure status", error))?
-        .index(IndexPersistedOrInMemory::Persisted(index))
-        .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
-        .untracked_files(UntrackedFiles::Files)
-        .index_worktree_rewrites(None)
+    let changes = status_platform(root, &repository, index)?
         .into_index_worktree_iter(
             unproven
                 .into_iter()
@@ -815,16 +828,28 @@ pub(crate) fn files_that_status_can_show(
     Ok(files)
 }
 
+/// Require Git for a history whose parent links the shallow file or [`GIT_GRAFTS_PATH`] replaces.
+pub(super) fn history_overrides(repository: &Repository) -> Result<RepositoryRead<()>, GitError> {
+    let shallow = repository
+        .is_shallow()
+        .map_err(|error| failure(repository.git_dir(), "read shallow boundary", error))?;
+    Ok(
+        if shallow || repository.common_dir().join(GIT_GRAFTS_PATH).exists() {
+            RepositoryRead::GitRequired(GitReadRequirement::HistoryOverrides)
+        } else {
+            RepositoryRead::InProcess(())
+        },
+    )
+}
+
 /// Verify both sides of a ref update without using cached parent links.
 pub(crate) fn has_complete_history(root: &Path, tips: &[&GitObjectId]) -> bool {
     let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
         return false;
     };
-    if !repository.is_shallow().is_ok_and(|shallow| !shallow)
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return false;
-    }
+    };
     let ids = tips
         .iter()
         .map(|tip| gix::ObjectId::from_hex(tip.to_string().as_bytes()))
@@ -1036,23 +1061,21 @@ pub(super) fn dirty_file_changes(
     acting: &GitObjectId,
     holder: &GitObjectId,
     requested: &[&ReservationScopePath],
-    history: &Mutex<SharedHistory>,
+    shared_history: &Mutex<SharedHistory>,
 ) -> Result<Vec<ReservationScopePath>, MergeRequired> {
     let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
         return Err(MergeRequired);
     };
-    if repository.is_shallow().map_err(|_| MergeRequired)?
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return Err(MergeRequired);
-    }
+    };
     let oid = |id: &GitObjectId| {
         gix::ObjectId::from_hex(id.to_string().as_bytes()).map_err(|_| MergeRequired)
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
     let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
-        history
+        shared_history
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .unique_merge_base(&repository, local, foreign)
@@ -1303,6 +1326,7 @@ mod tests {
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
     use crate::git::command;
+    use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1313,6 +1337,9 @@ mod tests {
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
+
+    /// The one modification time of the files that a test compares by their metadata.
+    const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
 
     enum EnvironmentTestRole {
         Child,
@@ -1530,6 +1557,16 @@ mod tests {
         }
     }
 
+    fn set_fixed_modification_time(
+        fixture: &PatchEquivalenceFixture,
+        path: &str,
+    ) -> std::io::Result<()> {
+        std::fs::File::options()
+            .write(true)
+            .open(fixture.root().join(path))?
+            .set_modified(SystemTime::UNIX_EPOCH + FIXED_MODIFICATION_TIME)
+    }
+
     fn git_status(fixture: &PatchEquivalenceFixture) -> FixtureResult<Vec<u8>> {
         let output = command::git_output(
             fixture.root(),
@@ -1593,10 +1630,7 @@ mod tests {
         ] {
             fixture.write(path, "committed\n")?;
             // The index then proves an unchanged file by its metadata.
-            std::fs::File::options()
-                .write(true)
-                .open(fixture.root().join(path))?
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+            set_fixed_modification_time(&fixture, path)?;
         }
         fixture.commit("before the changes")?;
         fixture.write(PRIMARY_PATH, "staged\n")?;
@@ -1710,19 +1744,12 @@ mod tests {
         let fixture = PatchEquivalenceFixture::new()?;
         // The change time of a file cannot be set, so the comparison must not read it.
         fixture.git(&["config", "core.trustctime", "false"])?;
-        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        let set_modified = |path: &str| {
-            std::fs::File::options()
-                .write(true)
-                .open(fixture.root().join(path))?
-                .set_modified(second)
-        };
         fixture.write("racy", "before\n")?;
-        set_modified("racy")?;
+        set_fixed_modification_time(&fixture, "racy")?;
         fixture.commit("the file before the racy write")?;
         fixture.write("racy", "after!\n")?;
-        set_modified("racy")?;
-        set_modified(".git/index")?;
+        set_fixed_modification_time(&fixture, "racy")?;
+        set_fixed_modification_time(&fixture, ".git/index")?;
         let status = in_process(super::status_for_files(fixture.root(), &["racy".parse()?])?)?;
         assert_eq!(status.porcelain, b" M racy\0");
 
@@ -1828,9 +1855,9 @@ mod tests {
         fixture.write(PRIMARY_PATH, "later")?;
         let later = fixture.commit("later")?;
         let path = PRIMARY_PATH.parse()?;
-        let history = Mutex::new(SharedHistory::default());
+        let shared_history = Mutex::new(SharedHistory::default());
         let is_decided =
-            || dirty_file_changes(fixture.root(), base, &later, &[&path], &history).is_ok();
+            || dirty_file_changes(fixture.root(), base, &later, &[&path], &shared_history).is_ok();
         assert!(is_decided());
         for file in [".git/shallow", ".git/info/grafts"] {
             let file = fixture.root().join(file);
@@ -2150,7 +2177,7 @@ mod tests {
                     git.arg("--version");
                     command::spawn_with_piped_output(&mut git)?.output(
                         Vec::new(),
-                        super::super::child::GIT_COMMAND_DEADLINE,
+                        GIT_COMMAND_DEADLINE,
                         |_| {},
                     )
                 })

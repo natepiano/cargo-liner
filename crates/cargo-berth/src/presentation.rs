@@ -264,7 +264,7 @@ pub(crate) fn outstanding_board_incursion_block(
     foreign_reservation_ids: &[String],
     incident_id: &str,
     resolution: &IncursionResolutionGuidance<'_>,
-    statement: IncursionStatement,
+    incursion_statement: IncursionStatement,
 ) -> String {
     let incident = format!(
         "INCURSION: reservation {reservation_id} entered {}, held by {}; incident {incident_id}.",
@@ -279,7 +279,7 @@ pub(crate) fn outstanding_board_incursion_block(
         "Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}`",
         resolution.incident_action, resolution.every_action
     );
-    match statement {
+    match incursion_statement {
         IncursionStatement::Stop => format!(
             "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. {commands} before making more changes."
         ),
@@ -380,6 +380,7 @@ mod tests {
     use super::outstanding_incursion_block;
     use super::replay_failure_block;
     use super::unverifiable_incursion_block;
+    use crate::constants::IMMEDIATE_STOP_SUMMARY;
     use crate::verb::claim::PhaseReservationCandidate;
 
     const FRONT_END_CORPUS: &str = include_str!("../tests/fixtures/front_end_corpus.json");
@@ -607,10 +608,7 @@ mod tests {
             "incident-0",
             "",
         );
-        let block = engine_message_block(
-            "cargo-berth detected drift that requires an immediate stop.",
-            &detail,
-        );
+        let block = engine_message_block(IMMEDIATE_STOP_SUMMARY, &detail);
         assert_corpus_stdout_block("test_outstanding_incursion_emits_stop_text", &block)
     }
 
