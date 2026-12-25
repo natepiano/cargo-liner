@@ -211,6 +211,9 @@ fn scan_file(
     module_map: &ModuleMap,
     sources: &ParsedSources,
 ) -> Result<Vec<ImportFinding>> {
+    if sources.is_included(path) {
+        return Ok(Vec::new());
+    }
     let Some(base_module_path) = module_map.scannable_module_path(source_root, path)? else {
         return Ok(Vec::new());
     };

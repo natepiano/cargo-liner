@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rustc_hash::FxHashMap;
+use rustc_hash::FxHashSet;
 use syn::File;
 use syn::parse_file;
 
@@ -58,6 +59,9 @@ pub(crate) struct ParsedSources {
     pub(super) path_keys: Rc<SourcePathKeys>,
     sources:              RefCell<FxHashMap<SourcePathKey, Rc<ParsedSource>>>,
     module_maps:          RefCell<FxHashMap<SourcePathKey, Rc<ModuleMap>>>,
+    /// The files that a literal `include!` names. All packages share this set, because
+    /// one package can include a file of another package.
+    included:             RefCell<FxHashSet<SourcePathKey>>,
 }
 
 impl From<&BTreeMap<PathBuf, String>> for ParsedSources {
@@ -113,6 +117,19 @@ impl ParsedSources {
                 .insert(source_root, Rc::new(map));
         }
         parsed_sources
+    }
+
+    pub(super) fn record_included(&self, path: &Path) {
+        self.included.borrow_mut().insert(self.path_key(path));
+    }
+
+    /// Whether a file in a resolved `ModuleMap` includes `path` with `include!`.
+    ///
+    /// The text of an included file has the scope of each file that includes it. The
+    /// syntax of `path` alone does not show which names that scope already has, so no
+    /// import finding or new `use` line is safe there.
+    pub(crate) fn is_included(&self, path: &Path) -> bool {
+        self.included.borrow().contains(&self.path_key(path))
     }
 
     /// Keep all declared paths for files that resolve through a symlink.
@@ -174,6 +191,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::ParsedSources;
+    use crate::support;
 
     #[test]
     fn a_repeat_request_returns_the_same_source() {
@@ -218,6 +236,63 @@ mod tests {
                 &first_module_map,
                 &parsed_sources.module_map(&alias)
             ));
+        }
+    }
+
+    #[test]
+    fn module_maps_record_literal_includes_of_all_packages() {
+        let temp_dir = tempdir().expect("create temp dir");
+        let root = temp_dir.path();
+        support::write_fixture_files(
+            root,
+            &[
+                (
+                    "first/src/lib.rs",
+                    concat!(
+                        "#[path = \"../outside/mounted.rs\"] mod mounted;\n",
+                        "std::include!(\"plain.rs\");\n",
+                        "r#include!(\"raw.rs\");\n",
+                        "include!(\"comma.rs\",);\n",
+                        "include!(concat!(\"computed\", \".rs\"));\n",
+                    ),
+                ),
+                ("first/outside/mounted.rs", "include!(\"beside.rs\");\n"),
+                ("first/outside/beside.rs", ""),
+                ("first/src/plain.rs", "include!(\"nested/inner.rs\");\n"),
+                // The cycle must not keep the walk from its end.
+                ("first/src/nested/inner.rs", "include!(\"../plain.rs\");\n"),
+                ("first/src/raw.rs", ""),
+                ("first/src/comma.rs", ""),
+                ("first/src/computed.rs", ""),
+                ("first/src/shared.rs", ""),
+                (
+                    "second/src/lib.rs",
+                    "include!(\"../../first/src/shared.rs\");\n",
+                ),
+            ],
+        )
+        .expect("write fixture files");
+        let parsed_sources = ParsedSources::default();
+        parsed_sources.module_map(&root.join("first/src"));
+        assert!(!parsed_sources.is_included(&root.join("first/src/shared.rs")));
+        parsed_sources.module_map(&root.join("second/src"));
+
+        for path in [
+            "first/outside/beside.rs",
+            "first/src/plain.rs",
+            "first/src/nested/inner.rs",
+            "first/src/raw.rs",
+            "first/src/comma.rs",
+            "first/src/shared.rs",
+        ] {
+            assert!(parsed_sources.is_included(&root.join(path)), "{path}");
+        }
+        for path in [
+            "first/outside/mounted.rs",
+            "first/src/computed.rs",
+            "first/src/lib.rs",
+        ] {
+            assert!(!parsed_sources.is_included(&root.join(path)), "{path}");
         }
     }
 

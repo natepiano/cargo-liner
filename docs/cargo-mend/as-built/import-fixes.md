@@ -22,6 +22,10 @@ A `cfg_attr` whose predicate is true in every build applies its `#[path]` direct
 Every other `cfg_attr` path keeps the default file and the named file as candidates.
 `compiler/cfg_excluded_references.rs` still reads a switched-off file, so an item that the file names keeps its visibility.
 
+`ParsedSources::is_included` in `rust_syntax/parsed_sources.rs` names the files that a literal `include!` mounts.
+All selected packages share this record, and it covers nested includes.
+The four import scans skip such a file, because its text shares the scope of each file that includes it.
+
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
 A file with several parents cannot safely receive a rewrite that assumes one meaning for `super`.
 Unknown package reach, including an unresolved nonliteral include, prevents an unsafe shared-source edit.
@@ -55,6 +59,7 @@ It reads each gate through `CfgPredicate` in `rust_syntax/cfg_predicate.rs`, as 
 A switched-off import, such as one behind `#[cfg(false)]`, supplies no configuration and stays in the source.
 A destination glob that can provide the binding or trait prevents redundant import relocation.
 
+`plan_module_imports` declines an inserted import in an included file and permits the replacement of an existing one.
 A declined import edit returns to the subtree re-export fact-exclusion loop.
 The planner repeats without that finding and keeps the affected re-export.
 Independent valid fixes remain eligible.

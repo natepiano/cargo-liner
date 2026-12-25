@@ -59,3 +59,76 @@ pub(super) fn fixture_selection(root: &Path, crate_roots: &[&str]) -> Selection 
         }],
     }
 }
+
+mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+
+    use anyhow::Result;
+    use tempfile::tempdir;
+
+    use super::collect_fixture_syntax_findings;
+    use super::fixture_selection;
+    use crate::config::DiagnosticCode;
+    use crate::support;
+
+    /// Has one case for each of the four import scans.
+    const SHARED_SOURCE: &str = "use crate::area::helper::Item;
+use crate::tools::run;
+
+fn shared(_: Item, _: std::time::Duration) {
+    use crate::tools::Kind;
+    run();
+    let _: Kind = Kind;
+}
+";
+
+    #[test]
+    fn included_file_has_no_import_findings() -> Result<()> {
+        let all_scans = BTreeSet::from([
+            DiagnosticCode::ShortenLocalCrateImport,
+            DiagnosticCode::PreferModuleImport,
+            DiagnosticCode::InlinePathQualifiedType,
+            DiagnosticCode::ImportsAtTop,
+        ]);
+        for (area_mount, second_library, expected_codes) in [
+            ("mod shared;\n", "", all_scans),
+            ("include!(\"area/shared.rs\");\n", "", BTreeSet::new()),
+            // The first package is scanned before the package that has the include.
+            (
+                "",
+                "include!(\"../../first/src/area/shared.rs\");\n",
+                BTreeSet::new(),
+            ),
+        ] {
+            let temp = tempdir()?;
+            let root = fs::canonicalize(temp.path())?;
+            let area = format!("mod helper;\n{area_mount}");
+            support::write_fixture_files(
+                &root,
+                &[
+                    ("first/src/lib.rs", "mod area;\nmod tools;\n"),
+                    (
+                        "first/src/tools.rs",
+                        "pub(crate) struct Kind;\npub(crate) fn run() {}\n",
+                    ),
+                    ("first/src/area.rs", area.as_str()),
+                    ("first/src/area/helper.rs", "pub(super) struct Item;\n"),
+                    ("first/src/area/shared.rs", SHARED_SOURCE),
+                    ("second/src/lib.rs", second_library),
+                ],
+            )?;
+            let mut selection = fixture_selection(&root.join("first"), &["src/lib.rs"]);
+            let second = fixture_selection(&root.join("second"), &["src/lib.rs"]);
+            selection.package_roots.extend(second.package_roots);
+            selection.packages.extend(second.packages);
+
+            let codes = collect_fixture_syntax_findings(&selection)?
+                .iter()
+                .map(|finding| finding.diagnostic_code)
+                .collect::<BTreeSet<_>>();
+            assert_eq!(codes, expected_codes, "{area_mount}{second_library}");
+        }
+        Ok(())
+    }
+}

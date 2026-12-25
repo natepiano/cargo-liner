@@ -23,6 +23,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+use anyhow::Context;
+use anyhow::Result;
 pub(super) use tempfile::tempdir;
 use walkdir::DirEntry;
 use walkdir::WalkDir;
@@ -67,6 +69,16 @@ impl PubInPath {
             Self::Required => "required",
         }
     }
+}
+
+/// Writes each `(path, text)` of `files` below `root`.
+pub(super) fn write_fixture_files(root: &Path, files: &[(&str, &str)]) -> Result<()> {
+    for (relative_path, text) in files {
+        let path = root.join(relative_path);
+        fs::create_dir_all(path.parent().context("fixture file has no parent")?)?;
+        fs::write(path, text)?;
+    }
+    Ok(())
 }
 
 /// Writes the fixture's `mend.toml` pinning `pub_in_path`. A fixture that needs
