@@ -484,7 +484,7 @@ impl RetentionMaintenance {
             .map(|(reservation_id, error)| {
                 let error = error.to_string();
                 format!(
-                    "{}. Reservation {reservation_id} stays open. The next reconciliation will try again.",
+                    "{}. Reservation {reservation_id} stays open. The next reconciliation tries again only if a HEAD or a pending rewrite still names the commit. Until then, keep a branch on the commit.",
                     error.trim_end_matches('.')
                 )
             })

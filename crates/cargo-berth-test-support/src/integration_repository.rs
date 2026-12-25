@@ -986,6 +986,18 @@ pub fn pending_markers(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Make Git refuse each write of `reference` until the test removes the returned lock.
+///
+/// # Panics
+///
+/// Panics when the lock cannot be written.
+#[must_use]
+pub fn lock_reference(root: &Path, reference: &str) -> PathBuf {
+    let lock = format!(".git/{reference}.lock");
+    write_file(root, &lock, "");
+    root.join(lock)
+}
+
 /// Parse `output`'s standard output as JSON.
 ///
 /// # Panics

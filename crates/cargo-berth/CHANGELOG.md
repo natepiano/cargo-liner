@@ -393,9 +393,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A refused claim no longer prints a wrong direction for a holder that the answer does
   not name. When this work already has an order with that holder, the printed command
   gives that direction. When an earlier answer has no direction, or the orders differ,
-  the command gives `--<before|after>`. Before, it copied the flag of the other holders,
-  so the command could reverse a recorded order. The message of an answer without an
-  order follows the same rule. Before, it gave `--after` for each holder. A refused
+  the command gives `--before-or-after`. This is also the result when no answer names that
+  holder. Before, it copied the flag of the other holders, so the command could reverse a
+  recorded order or give an order that nobody selected. The message of an answer without
+  an order follows the same rule. Before, it gave `--after` for each holder. Replace
+  `--before-or-after` with `--before` or `--after`. `cargo-berth` refuses an unchanged copy,
+  and the text has no characters that a shell uses for files. A refused
   `--defer` answer still gives `--defer` for each holder, because one claim cannot mix
   `--defer` with an order. The printed command keeps `--replace` only when it contradicts
   a recorded order. Before, it always kept `--replace`, so the command could be refused.
@@ -502,12 +505,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   command writes the ref. The commands of the other reservations and a trunk update continue.
   The message names the reservation, the lock file and the step that removes the lock. If only
   the ref keeps the reservation open, its orders and overlaps do not refuse the update. Before,
-  the reservation could end, and then only a branch held the commit (List 6407).
+  the reservation could end, and then only a branch held the commit. The message now tells you
+  to keep a branch on the commit until its ref exists. A refused ref of a usual new commit
+  still stops each command that must record this commit (List 6407).
 - The new commit of a rewrite also gets a ref while the rewrite waits, while Git cannot read its
-  history, and while a rebase is in progress. Before, the reservation could end first. Then
-  no ref of `cargo-berth` held the commit (List 6407).
+  history, and while a rebase is in progress. The same is true for a second amend of the same
+  commit, and for a rewrite that drops the last commit. Before, the reservation could end
+  first. Then no ref of `cargo-berth` held the commit (List 6407).
 - The message about a Git lock file now gives a check before the removal of the file. Make sure
-  that no Git process runs in the repository (List 6407).
+  that no Git process runs in the repository. The message gives the time when the file was
+  written. Before, it gave the age of the file, so the hook repeated the message after each
+  Bash call (List 6407).
 - After an update of a target in `enforce` mode, the journal records the force permit of
   each reservation that landed. Before, one other reservation with a hold and no permit
   stopped all these records, and each permit stayed available. This occurred if the update

@@ -61,6 +61,7 @@ pub(crate) use command::with_spawn_lock;
 pub(crate) use constants::EXECUTE_PERMISSION_BITS;
 pub(crate) use constants::FAILED_MERGES_FILE;
 pub(crate) use constants::GIT_DIR_PREFIX;
+pub(crate) use constants::GIT_IGNORE_MISSING_ARG;
 pub(crate) use constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 pub(crate) use constants::SAVED_MERGES_FILE;
 pub(crate) use discovery::hooks_directory;

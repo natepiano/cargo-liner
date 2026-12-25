@@ -34,8 +34,10 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use answers_fixtures::set_default_answer;
 use answers_fixtures::two_holders_of_the_library;
+use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 
@@ -793,9 +795,10 @@ fn an_answer_naming_one_holder_is_refused_while_another_holder_conflicts() {
     );
 }
 
-/// A partial answer prints a complete command that records an edge to each holder.
+/// A partial answer gives no order for the other holder. The printed command records an edge to
+/// each holder after the caller makes the choice.
 #[test]
-fn incomplete_before_answer_prints_a_complete_executable_claim() {
+fn incomplete_before_answer_prints_a_claim_with_a_choice() {
     let repository = initialized_repository();
     let (_requester_directory, requester) = foreign_worktree(&repository, "requester");
     let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
@@ -817,7 +820,7 @@ fn incomplete_before_answer_prints_a_complete_executable_claim() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --before {} --before {} --overlap-why='-both holders build on this director'\\''s work' --json",
+        "cargo-berth claim --path file:src/lib.rs --before {} --before-or-after {} --overlap-why='-both holders build on this director'\\''s work' --json",
         holders[0], holders[1],
     );
     let message = format!(
@@ -854,7 +857,7 @@ fn incomplete_before_answer_prints_a_complete_executable_claim() {
         &envelope,
     );
 
-    let completed = run_printed_claim(&requester, &envelope);
+    let completed = run_printed_claim_with_choice(&requester, &envelope, "--before");
     let completed_envelope = json_output(&completed);
     assert!(completed.status.success(), "{completed_envelope:#}");
     assert_before_edges(repository.path(), &holders, reason);
@@ -2294,7 +2297,7 @@ fn claim_and_check_refuse_multiple_paths_in_one_argument() {
 
 /// A phase answer keeps its explicit reservation in the command and widens that phase.
 #[test]
-fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
+fn incomplete_named_phase_answer_prints_a_claim_with_a_choice() {
     let repository = initialized_repository();
     let (_requester_directory, requester) = foreign_worktree(&repository, "requester");
     let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
@@ -2335,7 +2338,7 @@ fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --path='-director'\\''s notes.rs' --reservation {phase_id} --run {phase_run} --before {} --before {} --overlap-why='{reason}' --json",
+        "cargo-berth claim --path file:src/lib.rs --path='-director'\\''s notes.rs' --reservation {phase_id} --run {phase_run} --before {} --before-or-after {} --overlap-why='{reason}' --json",
         holders[0], holders[1],
     );
     let message = format!(
@@ -2357,7 +2360,7 @@ fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
         &envelope,
     );
 
-    let completed = run_printed_claim(&requester, &envelope);
+    let completed = run_printed_claim_with_choice(&requester, &envelope, "--before");
     let completed_envelope = json_output(&completed);
     assert!(completed.status.success(), "{completed_envelope:#}");
     assert_eq!(completed_envelope["status"], "widened");
@@ -2429,7 +2432,7 @@ fn incomplete_mixed_answer_prints_a_choice_for_the_missing_holder() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --before {} --after {} --<before|after> {} --overlap-why='{reason}' --json",
+        "cargo-berth claim --path file:src/lib.rs --before {} --after {} --before-or-after {} --overlap-why='{reason}' --json",
         holders[0], holders[1], holders[2],
     );
     let message = format!(
@@ -2454,14 +2457,28 @@ fn incomplete_mixed_answer_prints_a_choice_for_the_missing_holder() {
 
 /// Execute the shell command users copy, substituting only the tested binary's location.
 fn run_printed_claim(root: &Path, envelope: &serde_json::Value) -> Output {
-    let message = envelope["message"].as_str().expect("refusal message");
-    let command = message
+    run_printed_berth(root, printed_claim(envelope), None)
+}
+
+/// Execute the printed command after the caller replaces each choice with `direction`.
+fn run_printed_claim_with_choice(
+    root: &Path,
+    envelope: &serde_json::Value,
+    direction: &str,
+) -> Output {
+    let command = printed_claim(envelope).replace("--before-or-after", direction);
+    run_printed_berth(root, &command, None)
+}
+
+fn printed_claim(envelope: &serde_json::Value) -> &str {
+    envelope["message"]
+        .as_str()
+        .expect("refusal message")
         .split("Run: `")
         .nth(1)
         .expect("complete command")
         .strip_suffix('`')
-        .expect("command terminator");
-    run_printed_berth(root, command, None)
+        .expect("command terminator")
 }
 
 fn run_printed_berth(root: &Path, command: &str, session: Option<&str>) -> Output {
@@ -4655,7 +4672,8 @@ fn incomplete_answer_prints_a_choice_for_a_holder_ordered_both_ways() {
     let envelope =
         refuse_incomplete_answer(&requester_root, &["--before", &ordered_after_requester]);
 
-    let answer = format!("--before {ordered_after_requester} --<before|after> {ordered_both_ways}");
+    let answer =
+        format!("--before {ordered_after_requester} --before-or-after {ordered_both_ways}");
     assert_printed_answer(&envelope, &answer, "");
 }
 
@@ -4676,7 +4694,8 @@ fn incomplete_answer_keeps_replace_for_a_holder_ordered_both_ways() {
         &["--before", &ordered_after_requester, "--replace"],
     );
 
-    let answer = format!("--before {ordered_after_requester} --<before|after> {ordered_both_ways}");
+    let answer =
+        format!("--before {ordered_after_requester} --before-or-after {ordered_both_ways}");
     assert_printed_answer(&envelope, &answer, " --replace");
 }
 
@@ -4698,7 +4717,7 @@ fn incomplete_named_answer_prints_a_choice_for_a_holder_that_a_sibling_ordered()
         &["--reservation", &sibling_id, "--after", &ordered_both_ways],
     );
 
-    let answer = format!("--after {ordered_both_ways} --<before|after> {ordered_after_requester}");
+    let answer = format!("--after {ordered_both_ways} --before-or-after {ordered_after_requester}");
     assert_printed_answer(&envelope, &answer, "");
 }
 
@@ -4726,7 +4745,8 @@ fn incomplete_named_answer_keeps_replace_for_its_own_order() {
         ],
     );
 
-    let answer = format!("--before {ordered_both_ways} --<before|after> {ordered_after_requester}");
+    let answer =
+        format!("--before {ordered_both_ways} --before-or-after {ordered_after_requester}");
     assert_printed_answer(&envelope, &answer, " --replace");
 }
 
@@ -4810,8 +4830,38 @@ fn incomplete_answer_prints_a_choice_after_an_answer_without_a_direction() {
 
     let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
 
-    let answer = format!("--after {named} --<before|after> {unnamed}");
+    let answer = format!("--after {named} --before-or-after {unnamed}");
     assert_printed_answer(&envelope, &answer, "");
+}
+
+/// The place for a choice has no shell characters and is not a flag. A copy that keeps it thus
+/// fails, records no event and makes no file.
+#[test]
+fn an_unchanged_copy_of_a_printed_choice_changes_nothing() {
+    let repository = answers_fixtures::DEFAULT_ANSWERED_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [named, unnamed] = &holders;
+    let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
+    let command = printed_claim(&envelope);
+    assert!(
+        command.contains(&format!(" --before-or-after {unnamed} ")),
+        "{command}"
+    );
+    let journal_before = journal_bytes(repository.path());
+    let files_before = DirectorySnapshot::capture(&requester_root);
+
+    let copied = run_printed_berth(&requester_root, command, None);
+
+    assert_eq!(
+        copied.status.code(),
+        Some(USAGE_ERROR_EXIT_CODE),
+        "{copied:?}"
+    );
+    assert_eq!(journal_bytes(repository.path()), journal_before);
+    assert_eq!(DirectorySnapshot::capture(&requester_root), files_before);
 }
 
 /// An order of a different run in the same worktree gives the new run no direction.
@@ -4826,7 +4876,7 @@ fn incomplete_answer_prints_a_choice_for_a_holder_that_another_run_ordered() {
 
     let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
 
-    let answer = format!("--after {named} --<before|after> {unnamed}");
+    let answer = format!("--after {named} --before-or-after {unnamed}");
     assert_printed_answer(&envelope, &answer, "");
 }
 
@@ -4873,7 +4923,7 @@ fn a_default_answer_prints_the_recorded_order_of_each_holder() {
     assert_eq!(envelope["status"], "answered", "{envelope:#}");
     let message = envelope["message"].as_str().expect("read the answer");
     assert!(
-        message.contains(&format!(" --<before|after> {ordered_both_ways}")),
+        message.contains(&format!(" --before-or-after {ordered_both_ways}")),
         "{message}"
     );
     assert!(
@@ -4908,7 +4958,7 @@ fn a_default_answer_prints_no_choice_when_each_holder_has_one_direction() {
         message.contains(&format!(" --before {first} --after {second} --overlap-why")),
         "{message}"
     );
-    assert!(!message.contains("--<before|after>"), "{message}");
+    assert!(!message.contains("--before-or-after"), "{message}");
 }
 
 /// The holder and edge id one recorded holder or one board hold names.
@@ -4943,7 +4993,7 @@ fn a_default_answer_names_the_claim_that_acquires_with_every_holder() {
     let message = envelope["message"].as_str().expect("read the answer");
     let [first, second] = &holders;
     let command = format!(
-        "`cargo-berth claim --head <phase start> --<before|after> {first} --<before|after> {second} --overlap-why \"<reason>\" --path <file> ... --json`."
+        "`cargo-berth claim --head <phase start> --before-or-after {first} --before-or-after {second} --overlap-why \"<reason>\" --path <file> ... --json`."
     );
     assert!(
         message.contains("this worktree may edit those paths"),

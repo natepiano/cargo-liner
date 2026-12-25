@@ -197,6 +197,8 @@ A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for e
 - A checkpoint read reads the files of the new commits, and starts one `rev-list` for each sibling that holds such a file.
 - A pass without a stopped rewrite has no second comparison.
 - The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
+- Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
+- To find the new commits, a pass uses the phases that it already read. For each outstanding reservation with a protected tip or a commit ref that it did not read, it starts one `rev-list`. It also reads the refs of the reservations one time, in the process. Both occur only while a marker is pending.
 - The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
 
 ## How it works

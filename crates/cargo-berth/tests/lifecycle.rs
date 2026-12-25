@@ -1030,6 +1030,16 @@ fn a_refused_ref_stops_no_command_of_another_reservation() {
 }
 
 #[test]
+fn an_edit_of_a_free_file_continues_beside_a_refused_ref() {
+    reanchoring::an_edit_of_a_free_file_continues_beside_a_refused_ref();
+}
+
+#[test]
+fn an_old_unchanged_reservation_stays_open_beside_a_refused_ref() {
+    reanchoring::an_old_unchanged_reservation_stays_open_beside_a_refused_ref();
+}
+
+#[test]
 fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
     reanchoring::a_refused_ref_puts_no_end_of_its_reservation_in_the_journal();
 }
@@ -1057,6 +1067,31 @@ fn an_unreadable_history_does_not_lose_an_amended_commit() {
 #[test]
 fn a_second_amend_of_the_protected_commit_does_not_lose_its_commit() {
     reanchoring::a_second_amend_of_the_protected_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend() {
+    reanchoring::a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend();
+}
+
+#[test]
+fn a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit() {
+    reanchoring::a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit();
+}
+
+#[test]
+fn an_amend_of_a_rebased_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_rebased_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_refused_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_refused_commit_does_not_lose_its_commit();
 }
 
 #[test]
@@ -2559,6 +2594,27 @@ fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Model old owner activity without sleeping or changing production clocks.
+fn age_claims(root: &Path) {
+    let rewritten = journal_events(root)
+        .into_iter()
+        .map(|mut event| {
+            if event["op"] == "claim" || event["op"] == "checkpoint" {
+                event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
+            }
+            serde_json::to_string(&event).expect("event should serialize")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join(JOURNAL_PATH), format!("{rewritten}\n")).expect("journal should rewrite");
+    for name in ["reservations.json", "replay-checkpoint.json"] {
+        let path = root.join(".git/cargo-berth").join(name);
+        if path.exists() {
+            fs::remove_file(path).expect("derived replay cache should clear");
+        }
+    }
+}
+
 fn last_claim_event(repository_root: &Path) -> serde_json::Value {
     journal_events(repository_root)
         .into_iter()
@@ -2655,6 +2711,7 @@ mod merge_extent {
     use cargo_berth_test_support::berth_command;
     use cargo_berth_test_support::claim_id;
     use cargo_berth_test_support::is_merge_extent_observation;
+    use cargo_berth_test_support::lock_reference;
     use cargo_berth_test_support::observes_merge_extent_of;
     use cargo_berth_test_support::spawn_hook_verb;
     use serde_json::Value;
@@ -2670,6 +2727,7 @@ mod merge_extent {
     use super::RETENTION_REF_PREFIX;
     use super::SESSION_MAPPING_PATH;
     use super::THIRD_RUN;
+    use super::age_claims;
     use super::integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX;
@@ -10841,6 +10899,36 @@ mod merge_extent {
         );
     }
 
+    /// No record names the new HEAD, because no reservation can hold its file. A lock stops its
+    /// ref, but the board continues and names the lock. After the lock goes, the next board writes
+    /// the ref.
+    #[test]
+    fn a_refused_ref_of_an_unrecorded_head_does_not_stop_the_board() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run_without_hooks(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run_without_hooks(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let reference = format!("refs/cargo-berth/heads/{id}/{later}");
+        let lock = lock_reference(fixture.trunk(), &reference);
+
+        let observed = board(fixture.trunk());
+        assert_message_names(
+            &observed,
+            &[
+                &format!("{reference}.lock"),
+                &format!("Reservation {id} stays open"),
+            ],
+        );
+        assert!(!kept_commits(&fixture, &id).contains(&later));
+
+        fs::remove_file(lock).expect("fixture removes its own lock");
+        board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+    }
+
     /// The answer has the same status and holder as for each other overlap. Its message names the
     /// command that gives the proof.
     #[test]
@@ -11552,27 +11640,6 @@ mod merge_extent {
             "{observed}"
         );
         observed
-    }
-
-    /// Model old owner activity without sleeping or changing production clocks.
-    fn age_claims(root: &Path) {
-        let rewritten = events(root)
-            .into_iter()
-            .map(|mut event| {
-                if event["op"] == "claim" || event["op"] == "checkpoint" {
-                    event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
-                }
-                serde_json::to_string(&event).expect("event should serialize")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(root.join(JOURNAL), format!("{rewritten}\n")).expect("journal should rewrite");
-        for name in ["reservations.json", "replay-checkpoint.json"] {
-            let path = root.join(".git/cargo-berth").join(name);
-            if path.exists() {
-                fs::remove_file(path).expect("derived replay cache should clear");
-            }
-        }
     }
 
     /// A completed observation that proved emptiness stays proof after a later observation fails,

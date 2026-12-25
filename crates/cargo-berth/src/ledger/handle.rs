@@ -3269,13 +3269,10 @@ mod tests {
         };
         assert_eq!(EXTRA_OPERATIONS.take(), Vec::<JournalOperation>::new());
         let message = error.to_string();
-        let (age, details) = message
-            .split_once("(age: ")
-            .ok_or("missing age")?
-            .1
-            .split_once(" seconds; ")
-            .ok_or("missing holders")?;
-        let seconds = age.parse::<f64>()?;
+        let written = crate::ids::RecordedAt::at(fs::metadata(&lock)?.modified()?);
+        let (_, details) = message
+            .split_once(&format!("(written: {written}; "))
+            .ok_or("missing lock time")?;
         let holders = if details.starts_with("no process holds it)") {
             "no process holds it"
         } else {
@@ -3288,7 +3285,7 @@ mod tests {
         assert_eq!(
             message,
             format!(
-                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} (age: {seconds:.3} seconds; {advice}",
+                "Cannot write the recorded HEAD reference {reference} at {}: Git refused the update because {} (written: {written}; {advice}",
                 root.display(),
                 lock.display()
             )

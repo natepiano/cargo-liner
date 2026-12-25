@@ -724,13 +724,14 @@ When a new claim records only answers, its message says that this worktree may
 edit those paths. The message gives the command form that acquires a reservation.
 
 ```text
-cargo-berth claim --head <phase start> --<before|after> <holder-id> --overlap-why "<reason>" --path <file> ... --json
+cargo-berth claim --head <phase start> --before-or-after <holder-id> --overlap-why "<reason>" --path <file> ... --json
 ```
 
 The message fills in one order argument for each holder ID.
 The argument is `--before` or `--after` when this work already has that order with the holder.
-In each other case the message prints `--<before|after>`. This includes a holder with recorded orders in both directions.
-Select `--before` if this work must precede the holder, or `--after` if it must follow.
+In each other case the message prints `--before-or-after`. This includes a holder with recorded orders in both directions.
+`--before-or-after` is a place for a choice, and `cargo-berth` refuses it as an unknown flag.
+Replace it with `--before` if this work must precede the holder, or `--after` if it must follow.
 Supply the phase-start commit, the overlap reason, and the paths.
 
 ## Initialization enrollment report

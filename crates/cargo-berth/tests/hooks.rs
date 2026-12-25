@@ -65,6 +65,7 @@ use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::capture_git_trace;
 use cargo_berth_test_support::git_command;
+use cargo_berth_test_support::lock_reference;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
@@ -4800,6 +4801,39 @@ fn a_new_incident_ends_the_quiet_note() -> TestResult {
         "{stated:?}"
     );
     assert_foreign_files(&stated, &["path-0.rs", "second.rs"])
+}
+
+/// Git refuses the ref of a commit that no record names. The first Bash call gives the notice. The
+/// next call also makes a complete check, but the same lock gives no second notice.
+#[test]
+fn a_refused_ref_is_stated_one_time_for_its_lock() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let root = incursion.repository.path();
+    let holder = root.join(FIRST_HOLDER_WORKTREE);
+    let id = &incursion.incidents[0].foreign_reservation_id;
+    let file = r"bad\name.rs";
+    fs::write(holder.join(file), "// later work\n")?;
+    GIT.run_without_hooks(&holder, ["--literal-pathspecs", "add", file]);
+    GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "later work"]);
+    let later = GIT.stdout(&holder, ["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{later}");
+    let lock = lock_reference(root, &reference);
+    let entered = incursion.straying_root.join("path-0.rs");
+
+    fs::write(&entered, "// first change\n")?;
+    let first = incursion.report_another_bash_call()?;
+    let notice = String::from_utf8_lossy(&first.stdout);
+    for fact in [
+        &format!("{reference}.lock"),
+        &format!("Reservation {id} stays open"),
+    ] {
+        assert!(notice.contains(fact), "{fact} is not in: {notice}");
+    }
+
+    fs::write(&entered, "// second change\n")?;
+    let second = incursion.report_another_bash_call()?;
+    assert!(lock.exists(), "the same lock should still refuse the ref");
+    assert_quiet_post_tool_use(&second)
 }
 
 #[test]

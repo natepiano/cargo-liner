@@ -1904,7 +1904,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         .strip_suffix(". The next reconciliation will retry the deletion.")
         .expect("retry");
     assert!(diagnostic.starts_with(&format!(
-        "git ref write refused by lock {} (age: ",
+        "git ref write refused by lock {} (written: ",
         lock.canonicalize().expect("lock path").display()
     )));
     assert_eq!(

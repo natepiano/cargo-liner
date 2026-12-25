@@ -13,8 +13,6 @@ use std::path::PathBuf;
 use std::str::Utf8Error;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::time::Duration;
-use std::time::SystemTime;
 
 use super::command::GitReply;
 use super::constants::GIT_LOCK_EXTENSION;
@@ -27,6 +25,7 @@ use super::constants::PROCESS_DIRECTORY;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::InvalidReservationScopePath;
+use crate::ids::RecordedAt;
 use crate::ids::ReservationScopePath;
 use crate::ledger::FullRefName;
 use crate::scope::PathCaseError;
@@ -463,14 +462,18 @@ impl GitError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GitLockRefusal {
     path:       PathBuf,
-    age:        GitLockAge,
+    written:    GitLockTime,
     holders:    OnceLock<GitLockHolders>,
     diagnostic: String,
 }
 
+/// The time of the last write of the lock file.
+///
+/// The time stays the same until a different lock replaces the file. An agent thus receives the
+/// line about this lock again only if the holders of the lock change. An age makes each line new.
 #[derive(Clone, Debug, Eq, PartialEq)]
-enum GitLockAge {
-    Observed(Duration),
+enum GitLockTime {
+    Observed(RecordedAt),
     Unavailable,
 }
 
@@ -500,12 +503,12 @@ impl GitLockRefusal {
     fn fmt_lock(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "{} (age: ",
+            "{} (written: ",
             redact_git_stderr(&self.path.to_string_lossy())
         )?;
-        match self.age {
-            GitLockAge::Observed(age) => write!(formatter, "{:.3} seconds", age.as_secs_f64())?,
-            GitLockAge::Unavailable => formatter.write_str("unavailable")?,
+        match &self.written {
+            GitLockTime::Observed(time) => write!(formatter, "{time}")?,
+            GitLockTime::Unavailable => formatter.write_str("unavailable")?,
         }
         formatter.write_str("; ")?;
         match self.holders.get_or_init(|| git_lock_holders(&self.path)) {
@@ -558,14 +561,14 @@ fn ref_write_failure(repository_root: &Path, reply: &GitReply) -> GitError {
         });
     if let Some(quoted) = lock_path {
         let path = repository_root.join(quoted);
-        let age = std::fs::metadata(&path)
-            .ok()
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-            .map_or(GitLockAge::Unavailable, GitLockAge::Observed);
+        let written = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .map_or(GitLockTime::Unavailable, |time| {
+                GitLockTime::Observed(RecordedAt::at(time))
+            });
         return GitError::LockRefused(Box::new(GitLockRefusal {
             path,
-            age,
+            written,
             holders: OnceLock::new(),
             diagnostic,
         }));
@@ -759,7 +762,9 @@ mod tests {
     fn blocked_update(holders: GitLockHolders) -> GitError {
         GitError::RecordedHeadUpdateBlocked(Box::new(super::GitLockRefusal {
             path:       "/repo/HEAD.lock".into(),
-            age:        super::GitLockAge::Observed(std::time::Duration::from_millis(1250)),
+            written:    super::GitLockTime::Observed(super::RecordedAt::at(
+                std::time::UNIX_EPOCH + std::time::Duration::from_millis(1250),
+            )),
             holders:    holders.into(),
             diagnostic: String::from("File exists"),
         }))
@@ -769,7 +774,7 @@ mod tests {
     fn blocked_update_names_the_processes_that_hold_the_lock() {
         assert_eq!(
             blocked_update(GitLockHolders::OpenByProcesses(vec![42, 73])).to_string(),
-            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; held open by processes [42, 73]) exists. Run the command again after these processes end."
+            "Git refused the update because /repo/HEAD.lock (written: 1970-01-01T00:00:01.250Z; held open by processes [42, 73]) exists. Run the command again after these processes end."
         );
     }
 
@@ -782,7 +787,7 @@ mod tests {
             assert_eq!(
                 blocked_update(holders).to_string(),
                 format!(
-                    "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; {state}) exists. Make sure that no Git process runs in this repository. Then remove /repo/HEAD.lock and run the command again."
+                    "Git refused the update because /repo/HEAD.lock (written: 1970-01-01T00:00:01.250Z; {state}) exists. Make sure that no Git process runs in this repository. Then remove /repo/HEAD.lock and run the command again."
                 )
             );
         }

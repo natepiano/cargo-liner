@@ -216,7 +216,7 @@ pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
 /// Print the complete reference name from `for-each-ref`.
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Continue a revision walk when one supplied object cannot be resolved.
-pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
+pub(crate) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
 /// Show each submodule change, also when the configuration hides it.
 pub(super) const GIT_IGNORE_NO_SUBMODULES_ARG: &str = "--ignore-submodules=none";
 /// Ask `merge-base` to test commit ancestry.

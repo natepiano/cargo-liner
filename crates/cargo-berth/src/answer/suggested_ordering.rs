@@ -18,11 +18,15 @@ pub(crate) enum SuggestedOrdering {
 
 impl SuggestedOrdering {
     /// The flag as the command prints it.
+    ///
+    /// `cargo-berth` has no flag `--before-or-after`, so it refuses an unchanged copy of the
+    /// command. The flag has no shell characters. A shell reads `<` and `>` as redirections, and an
+    /// unchanged copy can then make a file.
     pub(crate) const fn argument(self) -> &'static str {
         match self {
             Self::Before => "--before",
             Self::After => "--after",
-            Self::Choose => "--<before|after>",
+            Self::Choose => "--before-or-after",
         }
     }
 }
