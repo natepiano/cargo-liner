@@ -73,7 +73,7 @@ pub(crate) fn read(
 
 pub(super) struct ItemReader<'a> {
     pub(super) tokens:  &'a [Token],
-    words:              Vec<String>,
+    pub(super) words:   Vec<String>,
     ends:               BTreeMap<usize, usize>,
     pub(super) openers: BTreeMap<usize, usize>,
     attributes:         BTreeMap<usize, usize>,
