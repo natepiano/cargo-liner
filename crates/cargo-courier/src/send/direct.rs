@@ -222,6 +222,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
+    use std::thread;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -239,6 +240,7 @@ mod tests {
     use super::SubmitResult;
     use crate::budget::Deadline;
     use crate::config::Settings;
+    use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::NativeId;
     use crate::identity::Priority;
     use crate::mailbox::delivery_tests::Proof;
@@ -328,6 +330,14 @@ mod tests {
         }
     }
 
+    /// A budget with bytes and with no time.
+    fn passed() -> Budget {
+        Budget {
+            deadline: Deadline::after(Duration::ZERO),
+            ..budget(100)
+        }
+    }
+
     #[test]
     fn the_checks_continue_until_the_first_match() {
         let scene = Scene::new();
@@ -348,7 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn the_checks_end_when_no_byte_is_left() {
+    fn the_checks_end_when_no_byte_or_no_time_is_left() {
         let scene = Scene::new();
         let checks = AtomicUsize::new(0);
         let transport = ScriptedTransport {
@@ -357,14 +367,41 @@ mod tests {
             },
             ..ScriptedTransport::new()
         };
-        // The lookup before the write uses one byte, and each check uses one byte.
-        for (bytes, expected) in [(4, 3), (1, 0)] {
+        // The lookup before the write uses one byte, and each check uses one byte. A message that
+        // went out has one check also after the deadline.
+        for (limits, expected) in [(budget(4), 3), (budget(1), 0), (passed(), 1)] {
             checks.store(0, Ordering::Relaxed);
-            let result = scene.deliver(&transport, || Ok(conversation("a")), budget(bytes));
+            let result = scene.deliver(&transport, || Ok(conversation("a")), limits);
             assert_eq!(result.unwrap(), UNPROVEN);
             assert_eq!(checks.load(Ordering::Relaxed), expected);
         }
-        assert_eq!(transport.count(), 2);
+        assert_eq!(transport.count(), 3);
+    }
+
+    #[test]
+    fn a_deadline_that_passes_during_a_check_ends_the_checks() {
+        let scene = Scene::new();
+        let checks = AtomicUsize::new(0);
+        let transport = ScriptedTransport {
+            // The loop reads the deadline again at each turn, so the deadline must pass after the
+            // start of the loop. The wait makes it pass during the first check. A deadline that
+            // passes sooner gives the same result.
+            on_check: &|_, limits| {
+                checks.fetch_add(1, Ordering::Relaxed);
+                if let Ok(remaining) = limits.deadline.remaining() {
+                    thread::sleep(remaining);
+                }
+            },
+            ..ScriptedTransport::new()
+        };
+        let limits = Budget {
+            deadline: Deadline::after(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
+            ..budget(100)
+        };
+        let result = scene.deliver(&transport, || Ok(conversation("a")), limits);
+        assert_eq!(result.unwrap(), UNPROVEN);
+        assert_eq!(checks.load(Ordering::Relaxed), 1);
+        assert_eq!(transport.count(), 1);
     }
 
     #[test]
@@ -447,11 +484,7 @@ mod tests {
         scene.settings.slots.urgent = 1;
         let slot = scene.slots.take(Priority::Urgent, &scene.settings).unwrap();
         let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-        let passed = Budget {
-            deadline: Deadline::after(Duration::ZERO),
-            ..budget(100)
-        };
-        let result = scene.deliver(&transport, || Ok(conversation("a")), passed);
+        let result = scene.deliver(&transport, || Ok(conversation("a")), passed());
         assert_eq!(result.unwrap_err().to_string(), "each slot is in use");
         assert_eq!(transport.count(), 0);
 

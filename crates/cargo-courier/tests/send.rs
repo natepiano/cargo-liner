@@ -26,7 +26,6 @@ use std::process::Stdio;
 use std::str;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -737,13 +736,12 @@ fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
 }
 
 #[test]
-fn a_direct_message_with_no_receipt_is_uncertain_at_the_deadline() -> io::Result<()> {
-    let machine = machine(&format!("{CLAUDE_ON}courier.urgent.total_seconds=1\n"))?;
+fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
-    let start = Instant::now();
-    let (result, _) = send_through(&peers, urgent(&machine, "text"), Recording::Missing)?;
-    let elapsed = start.elapsed();
-    result.assert((
+    let command = urgent(&machine, "text");
+    let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
+    SendResult::read(&output)?.assert((
         ["PENDING", "the delivery is uncertain"],
         [
             None,
@@ -751,8 +749,11 @@ fn a_direct_message_with_no_receipt_is_uncertain_at_the_deadline() -> io::Result
             Some("do not send again; ask the recipient. status has no record of direct mail"),
         ],
     ));
-    // The checks continue until the deadline. Its last 50 ms stay free for the shutdown.
-    assert!(elapsed >= Duration::from_millis(950), "{elapsed:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the record of the conversation is shorter than before"),
+        "{stderr}"
+    );
     peers.assert_no_arrival();
     assert_nothing_stored(&machine)
 }
@@ -827,7 +828,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
         SSH,
         &answers(&headers, "", &reply(json!({ "result": "no_record" }))),
     )?;
-    let result = send(&machines.here, "builder", "text", &["--timeout", "7"])?;
+    let result = send(&machines.here, "builder", "text", &["--timeout", "29"])?;
     result.assert((
         [
             "PENDING",
@@ -837,7 +838,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
             None,
             Some("unknown"),
             Some(
-                "ask with status after 7 seconds; no record then means that the message is not \
+                "ask with status after 29 seconds; no record then means that the message is not \
                  stored",
             ),
         ],
@@ -847,7 +848,7 @@ fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
     assert_eq!(kinds(&headers), ["new", "retry"]);
     // The first request got no more time than the result says.
     let given = headers[0]["remaining"]["milliseconds"].as_u64();
-    assert!(given.is_some_and(|given| given <= 7_000), "{given:?}");
+    assert!(given.is_some_and(|given| given <= 29_000), "{given:?}");
     assert_eq!(machines.there.pending(BUILDER)?, Vec::<PathBuf>::new());
     Ok(())
 }
