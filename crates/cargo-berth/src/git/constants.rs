@@ -1,8 +1,22 @@
 //! Named git command, flag, reference, and status spellings.
 
+use std::time::Duration;
+
 // Environment names, values, and inherited read policy.
 /// Keep internally spawned hooks on this berth executable unless the caller selected another.
 pub(super) const BERTH_EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
+
+/// The `ssh` command line of Git when no selector names one.
+pub(super) const DEFAULT_SSH_COMMAND: &str = "ssh";
+
+/// Selector for the program that asks for a password. An empty value selects none.
+pub(super) const GIT_ASKPASS_ENVIRONMENT: &str = "GIT_ASKPASS";
+
+/// Selector that ignores the system attributes file.
+pub(super) const GIT_ATTR_NOSYSTEM_ENVIRONMENT: &str = "GIT_ATTR_NOSYSTEM";
+
+/// Selector for the tree that Git reads attributes from.
+pub(super) const GIT_ATTR_SOURCE_ENVIRONMENT: &str = "GIT_ATTR_SOURCE";
 
 /// Number of inherited configuration overlay entries.
 pub(super) const GIT_CONFIG_COUNT_ENVIRONMENT: &str = "GIT_CONFIG_COUNT";
@@ -38,8 +52,8 @@ pub(super) const GIT_INHERITED_READ_ENVIRONMENT: [&str; 20] = [
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
-    "GIT_ATTR_NOSYSTEM",
-    "GIT_ATTR_SOURCE",
+    GIT_ATTR_NOSYSTEM_ENVIRONMENT,
+    GIT_ATTR_SOURCE_ENVIRONMENT,
     "GIT_EXTERNAL_DIFF",
 ];
 
@@ -55,9 +69,30 @@ pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
     "GIT_PREFIX",
 ];
 
+/// Selectors for the `ssh` command line and the `ssh` program of Git.
+pub(super) const GIT_SSH_COMMAND_ENVIRONMENT: &str = "GIT_SSH_COMMAND";
+pub(super) const GIT_SSH_ENVIRONMENT: &str = "GIT_SSH";
+
+/// Selector for interactive credential prompts.
+pub(super) const GIT_TERMINAL_PROMPT_ENVIRONMENT: &str = "GIT_TERMINAL_PROMPT";
+
+/// Selector for the use of a password program by `ssh`.
+pub(super) const SSH_ASKPASS_REQUIRE_ENVIRONMENT: &str = "SSH_ASKPASS_REQUIRE";
+
 include!("constants/child.rs");
 
-// Configuration spellings: `GIT_BRANCH_CONFIGURATION_SECTION` through `GIT_SPLIT_INDEX_KEY`.
+// commit graph
+/// The number of commits that one word of a `CommitBits` holds.
+pub(super) const COMMITS_PER_WORD: usize = 64;
+/// The most commits that one path log names with `^`. The system limits the length of a command
+/// line, so a longer list could stop the log with an error.
+pub(super) const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
+
+// Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SSH_COMMAND_CONFIG_KEY`.
+/// File with the attributes of the user.
+pub(super) const GIT_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
+/// Commit or tree that Git reads attributes from.
+pub(super) const GIT_ATTRIBUTES_TREE_KEY: &str = "attr.tree";
 /// Configuration section for branch tracking rules.
 pub(super) const GIT_BRANCH_CONFIGURATION_SECTION: &str = "branch";
 /// Branch upstream merge reference key.
@@ -71,36 +106,63 @@ pub(super) const GIT_CONFIG_FALSE_VALUE: &str = "false";
 pub(super) const GIT_CONFIG_ZERO_VALUE: &str = "0";
 /// Filesystem monitor configuration.
 pub(super) const GIT_FILESYSTEM_MONITOR_KEY: &str = "core.fsmonitor";
+/// Keys that name the followed branch of each local branch, and the address of each remote.
+pub(super) const GIT_FOLLOWED_BRANCH_KEY_PATTERN: &str =
+    r"^(branch\..*\.(remote|merge)|remote\..*\.url)$";
 /// Automatic garbage collection configuration.
 pub(super) const GIT_GC_AUTO_KEY: &str = "gc.auto";
 /// Remote name for the same repository.
 pub(super) const GIT_LOCAL_REMOTE_VALUE: &str = ".";
 /// Automatic maintenance configuration.
 pub(super) const GIT_MAINTENANCE_AUTO_KEY: &str = "maintenance.auto";
+/// Setting that makes a merge start the filter programs of the user.
+pub(super) const GIT_MERGE_RENORMALIZE_KEY: &str = "merge.renormalize";
 /// Repository object hash configuration.
 pub(super) const GIT_OBJECT_FORMAT_KEY: &str = "extensions.objectFormat";
 /// Reftable reference storage format.
 pub(super) const GIT_REFTABLE_STORAGE_VALUE: &str = "reftable";
 /// Repository reference storage configuration.
 pub(super) const GIT_REF_STORAGE_KEY: &str = "extensions.refStorage";
+/// Remote address key.
+pub(super) const GIT_REMOTE_ADDRESS_KEY: &str = "url";
+/// Configuration section for remotes.
+pub(super) const GIT_REMOTE_CONFIGURATION_SECTION: &str = "remote";
 /// SHA-256 object hash format.
 pub(super) const GIT_SHA256_OBJECT_FORMAT_VALUE: &str = "sha256";
 /// Sparse checkout configuration.
 pub(super) const GIT_SPARSE_CHECKOUT_KEY: &str = "core.sparseCheckout";
 /// Split index configuration.
 pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
+/// The `ssh` command line of Git.
+pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
 
-// File-mode bits: `GIT_FILE_TYPE_MASK`.
+// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_NO_MERGE_BASE_EXIT_CODE`.
+/// Git's documented result when `merge-tree` completes without conflicts.
+pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
+/// Git's documented result when `merge-tree` writes a tree containing conflicts.
+pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
+/// Git's documented result when `merge-base --is-ancestor` finds no ancestry.
+pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
+/// Git's documented result when two commits have no merge base.
+pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
+
+// File-mode bits: `EXECUTE_PERMISSION_BITS` through `GIT_FILE_TYPE_MASK`.
+/// Execute permission of the owner, the group and the other users.
+pub(crate) const EXECUTE_PERMISSION_BITS: u32 = 0o111;
 /// Bits distinguishing regular files, symlinks, trees and gitlinks.
 pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 
 // Git subcommands
 /// The `cat-file` subcommand.
 pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";
+/// Read the configuration.
+pub(super) const GIT_CONFIG_COMMAND: &str = "config";
 /// The `diff` subcommand.
 pub(super) const GIT_DIFF_COMMAND: &str = "diff";
 /// The `diff-tree` subcommand.
 pub(super) const GIT_DIFF_TREE_COMMAND: &str = "diff-tree";
+/// The `fetch` subcommand.
+pub(super) const GIT_FETCH_COMMAND: &str = "fetch";
 /// The `for-each-ref` subcommand.
 pub(super) const GIT_FOR_EACH_REF_COMMAND: &str = "for-each-ref";
 /// The `log` subcommand.
@@ -122,16 +184,25 @@ pub(super) const GIT_UPDATE_REF_COMMAND: &str = "update-ref";
 /// The `worktree` subcommand.
 pub(super) const GIT_WORKTREE_COMMAND: &str = "worktree";
 
-// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `GIT_WORKTREE_LIST_ARG`.
+// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `SSH_BATCH_MODE_ARG`.
 /// Ask `cat-file` to classify one object per input line.
 /// Ask `cat-file` for the resolved object id and object type of each input expression.
 pub(super) const GIT_BATCH_CHECK_OBJECT_FORMAT_ARG: &str =
     "--batch-check=%(objectname) %(objecttype)";
+/// Select the commits of all local branches.
+pub(super) const GIT_BRANCHES_ARG: &str = "--branches";
+/// Print each local branch with its upstream.
+pub(super) const GIT_BRANCH_UPSTREAM_FORMAT_ARG: &str = "--format=%(refname)%00%(upstream)";
 /// Compare the index with the selected commit.
 pub(super) const GIT_CACHED_ARG: &str = "--cached";
 /// Mark commits that have a patch-equivalent on the other side of a symmetric difference.
 pub(super) const GIT_CHERRY_MARK_ARG: &str = "--cherry-mark";
-/// Ask `rev-parse` for the shared administrative directory.
+/// Show a merge path only when no parent has its result.
+pub(super) const GIT_COMBINED_MERGE_DIFF_ARG: &str = "--diff-merges=combined";
+/// Read the value of one configuration key.
+pub(super) const GIT_CONFIG_GET_ARG: &str = "--get";
+/// Read each configuration key that matches a pattern.
+pub(super) const GIT_CONFIG_GET_REGEXP_ARG: &str = "--get-regexp";
 /// Report only the number of selected commits.
 pub(super) const GIT_COUNT_ARG: &str = "--count";
 /// Show a merge path only when its result differs from every parent.
@@ -140,6 +211,10 @@ pub(super) const GIT_DENSE_COMBINED_ARG: &str = "--diff-merges=dense-combined";
 pub(super) const GIT_FIRST_PARENT_ARG: &str = "--first-parent";
 /// List merge changes against the first parent.
 pub(super) const GIT_FIRST_PARENT_MERGE_DIFF_ARG: &str = "--diff-merges=first-parent";
+/// Keep each commit that touches a path, also when a merge gives the path the same content again.
+pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
+/// Print the complete reference name from `for-each-ref`.
+pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Continue a revision walk when one supplied object cannot be resolved.
 pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
 /// Delimit incursion-log commit fields with NUL and start each record with NUL.
@@ -151,58 +226,100 @@ pub(super) const GIT_LEFT_RIGHT_ARG: &str = "--left-right";
 pub(super) const GIT_MAX_COUNT_ARG_PREFIX: &str = "--max-count=";
 /// Read only the newest reflog entry.
 pub(super) const GIT_MAX_COUNT_ONE_ARG: &str = "--max-count=1";
+/// Supply an explicit merge base to `merge-tree`.
+pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
+/// Compare a merge commit with each of its parents.
+///
+/// The short form `-m` takes its format from `log.diffMerges`, which can hide a merge.
+pub(super) const GIT_MERGE_DIFF_PER_PARENT_ARG: &str = "--diff-merges=separate";
+/// Ask `merge-tree` for its messages.
+pub(super) const GIT_MESSAGES_ARG: &str = "--messages";
 /// Print only affected repository paths.
 pub(super) const GIT_NAME_ONLY_ARG: &str = "--name-only";
 /// Print each affected repository path with its change status.
 pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
-/// Print the complete reference name from `for-each-ref`.
-pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
-/// Supply an explicit merge base to `merge-tree`.
-pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
+/// Print each object ID in full.
+pub(super) const GIT_NO_ABBREV_ARG: &str = "--no-abbrev";
+/// Do not start maintenance after a fetch.
+pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
+/// Keep the output of `color.ui` out of a parsed patch.
+pub(super) const GIT_NO_COLOR_ARG: &str = "--no-color";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
+/// Do not start the diff program of the user.
+pub(super) const GIT_NO_EXTERNAL_DIFF_ARG: &str = "--no-ext-diff";
+/// Do not follow a file through a rename.
+pub(super) const GIT_NO_FOLLOW_ARG: &str = "--no-follow";
 /// Omit merge commits, which carry no patch of their own to compare.
 pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
 pub(super) const GIT_NO_MESSAGES_ARG: &str = "--no-messages";
+/// Do not fetch submodules.
+pub(super) const GIT_NO_RECURSE_SUBMODULES_ARG: &str = "--no-recurse-submodules";
 /// Compare renames as their deletion and addition patches.
 pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
+/// Leave out the signature check of each commit.
+pub(super) const GIT_NO_SHOW_SIGNATURE_ARG: &str = "--no-show-signature";
+/// Do not fetch tags.
+pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
+/// Do not start the text conversion program of the user.
+pub(super) const GIT_NO_TEXT_CONVERSION_ARG: &str = "--no-textconv";
+/// Leave `FETCH_HEAD` unchanged.
+pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
+/// Exclude the commits of each later revision from a revision walk.
+pub(super) const GIT_NOT_ARG: &str = "--not";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.
 pub(super) const GIT_NUL_TERMINATED_ARG: &str = "-z";
 /// Find one common ancestor across every supplied commit.
 /// Print each selected commit with its direct parents.
 pub(super) const GIT_PARENTS_ARG: &str = "--parents";
-/// Ask `rev-parse` to resolve its path result to an absolute path.
-pub(super) const GIT_PATH_FORMAT_ABSOLUTE_ARG: &str = "--path-format=absolute";
-/// Ask `rev-parse` to resolve a repository path after configuration overrides.
-pub(super) const GIT_PATH_ARG: &str = "--git-path";
+/// Print the patch of each selected commit.
+pub(super) const GIT_PATCH_ARG: &str = "--patch";
 /// Separate revision arguments from repository pathspecs.
 pub(super) const GIT_PATHSPEC_SEPARATOR: &str = "--";
+/// Ask `rev-parse` to resolve a repository path after configuration overrides.
+pub(super) const GIT_PATH_ARG: &str = "--git-path";
+/// Ask `rev-parse` to resolve its path result to an absolute path.
+pub(super) const GIT_PATH_FORMAT_ABSOLUTE_ARG: &str = "--path-format=absolute";
 /// Prefix a `for-each-ref` object-tip filter.
 pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 /// Request a stable machine-readable worktree listing.
 pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
+/// Suppress progress output.
+pub(super) const GIT_QUIET_ARG: &str = "--quiet";
+/// Print the modes, the object IDs and the status of each changed path.
+pub(super) const GIT_RAW_ARG: &str = "--raw";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
-/// List a revision walk oldest first.
-pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
-/// Compare a parentless commit with the empty tree.
-pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Show entries from the named reflog.
 pub(super) const GIT_REFLOG_SHOW_ARG: &str = "show";
 /// Print only each reflog entry's subject.
 pub(super) const GIT_REFLOG_SUBJECT_FORMAT_ARG: &str = "--format=%gs";
-/// Ask `rev-parse` for the repository worktree root.
+/// Print the remote of the upstream, the branch on that remote and its local copy.
+pub(super) const GIT_REMOTE_BRANCH_FORMAT_ARG: &str =
+    "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)";
+/// List a revision walk oldest first.
+pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
+/// Compare a parentless commit with the empty tree.
+pub(super) const GIT_ROOT_ARG: &str = "--root";
+/// Print a submodule change as its two commits.
+pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
 pub(super) const GIT_STRATEGY_OPTION_NO_RENAMES_ARG: &str = "-Xno-renames";
-/// Ask `merge-tree` to write its result tree object.
-pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
+/// Take the lines of the first merged commit where the two commits conflict.
+pub(super) const GIT_STRATEGY_OPTION_OURS_ARG: &str = "-Xours";
+/// Print three context lines, also when `diff.context` has another number.
+pub(super) const GIT_THREE_CONTEXT_LINES_ARG: &str = "--unified=3";
 /// List registered worktrees.
 pub(super) const GIT_WORKTREE_LIST_ARG: &str = "list";
+/// Ask `merge-tree` to write its result tree object.
+pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
+/// `ssh` refuses each prompt with this option.
+pub(super) const SSH_BATCH_MODE_ARG: &str = "-oBatchMode=yes";
 
-// Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `GIT_RIGHT_COMMIT_MARK`.
+// Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `RAW_MERGE_ENTRY_START`.
 /// Suffix reported by `cat-file --batch-check` for an ambiguous object expression.
 pub(super) const GIT_AMBIGUOUS_OBJECT_SUFFIX: &str = " ambiguous";
 /// Object type required by commit-resolution queries.
@@ -217,10 +334,17 @@ pub(super) const GIT_MISSING_OBJECT_SUFFIX: &str = " missing";
 pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commit";
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
-
-// Pathspec spelling: `GIT_LITERAL_TOP_PATHSPEC_PREFIX`.
-/// Prefix that makes a repository-root-relative pathspec literal.
-pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
+/// Start of the line before each hunk of a patch.
+pub(super) const HUNK_START: &[u8] = b"@@";
+/// First line of each file in a patch. A line of file content always starts with a space, `+`, `-`
+/// or `\`.
+pub(super) const PATCH_SECTION_START: &[u8] = b"diff --git ";
+/// Record boundary that the path patch log writes before each commit.
+pub(super) const PATH_PATCH_RECORD_MARKER: &str = "cargo-berth-path-patch";
+/// Start of a `--raw` entry.
+pub(super) const RAW_ENTRY_START: u8 = b':';
+/// Start of a `--raw` entry of a merge, which has one more `RAW_ENTRY_START` for each more parent.
+pub(super) const RAW_MERGE_ENTRY_START: &[u8] = b"::";
 
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.
@@ -233,6 +357,8 @@ pub(super) const GIT_COMMIT_PEEL_SUFFIX: &str = "^{commit}";
 pub(super) const GIT_EXCLUDE_REVISION_PREFIX: &str = "^";
 /// Suffix selecting a commit's nth first-parent ancestor.
 pub(super) const GIT_FIRST_PARENT_ANCESTOR_INFIX: &str = "~";
+/// Legacy file in the common directory that replaces the parent links of commits.
+pub(super) const GIT_GRAFTS_PATH: &str = "info/grafts";
 /// The current worktree commit.
 pub(super) const GIT_HEAD_REVISION: &str = "HEAD";
 /// Git's configured hook directory selector.
@@ -240,7 +366,7 @@ pub(super) const GIT_HOOKS_PATH: &str = "hooks";
 /// Git's per-worktree lock while the index and checked-out paths are being replaced.
 pub(super) const GIT_INDEX_LOCK_PATH: &str = "index.lock";
 /// The prefix for local branch refs.
-pub(super) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
+pub(crate) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
 /// Git's per-worktree marker for a merge awaiting completion.
 pub(super) const GIT_MERGE_STATE_PATH: &str = "MERGE_HEAD";
 /// Git's per-worktree state directory for a rebase or `am` running on the apply backend.
@@ -251,20 +377,12 @@ pub(super) const GIT_REBASE_MERGE_STATE_PATH: &str = "rebase-merge";
 pub(super) const GIT_REVERT_STATE_PATH: &str = "REVERT_HEAD";
 /// Infix selecting the commits reachable from exactly one of two revisions.
 pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
-/// Suffix selecting a local branch's configured upstream.
-/// The private namespace used to retain reservation commits.
+/// Names of the local copies of remote branches.
+pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
+/// The private namespace of commits that have no proof on their target after a reservation ended.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
+/// The private namespace of the protected tips of reservations.
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
-
-// Exit statuses: `GIT_NO_MERGE_BASE_EXIT_CODE` through `GIT_NOT_ANCESTOR_EXIT_CODE`.
-/// Git's documented result when two commits have no merge base.
-pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
-/// Git's documented result when `merge-tree` completes without conflicts.
-pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
-/// Git's documented result when `merge-tree` writes a tree containing conflicts.
-pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
-/// Git's documented result when `merge-base --is-ancestor` finds no ancestry.
-pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
 
 // refusal diagnostics and process inspection
 /// Extension of a Git lock file.
@@ -273,6 +391,10 @@ pub(super) const GIT_LOCK_EXTENSION: &str = "lock";
 pub(super) const GIT_LOCK_REFUSAL_PREFIX: &str = "Unable to create '";
 /// Suffix identifying an existing lock rather than another write error.
 pub(super) const GIT_LOCK_REFUSAL_SUFFIX: &str = "': File exists";
+/// Text of a fetch from a remote that no longer has the branch.
+pub(super) const GIT_MISSING_REMOTE_REF: &str = "couldn't find remote ref";
+/// Text of a refused ref lock in Git's untranslated diagnostic.
+pub(super) const GIT_REF_LOCK_REFUSAL: &str = "cannot lock ref";
 /// Per-process open file descriptors.
 #[cfg(target_os = "linux")]
 pub(super) const PROCESS_DESCRIPTORS_DIRECTORY: &str = "fd";
@@ -289,3 +411,59 @@ pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
 ];
 /// Configuration overlay for explicit private-ref writes.
 pub(super) const RETENTION_REF_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/dev/null")];
+
+// remote reads
+/// All remote reads of one command share this limit.
+pub(super) const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
+
+// saved merges
+/// The version of the way in which cargo-berth makes the paths from the output of the merge. Raise
+/// it when `BranchMergeSession::paths` can give other paths for the same output.
+pub(super) const ANSWER_VERSION: u32 = 1;
+pub(super) const ATTRIBUTES_FILE: &str = ".gitattributes";
+/// The macOS program at this path starts the Git of the selected developer tools, so its own
+/// identity does not show the Git version.
+pub(super) const DEVELOPER_TOOLS_GIT: &str = "/usr/bin/git";
+/// The merges that failed in this repository. A temporary file has the same prefix.
+pub(crate) const FAILED_MERGES_FILE: &str = "merge-failures.json";
+/// The time in which a failed merge is not started again. A busy machine can be the cause of the
+/// failure, so the merge gets another try after it.
+pub(super) const FAILED_MERGE_LIFETIME: Duration = Duration::from_hours(1);
+/// The most merge commits that one call compares with Git's own merge. Each new one can take
+/// seconds in a large repository.
+pub(super) const MAXIMUM_JUDGED_MERGES: usize = 8;
+/// An average of 2 KiB for each answer, which is about 40 paths. A check reads the file one time.
+pub(super) const MAXIMUM_SAVED_BYTES: usize = 1024 * 1024;
+/// About 110 reservations of a large repository against the present target, the same number against
+/// the target before it, and room for the comparisons between worktrees.
+pub(super) const MAXIMUM_SAVED_MERGES: usize = 512;
+/// The saved merges of this repository. A temporary file has the same prefix.
+pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers.json";
+/// The first bytes of a script. A script can start any Git, so its own identity is not enough.
+pub(super) const SCRIPT_START: [u8; 2] = *b"#!";
+/// Settings of a merge that no file or configuration shows.
+pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] = [
+    GIT_ATTR_SOURCE_ENVIRONMENT,
+    GIT_ATTR_NOSYSTEM_ENVIRONMENT,
+    "GIT_GRAFT_FILE",
+];
+/// Configuration sections that cannot change a merge. Each new branch writes a `branch` section.
+pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
+    GIT_BRANCH_CONFIGURATION_SECTION,
+    GIT_REMOTE_CONFIGURATION_SECTION,
+    "gc",
+    "maintenance",
+];
+
+// status of some files
+/// Prefix that makes a repository-root-relative pathspec literal.
+pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
+/// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
+/// of 4,000 files, the complete status costs as much as about 500 files.
+pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
+/// The largest number of files that one status names as pathspecs. Each pathspec is compared with
+/// each index entry. In a checkout of 4,000 files, the complete status costs as much as about 75
+/// files.
+pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
+/// The reason of a failure when Git status reports a rename.
+pub(super) const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";

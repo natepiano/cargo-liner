@@ -30,6 +30,7 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::hook;
+use crate::hook::PriorBaseline;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -296,6 +297,20 @@ impl ObservedDriftChanges {
         paths
     }
 
+    /// Every path that this comparison gives for a reservation or for the acting run.
+    pub(super) fn changed_paths(&self) -> Vec<ReservationScopePath> {
+        let mut paths = self.acting_run_attributable_paths();
+        if let Self::Full(changes) = self {
+            for history in changes.committed.values() {
+                if let FullReservationPhaseHistory::Compared(committed) = history {
+                    paths.extend(committed.as_slice().iter().cloned());
+                }
+            }
+            ordering::normalize_paths(&mut paths);
+        }
+        paths
+    }
+
     /// Whether an observed path carries work the acting worktree could acquire.
     ///
     /// Widening is an acquisition, so it needs a path that carries work. Incursion and
@@ -420,15 +435,49 @@ pub(super) struct FingerprintObservation {
 }
 
 impl FingerprintObservation {
+    /// Return the `files` that have no change in the folder and, in a full comparison, no
+    /// committed change since the start of the reservation.
+    ///
+    /// A cheap comparison answers only for a file that changed since the last comparison. The
+    /// filters of `changes` can leave out a file that is still changed, so the complete list of
+    /// changed files answers for the folder and the index.
+    pub(super) fn files_without_work<'files>(
+        &self,
+        reservation_id: ReservationId,
+        files: impl Iterator<Item = &'files ReservationScopePath>,
+    ) -> Vec<ReservationScopePath> {
+        let mut unchanged = files
+            .filter(|file| match &self.changes {
+                ObservedDriftChanges::Cheap(changes) => {
+                    changes.tracked.as_slice().contains(file)
+                        || changes.untracked.as_slice().contains(file)
+                },
+                ObservedDriftChanges::Full(changes) => matches!(
+                    changes.committed.get(&reservation_id),
+                    Some(FullReservationPhaseHistory::Compared(committed))
+                        if !committed.as_slice().contains(file)
+                ),
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unchanged.is_empty() {
+            let modified = self.cache_value.modified_paths();
+            unchanged.retain(|file| !modified.contains(file));
+        }
+        unchanged
+    }
+
     /// Filter the dirty paths without changing the drift cache or the commit comparison.
     pub(super) fn filter_bash_writes(
         &mut self,
         repository: &RepositorySnapshot,
         first_touch: bool,
+        prior_baseline: &mut PriorBaseline,
         checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
-        let Some(mut excluded) = hook::unchanged_files(repository, current, checked_and_held)
+        let Some(mut excluded) =
+            hook::unchanged_files(repository, current, prior_baseline, checked_and_held)
         else {
             return Ok(());
         };
@@ -706,6 +755,25 @@ pub(crate) fn observe_merge_working_tree(
     let output = repository
         .working_tree_status_at(repository_root)
         .map_err(|error| error.to_string())?;
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+/// Read only `files` of a holder checkout, with the rules of [`observe_merge_working_tree`].
+pub(crate) fn observe_merge_files(
+    repository_root: &Path,
+    trunk: &GitObjectId,
+    files: &[ReservationScopePath],
+) -> Result<WorkingTreeFingerprint, String> {
+    let output = RepositorySnapshot::file_status_at(repository_root, files)
+        .map_err(|error| error.to_string())?;
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+fn merge_fingerprint(
+    output: &CheckoutStatus,
+    repository_root: &Path,
+    trunk: &GitObjectId,
+) -> Result<WorkingTreeFingerprint, String> {
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
         .map_err(|error| error.output_at(&output.source).to_string())?;
     if !status.staged.is_empty()
@@ -884,10 +952,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt as _;
 
+    use super::CommittedHistoryAuthorship;
+    use super::CommittedPhaseChanges;
     use super::DriftComparisonMode;
+    use super::FullPhaseHistoryObservation;
+    use super::FullPhaseStartChanges;
+    use super::FullReservationPhaseHistory;
+    use super::HashMap;
+    use super::HeadCommitOwnAttribution;
+    use super::HeadCommitOwnChanges;
+    use super::ObservedDriftChanges;
     use super::RepositorySnapshot;
     use super::ReservationId;
+    use super::ReservationScopePath;
     use super::RetainedReservationSet;
+    use super::StagedWorkingTreeChanges;
+    use super::UnstagedWorkingTreeChanges;
+    use super::UntrackedWorkingTreeChanges;
     use crate::git;
 
     #[test]
@@ -923,6 +1004,59 @@ mod tests {
                 "Cannot compare phase history at {}: HEAD did not resolve to an object",
                 root.display()
             )
+        );
+        Ok(())
+    }
+
+    /// Drift reads only the holders of these files, so a missing file could hide an incursion.
+    #[test]
+    fn changed_paths_hold_the_committed_files_of_each_phase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let paths = |names: &[&str]| -> Result<Vec<ReservationScopePath>, _> {
+            names.iter().map(|name| name.parse()).collect()
+        };
+        let missing = "1111111111111111111111111111111111111111".parse()?;
+        let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            committed:   HashMap::from([
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "first.rs", "head.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "second.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::PhaseStartObjectUnknown(missing),
+                ),
+            ]),
+            authorship:  CommittedHistoryAuthorship::Unclassified,
+            head_commit: HeadCommitOwnAttribution::Read(HeadCommitOwnChanges(paths(&["head.rs"])?)),
+            history:     FullPhaseHistoryObservation::NoReservationAnchor,
+            staged:      StagedWorkingTreeChanges(paths(&["staged.rs"])?),
+            unstaged:    UnstagedWorkingTreeChanges(paths(&["unstaged.rs"])?),
+            untracked:   UntrackedWorkingTreeChanges(paths(&["untracked.rs"])?),
+        });
+
+        assert_eq!(
+            changes.acting_run_attributable_paths(),
+            paths(&["head.rs", "staged.rs", "unstaged.rs", "untracked.rs"])?
+        );
+        assert_eq!(
+            changes.changed_paths(),
+            paths(&[
+                "first.rs",
+                "head.rs",
+                "second.rs",
+                "staged.rs",
+                "unstaged.rs",
+                "untracked.rs",
+            ])?
         );
         Ok(())
     }

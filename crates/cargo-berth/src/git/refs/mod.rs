@@ -5,6 +5,7 @@
 //! reservation's protected commit.
 
 mod recorded_heads;
+mod remote_branch_copy;
 
 use std::fmt;
 use std::fmt::Display;
@@ -15,11 +16,16 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
+pub(crate) use recorded_heads::AppendedRecords;
+pub(crate) use recorded_heads::HeldCommits;
 pub(crate) use recorded_heads::RetireHeads;
 pub(crate) use recorded_heads::capture_head_warnings;
+pub(crate) use recorded_heads::held_commits;
+pub(crate) use recorded_heads::keep_commits_of_earlier_ends;
 pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
-pub(crate) use recorded_heads::release as release_recorded_heads;
+pub(crate) use recorded_heads::remove_references;
+pub(crate) use remote_branch_copy::RemoteBranchCopy;
 
 use super::child::ChildProcess;
 use super::command;
@@ -72,24 +78,38 @@ pub(crate) enum IntegrationProofRef {
 impl IntegrationProofRef {
     pub(crate) fn resolve(objects: &OperationObjectReader, branch: &str) -> Result<Self, GitError> {
         let reference = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-        match objects.upstream_references()?.get(&reference) {
-            Some(BranchUpstream::Configured(upstream)) => Ok(Self::Upstream(upstream.clone())),
-            Some(BranchUpstream::Unconfigured) | None => reference
-                .parse()
-                .map(Self::LocalOnly)
-                .map_err(|_| GitError::InvalidReferenceName {
-                    source: format!(
-                        "Integration branch selection at {}",
-                        objects.root().display()
-                    )
-                    .into(),
-                    reference,
-                }),
+        if let Some(upstream) = objects
+            .upstream_references()?
+            .get(&reference)
+            .and_then(BranchUpstream::proof_reference)
+        {
+            return Ok(Self::Upstream(upstream.clone()));
         }
+        reference
+            .parse()
+            .map(Self::LocalOnly)
+            .map_err(|_| GitError::InvalidReferenceName {
+                source: format!(
+                    "Integration branch selection at {}",
+                    objects.root().display()
+                )
+                .into(),
+                reference,
+            })
     }
 
     pub(crate) fn commit(&self, objects: &OperationObjectReader) -> Result<GitObjectId, GitError> {
         objects.commit(self.reference().as_str())
+    }
+
+    /// Whether a remote owns the proof, so the local copy of its ref can be old.
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Upstream(reference) => {
+                !reference.as_str().starts_with(GIT_LOCAL_BRANCH_REF_PREFIX)
+            },
+            Self::LocalOnly(_) => false,
+        }
     }
 
     pub(crate) const fn reference(&self) -> &FullRefName {
@@ -110,8 +130,11 @@ pub(crate) fn local_target_upstream(
     branch: &str,
 ) -> Result<LocalTargetUpstream, GitError> {
     let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-    let upstreams = objects.upstream_references()?;
-    let Some(BranchUpstream::Configured(reference)) = upstreams.get(&branch) else {
+    let Some(reference) = objects
+        .upstream_references()?
+        .get(&branch)
+        .and_then(BranchUpstream::proof_reference)
+    else {
         return Ok(LocalTargetUpstream::Unavailable);
     };
     match objects.commit(reference.as_str()) {
@@ -384,8 +407,8 @@ impl DeferredMaintenance {
         match self {
             Self::Retention(lock) => lock.maintenance_notice(),
             Self::HeadDeletion { references, lock } => format!(
-                "Git refused deletion of the recorded HEAD reference {}: {lock}. The next reconciliation will retry the deletion.",
-                references.join(", ")
+                "Git refused deletion of the {}: {lock}. The next reconciliation will retry the deletion.",
+                recorded_heads::described(references)
             ),
             Self::Both {
                 retention,

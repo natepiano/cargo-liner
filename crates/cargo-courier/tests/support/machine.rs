@@ -1,0 +1,215 @@
+//! One machine on this host. It has its own folder for settings, staff record, programs and state.
+
+use std::fs;
+use std::io;
+use std::io::Seek;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+
+use tempfile::Builder;
+use tempfile::TempDir;
+
+use super::folder;
+
+/// The mailbox of builder.
+pub(crate) const BUILDER: &str = "staff-s00000000001";
+/// The alias of the machine that starts the requests.
+pub(crate) const HERE: &str = "laptop";
+/// The alias of the machine of each staff member.
+pub(crate) const THERE: &str = "server";
+
+pub(crate) const SYSTEMCTL: &str = "systemctl";
+pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
+
+/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit.
+const KNOWS_EACH_UNIT: &str = "case \"$*\" in *' show '*) echo LoadState=loaded; exit 0;; esac\n";
+
+/// The staff record that both machines have. Two members have the name twin, and courier delivers
+/// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
+const RECORD: &str = r#"{ "schema": 2, "rows": [
+    { "id": "s00000000001", "kind": "unit", "name": "builder",
+      "current_session": "00000000-0000-4000-8000-000000000001", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000002", "kind": "session", "name": "twin",
+      "current_session": "00000000-0000-4000-8000-000000000002", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000003", "kind": "session", "name": "twin",
+      "current_session": "00000000-0000-4000-8000-000000000003", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000004", "kind": "producer", "name": "planner",
+      "current_session": "00000000-0000-4000-8000-000000000004", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000005", "kind": "worker", "name": "helper",
+      "current_session": "00000000-0000-4000-8000-000000000005", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000006", "kind": "session", "name": "courier",
+      "current_session": "00000000-0000-4000-8000-000000000006", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": ["claude-delivery"],
+      "delivery_generation": 1 },
+    { "id": "s00000000007", "kind": "session", "name": "reader",
+      "current_session": "00000000-0000-4000-8000-000000000007", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000008", "kind": "unit", "name": "sleeper",
+      "current_session": "00000000-0000-4000-8000-000000000008", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [],
+      "paused": { "since": "" } }
+] }"#;
+
+pub(crate) struct Machine {
+    program: PathBuf,
+    /// The folder of the sockets. Its path leaves room for the path of a socket.
+    runtime: TempDir,
+    folder:  TempDir,
+}
+
+impl Machine {
+    /// The machine with the alias `alias`, which runs the executable `program`.
+    pub(crate) fn new(alias: &str, program: &str) -> io::Result<Self> {
+        let machine = Self {
+            program: program.into(),
+            runtime: Builder::new().tempdir_in("/tmp")?,
+            folder:  folder::in_memory()?,
+        };
+        let host = rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned();
+        let hosts = |name| {
+            if name == alias {
+                host.as_str()
+            } else {
+                "other"
+            }
+        };
+        fs::create_dir(machine.settings())?;
+        fs::write(
+            machine.settings().join("machines.conf"),
+            format!(
+                "aliases={HERE} {THERE}\n\
+                 {HERE}.platform=linux\n{HERE}.hosts={}\n\
+                 {THERE}.platform=linux\n{THERE}.hosts={}\n",
+                hosts(HERE),
+                hosts(THERE)
+            ),
+        )?;
+        fs::write(
+            machine.settings().join("send.conf"),
+            format!("courier.timer.machine={alias}\n"),
+        )?;
+        fs::write(machine.staff_file(), RECORD)?;
+        fs::create_dir(machine.programs())?;
+        symlink(program, machine.programs().join("cargo-courier"))?;
+        for program in [SYSTEMCTL, SYSTEMD_RUN] {
+            machine.add_program(program, &answers(program, ""))?;
+        }
+        Ok(machine)
+    }
+
+    fn add_program(&self, name: &str, script: &str) -> io::Result<()> {
+        let path = self.programs().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}"))?;
+        fs::set_permissions(path, PermissionsExt::from_mode(0o700))
+    }
+
+    /// Puts a program in the place of `name` that records its words and then runs `script`. A
+    /// question about a unit does not run the `script` of `systemctl`.
+    pub(crate) fn add_recorder(&self, name: &str, script: &str) -> io::Result<()> {
+        let log = self.log(name);
+        self.add_program(
+            name,
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\n{}",
+                log.display(),
+                answers(name, script)
+            ),
+        )
+    }
+
+    /// The file with the words of each call of the recorder `name`.
+    pub(crate) fn log(&self, name: &str) -> PathBuf { self.path(&format!("{name}.log")) }
+
+    /// The words of each call of the recorder `name`, with one line for each call.
+    pub(crate) fn calls(&self, name: &str) -> io::Result<String> {
+        match fs::read_to_string(self.log(name)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            calls => calls,
+        }
+    }
+
+    /// The folder with each file of the machine.
+    pub(crate) fn root(&self) -> &Path { self.folder.path() }
+
+    fn path(&self, name: &str) -> PathBuf { self.root().join(name) }
+
+    fn programs(&self) -> PathBuf { self.path("bin") }
+
+    /// The folder of the sockets, outside the folder of the state.
+    pub(crate) fn runtime(&self) -> &Path { self.runtime.path() }
+
+    /// The folder of the settings files.
+    pub(crate) fn settings(&self) -> PathBuf { self.path("config") }
+
+    /// The folder of the state. It does not exist before the first message.
+    pub(crate) fn state(&self) -> PathBuf { self.path("state") }
+
+    pub(crate) fn staff_file(&self) -> PathBuf { self.path("staff.json") }
+
+    pub(crate) fn variables(&self) -> [(&'static str, PathBuf); 6] {
+        [
+            ("HOME", self.root().to_owned()),
+            ("PATH", self.programs()),
+            ("CONF_DIR", self.settings()),
+            ("STAFF_FILE", self.staff_file()),
+            ("XDG_RUNTIME_DIR", self.runtime().to_owned()),
+            ("XDG_STATE_HOME", self.state()),
+        ]
+    }
+
+    /// The program with `words` on this machine, before its start.
+    pub(crate) fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(words)
+            .current_dir(self.root())
+            .env_clear()
+            .envs(self.variables());
+        command
+    }
+
+    /// Runs the program on this machine to its end.
+    pub(crate) fn run(&self, words: &[&str], input: &[u8]) -> io::Result<Output> {
+        // The file has no name, so the folders of the machine do not change.
+        let mut file = tempfile::tempfile()?;
+        file.write_all(input)?;
+        file.rewind()?;
+        self.command(words).stdin(file).output()
+    }
+
+    /// The folder of the mailbox `name`.
+    pub(crate) fn mailbox(&self, name: &str) -> PathBuf {
+        self.state().join("cargo-courier/mailboxes").join(name)
+    }
+
+    /// The names of the message files in the mailbox `mailbox`.
+    pub(crate) fn pending(&self, mailbox: &str) -> io::Result<Vec<PathBuf>> {
+        match fs::read_dir(self.mailbox(mailbox).join("pending")) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            entries => entries?.map(|entry| Ok(entry?.path())).collect(),
+        }
+    }
+}
+
+/// The lines of the program `name` that runs `script`.
+fn answers(name: &str, script: &str) -> String {
+    let answer = if name == SYSTEMCTL {
+        KNOWS_EACH_UNIT
+    } else {
+        ""
+    };
+    format!("{answer}{script}")
+}

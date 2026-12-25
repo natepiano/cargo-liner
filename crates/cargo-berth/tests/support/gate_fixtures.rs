@@ -2,6 +2,8 @@ pub(super) use std::os::unix::fs::PermissionsExt;
 
 pub(super) use cargo_berth_test_support::FIRST_RUN;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::assert_reservation_open;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -73,13 +75,19 @@ pub(super) const HOOK_PATH: &str = ".git/hooks/reference-transaction";
 
 pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 
+pub(super) const ORDERED_HOLDER_BRANCH: &str = "ordered-holder";
+
+pub(super) const ORDERED_HOLDER_PATH: &str = "src/holder.rs";
+
+const ORDERED_PEER_BRANCH: &str = "ordered-peer";
+
+pub(super) const ORDERED_PEER_PATH: &str = "src/peer.rs";
+
 pub(super) const POST_COMMIT_SUBJECT_BRANCH: &str = "hook-subject";
 
 pub(super) const RETENTION_TRACE_BRANCH: &str = "retention-trace";
 
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
@@ -513,7 +521,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
         .collect::<Vec<_>>();
     for reservation_id in &reservation_ids {
         let checkpointed = run_berth(repository_root, &["release", reservation_id, "--json"]);
-        assert!(checkpointed.status.success());
+        assert_reservation_open(&checkpointed);
         assert_eq!(
             json_output(&checkpointed)["payload"]["data"]["status"],
             "checkpointed"
@@ -669,7 +677,7 @@ pub(super) fn resolve_branch_work(repository_root: &Path, branch: &str, disposit
     );
     assert_success(&claimed);
     let reservation_id = reservation_id(&claimed);
-    assert_success(&run_berth(repository_root, &["release", &reservation_id]));
+    assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
     assert_success(&run_berth(
         repository_root,
         &[
@@ -843,7 +851,7 @@ fn build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed
         "protected checkpoint",
     );
     let released = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1145,7 +1153,7 @@ fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconcilia
         &fixture.blocked_root,
         &["release", &fixture.blocked_id, "--json"],
     );
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1240,6 +1248,157 @@ fn build_before_permit_consumption_waits_for_committed_and_aborted_does_not_spen
     drop(deferred_pair.worktrees);
 }
 
+/// A lane that merged the first checkpoint of a peer. The order puts the holder before the peer.
+pub(super) const RECEIVED_CHECKPOINT: cargo_berth_test_support::LedgerTemplate =
+    recorded_history::template("gate-received-checkpoint", build_received_checkpoint);
+
+/// A peer that started at the commit of another lane and released its first checkpoint there,
+/// with no work of its own. The order puts the holder before the peer. After the claim, main
+/// changed a file in the scope of the peer, so the first checkpoint is not integrated.
+pub(super) const EMPTY_CHECKPOINT: cargo_berth_test_support::LedgerTemplate =
+    recorded_history::template("gate-empty-checkpoint", build_empty_checkpoint);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ReceivedCheckpointState {
+    pub(super) holder:       PathBuf,
+    pub(super) holder_id:    String,
+    pub(super) peer:         PathBuf,
+    pub(super) peer_id:      String,
+    pub(super) lane:         PathBuf,
+    pub(super) received_tip: String,
+}
+
+/// A holder with uncommitted work and a peer whose claim follows it.
+struct OrderedPeer {
+    holder:    PathBuf,
+    holder_id: String,
+    peer:      PathBuf,
+    peer_id:   String,
+}
+
+impl OrderedPeer {
+    /// Claim for the holder at `HEAD`, then for the peer at `peer_start_point`.
+    fn claim(repository_root: &Path, parent: &Path, peer_start_point: &str) -> Self {
+        let holder = add_worktree(repository_root, parent, ORDERED_HOLDER_BRANCH);
+        let peer = parent.join(ORDERED_PEER_BRANCH);
+        GIT.add_worktree_without_hooks(
+            repository_root,
+            &peer,
+            ORDERED_PEER_BRANCH,
+            peer_start_point,
+        );
+        dirty_source(&holder, ORDERED_HOLDER_PATH);
+        let holder_id = reservation_id(&claim(
+            &holder,
+            &format!("file:{ORDERED_HOLDER_PATH}"),
+            FIRST_RUN,
+            "docs/holder.md",
+            "holder",
+        ));
+        let peer_id = reservation_id(&run_berth(
+            &peer,
+            &[
+                "claim",
+                "tree:src",
+                "--run",
+                SECOND_RUN,
+                "--after",
+                &holder_id,
+                "--overlap-why",
+                "the holder lands first",
+                "--why",
+                "follow the holder",
+                "--json",
+            ],
+        ));
+        Self {
+            holder,
+            holder_id,
+            peer,
+            peer_id,
+        }
+    }
+
+    /// Release the peer at its `HEAD`, which `lane` holds, and save the history.
+    fn release_and_save(self, destination: &Path, repository_root: &Path, lane: PathBuf) {
+        let Self {
+            holder,
+            holder_id,
+            peer,
+            peer_id,
+        } = self;
+        let received_tip = git_stdout(&peer, &["rev-parse", "HEAD"]);
+        assert_reservation_open(&run_berth(&peer, &["release", &peer_id, "--json"]));
+        recorded_history::save(
+            destination,
+            repository_root,
+            &ReceivedCheckpointState {
+                holder,
+                holder_id,
+                peer,
+                peer_id,
+                lane,
+                received_tip,
+            },
+        );
+    }
+}
+
+fn build_received_checkpoint(destination: &Path) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let ordered_peer = OrderedPeer::claim(root, worktrees.path(), "HEAD");
+    commit_work_without_hooks(
+        &ordered_peer.peer,
+        ORDERED_PEER_PATH,
+        "pub fn first() {}\n",
+        "first peer work",
+    );
+    let lane = add_worktree(root, worktrees.path(), "receiving-lane");
+    GIT.run_without_hooks(
+        &lane,
+        [
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            ORDERED_PEER_BRANCH,
+        ],
+    );
+
+    ordered_peer.release_and_save(destination, root, lane);
+    drop(worktrees);
+}
+
+fn build_empty_checkpoint(destination: &Path) {
+    const FOUNDATION_BRANCH: &str = "foundation-lane";
+    const FOUNDATION_PATH: &str = "foundation.txt";
+    let repository = initialized_repository();
+    let root = repository.path();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let lane = add_worktree(root, worktrees.path(), FOUNDATION_BRANCH);
+    assert_success(&claim(
+        &lane,
+        &format!("file:{FOUNDATION_PATH}"),
+        THIRD_RUN,
+        "docs/foundation.md",
+        "foundation",
+    ));
+    commit_work_without_hooks(
+        &lane,
+        FOUNDATION_PATH,
+        "foundation work\n",
+        "foundation work",
+    );
+
+    let ordered_peer = OrderedPeer::claim(root, worktrees.path(), FOUNDATION_BRANCH);
+    commit_work_without_hooks(root, "src/lib.rs", "pub fn trunk() {}\n", "trunk work");
+
+    ordered_peer.release_and_save(destination, root, lane);
+    drop(worktrees);
+}
+
 pub(super) const BEFORE_PREPARED_GATE_SCOPED_COMPARISON: cargo_berth_test_support::LedgerTemplate =
     recorded_history::template(
         "gate-prepared-scoped-comparison",
@@ -1291,7 +1450,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
             .expect("scoped target source should write");
             commit_scoped_files(repository.path(), "protected proposal subject");
             let released = run_berth(repository.path(), &["release", &id, "--json"]);
-            assert_success(&released);
+            assert_reservation_open(&released);
             assert_eq!(
                 json_output(&released)["payload"]["data"]["status"],
                 "checkpointed"
@@ -1919,14 +2078,10 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         "marker-gate",
     );
     let marker_seed_id = reservation_id(&marker_seed);
-    assert!(
-        run_berth(
-            marker_repository.path(),
-            &["release", &marker_seed_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        marker_repository.path(),
+        &["release", &marker_seed_id, "--json"],
+    ));
     fs::write(
         marker_repository.path().join(MARKER_PATH),
         format!("{FIRST_RUN}\n"),
@@ -1973,14 +2128,10 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            session_repository.path(),
-            &["release", &mapped_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        session_repository.path(),
+        &["release", &mapped_reservation_id, "--json"],
+    ));
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_input = format!("{session_previous} {session_proposed} refs/heads/main\n");
 
@@ -2194,7 +2345,7 @@ fn build_history_settled_predecessor_gate(destination: &Path) {
         "protected predecessor",
     );
     let released = run_berth(&holder, &["release", &fixture.holder_id, "--json"]);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     git(
         &fixture.blocked_root,
         &[
@@ -2567,7 +2718,9 @@ fn record_target_gate_retry(
     let retry = (!refusal.status.success() && integration_after_refusal == integration_before)
         .then(|| {
             let predecessor = repository.recorded_lane("target-a");
-            assert_success(&repository.run(&predecessor, &["release", predecessor_id, "--json"]));
+            assert_reservation_open(
+                &repository.run(&predecessor, &["release", predecessor_id, "--json"]),
+            );
             repository.merge_fast_forward("target-a");
             propose_branch(root, "integration", predecessor_tip, successor_tip).into()
         });

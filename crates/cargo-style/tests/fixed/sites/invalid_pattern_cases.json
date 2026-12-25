@@ -1,0 +1,22 @@
+[
+  {
+    "expected": {
+      "refusal": [
+        "local:docs/style/bad-pattern.md: invalid pre_filter: missing ), unterminated subpattern at position 0"
+      ]
+    },
+    "ledger": "invalid prefilter.sqlite",
+    "name": "invalid Python pattern",
+    "rule": "local:docs/style/bad-pattern.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "local:docs/style/bad-pattern.md: invalid pre_filter: missing ), unterminated subpattern at position 0"
+      ]
+    },
+    "ledger": "invalid prefilter.sqlite",
+    "name": "invalid sibling pre_filter",
+    "rule": "local:docs/style/a-marker.md"
+  }
+]

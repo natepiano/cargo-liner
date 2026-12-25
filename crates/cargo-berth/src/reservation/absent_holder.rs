@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::HolderScopeChanges;
+use super::MergeExtent;
 use super::Reservation;
 use super::ReservationReplayError;
 use super::RewrittenIntegrationTrunkCommit;
@@ -79,6 +80,23 @@ enum CleanHolderHeadOrigin {
 
 impl CleanHolderHead {
     pub(crate) const fn id(&self) -> &GitObjectId { &self.id }
+
+    /// Whether `target` contains the claim branch that this head leaves unproven.
+    pub(crate) fn claim_branch_at_target(
+        &self,
+        reservation: &Reservation,
+        repository_root: &Path,
+        target: &GitObjectId,
+    ) -> Result<Reachability, GitError> {
+        match self.origin {
+            CleanHolderHeadOrigin::LiveCheckout => {
+                reservation.claim_branch_at_target(repository_root, target)
+            },
+            CleanHolderHeadOrigin::JournalObservation => {
+                reservation.absent_holder_branch_at_target(repository_root, target)
+            },
+        }
+    }
 }
 
 /// The reason a checkpoint-free integration could not proceed.
@@ -209,18 +227,70 @@ pub(crate) enum RecordedWorkHead<'reservation> {
 
 impl Reservation {
     /// A surviving branch can contain work after the last holder observation.
-    pub(crate) fn claim_branch_at_target(
+    fn claim_branch_at_target(
         &self,
         repository_root: &Path,
         target: &GitObjectId,
     ) -> Result<Reachability, GitError> {
-        if let ClaimHeadSnapshot::Branch { full_ref, .. } = self.head_snapshot()
-            && let ReferenceLookup::Present(branch_tip) =
-                git::reference_lookup(repository_root, &full_ref.to_string())?
-        {
-            return git::reachability(repository_root, &branch_tip, target);
+        self.claim_branch_tip(repository_root)?
+            .map_or(Ok(Reachability::Ancestor), |branch_tip| {
+                git::reachability(repository_root, &branch_tip, target)
+            })
+    }
+
+    /// Whether `target` contains the claim branch of an absent holder.
+    ///
+    /// The recorded tip of a left claim branch also counts, because the branch can be gone.
+    pub(crate) fn absent_holder_branch_at_target(
+        &self,
+        repository_root: &Path,
+        target: &GitObjectId,
+    ) -> Result<Reachability, GitError> {
+        let recorded = self
+            .merge_extent()
+            .last_observed_key()
+            .and_then(|key| key.left_branch.as_ref());
+        if let Some(left_branch) = recorded {
+            let reachability = git::reachability(repository_root, &left_branch.tip, target)?;
+            if !matches!(reachability, Reachability::Ancestor) {
+                return Ok(reachability);
+            }
         }
-        Ok(Reachability::Ancestor)
+        self.claim_branch_at_target(repository_root, target)
+    }
+
+    /// The current tip of the claim branch. A detached claim or a removed branch has none.
+    pub(crate) fn claim_branch_tip(
+        &self,
+        repository_root: &Path,
+    ) -> Result<Option<GitObjectId>, GitError> {
+        let ClaimHeadSnapshot::Branch { full_ref, .. } = self.head_snapshot() else {
+            return Ok(None);
+        };
+        match git::reference_lookup(repository_root, &full_ref.to_string())? {
+            ReferenceLookup::Present(branch_tip) => Ok(Some(branch_tip)),
+            ReferenceLookup::Missing => Ok(None),
+        }
+    }
+
+    /// The tip of a claim branch that the holder left with all its unmerged committed work.
+    pub(crate) fn left_branch_tip(
+        &self,
+        extent: &MergeExtent,
+        repository_root: &Path,
+    ) -> Result<Option<GitObjectId>, GitError> {
+        let MergeExtent::Protected { key, .. } = extent else {
+            return Ok(None);
+        };
+        let Some(left_branch) = &key.left_branch else {
+            return Ok(None);
+        };
+        if extent.work_tip() != Some(&left_branch.tip) {
+            return Ok(None);
+        }
+        Ok(self
+            .claim_branch_tip(repository_root)?
+            .filter(|tip| *tip == left_branch.tip))
     }
 
     /// Give recovery steps when the absent holder lacks a clean recorded HEAD.
@@ -244,6 +314,9 @@ impl Reservation {
     }
 
     /// Read the last successful observation instead of the immutable claim head.
+    ///
+    /// The journal records this commit, and each program version reads it again from `head`. The
+    /// work on a left claim branch is a second commit: [`Self::absent_holder_branch_at_target`].
     pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
         let Some(key) = self.merge_extent().last_observed_key() else {
             return RecordedWorkHead::Unverified;

@@ -8,11 +8,6 @@ pub(crate) enum CiPagination {
     Exhausted,
 }
 
-impl CiPagination {
-    #[cfg(test)]
-    pub(crate) const fn is_exhausted(self) -> bool { matches!(self, Self::Exhausted) }
-}
-
 impl From<bool> for CiPagination {
     fn from(exhausted: bool) -> Self {
         if exhausted {

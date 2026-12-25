@@ -1,0 +1,34 @@
+//! The forms of the process records.
+
+// linux record
+/// The process exited, and the system removes its record.
+#[cfg(target_os = "linux")]
+pub(super) const EXITED_STATES: [&str; 2] = ["X", "x"];
+/// The position after the name of the process, as in each `_FIELD`. The name can hold spaces and
+/// parentheses.
+#[cfg(target_os = "linux")]
+pub(super) const PARENT_FIELD: usize = 1;
+/// More than the largest `/proc/<pid>/stat`.
+#[cfg(target_os = "linux")]
+pub(super) const RECORD_BYTES: usize = 4_096;
+#[cfg(target_os = "linux")]
+pub(super) const START_FIELD: usize = 19;
+#[cfg(target_os = "linux")]
+pub(super) const STATE_FIELD: usize = 0;
+/// The number of threads, with a first thread that exited.
+#[cfg(target_os = "linux")]
+pub(super) const THREADS_FIELD: usize = 17;
+/// The first thread exited. The process runs while it has another thread.
+#[cfg(target_os = "linux")]
+pub(super) const ZOMBIE_STATE: &str = "Z";
+
+// macos record
+/// `SZOMB` in `sys/proc.h`: the process exited and its parent did not collect its status.
+#[cfg(target_os = "macos")]
+pub(super) const EXITED_STATUS: u32 = 5;
+/// The argument that makes `proc_pidinfo` also find an exited process.
+#[cfg(target_os = "macos")]
+pub(super) const FIND_EXITED: u64 = 1;
+/// The form of `ps -o lstart=` with `LC_ALL=C` and `TZ=UTC`.
+#[cfg(target_os = "macos")]
+pub(super) const START_FORMAT: &str = "%a %b %e %H:%M:%S %Y";

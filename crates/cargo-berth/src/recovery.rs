@@ -726,8 +726,8 @@ fn validate_absent_holder_integration(
                 }
             },
         )?;
-    let claim_branch_at_target = reservation
-        .claim_branch_at_target(repository.repository_root(), target.as_ref())
+    let claim_branch_at_target = work_head
+        .claim_branch_at_target(reservation, repository.repository_root(), target.as_ref())
         .map_err(RecoveryRejection::Git)?;
     let trunk_head = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
         .map_err(RecoveryRejection::Git)?;
@@ -1057,7 +1057,7 @@ fn verify_integration_commit_carries_work(
     match reservation::integration_status(
         repository_root,
         reservation.phase_start_head(),
-        reservation.scopes(),
+        &reservation.landing_scopes(),
         protected_tip,
         commit.as_ref(),
         PriorIntegrationStatus::Unproven,

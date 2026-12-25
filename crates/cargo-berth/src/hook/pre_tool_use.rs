@@ -16,6 +16,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 
+use super::constants::SAVED_STATE_PREPARATION_MESSAGE;
 use super::context_notice;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use super::process_binding::HookWorkingDirectorySelection;
@@ -27,9 +28,12 @@ use crate::ledger;
 use crate::ledger::AncestorCanonicalizationError;
 use crate::ledger::BypassedAction;
 use crate::ledger::GitFileLocation;
+use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
+use crate::ledger::engine;
+use crate::ledger::engine::HookPreparation;
 use crate::output::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
 use crate::output::OutputEnvelope;
 use crate::presentation::EnvelopePresentation;
@@ -202,8 +206,10 @@ impl PayloadEditTarget {
 /// the event and through a pending marker otherwise.
 pub(crate) fn execute() -> ExitCode {
     if permit::environment_bypass_requested() {
+        Ledger::skip_hook_waits();
         return render_environment_bypass();
     }
+    Ledger::limit_edit_hook_waits();
     let request = match read_request() {
         Ok(request) => request,
         Err(error) => return refuse(&error.to_string()),
@@ -239,6 +245,12 @@ pub(crate) fn execute() -> ExitCode {
             repository_root.display(),
         ));
     }
+    // `check::execute` reports a worktree that `discover` cannot read.
+    if let Ok(context) = WorktreeContext::discover(&repository_root)
+        && matches!(engine::prepare_for_hook(&context), HookPreparation::Stopped)
+    {
+        return refuse_during_preparation();
+    }
     harness_session_id_availability.select_for_current_process();
     let recovery_command_line = match check_recovery_command_line(&repository_relative_path) {
         Ok(recovery_command_line) => recovery_command_line,
@@ -249,6 +261,10 @@ pub(crate) fn execute() -> ExitCode {
         Err(reason) => return refuse(&reason),
     };
     let output_envelope = check::execute(check_request, &recovery_command_line);
+    // The envelope reports the stopped load as an unreadable ledger, which permits the edit.
+    if Ledger::has_stopped_hook() {
+        return refuse_during_preparation();
+    }
     render_pre_tool_use_answer(&output_envelope, &repository_relative_path)
 }
 
@@ -526,6 +542,12 @@ fn refuse(reason: &str) -> ExitCode {
     ExitCode::from(BLOCKING_EXIT_CODE)
 }
 
+/// Refuse an edit because another process still prepares the ledger or its saved state.
+fn refuse_during_preparation() -> ExitCode {
+    write_stderr_line(SAVED_STATE_PREPARATION_MESSAGE);
+    ExitCode::from(BLOCKING_EXIT_CODE)
+}
+
 fn render_environment_bypass() -> ExitCode {
     let retention = std::env::current_dir().map_or_else(
         |error| EnvironmentBypassRetentionOutcome::Unrecorded {
@@ -581,7 +603,9 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
         | BerthExit::BlockedByOrdering
         | BerthExit::UsageError
         | BerthExit::BlockedByContention
-        | BerthExit::TerminalViewFailed => {
+        | BerthExit::TerminalViewFailed
+        | BerthExit::ReservationOpen
+        | BerthExit::ReservationUnjudged => {
             let exit = render_refusal(&output_envelope.presentation());
             let recovery = output_envelope.edit_hook_ambiguity_recovery(path);
             if !recovery.is_empty() {

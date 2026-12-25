@@ -1,5 +1,6 @@
 //! Board command over one reconciled locked replay shared by both renderers.
 
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -16,6 +17,7 @@ use crate::cli::CliOutputFormat;
 use crate::config::Enrollment;
 use crate::git::RetentionMaintenance;
 use crate::ids::ReservationId;
+use crate::kept_work;
 use crate::ledger::JournalPosition;
 use crate::ledger::Ledger;
 use crate::output;
@@ -27,6 +29,7 @@ use crate::reconcile;
 use crate::reconcile::ReconciledSettlement;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
+use crate::reconcile::StaleUnlandedReservation;
 use crate::reservation::ReservationReplayError;
 use crate::session;
 
@@ -36,6 +39,8 @@ struct ReconciledBoardSource {
     ledger:               Ledger,
     maintenance:          TerminalMaintenance,
     automatic_releases:   Vec<ReconciledSettlement>,
+    /// The reservations that the last pass kept.
+    stale_unlanded:       Vec<StaleUnlandedReservation>,
 }
 
 /// Refreshes remember a deferral silently; restoration consumes its single notice.
@@ -63,11 +68,8 @@ impl BoardModelSource for ReconciledBoardSource {
     }
 
     fn rebuild(&mut self) -> Result<BoardModel, BoardRefreshFailure> {
-        let report = match reconcile::reconcile_for_board(
-            &self.invocation_directory,
-            RecoveredBypassReporting::Report,
-        )
-        .map_err(|error| BoardRefreshFailure::Reconcile(Box::new(error)))?
+        let report = match reconcile::reconcile_for_board_refresh(&self.invocation_directory)
+            .map_err(|error| BoardRefreshFailure::Reconcile(Box::new(error)))?
         {
             Enrollment::Enrolled(report) => report,
             Enrollment::Unconfigured {
@@ -81,6 +83,7 @@ impl BoardModelSource for ReconciledBoardSource {
         self.maintenance.remember(&report.retention_maintenance);
         self.automatic_releases
             .extend(report.settlements.iter().cloned());
+        self.stale_unlanded.clone_from(&report.stale_unlanded);
         BoardModel::build(&self.invocation_directory, &report).map_err(BoardRefreshFailure::Model)
     }
 }
@@ -139,6 +142,12 @@ pub(crate) fn execute(
             return BoardDisplayOutcome::FactsUnavailable(error.into_output(CommandVerb::Board));
         },
     };
+    let ended = report.ended().collect::<Vec<_>>();
+    let kept_work = kept_work::review(
+        &invocation_directory,
+        &ended,
+        report.journal_snapshot.reservations(),
+    );
     let outcome = match output_selection {
         BoardOutputSelection::CompleteBoard => {
             execute_complete_board(&invocation_directory, &report, output_format)
@@ -147,30 +156,44 @@ pub(crate) fn execute(
             execute_reservation_lifecycle(&invocation_directory, &report, reservation_id)
         },
     };
-    match outcome {
-        BoardDisplayOutcome::HeadlessResponse(output) => BoardDisplayOutcome::HeadlessResponse(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
-        BoardDisplayOutcome::TerminalDidNotOpen(output) => BoardDisplayOutcome::TerminalDidNotOpen(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
-        BoardDisplayOutcome::TerminalFailedAfterOpening(output) => {
-            BoardDisplayOutcome::TerminalFailedAfterOpening(
+    let with_report = |output: OutputEnvelope| {
+        let output = output
+            .with_retention_maintenance(&report.retention_maintenance)
+            .with_automatic_releases(&report.settlements)
+            .with_kept_work(kept_work.clone());
+        // A hook reads no remote and asks for no action, so it does not name the branches.
+        match EngineAnswerOccasion::current() {
+            EngineAnswerOccasion::DirectInvocation => {
+                output.with_target_upstreams(&report.target_upstreams)
+            },
+            EngineAnswerOccasion::CompletedBashCall | EngineAnswerOccasion::OpeningSession => {
                 output
-                    .with_retention_maintenance(&report.retention_maintenance)
-                    .with_automatic_releases(&report.settlements),
-            )
+            },
+        }
+    };
+    let with_complete_report = |output: OutputEnvelope| {
+        with_report(output).with_stale_unlanded_work(&report.stale_unlanded)
+    };
+    match outcome {
+        BoardDisplayOutcome::HeadlessResponse(output) => {
+            BoardDisplayOutcome::HeadlessResponse(with_complete_report(output))
         },
-        BoardDisplayOutcome::TerminalRestored => BoardDisplayOutcome::TerminalRestored,
-        BoardDisplayOutcome::FactsUnavailable(output) => BoardDisplayOutcome::FactsUnavailable(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
+        BoardDisplayOutcome::TerminalDidNotOpen(output) => {
+            BoardDisplayOutcome::TerminalDidNotOpen(with_complete_report(output))
+        },
+        // The terminal view already added the reservations of its last refresh.
+        BoardDisplayOutcome::TerminalFailedAfterOpening(output) => {
+            BoardDisplayOutcome::TerminalFailedAfterOpening(with_report(output))
+        },
+        BoardDisplayOutcome::TerminalRestored => {
+            for message in &kept_work {
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
+            }
+            BoardDisplayOutcome::TerminalRestored
+        },
+        BoardDisplayOutcome::FactsUnavailable(output) => {
+            BoardDisplayOutcome::FactsUnavailable(with_complete_report(output))
+        },
     }
 }
 
@@ -215,6 +238,7 @@ fn execute_complete_board(
                     invocation_directory: invocation_directory.to_path_buf(),
                     ledger,
                     automatic_releases: Vec::new(),
+                    stale_unlanded: report.stale_unlanded.clone(),
                     maintenance: TerminalMaintenance {
                         pending: report.retention_maintenance.clone(),
                     },
@@ -227,6 +251,8 @@ fn execute_complete_board(
                             .chain(output::automatic_release_notices(
                                 &source.automatic_releases,
                             ))
+                            .chain(output::stale_unlanded_notices(&source.stale_unlanded))
+                            .chain(report.target_upstreams.notices())
                         {
                             eprintln!("{notice}");
                         }
@@ -250,7 +276,8 @@ fn execute_complete_board(
                                 &failure.to_string(),
                             )
                             .with_retention_maintenance(&source.maintenance.pending)
-                            .with_automatic_releases(&source.automatic_releases),
+                            .with_automatic_releases(&source.automatic_releases)
+                            .with_stale_unlanded_work(&source.stale_unlanded),
                         )
                     },
                 }

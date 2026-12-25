@@ -1,5 +1,6 @@
 //! The compaction that rewrites the journal without superseded observations and expired history.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
@@ -9,61 +10,102 @@ use std::fs::File;
 use std::fs::Metadata;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::BufWriter;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use serde::Serialize;
 use uuid::Uuid;
 
+use super::kept_history::KeptHistory;
 use super::maintenance;
-use super::maintenance::HistoryCompactionNoProgress;
+use super::operation_records;
+use super::operation_records::OperationNames;
+use super::operation_records::OperationRecords;
+use super::operation_records::PlannedRecords;
+use super::operation_records::PlannedRewrite;
 use crate::ids::RecordedAt;
 use crate::ids::RepoInstanceId;
+use crate::ids::ReservationId;
+use crate::ledger::constants::INSPECT_JOURNAL;
 use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_FILE_NAME;
 use crate::ledger::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
+use crate::ledger::constants::OPEN_JOURNAL_FOR_COMPACTION;
+use crate::ledger::constants::READ_JOURNAL_FOR_COMPACTION;
+use crate::ledger::constants::WRITE_COMPACTED_JOURNAL;
 use crate::ledger::error::LedgerError;
 use crate::ledger::handle::Ledger;
+use crate::ledger::history;
 use crate::ledger::history::ExpiredHistory;
-use crate::ledger::history::HistoryCompactionBasis;
+use crate::ledger::history::RecordFacts;
+use crate::ledger::history::RecordRetention;
 use crate::ledger::identity;
 use crate::ledger::journal::Journal;
+use crate::ledger::journal::JournalEnding;
 use crate::ledger::journal::JournalError;
-use crate::ledger::journal::JournalEvent;
 use crate::ledger::journal::JournalReplay;
 use crate::ledger::lock::MutationLock;
 use crate::ledger::lock::MutationLockError;
 use crate::ledger::preparation;
 use crate::ledger::projection::Projection;
 use crate::ledger::projection::ProjectionError;
+use crate::ledger::replay_checkpoint;
 use crate::ledger::replay_checkpoint::ReplayCheckpoint;
 use crate::reservation::ReservationReplayError;
-use crate::session;
+use crate::session::SessionCompactionFold;
 
 /// What one journal compaction did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JournalCompaction {
     /// No superseded observation or expired, unreferenced history can be removed.
     NothingToCompact,
     /// The journal was rewritten without superseded observations and expired, unreferenced history.
     Compacted {
         /// The records dropped.
-        removed:   JournalRecords,
+        removed:    JournalRecords,
         /// The records the compacted journal holds.
-        remaining: JournalRecords,
+        remaining:  JournalRecords,
+        /// The same records for each operation, the operation with the most bytes first.
+        operations: Vec<OperationRecords>,
     },
 }
 
 /// A number of journal records and their byte length, newlines included.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct JournalRecords {
     /// The number of records.
     pub(crate) records: u64,
     /// The byte length of the records.
     pub(crate) bytes:   u64,
+}
+
+impl JournalRecords {
+    pub(super) const NONE: Self = Self {
+        records: 0,
+        bytes:   0,
+    };
+
+    /// The records that `replay` covers.
+    fn replayed(replay: &JournalReplay) -> Self {
+        Self {
+            records: replay.record_count,
+            bytes:   u64::from(replay.end_offset),
+        }
+    }
+
+    /// Count one more record of `bytes`.
+    pub(super) const fn add(&mut self, bytes: u64) {
+        self.records += 1;
+        self.bytes += bytes;
+    }
 }
 
 /// Why a journal compaction did not complete.
@@ -102,50 +144,62 @@ pub(super) enum PublicationBoundary {
     AfterRename,
 }
 
+/// What a compaction plan reads from a journal, before it finds the expired history.
+struct JournalReading {
+    /// The replay of the whole journal.
+    replay:            JournalReplay,
+    /// The facts of each complete record, in append order.
+    records:           Vec<RecordFacts>,
+    /// The name of each operation in `records`.
+    operation_names:   OperationNames,
+    /// Whether each record stays when the rewrite removes only superseded observations.
+    extent_retentions: Vec<RecordRetention>,
+    /// The last selected reservation of each session.
+    session_roots:     BTreeSet<ReservationId>,
+}
+
 /// A journal's replay and the records its compaction keeps.
 struct CompactionPlan {
     /// The replay of the whole journal.
-    replay:         JournalReplay,
-    /// The kept records, byte for byte, in append order.
-    kept:           Vec<u8>,
+    replay:          JournalReplay,
+    /// Whether the rewrite keeps each complete record of the journal, in append order.
+    retentions:      Vec<RecordRetention>,
     /// The original byte and record counts, before pruning its expected fold.
-    original:       JournalRecords,
-    /// Whether new records can follow this verified prefix without changing its pruning plan.
-    source_changes: CompactionSourceChanges,
+    original:        JournalRecords,
+    /// The expired reservations that the plan removes.
+    removed:         BTreeSet<ReservationId>,
+    /// What the plan does with the records, and why it keeps some.
+    planned_records: PlannedRecords,
 }
 
-/// A plan to replace the journal or the facts that ruled out a replacement.
+/// A plan to replace the journal, or none because a replacement frees too few bytes.
 enum CompactionPlanning {
     Rewrite(Box<CompactionPlan>),
-    Unchanged(HistoryCompactionBasis),
-}
-
-/// Which source changes preserve a verified compaction prefix.
-#[derive(Clone, Copy)]
-enum CompactionSourceChanges {
-    /// Superseded observations leave no replay state; later records can follow either prefix.
-    AppendedRecords,
-    /// New references can make expired history necessary again, requiring a new pruning plan.
-    ExactJournal,
+    /// The counts of the records, with the ones that a replacement can remove.
+    Unchanged(PlannedRecords),
 }
 
 /// A verified rewrite bound to the exact journal file it replaces.
 pub(super) struct PreparedJournalCompaction {
     source:            Metadata,
+    /// The open journal file. While it is open, no later journal file can get the same inode.
+    _source_file:      File,
     /// Byte length actually read and verified, including appends racing the source metadata read.
     source_end:        u64,
-    source_changes:    CompactionSourceChanges,
+    /// The expired reservations that the rewrite removes. A new record that names one of them
+    /// requires a new plan.
+    removed:           BTreeSet<ReservationId>,
     journal_path:      PathBuf,
     checkpoint_path:   PathBuf,
     temporary_file:    File,
-    replay:            JournalReplay,
+    pub(super) replay: JournalReplay,
     pub(super) result: JournalCompaction,
 }
 
 /// Whether the journal has a verified rewrite ready for publication.
 pub(super) enum CompactionPreparation {
-    /// No observation or expired history can be removed.
-    Unchanged(Option<HistoryCompactionNoProgress>),
+    /// A rewrite of this journal file frees fewer bytes than the caller needs, or none.
+    Unchanged(Metadata),
     /// A verified replacement bound to its source journal.
     Ready(Box<PreparedJournalCompaction>),
 }
@@ -156,17 +210,25 @@ enum ExplicitCompactionPreparation {
     IncompleteFinalRecord,
 }
 
+/// Whether a compaction holds the locks for the publication of its rewrite.
+enum PublicationLocking {
+    /// The compaction holds both locks and can publish.
+    Locked(MutationLock, OriginalJournalLock),
+    /// A new record requires a new plan, so the compaction holds no lock.
+    PlanAgain,
+}
+
 /// The lock on the journal file that a compaction replaces. A replay checkpoint writer takes the
 /// same lock, so no replay of that file publishes a checkpoint while the compaction publishes.
 pub(super) struct OriginalJournalLock {
     _journal: File,
 }
 
-/// Whether automatic compaction holds the [`OriginalJournalLock`] without waiting.
+/// Whether a compaction holds the [`OriginalJournalLock`] without waiting.
 pub(super) enum OriginalJournalLockAttempt {
     /// The compaction holds the lock and can publish.
     Acquired(OriginalJournalLock),
-    /// A replay checkpoint writer holds the lock, so the compaction gives up this attempt.
+    /// A replay checkpoint writer holds the lock.
     Busy,
 }
 
@@ -174,7 +236,7 @@ impl OriginalJournalLock {
     /// Wait until no replay checkpoint writer holds the journal at `journal_path`, then lock it.
     fn acquire(journal_path: &Path) -> Result<Self, LedgerError> {
         let journal = File::open(journal_path).map_err(LedgerError::io_at(
-            "open the journal for compaction",
+            OPEN_JOURNAL_FOR_COMPACTION,
             journal_path,
         ))?;
         journal.lock().map_err(LedgerError::io_at(
@@ -189,7 +251,7 @@ impl OriginalJournalLock {
         journal_path: &Path,
     ) -> Result<OriginalJournalLockAttempt, LedgerError> {
         let journal = File::open(journal_path).map_err(LedgerError::io_at(
-            "open the journal for compaction",
+            OPEN_JOURNAL_FOR_COMPACTION,
             journal_path,
         ))?;
         match journal.try_lock() {
@@ -207,8 +269,11 @@ impl OriginalJournalLock {
 }
 
 impl PreparedJournalCompaction {
-    /// Include only the newly committed tail while holding the mutation lock. A rewrite that
-    /// prunes expired history needs a new dependency plan instead.
+    /// Include only the newly committed tail while holding the mutation lock.
+    ///
+    /// The result is the same as if the rewrite was published before the tail was appended. That
+    /// is not possible when the tail names a removed reservation, so the rewrite then needs a new
+    /// plan.
     pub(super) fn include_committed_tail(
         &mut self,
         path: &Path,
@@ -216,16 +281,13 @@ impl PreparedJournalCompaction {
         if self.still_current(path)? {
             return Ok(true);
         }
-        if matches!(self.source_changes, CompactionSourceChanges::ExactJournal) {
-            return Ok(false);
-        }
         let mut source = fs::File::open(path).map_err(LedgerError::io_at(
             "open the journal to read its new records",
             path,
         ))?;
         let current = source
             .metadata()
-            .map_err(LedgerError::io_at("inspect the journal", path))?;
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
         if current.dev() != self.source.dev()
             || current.ino() != self.source.ino()
             || current.len() < self.source_end
@@ -239,10 +301,18 @@ impl PreparedJournalCompaction {
         source
             .read_to_end(&mut appended)
             .map_err(LedgerError::io_at("read the new journal records", path))?;
-        let (replay, complete_end) = std::mem::replace(&mut self.replay, JournalReplay::empty())
-            .extended_over(&appended)
+        if history::records_name_any(&appended, &self.removed) {
+            return Ok(false);
+        }
+        let mut kept = Vec::new();
+        let (replay, ending) = std::mem::replace(&mut self.replay, JournalReplay::empty())
+            .extended_over_reader(&mut appended.as_slice(), path, |event, bytes| {
+                kept.push(
+                    operation_records::operation_name(&event.operation).map(|name| (name, bytes)),
+                );
+            })
             .map_err(JournalError::at(path))?;
-        if complete_end != appended.len() {
+        if ending == JournalEnding::IncompleteRecord {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),
                 CompactionRefusal::IncompleteFinalRecord,
@@ -254,6 +324,10 @@ impl PreparedJournalCompaction {
                 CompactionRefusal::ReservationReplay(error.clone()),
             ));
         }
+        let kept = kept
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         let mut replacement = OpenOptions::new()
             .append(true)
             .open(&self.journal_path)
@@ -271,9 +345,14 @@ impl PreparedJournalCompaction {
             "sync the compacted journal",
             &self.journal_path,
         ))?;
-        if let JournalCompaction::Compacted { remaining, .. } = &mut self.result {
-            remaining.records = replay.record_count;
-            remaining.bytes = u64::from(replay.end_offset);
+        if let JournalCompaction::Compacted {
+            remaining,
+            operations,
+            ..
+        } = &mut self.result
+        {
+            *remaining = JournalRecords::replayed(&replay);
+            operation_records::add_kept_records(operations, kept);
         }
         self.replay = replay;
         // The checkpoint still certifies its unchanged prefix. Its reader advances this tail.
@@ -282,9 +361,30 @@ impl PreparedJournalCompaction {
         Ok(true)
     }
 
+    /// Store the replay checkpoint of the `compacted` replay beside the compacted journal. A
+    /// compaction without a checkpoint is still correct, so a failed store does not stop it.
+    fn store_checkpoint(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        compacted: &JournalReplay,
+        last_record: &[u8],
+    ) -> Result<(), LedgerError> {
+        let journal = self.temporary_file.metadata().map_err(LedgerError::io_at(
+            "inspect the compacted journal",
+            &self.journal_path,
+        ))?;
+        std::mem::drop(
+            ReplayCheckpoint::new(&self.checkpoint_path, repo_instance_id).store_for_journal_file(
+                compacted,
+                &journal,
+                last_record,
+            ),
+        );
+        Ok(())
+    }
+
     fn still_current(&self, path: &Path) -> Result<bool, LedgerError> {
-        let current =
-            fs::metadata(path).map_err(LedgerError::io_at("inspect the journal", path))?;
+        let current = fs::metadata(path).map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
         let stamp = |metadata: &Metadata| {
             (
                 metadata.dev(),
@@ -334,30 +434,62 @@ impl Ledger {
             ))?;
         let repo_instance_id = identity::read_repo_instance_id(&self.paths.repo_instance_id)?;
         let now = RecordedAt::now();
-        let (lock, preparation) = self.prepare_explicit_compaction(|| {
-            self.prepare_compaction(repo_instance_id, replays_agree, &now)
-        })?;
-        let result = match preparation {
-            CompactionPreparation::Unchanged(_) => Ok(JournalCompaction::NothingToCompact),
-            CompactionPreparation::Ready(prepared) => {
-                OriginalJournalLock::acquire(&self.paths.journal)
-                    .map_err(JournalCompactionError::from)
-                    .and_then(|original_journal| {
-                        self.publish_compacted(
-                            &prepared,
-                            original_journal,
-                            repo_instance_id,
-                            &mut at_boundary,
-                        )
-                    })
-                    .map(|()| prepared.result)
-            },
-        };
-        std::mem::drop(lock);
-        result
+        loop {
+            let (lock, preparation) = self.prepare_explicit_compaction(|| {
+                self.prepare_compaction(repo_instance_id, replays_agree, &now, 0)
+            })?;
+            let CompactionPreparation::Ready(mut prepared) = preparation else {
+                return Ok(JournalCompaction::NothingToCompact);
+            };
+            let PublicationLocking::Locked(lock, original_journal) =
+                self.lock_original_journal(lock, &mut prepared)?
+            else {
+                continue;
+            };
+            let published = self.publish_compacted(
+                &prepared,
+                original_journal,
+                repo_instance_id,
+                &mut at_boundary,
+            );
+            // Release the lock before the prepared replay is freed.
+            std::mem::drop(lock);
+            return published.map(|()| prepared.result.clone());
+        }
+    }
+
+    /// Lock the original journal for the publication of `prepared`, and return that lock with the
+    /// mutation lock. A new record can require a new plan.
+    ///
+    /// A replay checkpoint writer can hold the journal for a complete replay. The wait for it
+    /// releases the mutation lock, so that other commands can continue. The rewrite then includes
+    /// the records that they appended.
+    fn lock_original_journal(
+        &self,
+        mut lock: MutationLock,
+        prepared: &mut PreparedJournalCompaction,
+    ) -> Result<PublicationLocking, JournalCompactionError> {
+        let journal = &self.paths.journal;
+        loop {
+            if let OriginalJournalLockAttempt::Acquired(original_journal) =
+                OriginalJournalLock::try_acquire(journal)?
+            {
+                return Ok(PublicationLocking::Locked(lock, original_journal));
+            }
+            std::mem::drop(lock);
+            std::mem::drop(OriginalJournalLock::acquire(journal)?);
+            lock = MutationLock::acquire(&self.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)?;
+            if !prepared.include_committed_tail(journal)? {
+                return Ok(PublicationLocking::PlanAgain);
+            }
+        }
     }
 
     /// Prepare a rewrite and return it with the mutation lock.
+    ///
+    /// An unlocked read can see an append in progress. When the lock shows that the append is now
+    /// complete, release the lock and prepare again. A record that is still incomplete refuses the
+    /// compaction.
     fn prepare_explicit_compaction(
         &self,
         mut prepare: impl FnMut() -> Result<CompactionPreparation, JournalCompactionError>,
@@ -377,74 +509,102 @@ impl Ledger {
                 ExplicitCompactionPreparation::Prepared(CompactionPreparation::Ready(prepared)) => {
                     prepared.include_committed_tail(&self.paths.journal)
                 },
-                ExplicitCompactionPreparation::Prepared(CompactionPreparation::Unchanged(_))
-                | ExplicitCompactionPreparation::IncompleteFinalRecord => Ok(true),
+                ExplicitCompactionPreparation::Prepared(CompactionPreparation::Unchanged(_)) => {
+                    Ok(true)
+                },
+                ExplicitCompactionPreparation::IncompleteFinalRecord => {
+                    Ok(self.journal_ending()? == JournalEnding::IncompleteRecord)
+                },
             },
         )?;
-        let preparation = match preparation {
-            ExplicitCompactionPreparation::Prepared(prepared) => prepared,
-            // An unlocked read can see an append in progress. Read again under MutationLock.
-            ExplicitCompactionPreparation::IncompleteFinalRecord => prepare()?,
-        };
-        Ok((lock, preparation))
+        match preparation {
+            ExplicitCompactionPreparation::Prepared(prepared) => Ok((lock, prepared)),
+            ExplicitCompactionPreparation::IncompleteFinalRecord => {
+                Err(JournalCompactionError::Refused(
+                    self.paths.journal.clone(),
+                    CompactionRefusal::IncompleteFinalRecord,
+                ))
+            },
+        }
     }
 
-    /// Read, prune, write and verify a rewrite without owning the mutation lock.
+    /// How the journal ends, from its last byte.
+    fn journal_ending(&self) -> Result<JournalEnding, LedgerError> {
+        let path = &self.paths.journal;
+        let journal =
+            File::open(path).map_err(LedgerError::io_at(OPEN_JOURNAL_FOR_COMPACTION, path))?;
+        let length = journal
+            .metadata()
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?
+            .len();
+        let Some(last_offset) = length.checked_sub(1) else {
+            return Ok(JournalEnding::CompleteRecord);
+        };
+        let mut last_byte = [0];
+        journal
+            .read_exact_at(&mut last_byte, last_offset)
+            .map_err(LedgerError::io_at(READ_JOURNAL_FOR_COMPACTION, path))?;
+        Ok(if last_byte == *b"\n" {
+            JournalEnding::CompleteRecord
+        } else {
+            JournalEnding::IncompleteRecord
+        })
+    }
+
+    /// Read, prune, write and verify a rewrite without owning the mutation lock. A rewrite that
+    /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no journal.
+    ///
+    /// Each complete plan of the current journal file stores its counts
+    /// ([`Self::record_operations`]).
+    ///
+    /// The journal is read two times, first to plan and then to copy the kept records. Each read
+    /// holds one record in memory at a time.
     pub(super) fn prepare_compaction(
         &self,
         repo_instance_id: RepoInstanceId,
         agree: fn(&JournalReplay, &JournalReplay) -> bool,
         now: &RecordedAt,
+        minimum_freed_bytes: u64,
     ) -> Result<CompactionPreparation, JournalCompactionError> {
         let path = &self.paths.journal;
-        let mut journal = File::open(path)
-            .map_err(LedgerError::io_at("open the journal for compaction", path))?;
+        let mut journal = BufReader::new(
+            File::open(path).map_err(LedgerError::io_at(OPEN_JOURNAL_FOR_COMPACTION, path))?,
+        );
         let source = journal
+            .get_ref()
             .metadata()
-            .map_err(LedgerError::io_at("inspect the journal", path))?;
-        let mut bytes = Vec::new();
-        journal
-            .read_to_end(&mut bytes)
-            .map_err(LedgerError::io_at("read the journal for compaction", path))?;
-        let plan = match CompactionPlan::of(
-            &bytes,
+            .map_err(LedgerError::io_at(INSPECT_JOURNAL, path))?;
+        let compaction_planning = CompactionPlan::of(
+            &mut journal,
             repo_instance_id,
             now,
             &self.paths.repository_root,
             path,
-        )? {
-            CompactionPlanning::Rewrite(plan) => plan,
-            CompactionPlanning::Unchanged(basis) => {
-                let marker = HistoryCompactionNoProgress::for_source(
-                    &source,
-                    &journal
-                        .metadata()
-                        .map_err(LedgerError::io_at("inspect the journal", path))?,
-                    u64::try_from(bytes.len())
-                        .map_err(|_| LedgerError::JournalSizeUnrepresentable(path.clone()))?,
-                    basis,
-                );
-                return Ok(CompactionPreparation::Unchanged(marker));
-            },
+            minimum_freed_bytes,
+        )?;
+        let (planned_rewrite, planned_records) = compaction_planning.planned_records();
+        self.record_operations(&source, now, planned_rewrite, planned_records);
+        let CompactionPlanning::Rewrite(plan) = compaction_planning else {
+            return Ok(CompactionPreparation::Unchanged(source));
         };
-        drop(bytes);
-        let journal_path = self.paths.directory.join(format!(
-            "{JOURNAL_COMPACTION_TEMPORARY_FILE_NAME}.{}",
-            Uuid::now_v7()
-        ));
+        let CompactionPlan {
+            replay: original_replay,
+            retentions,
+            original,
+            removed,
+            planned_records,
+        } = *plan;
+        let (journal_path, temporary_file) = self.create_compacted_journal()?;
         let checkpoint_path = journal_path.with_added_extension("checkpoint");
-        let temporary_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&journal_path)
-            .map_err(LedgerError::io_at(
-                "create the compacted journal",
-                &journal_path,
-            ))?;
+        let source_file = journal
+            .get_ref()
+            .try_clone()
+            .map_err(LedgerError::io_at("keep the journal open", path))?;
         let mut prepared = PreparedJournalCompaction {
             source,
-            source_end: plan.original.bytes,
-            source_changes: plan.source_changes,
+            _source_file: source_file,
+            source_end: original.bytes,
+            removed,
             journal_path,
             checkpoint_path,
             temporary_file,
@@ -455,47 +615,62 @@ impl Ledger {
             "lock the compacted journal",
             &prepared.journal_path,
         ))?;
-        let mut temporary_file = &prepared.temporary_file;
-        temporary_file
-            .write_all(&plan.kept)
-            .map_err(LedgerError::io_at(
-                "write the compacted journal",
-                &prepared.journal_path,
-            ))?;
+        journal
+            .rewind()
+            .map_err(LedgerError::io_at(READ_JOURNAL_FOR_COMPACTION, path))?;
+        let temporary_file = &prepared.temporary_file;
+        let last_record = write_kept_records(
+            &retentions,
+            &mut journal,
+            path,
+            temporary_file,
+            &prepared.journal_path,
+        )?;
         temporary_file.sync_all().map_err(LedgerError::io_at(
             "sync the compacted journal",
             &prepared.journal_path,
         ))?;
         let compacted = Journal::replay_read_only(&prepared.journal_path)?;
-        if !agree(&plan.replay, &compacted) {
+        let kept_records = retentions
+            .iter()
+            .filter(|retention| matches!(retention, RecordRetention::Keep))
+            .count();
+        if !agree(&original_replay, &compacted)
+            || usize::try_from(compacted.record_count) != Ok(kept_records)
+        {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),
                 CompactionRefusal::ReplayMismatch,
             ));
         }
-        std::mem::drop(
-            ReplayCheckpoint::new(&prepared.checkpoint_path, repo_instance_id)
-                .store_for_journal_file(
-                    &compacted,
-                    &temporary_file.metadata().map_err(LedgerError::io_at(
-                        "inspect the compacted journal",
-                        &prepared.journal_path,
-                    ))?,
-                    &plan.kept,
-                ),
-        );
+        // The checkpoint encodes the compacted replay. Free the original replay first.
+        drop(original_replay);
+        prepared.store_checkpoint(repo_instance_id, &compacted, &last_record)?;
+        let remaining = JournalRecords::replayed(&compacted);
         prepared.result = JournalCompaction::Compacted {
-            removed:   JournalRecords {
-                records: plan.original.records - compacted.record_count,
-                bytes:   plan.original.bytes - u64::from(compacted.end_offset),
+            removed: JournalRecords {
+                records: original.records - remaining.records,
+                bytes:   original.bytes - remaining.bytes,
             },
-            remaining: JournalRecords {
-                records: compacted.record_count,
-                bytes:   u64::from(compacted.end_offset),
-            },
+            remaining,
+            operations: planned_records.operations,
         };
         prepared.replay = compacted;
         Ok(CompactionPreparation::Ready(Box::new(prepared)))
+    }
+
+    /// Create a new uniquely named file for a compacted journal.
+    fn create_compacted_journal(&self) -> Result<(PathBuf, File), LedgerError> {
+        let path = self.paths.directory.join(format!(
+            "{JOURNAL_COMPACTION_TEMPORARY_FILE_NAME}.{}",
+            Uuid::now_v7()
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(LedgerError::io_at("create the compacted journal", &path))?;
+        Ok((path, file))
     }
 
     /// Publish an already verified rewrite while its source file is still current.
@@ -510,12 +685,12 @@ impl Ledger {
         at_boundary: &mut impl FnMut(PublicationBoundary),
     ) -> Result<(), JournalCompactionError> {
         if prepared.checkpoint_path.is_file() {
-            fs::rename(&prepared.checkpoint_path, &self.paths.replay_checkpoint).map_err(
-                LedgerError::io_at(
-                    "publish the compacted replay checkpoint",
-                    &self.paths.replay_checkpoint,
-                ),
-            )?;
+            let publication = fs::rename(&prepared.checkpoint_path, &self.paths.replay_checkpoint);
+            replay_checkpoint::mark_store_result(&self.paths.replay_checkpoint, &publication);
+            publication.map_err(LedgerError::io_at(
+                "publish the compacted replay checkpoint",
+                &self.paths.replay_checkpoint,
+            ))?;
         }
         at_boundary(PublicationBoundary::BeforeProjection);
         Projection::from_replay(repo_instance_id, &prepared.replay)
@@ -544,19 +719,34 @@ impl Ledger {
     }
 }
 
-impl CompactionPlan {
-    /// Plan a replacement or record why the journal has no records to remove.
+impl CompactionPlanning {
+    /// What the plan does with the journal and with its records.
+    fn planned_records(&self) -> (PlannedRewrite, &PlannedRecords) {
+        match self {
+            Self::Rewrite(plan) => (PlannedRewrite::Started, &plan.planned_records),
+            Self::Unchanged(planned_records) => (PlannedRewrite::TooFewBytes, planned_records),
+        }
+    }
+}
+
+impl JournalReading {
+    /// Read `journal` to its end and keep only the [`RecordFacts`] of each record.
     fn of(
-        journal: &[u8],
+        journal: &mut impl BufRead,
         repo_instance_id: RepoInstanceId,
-        now: &RecordedAt,
-        repository_root: &Path,
         path: &Path,
-    ) -> Result<CompactionPlanning, JournalCompactionError> {
-        let mut merge_extent_observations = Vec::new();
-        let (replay, complete_end) = JournalReplay::empty()
-            .extended_over_visiting(journal, |operation| {
-                merge_extent_observations.push(operation.is_merge_extent_observation());
+    ) -> Result<Self, JournalCompactionError> {
+        let mut session_fold = SessionCompactionFold::default();
+        let mut records = Vec::new();
+        let mut operation_names = OperationNames::default();
+        let (replay, ending) = JournalReplay::empty()
+            .extended_over_reader(journal, path, |event, bytes| {
+                session_fold.observe(event);
+                records.push(
+                    operation_names
+                        .observe(&event.operation)
+                        .and_then(|()| RecordFacts::of(event, bytes)),
+                );
             })
             .map_err(JournalError::at(path))?;
         if let Err(error) = &replay.reservations {
@@ -573,64 +763,137 @@ impl CompactionPlan {
                 )
             },
         )?;
-        if complete_end != journal.len() {
+        if ending == JournalEnding::IncompleteRecord {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),
                 CompactionRefusal::IncompleteFinalRecord,
             ));
         }
-        let events = journal
-            .split_inclusive(|byte| *byte == b'\n')
-            .map(serde_json::from_slice)
-            .collect::<Result<Vec<JournalEvent>, _>>()
-            .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
-        let roots = session::compaction_roots(&events);
-        let kept_extents = merge_extent_observations
+        let records = records
             .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
+        let roots = session_fold.into_roots();
+        let extent_retentions = records
+            .iter()
             .zip(0_u64..)
             .enumerate()
-            .map(|(index, (observation, ordinal))| {
-                roots.retirements.contains(&index) || replay.superseded.keeps(ordinal, observation)
+            .map(|(index, (record, ordinal))| {
+                let observation = record.is_merge_extent_observation();
+                if roots.retirements.contains(&index)
+                    || replay.superseded.keeps(ordinal, observation)
+                {
+                    RecordRetention::Keep
+                } else {
+                    RecordRetention::Remove
+                }
             })
             .collect::<Vec<_>>();
+        Ok(Self {
+            replay,
+            records,
+            operation_names,
+            extent_retentions,
+            session_roots: roots.reservations,
+        })
+    }
+}
+
+impl CompactionPlan {
+    /// Plan a replacement when it frees at least one byte and at least `minimum_freed_bytes`.
+    ///
+    /// Reads `journal` to its end and keeps only the [`RecordFacts`] of each record.
+    fn of(
+        journal: &mut impl BufRead,
+        repo_instance_id: RepoInstanceId,
+        now: &RecordedAt,
+        repository_root: &Path,
+        path: &Path,
+        minimum_freed_bytes: u64,
+    ) -> Result<CompactionPlanning, JournalCompactionError> {
+        let JournalReading {
+            mut replay,
+            records,
+            operation_names,
+            extent_retentions,
+            session_roots,
+        } = JournalReading::of(journal, repo_instance_id, path)?;
         let expired = ExpiredHistory::of(
             &replay,
-            &events,
-            &kept_extents,
+            &records,
+            &extent_retentions,
             now,
             repository_root,
-            &roots.reservations,
+            &session_roots,
         )
         .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
-        if kept_extents.iter().all(|keep| *keep) && expired.is_empty() {
-            return Ok(CompactionPlanning::Unchanged(expired.basis));
-        }
-        let original = JournalRecords {
-            records: replay.record_count,
-            bytes:   u64::from(replay.end_offset),
+        let original = JournalRecords::replayed(&replay);
+        let retentions = extent_retentions
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, extent)| {
+                if expired.keeps(ordinal) {
+                    extent
+                } else {
+                    RecordRetention::Remove
+                }
+            })
+            .collect::<Vec<_>>();
+        let planned_records = PlannedRecords {
+            operations:   operation_names.count(&records, &retentions),
+            kept_history: KeptHistory::of(&records, &retentions, &expired),
         };
-        let mut kept = Vec::with_capacity(journal.len());
-        for (ordinal, record) in journal.split_inclusive(|byte| *byte == b'\n').enumerate() {
-            if kept_extents[ordinal] && expired.keeps(ordinal) {
-                kept.extend_from_slice(record);
-            }
+        let freed_bytes = planned_records
+            .operations
+            .iter()
+            .map(|operation| operation.removed.bytes)
+            .sum::<u64>();
+        if freed_bytes == 0 || freed_bytes < minimum_freed_bytes {
+            return Ok(CompactionPlanning::Unchanged(planned_records));
         }
-        let source_changes = if expired.is_empty() {
-            CompactionSourceChanges::AppendedRecords
-        } else {
-            CompactionSourceChanges::ExactJournal
-        };
-        let mut replay = replay;
         expired
             .prune(&mut replay)
             .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         Ok(CompactionPlanning::Rewrite(Box::new(Self {
             replay,
-            kept,
+            retentions,
             original,
-            source_changes,
+            removed: expired.into_ids(),
+            planned_records,
         })))
     }
+}
+
+/// Copy each record that `retentions` keeps from `journal` to `compacted`, byte for byte, and give
+/// the last one, newline included. The paths name the files in an error.
+///
+/// The copy stops after the last planned record, so it leaves out a record appended after the plan.
+fn write_kept_records(
+    retentions: &[RecordRetention],
+    journal: &mut impl BufRead,
+    path: &Path,
+    compacted: impl Write,
+    compacted_path: &Path,
+) -> Result<Vec<u8>, LedgerError> {
+    let mut compacted = BufWriter::new(compacted);
+    let mut record = Vec::new();
+    let mut last_record = Vec::new();
+    for retention in retentions {
+        record.clear();
+        journal
+            .read_until(b'\n', &mut record)
+            .map_err(LedgerError::io_at(READ_JOURNAL_FOR_COMPACTION, path))?;
+        if matches!(retention, RecordRetention::Keep) {
+            compacted
+                .write_all(&record)
+                .map_err(LedgerError::io_at(WRITE_COMPACTED_JOURNAL, compacted_path))?;
+            std::mem::swap(&mut record, &mut last_record);
+        }
+    }
+    compacted
+        .flush()
+        .map_err(LedgerError::io_at(WRITE_COMPACTED_JOURNAL, compacted_path))?;
+    Ok(last_record)
 }
 
 /// Whether `compacted` replays to everything `original` does: its reservations, coordination
@@ -695,6 +958,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
+    use std::fs::File;
     use std::io::Write;
     use std::num::TryFromIntError;
     use std::ops::RangeInclusive;
@@ -702,6 +966,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Barrier;
     use std::thread;
+    use std::time::Duration;
 
     use serde_json::Value;
 
@@ -713,10 +978,14 @@ mod tests {
     use super::JournalCompaction;
     use super::JournalCompactionError;
     use super::Ledger;
+    use super::LedgerError;
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::OriginalJournalLock;
+    use super::PlannedRecords;
     use super::PublicationBoundary;
+    use super::PublicationLocking;
     use super::replays_agree;
+    use super::write_kept_records;
     use crate::answer::ConflictAuthorization;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;
@@ -730,7 +999,13 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;
+    use crate::ledger::compaction::fixtures::HistoryRecords;
+    use crate::ledger::compaction::fixtures::Neighbors;
+    use crate::ledger::compaction::fixtures::PLAN_DELAY;
+    use crate::ledger::compaction::fixtures::RootCase;
     use crate::ledger::compaction::fixtures::empty_extent;
+    use crate::ledger::compaction::maintenance;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
     use crate::ledger::journal;
     use crate::ledger::journal::Journal;
     use crate::ledger::journal::JournalEvent;
@@ -747,6 +1022,25 @@ mod tests {
     const GENERATED_OBSERVATIONS: usize = 12;
     /// The seeds of the generated journals.
     const GENERATED_SEEDS: RangeInclusive<u64> = 1..=8;
+    /// The claims of the fold sequence: one released reservation that the last record names, and
+    /// one active reservation.
+    const FOLD_CLAIMS: &[&str] = &["released", "active"];
+    /// The claims of the round-trip sequence. An open incursion names `entrant` and `released`.
+    const ROUND_TRIP_CLAIMS: &[&str] = &["released", "active", "entrant"];
+    /// The kept claims where current observations connect all the history to the sequence.
+    const ROUND_TRIP_AND_HISTORY: &[&str] = &[
+        "first history",
+        "second history",
+        "released",
+        "active",
+        "entrant",
+    ];
+    /// The one seed whose journal connects nothing to `first history`: later observations supersede
+    /// each one that connects it.
+    const SEED_WITHOUT_FIRST_HISTORY: u64 = 7;
+    /// How long a test waits for a compaction to release the mutation lock. A correct compaction
+    /// releases it at once.
+    const MUTATION_LOCK_RELEASE_LIMIT: Duration = Duration::from_secs(5);
     /// The renewals one thread appends while another appends observations and compacts.
     const RACING_RENEWALS: usize = 10;
     /// The compactions that run while renewals append, each after one superseding observation.
@@ -755,7 +1049,7 @@ mod tests {
     #[test]
     fn refusal_reports_the_cause_and_journal_state() {
         let path = Path::new("/ledger/journal.ndjson");
-        let validation = super::LedgerError::InvalidRepositoryTrunk("empty".to_owned());
+        let validation = LedgerError::InvalidRepositoryTrunk("empty".to_owned());
         let expected = format!(
             "journal compaction refused for {}: {validation}. The journal is unchanged.",
             path.display()
@@ -790,7 +1084,8 @@ mod tests {
     fn expired_finished_history_compacts_without_superseded_extents() -> Result<(), Box<dyn Error>>
     {
         let (events, expired, live) = fixtures::finished_history_events()?;
-        let fixture = CompactionFixture::holding(events)?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        fixture.ledger.compaction_threshold_bytes = 1;
         assert_eq!(fixtures::superseded_bytes(&fixture.ledger)?, 0);
         let before = fixture.journal()?.len();
         fixtures::append(
@@ -811,7 +1106,7 @@ mod tests {
         );
         assert!(
             fixture.journal()?.len() < before,
-            "the journal shrinks independently of the extent threshold"
+            "the journal shrinks without superseded extents"
         );
         let checkpoint = Journal::replay_read_only_from_checkpoint(
             &fixture.ledger.paths.journal,
@@ -1044,6 +1339,200 @@ mod tests {
     }
 
     #[test]
+    fn each_root_keeps_expired_history() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        let neighbors = Neighbors::new(&records)?;
+        for RootCase {
+            cause,
+            with_root,
+            without_root,
+        } in fixtures::root_cases(&records)?
+        {
+            assert_eq!(
+                removed_records(&records, neighbors.around(&with_root))?,
+                neighbors.unneeded.len(),
+                "{cause} keeps its records"
+            );
+            assert_eq!(
+                removed_records(&records, neighbors.around(&without_root))?,
+                neighbors.unneeded.len() + without_root.len(),
+                "nothing but {cause} keeps the records"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_selection_or_a_clear_ends_the_retention() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, selection_journals(&records)?)
+    }
+
+    #[test]
+    fn a_record_that_names_no_reservation_stays() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, [no_reservation_journal(&records)?])
+    }
+
+    #[test]
+    fn the_last_record_keeps_its_expired_reservation() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, last_record_journals(&records)?)
+    }
+
+    #[test]
+    fn a_chain_of_records_keeps_a_reservation_that_no_root_names() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, chain_journals(&records)?)
+    }
+
+    fn assert_removals(
+        records: &HistoryRecords,
+        journals: impl IntoIterator<Item = HistoryJournal>,
+    ) -> Result<(), Box<dyn Error>> {
+        for journal in journals {
+            assert_eq!(
+                removed_records(records, journal.events)?,
+                journal.removed_records,
+                "{}",
+                journal.case
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_observation_connects_reservations() -> Result<(), Box<dyn Error>> {
+        assert_kept_claims(&observation_claims(&HistoryRecords::new()?)?)
+    }
+
+    #[test]
+    fn each_sequence_keeps_its_fixed_set_of_reservations() -> Result<(), Box<dyn Error>> {
+        assert_kept_claims(&sequence_claims(&HistoryRecords::new()?)?)
+    }
+
+    /// Fails one time, with each case whose plan keeps other claims.
+    fn assert_kept_claims(cases: &[KeptClaims]) -> Result<(), Box<dyn Error>> {
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let expected = case.kept.iter().copied().collect::<BTreeSet<_>>();
+            for plan_time in &case.plan_times {
+                let found = case.found_at(plan_time)?;
+                if found != expected {
+                    mismatches.push(format!(
+                        "{} at {plan_time:?}: expected {expected:?}, found {found:?}",
+                        case.case
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    }
+
+    /// A journal, and the claims that a plan keeps at each of its times.
+    struct KeptClaims {
+        /// What the journal shows.
+        case:       String,
+        events:     Vec<JournalEvent>,
+        plan_times: Vec<RecordedAt>,
+        /// A name for each claimed reservation, in the order of the claims.
+        claims:     Vec<&'static str>,
+        /// The names of the claims that the plan keeps.
+        kept:       &'static [&'static str],
+    }
+
+    impl KeptClaims {
+        /// The names of the claims that a plan at `now` does not remove.
+        fn found_at(&self, now: &RecordedAt) -> Result<BTreeSet<&'static str>, Box<dyn Error>> {
+            let claimed = claimed_reservations(&self.events);
+            assert_eq!(
+                claimed.len(),
+                self.claims.len(),
+                "{}: each claim has a name",
+                self.case
+            );
+            let (repository, journal, _) = fixtures::repository_journal(self.events.clone())?;
+            let removed = match plan_of(&journal, repository, now)? {
+                CompactionPlanning::Rewrite(plan) => plan.removed,
+                CompactionPlanning::Unchanged(_) => BTreeSet::new(),
+            };
+            Ok(claimed
+                .iter()
+                .zip(&self.claims)
+                .filter(|(id, _)| !removed.contains(*id))
+                .map(|(_, name)| *name)
+                .collect())
+        }
+    }
+
+    fn observation_claims(records: &HistoryRecords) -> Result<[KeptClaims; 2], Box<dyn Error>> {
+        let [live, old] = [(); 2].map(|()| ReservationId::new());
+        let plan_times = vec![records.later_by(PLAN_DELAY)];
+        Ok([
+            KeptClaims {
+                case:       "a superseded observation connects no reservations".to_owned(),
+                events:     observation_journal(records, live, old, &[live, old])?,
+                plan_times: plan_times.clone(),
+                claims:     vec!["old", "live"],
+                kept:       &["live"],
+            },
+            KeptClaims {
+                case: "a current observation connects its reservations".to_owned(),
+                events: observation_journal(records, live, old, &[])?,
+                plan_times,
+                claims: vec!["old", "live"],
+                kept: &["old", "live"],
+            },
+        ])
+    }
+
+    /// Each of the [`sequence_journals`] alone, and after history that the generated observations
+    /// can name.
+    fn sequence_claims(records: &HistoryRecords) -> Result<Vec<KeptClaims>, Box<dyn Error>> {
+        let now = RecordedAt::now();
+        let plan_times = vec![now.clone(), now.later_by(PLAN_DELAY)];
+        let history = [
+            records.finished(ReservationId::new())?,
+            records.finished(ReservationId::new())?,
+        ]
+        .concat();
+        let unneeded = records.finished(ReservationId::new())?;
+        let sequences = sequences();
+        let alone = sequence_journals(&[])?;
+        let after_history = sequence_journals(&history)?;
+        assert_eq!(
+            [alone.len(), after_history.len()],
+            [sequences.len(); 2],
+            "each sequence has a fixed set"
+        );
+        let mut cases = Vec::new();
+        for (sequence, (alone, after_history)) in
+            sequences.iter().zip(alone.into_iter().zip(after_history))
+        {
+            cases.push(KeptClaims {
+                case:       format!("{} alone", sequence.name),
+                events:     alone,
+                plan_times: plan_times.clone(),
+                claims:     sequence.claims.to_vec(),
+                kept:       sequence.claims,
+            });
+            cases.push(KeptClaims {
+                case:       format!("{} after history", sequence.name),
+                events:     [unneeded.as_slice(), &after_history].concat(),
+                plan_times: plan_times.clone(),
+                claims:     [
+                    &["unneeded", "first history", "second history"][..],
+                    sequence.claims,
+                ]
+                .concat(),
+                kept:       sequence.kept_after_history,
+            });
+        }
+        Ok(cases)
+    }
+
+    #[test]
     fn compaction_preserves_the_first_terminal_observation_clock() -> Result<(), Box<dyn Error>> {
         let mut claim = journal::fold_sequence_events()?
             .into_iter()
@@ -1088,7 +1577,8 @@ mod tests {
         assert!(
             before
                 .finished_history
-                .has_expired_record(id, &crate::ids::RecordedAt::now())
+                .expired(&crate::ids::RecordedAt::now())
+                .contains(&id)
         );
         assert!(matches!(
             fixture.ledger.compact_journal()?,
@@ -1104,30 +1594,19 @@ mod tests {
     #[test]
     fn compaction_preserves_every_replay_output() -> Result<(), Box<dyn Error>> {
         let repository = RepoInstanceId::new();
-        let fold = journal::fold_sequence_events()?;
-        let (round_trip, rejected) = fixtures::recent_round_trip_events()?;
-        let base = &round_trip[..rejected];
-        let mut journals = vec![accepted_prefix(&fold).to_vec(), base.to_vec()];
-        for seed in GENERATED_SEEDS {
-            journals.push(generated_journal(base, seed)?);
-        }
         let mut compacted_journals = 0;
 
-        for mut events in journals {
+        for mut events in sequence_journals(&[])? {
             fixtures::name_repository(&mut events, repository);
             let (bytes, _) = fixtures::journal_bytes(&events)?;
-            let CompactionPlanning::Rewrite(plan) = CompactionPlan::of(
-                &bytes,
-                repository,
-                &RecordedAt::now(),
-                Path::new(""),
-                Path::new("/ledger/journal.ndjson"),
-            )?
+            let CompactionPlanning::Rewrite(plan) =
+                plan_of(&bytes, repository, &RecordedAt::now())?
             else {
                 assert_eq!(fixtures::superseded_record_bytes(&events)?, 0);
                 continue;
             };
-            let (compacted, _) = JournalReplay::empty().extended_over(&plan.kept)?;
+            let kept = kept_bytes(&plan, &bytes)?;
+            let (compacted, _) = JournalReplay::empty().extended_over(&kept)?;
 
             assert_eq!(compacted.reservations, plan.replay.reservations);
             assert_eq!(
@@ -1136,7 +1615,7 @@ mod tests {
             );
             assert_eq!(compacted.repositories, plan.replay.repositories);
             assert_eq!(compacted.generation, plan.replay.generation);
-            assert!(is_line_subsequence(&plan.kept, &bytes));
+            assert!(is_line_subsequence(&kept, &bytes));
             compacted_journals += 1;
         }
         assert!(
@@ -1154,6 +1633,7 @@ mod tests {
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
+            0,
         )?
         else {
             return Err("round-trip fixture must supersede observations".into());
@@ -1162,6 +1642,7 @@ mod tests {
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
+            0,
         )?
         else {
             return Err("round-trip fixture must still supersede observations".into());
@@ -1193,8 +1674,9 @@ mod tests {
     fn a_second_compaction_drops_nothing() -> Result<(), Box<dyn Error>> {
         let fixture = CompactionFixture::round_trip()?;
         let original = fixture.journal()?;
-        let JournalCompaction::Compacted { removed, remaining } =
-            fixture.ledger.compact_journal()?
+        let JournalCompaction::Compacted {
+            removed, remaining, ..
+        } = fixture.ledger.compact_journal()?
         else {
             return Err("the round-trip sequence supersedes two observations".into());
         };
@@ -1224,7 +1706,7 @@ mod tests {
         let prepare = |id, agree| {
             fixture
                 .ledger
-                .prepare_compaction(id, agree, &RecordedAt::now())
+                .prepare_compaction(id, agree, &RecordedAt::now(), 0)
                 .err()
                 .ok_or("expected compaction refusal")
         };
@@ -1309,26 +1791,14 @@ mod tests {
         let (bytes, _) = fixtures::journal_bytes(&accepted)?;
         let incomplete = [bytes.as_slice(), b"{\"schema_version\""].concat();
         assert!(matches!(
-            CompactionPlan::of(
-                &incomplete,
-                repository,
-                &RecordedAt::now(),
-                Path::new(""),
-                Path::new("/ledger/journal.ndjson")
-            ),
+            plan_of(&incomplete, repository, &RecordedAt::now()),
             Err(JournalCompactionError::Refused(
                 _,
                 CompactionRefusal::IncompleteFinalRecord
             ))
         ));
         assert!(matches!(
-            CompactionPlan::of(
-                &bytes,
-                RepoInstanceId::new(),
-                &RecordedAt::now(),
-                Path::new(""),
-                Path::new("/ledger/journal.ndjson")
-            ),
+            plan_of(&bytes, RepoInstanceId::new(), &RecordedAt::now()),
             Err(JournalCompactionError::Refused(
                 _,
                 CompactionRefusal::RepositoryValidation(_)
@@ -1345,14 +1815,8 @@ mod tests {
         fixtures::name_repository(&mut events, repository);
         let (bytes, record_ends) = fixtures::journal_bytes(&events)?;
         let removed_bytes = |journal: &[u8]| -> Result<u64, Box<dyn Error>> {
-            let kept = match CompactionPlan::of(
-                journal,
-                repository,
-                &RecordedAt::now(),
-                Path::new(""),
-                Path::new("/ledger/journal.ndjson"),
-            )? {
-                CompactionPlanning::Rewrite(plan) => plan.kept.len(),
+            let kept = match plan_of(journal, repository, &RecordedAt::now())? {
+                CompactionPlanning::Rewrite(plan) => kept_bytes(&plan, journal)?.len(),
                 CompactionPlanning::Unchanged(_) => journal.len(),
             };
             Ok(u64::try_from(journal.len() - kept)?)
@@ -1379,6 +1843,140 @@ mod tests {
     }
 
     #[test]
+    fn pruning_equals_removing_the_entries_from_the_wire_form() -> Result<(), Box<dyn Error>> {
+        let (claims, expired, live) = fixtures::finished_history_events()?;
+        let scopes = serde_json::json!([{"kind": "file", "path": "shared.rs"}]);
+        let mut events = Vec::new();
+        for claim_or_release in claims {
+            events.push(claim_or_release.clone());
+            let JournalOperation::Claim { reservation_id, .. } = &claim_or_release.operation else {
+                continue;
+            };
+            let incident_id = EventId::new();
+            for operation in [
+                serde_json::json!({
+                    "op": "incursion", "incident_id": incident_id,
+                    "reservation_id": reservation_id,
+                    // A holder that is not in the journal adds no dependency between reservations.
+                    "blocked_paths": [{"path": "entered.rs", "holders": [ReservationId::new()]}],
+                }),
+                serde_json::json!({"op": "resolve_incursion", "incident_id": incident_id}),
+                answer_naming(*reservation_id, &scopes),
+            ] {
+                let mut event = claim_or_release.clone();
+                event.event_id = EventId::new();
+                event.operation = fixtures::operation(&operation)?;
+                events.push(event);
+            }
+        }
+        let (repository, bytes, _) = fixtures::repository_journal(events)?;
+        let CompactionPlanning::Rewrite(plan) = plan_of(&bytes, repository, &RecordedAt::now())?
+        else {
+            return Err("expired history must plan a rewrite".into());
+        };
+        assert_eq!(plan.removed, BTreeSet::from([expired]));
+
+        let (whole, _) = JournalReplay::empty().extended_over(&bytes)?;
+        let mut wire = serde_json::to_value(whole.reservations?)?;
+        for field in ["reservations", "incursion_incidents", "answer_records"] {
+            let entries = wire[field].as_array_mut().ok_or("wire entries")?;
+            assert_eq!(entries.len(), 2, "{field}");
+            entries.retain(|entry| !entry.to_string().contains(&expired.to_string()));
+            assert_eq!(entries.len(), 1, "{field}");
+            assert!(
+                entries[0].to_string().contains(&live.to_string()),
+                "{field}"
+            );
+        }
+        assert_eq!(
+            plan.replay.reservations,
+            Ok(serde_json::from_value::<RetainedReservationSet>(wire)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_copy_leaves_out_a_record_appended_after_the_plan() -> Result<(), Box<dyn Error>> {
+        let (events, rejected) = fixtures::recent_round_trip_events()?;
+        let mut events = events[..rejected].to_vec();
+        let repository = RepoInstanceId::new();
+        fixtures::name_repository(&mut events, repository);
+        let (bytes, record_ends) = fixtures::journal_bytes(&events)?;
+        let CompactionPlanning::Rewrite(plan) = plan_of(&bytes, repository, &RecordedAt::now())?
+        else {
+            return Err("the round-trip sequence supersedes two observations".into());
+        };
+        let appended = [bytes.as_slice(), &bytes[..record_ends[1]]].concat();
+
+        assert_eq!(kept_bytes(&plan, &appended)?, kept_bytes(&plan, &bytes)?);
+        Ok(())
+    }
+
+    #[test]
+    fn removable_bytes_leave_out_the_freed_records_with_no_single_owner()
+    -> Result<(), Box<dyn Error>> {
+        let (mut events, expired, _) = fixtures::finished_history_events()?;
+        let scopes = serde_json::json!([{"kind": "file", "path": "shared.rs"}]);
+        let unowned = [
+            serde_json::json!({
+                "op": "overlap_refused", "verb": "check", "scopes": scopes,
+                "holders": [{"reservation_id": expired, "scopes": scopes}],
+            }),
+            answer_naming(expired, &scopes),
+        ];
+        // Put the records after the claim that they name.
+        for operation in &unowned {
+            let mut event = events[0].clone();
+            event.event_id = EventId::new();
+            event.operation = fixtures::operation(operation)?;
+            events.insert(1, event);
+        }
+        let (repository, bytes, record_ends) = fixtures::repository_journal(events)?;
+        let (replay, _) = JournalReplay::empty().extended_over(&bytes)?;
+        let now = RecordedAt::now();
+        let counted = maintenance::removable_bytes(&replay, &replay.finished_history.expired(&now));
+        let CompactionPlanning::Rewrite(plan) = plan_of(&bytes, repository, &now)? else {
+            return Err("expired history must plan a rewrite".into());
+        };
+
+        let unowned_bytes = record_ends[1 + unowned.len()] - record_ends[1];
+        assert_eq!(
+            u64::try_from(bytes.len() - kept_bytes(&plan, &bytes)?.len())?,
+            counted + u64::try_from(unowned_bytes)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewrite_that_removes_history_includes_only_a_tail_that_does_not_name_it()
+    -> Result<(), Box<dyn Error>> {
+        let (events, expired, live) = fixtures::finished_history_events()?;
+        let fixture = CompactionFixture::holding(events)?;
+        let path = &fixture.ledger.paths.journal;
+        let CompactionPreparation::Ready(mut prepared) = fixture.ledger.prepare_compaction(
+            fixture.repo_instance_id,
+            replays_agree,
+            &RecordedAt::now(),
+            0,
+        )?
+        else {
+            return Err("expired history must prepare a rewrite".into());
+        };
+        let renewal = |reservation_id| JournalOperation::Renew { reservation_id };
+
+        fixtures::append(&fixture.ledger, &renewal(live))?;
+        assert!(prepared.include_committed_tail(path)?);
+        let rewritten = Journal::replay_read_only(&prepared.journal_path)?;
+        assert!(replays_agree(&prepared.replay, &rewritten));
+        assert_eq!(rewritten.end_offset, prepared.replay.end_offset);
+        assert!(rewritten.reservations?.reservation(expired).is_err());
+
+        fixtures::append(&fixture.ledger, &renewal(expired))?;
+        assert!(!prepared.include_committed_tail(path)?);
+        Ok(())
+    }
+
+    #[test]
     fn compaction_names_the_journal_for_a_corrupt_tail() -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         let (_, observation) = fixtures::renewal_and_observation(&events[..rejected])?;
@@ -1389,6 +1987,7 @@ mod tests {
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
+            0,
         )?
         else {
             return Err("superseded observations must prepare a rewrite".into());
@@ -1425,6 +2024,7 @@ mod tests {
             fixture.repo_instance_id,
             replays_agree,
             &RecordedAt::now(),
+            0,
         )?
         else {
             return Err("superseded observations must prepare a rewrite".into());
@@ -1437,6 +2037,12 @@ mod tests {
             MUTATING_VERB_CONTENTION_TOLERANCE,
         )?;
         assert!(prepared.include_committed_tail(&fixture.ledger.paths.journal)?);
+        let failure_marker = fixture
+            .ledger
+            .paths
+            .directory
+            .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME);
+        File::create(&failure_marker)?;
         fixture.ledger.publish_compacted(
             &prepared,
             OriginalJournalLock::acquire(&fixture.ledger.paths.journal)?,
@@ -1444,6 +2050,7 @@ mod tests {
             &mut |_| {},
         )?;
         drop(lock);
+        assert!(!failure_marker.exists());
         let survivors = journal::complete_record_events(&fixture.journal()?)?
             .into_iter()
             .map(|event| event.event_id)
@@ -1497,7 +2104,7 @@ mod tests {
         let result =
             fixture
                 .ledger
-                .prepare_due_compaction(agree_and_append, None, &RecordedAt::now())?;
+                .prepare_due_compaction(1, agree_and_append, None, &RecordedAt::now())?;
         assert!(
             matches!(result, Some(JournalCompaction::Compacted { .. })),
             "append must not starve automatic compaction: {result:?}"
@@ -1540,20 +2147,81 @@ mod tests {
             let preparation =
                 fixture
                     .ledger
-                    .prepare_compaction(fixture.repo_instance_id, replays_agree, &now);
+                    .prepare_compaction(fixture.repo_instance_id, replays_agree, &now, 0);
             if let Some(writer) = writer.take() {
                 let path = &fixture.ledger.paths.journal;
                 journal
                     .write_all(b"\n")
-                    .map_err(super::LedgerError::io_at("finish the journal record", path))?;
+                    .map_err(LedgerError::io_at("finish the journal record", path))?;
                 journal
                     .sync_all()
-                    .map_err(super::LedgerError::io_at("sync the journal", path))?;
+                    .map_err(LedgerError::io_at("sync the journal", path))?;
                 drop(writer);
+            } else {
+                // The second preparation runs while other commands can take the lock.
+                drop(MutationLock::acquire(
+                    &fixture.ledger.paths.lock,
+                    Duration::ZERO,
+                )?);
             }
             preparation
         })?;
         assert!(matches!(preparation, CompactionPreparation::Ready(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_wait_for_a_checkpoint_writer_releases_the_mutation_lock() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let ledger = &fixture.ledger;
+        let CompactionPreparation::Ready(mut prepared) = ledger.prepare_compaction(
+            fixture.repo_instance_id,
+            replays_agree,
+            &RecordedAt::now(),
+            0,
+        )?
+        else {
+            return Err("superseded observations must prepare a rewrite".into());
+        };
+        let lock = MutationLock::acquire(&ledger.paths.lock, MUTATING_VERB_CONTENTION_TOLERANCE)?;
+        // A replay checkpoint writer holds the journal that it replays.
+        let writer = File::open(&ledger.paths.journal)?;
+        writer.lock()?;
+
+        let mut events = journal::complete_record_events(&fixture.journal()?)?;
+        let (renewal, _) = fixtures::renewal_and_observation(&events)?;
+        let mut appended = events.pop().ok_or("the journal has records")?;
+        appended.event_id = EventId::new();
+        appended.projection_generation =
+            ProjectionGeneration::from(u64::from(appended.projection_generation) + 1);
+        appended.operation = renewal;
+        let appended_id = appended.event_id;
+        let (record, _) = fixtures::journal_bytes(&[appended])?;
+
+        let publication = thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+            let compaction = scope.spawn(|| {
+                ledger
+                    .lock_original_journal(lock, &mut prepared)
+                    .map_err(|error| error.to_string())
+            });
+            // Only the release of the compaction's lock makes this lock free.
+            let command = MutationLock::acquire(&ledger.paths.lock, MUTATION_LOCK_RELEASE_LIMIT);
+            // The compaction still waits, so the rewrite does not hold this record yet.
+            let write = File::options()
+                .append(true)
+                .open(&ledger.paths.journal)
+                .and_then(|mut journal| journal.write_all(&record));
+            drop(writer);
+            drop(command?);
+            write?;
+            Ok(compaction
+                .join()
+                .map_err(|_| "the compaction thread panicked")??)
+        })?;
+        assert!(matches!(publication, PublicationLocking::Locked(..)));
+        let kept = journal::complete_record_events(&fs::read(&prepared.journal_path)?)?;
+        assert_eq!(kept.last().map(|event| event.event_id), Some(appended_id));
+        assert_eq!(prepared.replay.record_count, u64::try_from(kept.len())?);
         Ok(())
     }
 
@@ -1747,18 +2415,31 @@ mod tests {
     #[test]
     fn a_ref_hook_defers_due_compaction_to_the_next_ordinary_mutation() -> Result<(), Box<dyn Error>>
     {
+        assert_defers_due_compaction(Ledger::open_without_compaction)
+    }
+
+    #[test]
+    fn a_drift_call_defers_due_compaction_to_the_next_ordinary_mutation()
+    -> Result<(), Box<dyn Error>> {
+        assert_defers_due_compaction(Ledger::open_for_drift)
+    }
+
+    /// The deferring ledger keeps the journal file, and the next ordinary mutation compacts it.
+    fn assert_defers_due_compaction(
+        open_deferring: fn(&WorktreeContext) -> Result<Ledger, LedgerError>,
+    ) -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         let (renewal, observation) = fixtures::renewal_and_observation(&events[..rejected])?;
         let mut fixture = CompactionFixture::holding(events[..rejected].to_vec())?;
         let threshold = fixtures::superseded_bytes(&fixture.ledger)? + 1;
         fixture.ledger.compaction_threshold_bytes = threshold;
         let context = WorktreeContext::discover(fixture.repository.path())?;
-        let mut hook = Ledger::open_for_reference_transaction(&context)?;
-        hook.compaction_threshold_bytes = threshold;
+        let mut deferring = open_deferring(&context)?;
+        deferring.compaction_threshold_bytes = threshold;
         let original = fixture.journal()?;
-        let inode = fs::metadata(&hook.paths.journal)?.ino();
+        let inode = fs::metadata(&deferring.paths.journal)?.ino();
 
-        let outcome = hook.transact_reconciliation(
+        let outcome = deferring.transact_reconciliation(
             WorktreeId::new(),
             CoordinationRunId::new(),
             |_| ReconciliationValidation::<(), ()>::Apply {
@@ -1775,11 +2456,11 @@ mod tests {
         ));
         let appended = fixture.journal()?;
         assert!(appended.starts_with(&original) && appended.len() > original.len());
-        assert_eq!(fs::metadata(&hook.paths.journal)?.ino(), inode);
-        assert!(fixtures::superseded_bytes(&hook)? >= threshold);
+        assert_eq!(fs::metadata(&deferring.paths.journal)?.ino(), inode);
+        assert!(fixtures::superseded_bytes(&deferring)? >= threshold);
 
         let renewed = fixtures::append(&fixture.ledger, &renewal)?;
-        assert_ne!(fs::metadata(&hook.paths.journal)?.ino(), inode);
+        assert_ne!(fs::metadata(&deferring.paths.journal)?.ino(), inode);
         assert_eq!(fixtures::superseded_bytes(&fixture.ledger)?, 0);
         assert!(
             journal::complete_record_events(&fixture.journal()?)?
@@ -1788,6 +2469,279 @@ mod tests {
         );
         fixture.ledger.read_validated_journal()?;
         Ok(())
+    }
+
+    /// The compaction plan for `journal`, with no smallest number of freed bytes.
+    fn plan_of(
+        mut journal: &[u8],
+        repository: RepoInstanceId,
+        now: &RecordedAt,
+    ) -> Result<CompactionPlanning, JournalCompactionError> {
+        CompactionPlan::of(
+            &mut journal,
+            repository,
+            now,
+            Path::new(""),
+            Path::new("/ledger/journal.ndjson"),
+            0,
+        )
+    }
+
+    impl PlannedRecords {
+        /// What the compaction plan for `journal` does with its records.
+        pub(in crate::ledger::compaction) fn of_journal(
+            journal: &[u8],
+            repository: RepoInstanceId,
+            now: &RecordedAt,
+        ) -> Result<Self, JournalCompactionError> {
+            Ok(match plan_of(journal, repository, now)? {
+                CompactionPlanning::Rewrite(plan) => plan.planned_records,
+                CompactionPlanning::Unchanged(planned_records) => planned_records,
+            })
+        }
+    }
+
+    /// The compacted journal that `plan` makes from `journal`.
+    fn kept_bytes(plan: &CompactionPlan, mut journal: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
+        let path = Path::new("/ledger/journal.ndjson");
+        let mut kept = Vec::new();
+        let last_record =
+            write_kept_records(&plan.retentions, &mut journal, path, &mut kept, path)?;
+        assert_eq!(
+            kept.split_inclusive(|byte| *byte == b'\n').next_back(),
+            Some(last_record.as_slice())
+        );
+        Ok(kept)
+    }
+
+    /// A journal whose first records a compaction removes.
+    struct HistoryJournal {
+        /// What the journal shows.
+        case:            &'static str,
+        events:          Vec<JournalEvent>,
+        /// How many records the compaction removes from the start.
+        removed_records: usize,
+    }
+
+    /// A last selection of an ended session, and the same journal with each record that ends it.
+    fn selection_journals(records: &HistoryRecords) -> Result<[HistoryJournal; 3], Box<dyn Error>> {
+        let [released, live] = [(); 2].map(|()| ReservationId::new());
+        let mut events = records.finished(ReservationId::new())?;
+        let unneeded_records = events.len();
+        events.extend([
+            records.claim(released),
+            records.record(&fixtures::selection("ended-session", released))?,
+            records.release(released)?,
+        ]);
+        let expired_records = events.len();
+        events.push(records.claim(live));
+        events.push(records.record(&fixtures::selection("other-session", live))?);
+        let mut selected = events.clone();
+        selected.push(records.record(&fixtures::selection("ended-session", live))?);
+        let mut cleared = events.clone();
+        cleared.push(records.record(&fixtures::selection_clear("ended-session"))?);
+        Ok([
+            HistoryJournal {
+                case: "the last selection of a session keeps its reservation",
+                events,
+                removed_records: unneeded_records,
+            },
+            HistoryJournal {
+                case:            "a later selection ends the selection",
+                events:          selected,
+                removed_records: expired_records,
+            },
+            HistoryJournal {
+                case:            "a clear ends the selection",
+                events:          cleared,
+                removed_records: expired_records,
+            },
+        ])
+    }
+
+    fn no_reservation_journal(records: &HistoryRecords) -> Result<HistoryJournal, Box<dyn Error>> {
+        let mut events = records.finished(ReservationId::new())?;
+        let removed_records = events.len();
+        events.push(records.record(&fixtures::selection_clear("ended-session"))?);
+        events.push(records.claim(ReservationId::new()));
+        Ok(HistoryJournal {
+            case: "a record that names no reservation stays",
+            events,
+            removed_records,
+        })
+    }
+
+    /// An expired reservation that the last record names, and the same journal with a later claim.
+    fn last_record_journals(
+        records: &HistoryRecords,
+    ) -> Result<[HistoryJournal; 2], Box<dyn Error>> {
+        let unneeded = records.finished(ReservationId::new())?;
+        let last = records.finished(ReservationId::new())?;
+        let events = [unneeded.as_slice(), &last].concat();
+        let finished_records = events.len();
+        let mut with_live_claim = events.clone();
+        with_live_claim.push(records.claim(ReservationId::new()));
+        Ok([
+            HistoryJournal {
+                case: "the last record keeps its reservation",
+                events,
+                removed_records: unneeded.len(),
+            },
+            HistoryJournal {
+                case:            "an earlier record keeps no reservation",
+                events:          with_live_claim,
+                removed_records: finished_records,
+            },
+        ])
+    }
+
+    /// Two connected reservations that no root reaches, and the same journal with a record that
+    /// connects them to a live claim.
+    fn chain_journals(records: &HistoryRecords) -> Result<[HistoryJournal; 2], Box<dyn Error>> {
+        let [live, between, end] = [(); 3].map(|()| ReservationId::new());
+        let mut events = records.finished(ReservationId::new())?;
+        let unneeded_records = events.len();
+        events.extend(records.finished(between)?);
+        events.extend(records.finished(end)?);
+        events.push(records.record(&fixtures::refusal(&[between, end]))?);
+        let expired_records = events.len();
+        events.push(records.claim(live));
+        let mut connected = events.clone();
+        connected.push(records.record(&fixtures::refusal(&[live, between]))?);
+        // This last record names only the live reservation. Without it, the refusal is the last
+        // record and makes `between` a root.
+        connected.push(records.record(&fixtures::renewal(live))?);
+        Ok([
+            HistoryJournal {
+                case: "no root reaches the chain",
+                events,
+                removed_records: expired_records,
+            },
+            HistoryJournal {
+                case:            "the live claim keeps the complete chain",
+                events:          connected,
+                removed_records: unneeded_records,
+            },
+        ])
+    }
+
+    /// An observation that names `live` and the finished `old`, and then one observation for each
+    /// reservation in `observed_later`. The last record names only `live`.
+    fn observation_journal(
+        records: &HistoryRecords,
+        live: ReservationId,
+        old: ReservationId,
+        observed_later: &[ReservationId],
+    ) -> Result<Vec<JournalEvent>, Box<dyn Error>> {
+        let observation = |ids: &[ReservationId]| {
+            records.record(&serde_json::to_value(fixtures::holder_extent(ids)?)?)
+        };
+        let mut events = records.finished(old)?;
+        events.push(records.claim(live));
+        events.push(observation(&[live, old])?);
+        for id in observed_later {
+            events.push(observation(&[*id])?);
+        }
+        events.push(records.record(&fixtures::renewal(live))?);
+        Ok(events)
+    }
+
+    /// How many records a compaction removes from the start of the journal. The compacted journal
+    /// must hold every later record, byte for byte, and its replay must agree with the plan.
+    fn removed_records(
+        records: &HistoryRecords,
+        events: Vec<JournalEvent>,
+    ) -> Result<usize, Box<dyn Error>> {
+        let (repository, journal, record_ends) = fixtures::repository_journal(events)?;
+        let now = records.later_by(PLAN_DELAY);
+        let kept = match plan_of(&journal, repository, &now)? {
+            CompactionPlanning::Rewrite(plan) => {
+                let kept = kept_bytes(&plan, &journal)?;
+                let (compacted, _) = JournalReplay::empty().extended_over(&kept)?;
+                assert!(
+                    replays_agree(&plan.replay, &compacted),
+                    "the compacted journal replays as the plan expects"
+                );
+                kept
+            },
+            CompactionPlanning::Unchanged(_) => journal.clone(),
+        };
+        assert!(
+            journal.ends_with(&kept),
+            "the compaction removes only records at the start"
+        );
+        let removed_bytes = journal.len() - kept.len();
+        Ok(record_ends
+            .iter()
+            .position(|record_end| *record_end == removed_bytes)
+            .ok_or("the compaction removes complete records")?)
+    }
+
+    /// An `answer` operation that permits work beside `holder` on `scopes`.
+    fn answer_naming(holder: ReservationId, scopes: &Value) -> Value {
+        serde_json::json!({
+            "op": "answer", "scopes": scopes,
+            "authorizations": [{
+                "kind": "override", "blocker": holder, "reason": "allow parallel work",
+                "overlaps": [{
+                    "reservation_id": holder, "scope_revision": "a".repeat(64),
+                    "scopes": scopes,
+                }],
+            }],
+        })
+    }
+
+    /// The fixed sets of one of the [`sequence_journals`].
+    struct Sequence {
+        name:               String,
+        /// The names of the claims, in their order. A plan of the sequence alone keeps all of
+        /// them.
+        claims:             &'static [&'static str],
+        /// The names of the claims that a plan keeps when the sequence comes after history.
+        kept_after_history: &'static [&'static str],
+    }
+
+    /// The fixed sets of the [`sequence_journals`], in their order.
+    fn sequences() -> Vec<Sequence> {
+        [
+            Sequence {
+                name:               "fold".to_owned(),
+                claims:             FOLD_CLAIMS,
+                kept_after_history: FOLD_CLAIMS,
+            },
+            Sequence {
+                name:               "round trip".to_owned(),
+                claims:             ROUND_TRIP_CLAIMS,
+                kept_after_history: ROUND_TRIP_CLAIMS,
+            },
+        ]
+        .into_iter()
+        .chain(GENERATED_SEEDS.map(|seed| Sequence {
+            name:               format!("seed {seed}"),
+            claims:             ROUND_TRIP_CLAIMS,
+            kept_after_history: if seed == SEED_WITHOUT_FIRST_HISTORY {
+                &ROUND_TRIP_AND_HISTORY[1..]
+            } else {
+                ROUND_TRIP_AND_HISTORY
+            },
+        }))
+        .collect()
+    }
+
+    /// The accepted fold sequence, the accepted round-trip sequence, and one
+    /// [`generated_journal`] of the round-trip sequence for each of [`GENERATED_SEEDS`]. Each
+    /// sequence comes after `history`.
+    fn sequence_journals(
+        history: &[JournalEvent],
+    ) -> Result<Vec<Vec<JournalEvent>>, Box<dyn Error>> {
+        let fold = journal::fold_sequence_events()?;
+        let (round_trip, rejected) = fixtures::recent_round_trip_events()?;
+        let base = [history, &round_trip[..rejected]].concat();
+        let mut journals = vec![[history, accepted_prefix(&fold)].concat(), base.clone()];
+        for seed in GENERATED_SEEDS {
+            journals.push(generated_journal(&base, seed)?);
+        }
+        Ok(journals)
     }
 
     /// The longest prefix of `events` that reservation replay accepts.
@@ -1799,6 +2753,17 @@ mod tests {
         &events[..accepted]
     }
 
+    /// The reservations that `events` claim, in the order of the claims.
+    fn claimed_reservations(events: &[JournalEvent]) -> Vec<ReservationId> {
+        events
+            .iter()
+            .filter_map(|event| match &event.operation {
+                JournalOperation::Claim { reservation_id, .. } => Some(*reservation_id),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `base` with up to [`GENERATED_OBSERVATIONS`] merge extent observations inserted, each at a
     /// position `seed` selects, naming one or two claimed reservations in either record form, and
     /// kept only where reservation replay accepts it.
@@ -1806,13 +2771,7 @@ mod tests {
         base: &[JournalEvent],
         seed: u64,
     ) -> Result<Vec<JournalEvent>, Box<dyn Error>> {
-        let claimed = base
-            .iter()
-            .filter_map(|event| match &event.operation {
-                JournalOperation::Claim { reservation_id, .. } => Some(*reservation_id),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let claimed = claimed_reservations(base);
         let mut random = Xorshift(seed);
         let mut events = base.to_vec();
         for _ in 0..GENERATED_OBSERVATIONS {
@@ -1835,9 +2794,7 @@ mod tests {
         if events.len() == base.len() {
             return Err(format!("seed {seed} inserted no observation").into());
         }
-        for (generation, event) in (1_u64..).zip(&mut events) {
-            event.projection_generation = ProjectionGeneration::from(generation);
-        }
+        fixtures::number_generations(&mut events);
         Ok(events)
     }
 

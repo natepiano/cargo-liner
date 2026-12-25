@@ -1,0 +1,83 @@
+# Changelog
+
+## Unreleased
+
+- Add the command table, the result lines and the settings reader.
+- Add the options of `send`, the rule for urgent mail and the text that a recipient reads.
+- Show the time of a message in the time zone of `user_zone.conf`.
+- Stop the read of a message at its size limit.
+- Add `staff-index build`, which writes the index of the staff record.
+- Add `staff-index lookup`, which prints the recipient of an address.
+- Count the bytes of the settings files in the read limit of a delivery.
+- Add `listen`, which gives each request of a sender to the Claude Courier.
+- Add `hook-check`, which approves the one tool call that carries a request.
+- Add `receive`, which stores a message from another machine or reads its result.
+- Add `status`, which prints the result of a message by its ID.
+- Add `wake`, which does the due work of one mailbox and starts the timer of its next pass.
+- Refuse a standard input of `listen` that cannot show the end of the Courier.
+- Remove the sockets that a stopped sender left when `listen` starts.
+- Return status 2 for each failure of `hook-check`, and deny an input above its size limit.
+- Remove the index files that a stopped `staff-index build` left.
+- Give a repeated `receive` request a stored result or an answer that states no failure.
+- Limit a `receive` request to the time and the read limit of the receiver.
+- Print `REFUSED` when `status` gets an address that the program does not deliver to.
+- Count each byte that `receive` reads of a refused text.
+- Read the settings files as the other readers of these files do: a section heading changes nothing.
+- Name the line of a host setting in the message about its fault.
+- Keep the timer machine when another machine setting has a fault.
+- Refuse a settings file, a zone file, a session record, a staff record or a staff index that is not a regular file.
+- Refuse a zone file with a label that one line cannot show, and continue the search after a folder where the file does not open.
+- Refuse a quiet time that is too long for the program.
+- Return the exit code of `PENDING` when the result line cannot be written, but keep the code of `REFUSED` and `FAILED`.
+- Print a result line for `send` and `status` when no home folder is known.
+- Refuse the name of an option as the value of another option, but not for `--text`.
+- Ignore a relative path in `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`.
+- Show the conversation of each sender that has the same name as another sender of a group.
+- Never replace the index of a newer staff record when two builds of the index overlap.
+- Try the build of the index again when the staff record changes during a build that fails.
+- Refuse the staff record as the `--out` path of `staff-index build`.
+- Refuse a staff record with an unknown `schema` or above the size limit.
+- Keep a file of another program that has the name of a temporary index when it has other content.
+- Stop the build of the index at the deadline of a `receive` request or a `wake`, and count its bytes in the read limit.
+- Return 3 from a `wake` that cannot read the staff record inside this limit at its start, and start no timer. `staff-index build` repairs the index.
+- Find the staff member of a conversation also when many members of the other agent family have the same ID.
+- Print `assumed_machine` for a conversation that no staff member has.
+- Name the cause when the conversation of the sender is not known: a damaged session record, an unreadable process or an invalid `CODEX_THREAD_ID`.
+- Deny an input of `hook-check` with more than 128 levels.
+- Try again for a short time when another process holds the folder of a new `listen`.
+- End `listen` when its standard input closes, also while it waits for a sender.
+- Give each conversation of the Courier its own endpoint, so `listen` continues when only the `delivery_generation` changes.
+- Add `listen --check`, which tells whether a sender can use the endpoint of a conversation.
+- Refuse a `listen` that the Claude process of `--session` did not start. A shell between them is permitted.
+- Add `prompt record`, which makes routine mail wait after a prompt of the user.
+- Look in the transcript of a Claude conversation for the proof that it recorded a message.
+- Raise the smallest value of `courier.receipt.check_bytes` from 1 to 147,466.
+- Deliver or store one message with `send`, and print what is proved about it.
+- Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
+- Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
+- Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
+- Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
+- Print `SENT` with the state `submitted` when a direct message is in the input queue of the recipient and no proof came in time that the conversation read it.
+- Print `PENDING` with the state `unknown` when a direct message can be at the recipient and no proof came in time.
+- Print no cause on stderr when a direct message is `submitted` or `confirmed`.
+- Limit the messages from one sender address to one Claude conversation: 24 at once, and then one each 3 seconds. Stored mail waits in the mailbox. A direct message gives `FAILED` with the time from which the next message can go.
+- Limit one search of the Claude session records to 131,072 bytes. Above this limit, nothing goes out, stored mail stays in the mailbox, and the cause names the limit.
+- Say that nothing was sent and nothing is stored when `send` cannot give the request to the other machine.
+- Print the cause of a rejected delivery in `send` and `wake`.
+- Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
+- Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
+- Accept `--summary` in `send` and do not use it.
+- Build the index one time when `send` finds no index or an index that does not fit the staff record.
+- Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.
+- Keep a damaged file in `damaged/` of the mailbox when the sender does not know that the message was stored. The folder holds at most 64 items, and no command deletes them. Remove an item by hand to free its place.
+- Start a failed `wake` again after each wait of `courier.wake.retry_delays_seconds`, and start `repair` after the last failure. A timer now needs the template unit `cargo-courier-repair@.service` of the systemd user manager.
+- Accept for `courier.wake.retry_delays_seconds` only a geometric series that stays equal or increases. Another list takes the default.
+- Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
+- Add `restore`, which arms each timer that the service manager does not have.
+- Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.
+- Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
+- Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
+- Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
+- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
+- Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
+- Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.

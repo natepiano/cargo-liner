@@ -27,12 +27,28 @@ pub(crate) struct WorkingTreeFingerprint {
 }
 
 impl WorkingTreeFingerprint {
+    /// The tracked paths and then the untracked paths, each in its recorded order.
+    pub(crate) fn uncommitted_paths(&self) -> impl Iterator<Item = &ReservationScopePath> {
+        self.tracked_paths.iter().chain(&self.untracked_paths)
+    }
+
     /// Every path this fingerprint reports as modified in the working tree.
     pub(super) fn modified_paths(&self) -> HashSet<&ReservationScopePath> {
-        self.tracked_paths
-            .iter()
-            .chain(&self.untracked_paths)
-            .collect()
+        self.uncommitted_paths().collect()
+    }
+
+    /// Whether each of `files` has the same state in both fingerprints.
+    pub(crate) fn agrees_on(&self, other: &Self, files: &[ReservationScopePath]) -> bool {
+        let files = files.iter().collect::<HashSet<_>>();
+        let select = |paths: &[ReservationScopePath]| {
+            paths
+                .iter()
+                .filter(|path| files.contains(path))
+                .cloned()
+                .collect::<HashSet<_>>()
+        };
+        select(&self.tracked_paths) == select(&other.tracked_paths)
+            && select(&self.untracked_paths) == select(&other.untracked_paths)
     }
 
     pub(super) fn normalized(mut self) -> Self {

@@ -9,9 +9,10 @@ fn active_config_cell() -> &'static RwLock<CargoPortConfig> {
 }
 
 pub(crate) fn active_config() -> CargoPortConfig {
-    active_config_cell()
-        .read()
-        .map_or_else(|_| CargoPortConfig::default(), |cfg| cfg.clone())
+    active_config_cell().read().map_or_else(
+        |_| CargoPortConfig::default(),
+        |cargo_port_config| cargo_port_config.clone(),
+    )
 }
 
 pub(crate) fn set_active_config(cargo_port_config: &CargoPortConfig) {

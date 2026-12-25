@@ -106,7 +106,7 @@ struct OrderingOverlapScopeSet(ReservationScopeSet);
 
 impl OrderingOverlapScopeSet {
     /// Keep every scope approved under this relationship across later claims.
-    fn with_added(&self, added: &Self) -> Self { Self(self.0.with_added(&added.0)) }
+    fn with_added(&self, added: &Self) -> Self { Self(self.0.with_added(added.0.as_slice())) }
 
     fn from_authorized_overlaps(
         blocker: ReservationId,
@@ -346,6 +346,21 @@ impl IntegrationConstraintProjection {
 }
 
 impl IntegrationHold {
+    /// Return whether an order puts a predecessor first that is not yet on the ordering target.
+    pub(crate) const fn awaits_predecessor_landing(&self) -> bool {
+        match self {
+            Self::OrderingEdge { readiness, .. } => match readiness {
+                EdgeReadiness::Holding { hold } => match hold {
+                    EdgeHold::AwaitingPredecessorCheckpoint
+                    | EdgeHold::PredecessorNotOnOrderingTarget { .. } => true,
+                    EdgeHold::AwaitingSuccessorIncorporation => false,
+                },
+                EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => false,
+            },
+            Self::DeferredOverlap { .. } => false,
+        }
+    }
+
     /// Return whether this relationship currently blocks the supplied reservation.
     fn blocks(&self, reservation_id: ReservationId) -> bool {
         match self {
@@ -613,7 +628,7 @@ pub(crate) enum UnintegratedPredecessorEvidence {
     /// A rewrite of the ordering target invalidated the recorded evidence; re-record it with
     /// `resolve --integrated-as <target-oid>`.
     TrunkRewritten,
-    /// A commit involved in the check does not resolve; repair the repository.
+    /// Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.
     ObjectUnknown,
 }
 

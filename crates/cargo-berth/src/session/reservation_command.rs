@@ -6,9 +6,11 @@ use std::sync::OnceLock;
 
 use super::HarnessSessionId;
 use super::HarnessSessionIdentity;
+use super::OtherNameClaims;
 use super::SessionIdentityStore;
 use super::SessionReservationIdentity;
 use crate::ids::ReservationId;
+use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
@@ -16,6 +18,7 @@ use crate::ledger::LedgerError;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
+use crate::reservation::Reservation;
 
 static COMMAND_RESERVATION: OnceLock<OwnedReservationCommand> = OnceLock::new();
 
@@ -46,7 +49,8 @@ pub(super) fn selected_identity(ledger_directory: &Path) -> Option<SessionReserv
 
 /// Route a command to the holder of an active reservation.
 ///
-/// A check with no run identity can select a phase in its own worktree.
+/// A check can select an active reservation of its own worktree when its session has no run
+/// identity, or when the session selects a reservation in another worktree.
 pub(crate) fn select_owned_reservation(
     reservation_id: ReservationId,
     verb: CommandVerb,
@@ -62,10 +66,8 @@ pub(crate) fn select_owned_reservation(
     let context = WorktreeContext::discover(&directory)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     let ledger_directory = context.ledger_directory();
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )
-    .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
+    let store = SessionIdentityStore::read_with_earlier_claims(&ledger_directory)
+        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let reservations = Ledger::open_from_discovered_worktree(&context)
         .and_then(|ledger| ledger.read_validated_live_reservations())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?
@@ -74,25 +76,23 @@ pub(crate) fn select_owned_reservation(
     if store
         .identities
         .get(&harness_session_id)
-        .is_some_and(|identity| {
-            !reservations.iter().any(|reservation| {
-                reservation.id() == identity.reservation_id
-                    && reservation.is_active_for_coordination_run(identity.coordination_run_id)
-            })
-        })
+        .is_some_and(|identity| selection_ended(*identity, &reservations))
     {
         return Ok(());
     }
+    let other_names = store.owned_under_other_names(&harness_session_id);
     let owned_run = store
         .owned_reservations
         .get(&harness_session_id)
         .and_then(|owned| owned.get(&reservation_id))
+        .or_else(|| match &other_names {
+            OtherNameClaims::NotRead => None,
+            OtherNameClaims::Read(claims) => claims.get(&reservation_id),
+        })
         .copied();
     let local_check = if owned_run.is_none() && matches!(verb, CommandVerb::Check) {
-        let caller = ledger::resolve_identity(&context)
-            .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-        matches!(caller.edit_authorization(), EditAuthorization::Unidentified)
-            .then_some(caller.worktree_id)
+        local_check_worktree(&context, &reservations)
+            .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?
     } else {
         None
     };
@@ -111,7 +111,12 @@ pub(crate) fn select_owned_reservation(
                 |run| reservation.is_active_for_coordination_run(run),
             )
     }) else {
-        return Ok(());
+        return match other_names {
+            OtherNameClaims::NotRead => {
+                Err(Box::new(OutputEnvelope::earlier_claims_not_read(verb)))
+            },
+            OtherNameClaims::Read(_) => Ok(()),
+        };
     };
     let holder = WorktreeContext::discover(reservation.worktree_root().as_ref())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
@@ -135,6 +140,31 @@ pub(crate) fn select_owned_reservation(
             verb,
             &already_selected(reservation_id, holder.repository_root()),
         ))
+    })
+}
+
+/// The current worktree, when a check there can select a reservation that another session claimed.
+fn local_check_worktree(
+    context: &WorktreeContext,
+    reservations: &[Reservation],
+) -> Result<Option<WorktreeId>, LedgerError> {
+    let caller = ledger::resolve_identity(context)?;
+    let selects_other_worktree = matches!(
+        caller.edit_authorization(),
+        EditAuthorization::Session { reservation_id: selected, .. }
+            if reservations.iter().any(|reservation| {
+                reservation.id() == selected && reservation.actor().worktree != caller.worktree_id
+            })
+    );
+    Ok((selects_other_worktree
+        || matches!(caller.edit_authorization(), EditAuthorization::Unidentified))
+    .then_some(caller.worktree_id))
+}
+
+fn selection_ended(selected: SessionReservationIdentity, reservations: &[Reservation]) -> bool {
+    !reservations.iter().any(|reservation| {
+        reservation.id() == selected.reservation_id
+            && reservation.is_active_for_coordination_run(selected.coordination_run_id)
     })
 }
 

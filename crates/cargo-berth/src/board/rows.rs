@@ -23,8 +23,11 @@ use super::answers::RecordedOverlapAnswer;
 use super::answers::ReleasedOverlapAnswerCount;
 use super::error::BoardError;
 use super::overview;
+use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
+use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
+use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
 use crate::edge::EdgeHold;
@@ -33,6 +36,7 @@ use crate::edge::EdgeReadiness;
 use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationDeferralStatus;
 use crate::edge::JudgedTargetTip;
+use crate::edge::OrderingGraph;
 use crate::edge::OrderingReason;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::RepositorySnapshot;
@@ -52,9 +56,10 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
+use crate::ledger::CoordinationEvents;
 use crate::ledger::FullRefName;
-use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::JournalEvent;
 use crate::ledger::JournalPosition;
 use crate::ledger::PendingBypassMarkerId;
 use crate::ledger::ReservationPurpose;
@@ -136,16 +141,6 @@ impl BoardReportRendering {
             },
         }
     }
-}
-
-/// Exclusive live-board membership for one drift-reported incursion incident.
-pub(crate) enum LiveIncursionMembership {
-    /// The incident remains outstanding and still requires feedback.
-    Outstanding,
-    /// A recorded answer resolved the incident before feedback rendering.
-    Recorded,
-    /// The board omitted the incident or represented it in both sections.
-    Unverifiable,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -560,28 +555,6 @@ impl BoardModel {
         )
     }
 
-    /// Classify one incident across the board's mutually exclusive live sections.
-    pub(crate) fn live_incursion_membership(
-        &self,
-        incident_id: IncursionIncidentId,
-    ) -> LiveIncursionMembership {
-        let is_outstanding = self
-            .outstanding_incursions
-            .entries
-            .iter()
-            .any(|incident| incident.incident_id == incident_id);
-        let is_recorded = self
-            .recorded_incursion_answers
-            .entries
-            .iter()
-            .any(|incident| incident.incident_id == incident_id);
-        match (is_outstanding, is_recorded) {
-            (true, false) => LiveIncursionMembership::Outstanding,
-            (false, true) => LiveIncursionMembership::Recorded,
-            (false, false) | (true, true) => LiveIncursionMembership::Unverifiable,
-        }
-    }
-
     /// Render the actionable notices `alert_routing` delivers, then the board as `rendering`
     /// states it.
     ///
@@ -608,18 +581,27 @@ impl BoardModel {
     }
 
     fn actionable_notice_blocks(&self, alert_routing: &AlertRouting) -> Vec<RenderedOutputBlock> {
-        let mut immediate_stop_details = self
-            .outstanding_incursions
-            .entries
-            .iter()
-            .map(alerts::outstanding_incursion_detail)
-            .collect::<Vec<_>>();
+        let mut immediate_stop_details = Vec::new();
+        let mut ownerless_incursion_details = Vec::new();
+        for incursion in &self.outstanding_incursions.entries {
+            let AlertDelivery::Delivered(incursion_statement) =
+                alert_routing.delivery(&[incursion.straying_reservation_id()])
+            else {
+                continue;
+            };
+            let detail = alerts::outstanding_incursion_detail(incursion, incursion_statement);
+            match incursion_statement {
+                IncursionStatement::Stop => immediate_stop_details.push(detail),
+                IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
+            }
+        }
         let actionable_notice_details = self
             .recovered_bypasses_this_invocation
             .0
             .iter()
             .map(PendingBypassMarkerId::file_name)
             .map(presentation::recovered_bypass_block)
+            .chain(ownerless_incursion_details)
             .chain(
                 self.alerts
                     .entries
@@ -638,7 +620,7 @@ impl BoardModel {
         }
         immediate_stop_details.extend(actionable_notice_details);
         vec![presentation::engine_message_block(
-            "cargo-berth detected drift that requires an immediate stop.",
+            IMMEDIATE_STOP_SUMMARY,
             &immediate_stop_details.join("\n"),
         )]
     }
@@ -659,14 +641,9 @@ impl BoardModel {
             generation:          report.journal_snapshot.generation(),
             journal_byte_offset: report.journal_snapshot.journal_end_offset(),
         };
-        let events = report.journal_snapshot.coordination_events();
+        let events = coordination_events(report)?;
         let reservations = report.journal_snapshot.reservations();
-        if report.constraints.generation != position.generation {
-            return Err(BoardError::MismatchedProjectionGeneration {
-                replay:      position.generation,
-                constraints: report.constraints.generation,
-            });
-        }
+        let constraints = integration_constraints(report)?;
         let observed_at = RecordedAt::now();
         let (reservation_snapshots, ahead_behind_computations) = board_reservation_snapshots(
             invocation_directory,
@@ -679,13 +656,13 @@ impl BoardModel {
             ),
         )?;
         let BoardCoordinationProjection { ordering, answers } =
-            BoardCoordinationProjection::from_report(report)?;
+            BoardCoordinationProjection::from_constraints(report, &constraints)?;
         let DeclaredOrderingConstraints {
             holds,
             settled,
             constrained_reservations,
         } = ordering;
-        let unresolved_overlaps = unresolved_overlaps(&report.constraints)?;
+        let unresolved_overlaps = unresolved_overlaps(&constraints)?;
         let PlacedReservationSections {
             ready_now,
             waiting,
@@ -714,12 +691,12 @@ impl BoardModel {
         let targets = board_targets(reservations, &report.repository_snapshot);
         let git_cost = alerts::board_git_cost(
             reservations,
-            &report.constraints,
+            &constraints,
             &report.repository_snapshot,
             ahead_behind_computations,
             &report.git_cost,
         );
-        let integration_order = if report.constraints.ordering_constraints.is_empty() {
+        let integration_order = if constraints.ordering_constraints.is_empty() {
             IntegrationOrderDeclaration::Undeclared
         } else {
             IntegrationOrderDeclaration::ConstraintsRecorded
@@ -810,6 +787,33 @@ impl<Entry> BoardSection<Entry> {
     }
 }
 
+/// Borrow the coordination records that every board answer derives from.
+///
+/// Only a Bash hook reconciles without them, and it builds no board from its own report.
+fn coordination_events(report: &ReconciliationReport) -> Result<&[JournalEvent], BoardError> {
+    match report.journal_snapshot.coordination_events() {
+        CoordinationEvents::Loaded(events) => Ok(events),
+        CoordinationEvents::NotLoaded => Err(BoardError::CoordinationEventsNotLoaded),
+    }
+}
+
+/// Derive the edge and answer state from the locked replay of the report.
+///
+/// Only the board reads this state, so reconciliation does not calculate it for other callers.
+fn integration_constraints(
+    report: &ReconciliationReport,
+) -> Result<IntegrationConstraintProjection, BoardError> {
+    let journal_snapshot = &report.journal_snapshot;
+    let reservations = journal_snapshot.reservations();
+    let ordering_graph =
+        OrderingGraph::replay(coordination_events(report)?, reservations.checkpoint())?;
+    Ok(ordering_graph.integration_constraints(
+        reservations,
+        &report.repository_snapshot,
+        journal_snapshot.generation(),
+    )?)
+}
+
 /// The shared edge and live-answer derivation for complete and selected board reports.
 pub(super) struct BoardCoordinationProjection {
     ordering: DeclaredOrderingConstraints,
@@ -818,6 +822,13 @@ pub(super) struct BoardCoordinationProjection {
 
 impl BoardCoordinationProjection {
     pub(super) fn from_report(report: &ReconciliationReport) -> Result<Self, BoardError> {
+        Self::from_constraints(report, &integration_constraints(report)?)
+    }
+
+    fn from_constraints(
+        report: &ReconciliationReport,
+        constraints: &IntegrationConstraintProjection,
+    ) -> Result<Self, BoardError> {
         let active_ids = report
             .journal_snapshot
             .reservations()
@@ -828,10 +839,10 @@ impl BoardCoordinationProjection {
             .map(Reservation::id)
             .collect();
         Ok(Self {
-            ordering: declared_ordering_constraints(&report.constraints, &active_ids),
+            ordering: declared_ordering_constraints(constraints, &active_ids),
             answers:  answers::board_overlap_answers(
-                report.journal_snapshot.coordination_events(),
-                &report.constraints,
+                coordination_events(report)?,
+                constraints,
                 &active_ids,
             )?,
         })
@@ -1999,6 +2010,7 @@ mod tests {
                     phase_start_head: None,
                     protected_tip:    ProtectedReservationTip::from(unknown_tip),
                     trunk_oid:        checkpoint_trunk,
+                    accepted_files:   Vec::new(),
                 },
             },
         )?;

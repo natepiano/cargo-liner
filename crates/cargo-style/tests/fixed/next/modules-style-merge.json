@@ -1,0 +1,214 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "modules-style-merge-False",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "e5289d7cc8b7478e029fca939dec135cfb561275",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+      },
+      "synced_tip": "e5289d7cc8b7478e029fca939dec135cfb561275",
+      "unit_tip": "753487f62fff687764da86310ac7b24f73c5ebe6"
+    },
+    "outcome": {
+      "families": [
+        {
+          "family": "modules",
+          "reason": "merge the style branch first"
+        }
+      ],
+      "status": "unit_needs_synced_tip",
+      "synced_tip": "e5289d7cc8b7478e029fca939dec135cfb561275",
+      "unit_tip": "753487f62fff687764da86310ac7b24f73c5ebe6"
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  },
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/other.rs"
+            ]
+          ],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "structure",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "advance_ticket_counter",
+        "value": 1
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/other.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "id": "1",
+          "kind": "structure",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "1"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "modules-style-merge-True",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "e5289d7cc8b7478e029fca939dec135cfb561275",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+      },
+      "synced_tip": "e5289d7cc8b7478e029fca939dec135cfb561275",
+      "unit_tip": "e5289d7cc8b7478e029fca939dec135cfb561275"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "e5289d7cc8b7478e029fca939dec135cfb561275",
+        "cells": [
+          [
+            "local:docs/style/structure.md",
+            "crates/alpha/src/lib.rs"
+          ],
+          [
+            "local:docs/style/structure.md",
+            "crates/alpha/src/other.rs"
+          ]
+        ],
+        "crate": "crates/alpha",
+        "family": "modules",
+        "files": [
+          "crates/alpha/src/lib.rs",
+          "crates/alpha/src/other.rs"
+        ],
+        "id": "1",
+        "kind": "structure",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {},
+          "held_findings": [],
+          "proposal_cells": [],
+          "read_windows": {},
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be",
+              "rule": "local:docs/style/structure.md",
+              "text": "---\ntier: D\nfamily: modules\ninput_scope: file\n---\n\nUse the fixture rule structure.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "rule": "",
+        "rules": [
+          "local:docs/style/structure.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

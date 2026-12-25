@@ -1,0 +1,155 @@
+//! The due work of a mailbox and the time of its next pass.
+
+use super::constants::RESERVATION_WAIT;
+use crate::identity::DeliveryId;
+use crate::identity::Priority;
+use crate::mailbox::settlement::Books;
+use crate::mailbox::settlement::ClaimTime;
+use crate::mailbox::settlement::ClaimWork;
+use crate::mailbox::settlement::Terms;
+use crate::message::Hold;
+use crate::message::Timestamp;
+
+/// One part of a pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Work {
+    /// The delivery of the oldest urgent message, or of one routine batch.
+    Deliver(Priority),
+    Check(DeliveryId),
+    Retry {
+        delivery: DeliveryId,
+        priority: Priority,
+    },
+}
+
+/// Work that a pass did not do.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Undone {
+    pub(super) work: Work,
+    pub(super) wait: Wait,
+}
+
+/// How long `Undone` work waits. A pass at once would find the same state.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Wait {
+    RepairInterval,
+    /// The route takes the work from this time.
+    Until(Timestamp),
+}
+
+/// What a mailbox waits for. A hold keeps the routine mail and its retries.
+pub(super) struct Agenda<'a> {
+    pub(super) books:       &'a Books<'a>,
+    /// The times of the claims of `books`.
+    pub(super) claim_times: &'a [ClaimTime],
+    pub(super) hold:        Hold,
+}
+
+impl Agenda<'_> {
+    /// The due work in the order of the pass.
+    pub(super) fn due(&self) -> Vec<Work> {
+        let now = self.books.terms.now;
+        let mail_is_due = |priority| self.mail_time(priority).is_some_and(|at| at <= now);
+        let claim_work: Vec<_> = self
+            .claim_times
+            .iter()
+            .filter(|claim| claim.at <= now)
+            .filter_map(|claim| self.claim_work(claim))
+            .collect();
+        let retries = |first: Priority| {
+            claim_work.iter().copied().filter(
+                move |work| matches!(work, Work::Retry { priority, .. } if *priority == first),
+            )
+        };
+
+        let mut due = Vec::new();
+        due.extend(mail_is_due(Priority::Urgent).then_some(Work::Deliver(Priority::Urgent)));
+        due.extend(
+            claim_work
+                .iter()
+                .copied()
+                .filter(|work| matches!(work, Work::Check(_))),
+        );
+        due.extend(retries(Priority::Urgent));
+        due.extend(retries(Priority::Routine));
+        due.extend(mail_is_due(Priority::Routine).then_some(Work::Deliver(Priority::Routine)));
+        due
+    }
+
+    /// The time of the next pass. Only the work in `undone` waits longer than its own time. A pass
+    /// does no notice and no cleanup, so their deadlines do not count.
+    pub(super) fn next_wake(&self, undone: &[Undone]) -> Option<Timestamp> {
+        let now = self.books.terms.now;
+        let next_time = |work: Work, at: Timestamp| {
+            let start = match undone.iter().find(|undone| undone.work == work) {
+                None => now,
+                Some(Undone {
+                    wait: Wait::RepairInterval,
+                    ..
+                }) => self.books.repair_time(),
+                Some(Undone {
+                    wait: Wait::Until(free),
+                    ..
+                }) => now.max(*free),
+            };
+            at.max(start)
+        };
+        let mail = [Priority::Urgent, Priority::Routine]
+            .into_iter()
+            .filter_map(|priority| {
+                Some(next_time(
+                    Work::Deliver(priority),
+                    self.mail_time(priority)?,
+                ))
+            });
+        let claims = self
+            .claim_times
+            .iter()
+            .filter_map(|claim| match claim.work {
+                ClaimWork::Attempt => Some(claim.at),
+                ClaimWork::Check | ClaimWork::Retry => {
+                    Some(next_time(self.claim_work(claim)?, claim.at))
+                },
+            });
+        // The writer of a reservation has a little time before its mail is due.
+        let reservations = self
+            .books
+            .schedule
+            .open_reservations()
+            .filter(|held| self.can_go(held.priority))
+            .map(|held| self.due_time(held.priority).max(now.plus(RESERVATION_WAIT)));
+        mail.chain(claims).chain(reservations).min()
+    }
+
+    fn can_go(&self, priority: Priority) -> bool {
+        priority == Priority::Urgent || self.hold == Hold::Active
+    }
+
+    /// The time of the mail that no delivery has.
+    fn mail_time(&self, priority: Priority) -> Option<Timestamp> {
+        self.books.index.oldest_unclaimed(priority)?;
+        self.can_go(priority).then(|| self.due_time(priority))
+    }
+
+    fn due_time(&self, priority: Priority) -> Timestamp {
+        let Terms { now, quiet, .. } = self.books.terms;
+        match priority {
+            Priority::Urgent => now,
+            Priority::Routine => self.books.schedule.delivery_due(quiet).unwrap_or(now),
+        }
+    }
+
+    /// The work of a claim that waits for a pass.
+    fn claim_work(&self, claim: &ClaimTime) -> Option<Work> {
+        let ClaimTime {
+            delivery, priority, ..
+        } = *claim;
+        match claim.work {
+            ClaimWork::Check => Some(Work::Check(delivery)),
+            ClaimWork::Retry => self
+                .can_go(priority)
+                .then_some(Work::Retry { delivery, priority }),
+            ClaimWork::Attempt => None,
+        }
+    }
+}

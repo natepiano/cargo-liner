@@ -1,7 +1,6 @@
 //! Save proposed rules, listed sites and workspace lint results.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::params;
@@ -11,17 +10,15 @@ use serde_json::json;
 
 use super::listing::Observation;
 use super::store::Reply;
-use super::store::WriteError;
-
-// Include the crate in equality even though the comparison log omits it.
-type Site = (String, String, String, i64, String);
+use super::write_error::WriteError;
 
 pub(super) fn listed(tier: &str, candidates: bool) -> bool {
     tier == "B" || (tier == "D" && candidates)
 }
 
+type ListingRule = (String, String, String, String, bool);
 pub(super) fn plan(request: &str) -> Result<Value, WriteError> {
-    let [rules]: [Vec<(String, String, String, String, bool)>; 1] = serde_json::from_str(request)?;
+    let [rules]: [Vec<ListingRule>; 1] = serde_json::from_str(request)?;
     let mut indices = Vec::new();
     let mut pins = Vec::new();
     let mut regex = false;
@@ -45,30 +42,8 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 .retained(db, previous.as_ref())?
                 .map_or(Value::Null, |reply| reply["status"].clone()))
         },
-        "decide-listed-sites" => {
-            let [rule, tip]: [String; 2] = serde_json::from_str(request)?;
-            let mut query = db.prepare("SELECT path,line,text FROM main.listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text")?;
-            let sites = query
-                .query_map([rule, tip], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(json!(sites))
-        },
         _ => Err(WriteError::Refused("unknown candidate read".into())),
     }
-}
-
-pub(super) fn compare(request: &str) -> Result<Value, WriteError> {
-    let [python, rust]: [HashSet<Site>; 2] = serde_json::from_str(request)?;
-    Ok(json!([
-        python.difference(&rust).collect::<Vec<_>>(),
-        rust.difference(&python).collect::<Vec<_>>()
-    ]))
 }
 
 #[derive(Deserialize)]

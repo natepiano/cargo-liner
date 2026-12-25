@@ -198,11 +198,7 @@ impl<'a> Refill<'a> {
         peers: &OpenTicketFootprints,
     ) -> Result<NextOutcome, QueueError> {
         let state = self.state;
-        for (index, board) in [&state.queue.board, state.refreshed_board()]
-            .into_iter()
-            .enumerate()
-            .skip(usize::from(state.wait_registered))
-        {
+        for (index, board) in state.boards() {
             let reservations = match board {
                 Board::Available { reservations } => reservations,
                 Board::Unavailable { reason } => {
@@ -262,7 +258,7 @@ impl<'a> Refill<'a> {
                 NextOutcome::StructureWait { .. } if index == 1 => return Ok(outcome),
                 NextOutcome::NoWork { families } if index == 1 => {
                     return Ok(NextOutcome::SyncWait {
-                        count: self.unclassified(),
+                        unclassified: self.unclassified(),
                         reason: String::new(),
                         families,
                     });

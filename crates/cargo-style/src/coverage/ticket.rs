@@ -18,7 +18,6 @@ use serde_json::value::RawValue;
 
 use super::BaseJudgments;
 use super::Cell;
-use super::CellPresentation;
 use super::CellProjection;
 use super::CellState;
 use super::CoverageCatalog;
@@ -1412,7 +1411,6 @@ impl CoverageFilter {
                             CoveredPath { path, member },
                             state,
                             HeldCoverage::NoCurrentHold,
-                            CellPresentation::Show,
                         );
                     }
                 }

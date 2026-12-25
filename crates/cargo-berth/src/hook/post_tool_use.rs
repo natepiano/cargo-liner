@@ -3,9 +3,9 @@
 //! A foreground Bash call has already completed by the time this event fires;
 //! a background launch has no completed write to observe. Every
 //! answer is notification or stop feedback rather than a permission gate. The
-//! engine performs the drift comparison, reads the live incursion board when the
-//! drift answer depends on it, and publishes one response object; the harness is
-//! never asked to run a second command to complete an answer.
+//! engine performs the drift comparison, reads the current state of the incursions
+//! when the drift answer depends on it, and publishes one response object; the
+//! harness is never asked to run a second command to complete an answer.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -14,6 +14,11 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::bash_observation;
+use super::constants::UNFINISHED_CHECK_DETAIL;
+use super::constants::UNFINISHED_CHECK_SUMMARY;
+use super::constants::UNSAVED_STATE_DETAIL;
+use super::constants::UNSAVED_STATE_SUMMARY;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -22,7 +27,8 @@ use super::process_binding::HookWorkingDirectoryUnavailable;
 use super::quiet_answer::ObservedState;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
-use crate::cli::CliOutputFormat;
+use crate::config::Enrollment;
+use crate::constants::KEPT_WORK_SUMMARY;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift;
 use crate::drift::DriftComparisonChoice;
@@ -30,15 +36,25 @@ use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
-use crate::exit::BerthExit;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::StopCause;
+use crate::kept_work;
+use crate::ledger;
+use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
+use crate::ledger::WorktreeContext;
+use crate::ledger::engine;
+use crate::ledger::engine::HookPreparation;
+use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
-use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
+use crate::output::UndecidedIncursions;
 use crate::presentation;
-use crate::verb::board;
-use crate::verb::board::BoardDisplayOutcome;
-use crate::verb::board::BoardOutputSelection;
+use crate::reconcile;
+use crate::reconcile::ReconciliationReport;
+use crate::session;
+use crate::told_incursion::ToldIncursions;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -110,6 +126,9 @@ enum PostToolUseObservationError {
 enum PostToolUseAnswer {
     /// The engine considered this Bash call and has nothing to report.
     Silent,
+    /// This hook did not get a lock that it needs, and it appended no journal record. It records
+    /// nothing as checked, and the hook of the next Bash call checks again.
+    Unchecked,
     /// The engine states this summary and detail for the user to read.
     Stated {
         summary: String,
@@ -118,11 +137,12 @@ enum PostToolUseAnswer {
     },
 }
 
-/// Whether a board read could establish the current state of the reported incursions.
+/// Whether a reconciliation after drift could establish the current state of the reported
+/// incursions.
 enum LiveIncursionState {
-    /// This board response states which incidents are still outstanding.
-    Read(Box<OutputEnvelope>),
-    /// No current board read could confirm whether the reported incursions still stand.
+    /// The reservations of this report state which incidents are still outstanding.
+    Read(Box<ReconciliationReport>),
+    /// The reconciliation failed, so nothing confirms whether the reported incursions still stand.
     Unverifiable,
 }
 
@@ -190,13 +210,18 @@ impl ObservedBashCall {
         foreign_held_files: &mut ForeignHeldFiles,
     ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
+        Ledger::limit_bash_hook_waits();
+        // The note names the program and the journal, so it stands without a usable saved state.
         let observed_state = ObservedState::read(&reader);
-        if observed_state
+        if let Some(files) = observed_state
             .as_ref()
-            .is_some_and(ObservedState::has_quiet_answer)
+            .and_then(ObservedState::quiet_answer)
         {
-            *foreign_held_files = ForeignHeldFiles::Unclaimed;
+            *foreign_held_files = ForeignHeldFiles::Checked(files);
             return Ok(PostToolUseAnswer::Silent);
+        }
+        if matches!(prepare_ledger(), HookPreparation::Stopped) {
+            return Ok(PostToolUseAnswer::Silent.after_stop());
         }
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
@@ -204,24 +229,49 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let output = drift::execute(request, &drift_recovery(), foreign_held_files);
-        let stated = answer_for(&output);
-        let stops = matches!(
-            stated,
-            PostToolUseAnswer::Stated {
-                effect: FeedbackEffect::Stop,
-                ..
-            }
+        let (output, rendering, told_incursions) = answer_for(
+            drift::execute(request, &drift_recovery(), foreign_held_files),
+            &reader,
         );
-        let answer = stated.told_once_to(&reader);
-        // Another unit can still change a file that its reservation names, and no input of this
-        // worktree shows that. Only an unclaimed state stays quiet without a new check.
-        if !stops
+        // A load of drift or of the incursion check stopped. A stopped load looks like an
+        // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
+        // because the next call does not find it again. That call sees these files again and
+        // states their incursions.
+        if Ledger::has_stopped_hook() {
+            discard_current_baseline();
+            return Ok(PostToolUseAnswer::recorded_by(&output)
+                .told_once_to(&reader, &told_incursions)
+                .after_stop());
+        }
+        // The next call must see these files again, so that it states their incursions.
+        let Ok(rendering) = rendering else {
+            discard_current_baseline();
+            let recorded = PostToolUseAnswer::recorded_by(&output);
+            let effect = recorded.effect();
+            return Ok(recorded
+                .told_once_to(&reader, &told_incursions)
+                .with_unverified_incursions(effect));
+        };
+        let stated = PostToolUseAnswer::from(rendering);
+        let drift_check_end = output.drift_check_end();
+        // The next reconciliation must try the deferred maintenance again.
+        let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
+        let answer = stated.told_once_to(&reader, &told_incursions);
+        // Drift appended a record, and then another process held the mutation lock.
+        if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
             && matches!(answer, PostToolUseAnswer::Silent)
-            && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
-            && let Some(observed_state) = observed_state
+            && Ledger::hook_has_recorded()
         {
-            observed_state.remember_quiet_answer();
+            return Ok(PostToolUseAnswer::unfinished_check());
+        }
+        if repeats
+            && matches!(answer, PostToolUseAnswer::Silent)
+            && let Some(files) = foreign_held_files.checked_files()
+            && let Some(observed_state) = observed_state
+            && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
+                || observed_state.has_baseline())
+        {
+            observed_state.remember_quiet_answer(files);
         }
         Ok(answer)
     }
@@ -233,8 +283,12 @@ impl PostToolUseObservationError {
     /// The Bash call already ran, so a payload this verb cannot read is still reported
     /// rather than swallowed: the user is owed the fact that no drift check covered it.
     fn answer(&self) -> PostToolUseAnswer {
-        let (summary, detail) = match self {
-            Self::InvalidPayload => (INVALID_PAYLOAD_SUMMARY, INVALID_PAYLOAD_DETAIL.to_owned()),
+        let (summary, detail, cause) = match self {
+            Self::InvalidPayload => (
+                INVALID_PAYLOAD_SUMMARY,
+                INVALID_PAYLOAD_DETAIL.to_owned(),
+                StopCause::PayloadUnreadable,
+            ),
             Self::WorkingDirectoryUnavailable(unavailable) => (
                 UNAVAILABLE_WORKING_DIRECTORY_SUMMARY,
                 format!(
@@ -242,23 +296,19 @@ impl PostToolUseObservationError {
                     unavailable.working_directory.display(),
                     unavailable.error,
                 ),
+                StopCause::FolderUnavailable,
             ),
         };
         PostToolUseAnswer::Stated {
             summary: summary.to_owned(),
             detail,
-            effect: FeedbackEffect::Stop,
+            effect: FeedbackEffect::stop(cause),
         }
     }
 }
 
-impl PostToolUseAnswer {
-    /// State one engine rendering, treating an unresolved live-board decision as unverifiable.
-    ///
-    /// A rendering taken against a live board has already decided what the response
-    /// carries, so a second live-board request cannot be satisfied and is exactly the
-    /// case the unverifiable notice describes.
-    fn from_rendering(rendering: PostToolUseRendering) -> Self {
+impl From<PostToolUseRendering> for PostToolUseAnswer {
+    fn from(rendering: PostToolUseRendering) -> Self {
         match rendering {
             PostToolUseRendering::NoFeedback => Self::Silent,
             PostToolUseRendering::Feedback {
@@ -270,43 +320,160 @@ impl PostToolUseAnswer {
                 detail,
                 effect,
             },
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => Self::unverifiable(),
+        }
+    }
+}
+
+impl PostToolUseAnswer {
+    /// State what drift recorded, without the incursions.
+    fn recorded_by(output: &OutputEnvelope) -> Self {
+        output
+            .post_tool_use_rendering_without_live_incursions()
+            .into()
+    }
+
+    /// The answer of a hook that stopped at a lock, where `self` is what it can state.
+    ///
+    /// The reader must know about a check that did not finish after a record, and about a saved
+    /// state whose last store failed. Each other stop ends soon, so it has no text.
+    fn after_stop(self) -> Self {
+        match self {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } if Ledger::hook_has_recorded() => Self::Stated {
+                summary,
+                detail: format!("{detail}\n{UNFINISHED_CHECK_SUMMARY} {UNFINISHED_CHECK_DETAIL}"),
+                effect,
+            },
+            Self::Silent if Ledger::hook_has_recorded() => Self::unfinished_check(),
+            Self::Silent
+                if current_worktree().is_ok_and(|worktree_context| {
+                    Ledger::checkpoint_store_failed(&worktree_context)
+                }) =>
+            {
+                Self::notice(UNSAVED_STATE_SUMMARY, UNSAVED_STATE_DETAIL)
+            },
+            Self::Silent => Self::Unchecked,
+            Self::Stated { .. } | Self::Unchecked => self,
         }
     }
 
-    fn unverifiable() -> Self {
+    fn effect(&self) -> FeedbackEffect {
+        match self {
+            Self::Stated { effect, .. } => effect.clone(),
+            Self::Silent | Self::Unchecked => FeedbackEffect::Notice,
+        }
+    }
+
+    fn unfinished_check() -> Self {
+        Self::notice(UNFINISHED_CHECK_SUMMARY, UNFINISHED_CHECK_DETAIL)
+    }
+
+    fn notice(summary: &str, detail: &str) -> Self {
+        Self::Stated {
+            summary: summary.to_owned(),
+            detail:  detail.to_owned(),
+            effect:  FeedbackEffect::Notice,
+        }
+    }
+
+    /// Add the stop for incursions whose current state the hook could not read.
+    ///
+    /// Add it after [`Self::told_once_to`], so that each call that cannot read the state stops the
+    /// run again. `recorded` is the effect before that call, so the stop also names a cause whose
+    /// line the reader was already told.
+    fn with_unverified_incursions(self, recorded: FeedbackEffect) -> Self {
         let block = presentation::unverifiable_incursion_block();
+        let detail = match self {
+            Self::Stated { detail, .. } => format!("{detail}\n{}", block.detail),
+            Self::Silent | Self::Unchecked => block.detail,
+        };
         Self::Stated {
             summary: block.summary,
-            detail:  block.detail,
-            effect:  FeedbackEffect::Stop,
+            detail,
+            effect: recorded.with_cause(StopCause::IncursionUnverified),
+        }
+    }
+
+    /// Whether a new check of the same state would state the same answer again.
+    ///
+    /// Each answer of a [`DriftCheckEnd::Completed`] repeats, also a stop or an alert. An alert
+    /// about unreadable Git data can end without a journal record: the repair of a ref changes the
+    /// digest of the note, and the age limit of the note ends each other case. The caller excludes
+    /// deferred maintenance. The notice of a [`DriftCheckEnd::WorktreeMismatch`]
+    /// also repeats, because the complete check fails in the same way and protects nothing. Its
+    /// silence repeats too: the first dirty file and the first commit change the digest. Every
+    /// other failure can end by itself, and a refused claim must be asked for again.
+    const fn repeats_after(&self, drift_check_end: DriftCheckEnd) -> bool {
+        match drift_check_end {
+            DriftCheckEnd::Completed => true,
+            DriftCheckEnd::WorktreeMismatch => matches!(
+                self,
+                Self::Silent
+                    | Self::Stated {
+                        effect: FeedbackEffect::Notice,
+                        ..
+                    }
+            ),
+            DriftCheckEnd::ClaimRefused | DriftCheckEnd::NotCompleted => false,
         }
     }
 
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
     ///
-    /// The summary stays as the engine stated it, so the user still reads the whole state.
-    fn told_once_to(self, hook_reader: &HookReader) -> Self {
+    /// When [`HookReader::tell_once`] returns [`UntoldDetail::Untold`], a [`FeedbackEffect::Stop`]
+    /// keeps its complete `detail`, so the reader finds in that answer what stops the run. A
+    /// [`FeedbackEffect::Notice`] keeps only the untold lines.
+    /// The `summary` stays as the engine stated it, so the user still reads the whole state.
+    /// `told_incursions` gives the facts of the incursion lines in `detail`.
+    fn told_once_to(self, hook_reader: &HookReader, told_incursions: &ToldIncursions) -> Self {
         match self {
             Self::Silent => Self::Silent,
+            Self::Unchecked => Self::Unchecked,
             Self::Stated {
                 summary,
                 detail,
                 effect,
-            } => match hook_reader.tell_once(&detail) {
+            } => match hook_reader.tell_once(&detail, told_incursions) {
                 UntoldDetail::NothingNew => Self::Silent,
-                UntoldDetail::Untold(detail) => Self::Stated {
+                UntoldDetail::Untold(untold_lines) => Self::Stated {
                     summary,
-                    detail,
+                    detail: match effect {
+                        FeedbackEffect::Stop(_) => detail,
+                        FeedbackEffect::Notice => untold_lines,
+                    },
                     effect,
                 },
             },
         }
     }
 
+    /// Add the messages about kept commits, which each owner gets one time.
+    fn with_kept_work(self, messages: &[String]) -> Self {
+        if messages.is_empty() {
+            return self;
+        }
+        let messages = messages.join("\n");
+        match self {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } => Self::Stated {
+                summary,
+                detail: format!("{detail}\n{messages}"),
+                effect,
+            },
+            Self::Silent | Self::Unchecked => Self::notice(KEPT_WORK_SUMMARY, &messages),
+        }
+    }
+
     fn publish(&self, foreign_held_files: &ForeignHeldFiles) {
         match self {
             Self::Silent => context_notice::write_quiet_answer(HOOK_EVENT_NAME, foreign_held_files),
+            Self::Unchecked => {},
             Self::Stated {
                 summary,
                 detail,
@@ -314,7 +481,7 @@ impl PostToolUseAnswer {
             } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated(*effect, foreign_held_files),
+                    &HarnessContinuationStatement::Stated(effect, foreign_held_files),
                     summary,
                     detail,
                 );
@@ -338,7 +505,9 @@ pub(crate) fn execute() -> ExitCode {
             .unwrap_or_else(|error| error.answer()),
         Err(error) => error.answer(),
     };
-    answer.publish(&foreign_held_files);
+    answer
+        .with_kept_work(&kept_work::take_messages())
+        .publish(&foreign_held_files);
     ExitCode::SUCCESS
 }
 
@@ -352,42 +521,68 @@ fn read_observed_bash_call() -> Result<BashLaunch, PostToolUseObservationError> 
     BashLaunch::from_value(&value)
 }
 
-/// Decide what the response carries, reading the live board only when drift needs it.
-fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
-    match drift_output_envelope.post_tool_use_rendering() {
-        PostToolUseRendering::NoFeedback => PostToolUseAnswer::Silent,
-        PostToolUseRendering::Feedback {
-            summary,
-            detail,
-            effect,
-        } => PostToolUseAnswer::Stated {
-            summary,
-            detail,
-            effect,
-        },
-        PostToolUseRendering::FeedbackDecidedByLiveIncursionState => match live_incursion_state() {
-            LiveIncursionState::Read(board_envelope) => PostToolUseAnswer::from_rendering(
-                drift_output_envelope.post_tool_use_rendering_with_live_board(&board_envelope),
-            ),
-            LiveIncursionState::Unverifiable => PostToolUseAnswer::unverifiable(),
-        },
+/// Prepare the ledger of the current repository. A Bash hook does not wait for another process that
+/// prepares it.
+///
+/// `drift::execute` reports a directory that has no repository.
+fn prepare_ledger() -> HookPreparation {
+    current_worktree().map_or(HookPreparation::Ready, |context| {
+        engine::prepare_for_hook(&context)
+    })
+}
+
+fn current_worktree() -> Result<WorktreeContext, LedgerError> {
+    WorktreeContext::discover(&ledger::current_directory()?)
+}
+
+/// Make the next Bash call compare each file again.
+fn discard_current_baseline() {
+    if let Ok(directory) = ledger::current_directory() {
+        bash_observation::discard_baseline(&directory);
     }
 }
 
-/// Read the board this process must consult before it can state incursion feedback.
+/// Decide what the response carries, reading the current incursions only when drift needs them.
+///
+/// The incursions stay undecided when nothing confirms their current state. The returned output
+/// also holds the notices of the second reconciliation, because no later call finds its releases
+/// again. The returned incursions are those that the reader was told and those that the rendering
+/// states.
+fn answer_for(
+    output: OutputEnvelope,
+    reader: &HookReader,
+) -> (
+    OutputEnvelope,
+    Result<PostToolUseRendering, UndecidedIncursions>,
+    ToldIncursions,
+) {
+    let rendering = output.post_tool_use_rendering();
+    if rendering.is_ok() {
+        return (output, rendering, ToldIncursions::default());
+    }
+    let LiveIncursionState::Read(live_report) = live_incursion_state() else {
+        return (output, rendering, ToldIncursions::default());
+    };
+    let output = output
+        .with_retention_maintenance(&live_report.retention_maintenance)
+        .with_automatic_releases(&live_report.settlements);
+    let mut told_incursions = reader.told_incursions();
+    let rendering = output.post_tool_use_rendering_with_live_incursions(
+        live_report.journal_snapshot.reservations(),
+        &mut told_incursions,
+    );
+    (output, rendering, told_incursions)
+}
+
+/// Reconcile again before the hook states an incursion, because an answer can resolve the incident
+/// after drift recorded it.
 fn live_incursion_state() -> LiveIncursionState {
-    let board_output_envelope =
-        match board::execute(BoardOutputSelection::CompleteBoard, CliOutputFormat::Json) {
-            BoardDisplayOutcome::HeadlessResponse(board_envelope)
-            | BoardDisplayOutcome::TerminalDidNotOpen(board_envelope)
-            | BoardDisplayOutcome::TerminalFailedAfterOpening(board_envelope)
-            | BoardDisplayOutcome::FactsUnavailable(board_envelope) => board_envelope,
-            BoardDisplayOutcome::TerminalRestored => return LiveIncursionState::Unverifiable,
-        };
-    if matches!(board_output_envelope.exit_code(), BerthExit::Clear) {
-        LiveIncursionState::Read(Box::new(board_output_envelope))
-    } else {
-        LiveIncursionState::Unverifiable
+    let Ok(directory) = session::command_directory() else {
+        return LiveIncursionState::Unverifiable;
+    };
+    match reconcile::reconcile_for_incursion_alert(&directory) {
+        Ok(Enrollment::Enrolled(report)) => LiveIncursionState::Read(Box::new(report)),
+        Ok(Enrollment::Unconfigured { .. }) | Err(_) => LiveIncursionState::Unverifiable,
     }
 }
 
@@ -405,12 +600,57 @@ fn drift_recovery() -> RecoveryCommandLine {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod tests {
     use super::BashLaunch;
     use super::ObservedBashCall;
+    use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
+    use crate::drift::DriftNotCheckedReason;
+    use crate::drift::DriftOutcome;
+    use crate::feedback_effect::FeedbackEffect;
+    use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
+    use crate::hook::told_record::HookReader;
+    use crate::output::DriftCheckEnd;
+    use crate::output::OutputEnvelope;
+    use crate::output::PostToolUseRendering;
     use crate::session::HarnessSessionId;
+
+    #[test]
+    fn a_silent_check_that_git_stopped_is_not_a_completed_check() {
+        let output = OutputEnvelope::drift(DriftOutcome::NotChecked {
+            not_checked: DriftNotCheckedReason::GitOperationInProgress,
+        });
+
+        let reader = HookReader::for_payload(
+            "stopped-check-session"
+                .parse::<HarnessSessionId>()
+                .expect("the session id should be valid"),
+            None,
+        );
+
+        let (output, rendering, _) = super::answer_for(output, &reader);
+
+        assert!(matches!(rendering, Ok(PostToolUseRendering::NoFeedback)));
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
+    }
+
+    /// The reader can already have each other line, and the stop still names its cause.
+    #[test]
+    fn an_unverified_incursion_keeps_the_causes_of_told_lines() {
+        let answer = PostToolUseAnswer::Silent
+            .with_unverified_incursions(FeedbackEffect::stop(StopCause::ScopeOverlap));
+
+        assert_eq!(
+            serde_json::to_value(answer.effect().stop_causes())
+                .expect("the causes should serialize"),
+            serde_json::json!(["scope_overlap", "incursion_unverified"])
+        );
+    }
 
     #[test]
     fn multibyte_harness_session_id_uses_character_limit() {

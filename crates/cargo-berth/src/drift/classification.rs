@@ -1,5 +1,7 @@
 //! Classification of observed paths into widening, incursion, and collision effects.
 
+use std::borrow::Cow;
+
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
 use super::observation::ObservedDriftChanges;
@@ -581,14 +583,14 @@ pub(super) fn classify_locked(
 ) -> Result<DriftTransactionDecision, ReservationReplayError> {
     let mut operations = Vec::new();
     let mut results = Vec::new();
-    let mut unattributed_paths = Vec::new();
+    let mut unheld_paths = UnheldPaths::default();
     let mut widening_attempt = WideningAttempt::NotNeeded;
     // `observed` retains pending incidents before they reach the ledger. An incident this pass
     // writes for an earlier reservation must cover later subjects, as a recorded one would:
     // its same-run, same-worktree siblings and another run's first-touch or cover reservation.
     // The ledger cannot hold it until this pass appends. Reporting runs in reservation ID
     // order, so the earliest claim carries the charge.
-    let mut observed = reservations.clone();
+    let mut observed = Cow::Borrowed(reservations);
     for reservation_id in subjects.reporting.as_slice() {
         if let ReservationPhaseHistory::PhaseStartObjectUnknown(phase_start) =
             changes.reservation_phase_history(*reservation_id)
@@ -612,26 +614,14 @@ pub(super) fn classify_locked(
             match &drift_blocking_coverage {
                 DriftBlockingCoverage::NoForeignStanding => {},
                 DriftBlockingCoverage::Unclaimed => {
-                    let WideningPathAdmission::Admitted(admitted_path) =
-                        widening_admission.admit(path, &drift_blocking_coverage)
-                    else {
-                        return;
-                    };
-                    match widening_authorization {
-                        DriftWideningAuthorization::WithheldFromRefusedRun => {},
-                        DriftWideningAuthorization::Permitted => match &subjects.widening {
-                            DriftWideningSelection::Selected(selected)
-                                if selected == reservation_id =>
-                            {
-                                drift_effect_builder.widened_paths.push(admitted_path);
-                            },
-                            DriftWideningSelection::Ambiguous(_) => {
-                                unattributed_paths.push(path.clone());
-                            },
-                            DriftWideningSelection::NotNeeded
-                            | DriftWideningSelection::Selected(_) => {},
-                        },
-                    }
+                    let widened_path = unheld_paths.record(
+                        widening_admission.admit(path, &drift_blocking_coverage),
+                        path,
+                        *reservation_id,
+                        &subjects.widening,
+                        widening_authorization,
+                    );
+                    drift_effect_builder.widened_paths.extend(widened_path);
                 },
                 DriftBlockingCoverage::Foreign(conflicts) => {
                     let blockers = blocking_reservations(
@@ -665,16 +655,18 @@ pub(super) fn classify_locked(
         });
         let (mut subject_operations, result, subject_widening_attempt) =
             drift_effect_builder.finish(&observed, reservation, path_case);
-        observed = observed.with_pending_incursions(&subject_operations)?;
+        observed = with_pending_incursions(observed, &subject_operations)?;
         if matches!(subject_widening_attempt, WideningAttempt::Attributed) {
             widening_attempt = WideningAttempt::Attributed;
         }
         operations.append(&mut subject_operations);
         results.push(result);
     }
-    ordering::normalize_paths(&mut unattributed_paths);
-    let path_attribution =
-        attribute_paths(&subjects.widening, widening_attempt, unattributed_paths);
+    let UnheldPaths {
+        unattributed,
+        unreserved_files,
+    } = unheld_paths.normalized();
+    let path_attribution = attribute_paths(&subjects.widening, widening_attempt, unattributed);
     Ok(DriftTransactionDecision {
         operations,
         report: DriftReport {
@@ -682,8 +674,76 @@ pub(super) fn classify_locked(
             path_attribution,
             results,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            unreserved_files,
         },
     })
+}
+
+/// The unclaimed paths of all subjects that widen no reservation.
+#[derive(Default)]
+struct UnheldPaths {
+    /// Paths that several reservations could take.
+    unattributed:     Vec<ReservationScopePath>,
+    /// Files that a commit before `HEAD` changed.
+    unreserved_files: Vec<ReservationScopePath>,
+}
+
+impl UnheldPaths {
+    /// Record one unclaimed path, or return it when it widens `subject`.
+    fn record(
+        &mut self,
+        admission: WideningPathAdmission,
+        path: &ReservationScopePath,
+        subject: ReservationId,
+        widening: &DriftWideningSelection,
+        authorization: DriftWideningAuthorization,
+    ) -> Option<UnheldWideningPath> {
+        let admitted_path = match admission {
+            WideningPathAdmission::Admitted(admitted_path) => admitted_path,
+            WideningPathAdmission::CommittedEarlier => {
+                self.unreserved_files.push(path.clone());
+                return None;
+            },
+            WideningPathAdmission::Excluded => return None,
+        };
+        match (authorization, widening) {
+            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Selected(selected))
+                if *selected == subject =>
+            {
+                Some(admitted_path)
+            },
+            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Ambiguous(_)) => {
+                self.unattributed.push(path.clone());
+                None
+            },
+            (
+                DriftWideningAuthorization::Permitted,
+                DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_),
+            )
+            | (DriftWideningAuthorization::WithheldFromRefusedRun, _) => None,
+        }
+    }
+
+    fn normalized(mut self) -> Self {
+        ordering::normalize_paths(&mut self.unattributed);
+        ordering::normalize_paths(&mut self.unreserved_files);
+        self
+    }
+}
+
+/// Add the new incidents of one subject. Without an incident, keep `observed` and copy nothing.
+fn with_pending_incursions<'committed>(
+    observed: Cow<'committed, RetainedReservationSet>,
+    operations: &[JournalOperation],
+) -> Result<Cow<'committed, RetainedReservationSet>, ReservationReplayError> {
+    if operations
+        .iter()
+        .any(|operation| matches!(operation, JournalOperation::Incursion { .. }))
+    {
+        observed.with_pending_incursions(operations).map(Cow::Owned)
+    } else {
+        Ok(observed)
+    }
 }
 
 /// Conflicting reservations that block `reservation_id`, excluding the acting widening

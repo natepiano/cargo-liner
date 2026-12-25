@@ -8,11 +8,12 @@
 
 use super::conflict::ReservationConflict;
 use super::lifecycle::EditBlockingStatus;
-use super::record::ConflictProtection;
+use super::overlap_answers::HolderAnswerExtent;
+use super::overlap_answers::OverlapAnswers;
+use super::overlap_answers::Requester;
 use super::record::Reservation;
 use super::retention::ReservationFacts;
 use crate::answer::ConflictAuthorization;
-use crate::answer::OverlapScopeRevision;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
@@ -115,29 +116,30 @@ impl AuthorizedEditingIdentity {
         }
     }
 
-    pub(super) fn authorizes(
+    /// Sort the scopes of one overlap by whether a recorded answer permits this caller to edit
+    /// them.
+    pub(super) fn answers_for(
         self,
-        retained_reservation_set: &ReservationFacts,
-        holder_reservation: &Reservation,
-        overlap_scope: &ReservationScope,
+        reservations: &ReservationFacts,
+        holder: &Reservation,
+        overlap_scopes: &[ReservationScope],
         path_case: PathCase,
-    ) -> bool {
-        // `answer_records_authorize` honors a `--defer` answer that binds its worktree and acquires
-        // no reservation to identify the caller by, so every caller in that worktree
-        // inherits it, an unidentified one included.
-        retained_reservation_set.answer_records_authorize(self.worktree(), holder_reservation, overlap_scope, path_case)
-            || retained_reservation_set
-            .iter()
-            .filter(|requester_reservation| {
-                self.identifies_requester(requester_reservation)
-                    && requester_reservation.edit_blocking_status() == EditBlockingStatus::Blocking
-                    // An answer authorizes the first write while `requester` is still clean.
-                    // `requester.declared_race_scopes()` is an entitlement here, never the holder's refusal extent.
-                    && requester_reservation.declared_race_scopes().as_slice().iter().any(|scope| scope.overlaps(overlap_scope, path_case))
-            })
-            .any(|requester_reservation| {
-                reservations_authorize_scope(retained_reservation_set, requester_reservation, holder_reservation, overlap_scope, path_case)
-            })
+    ) -> OverlapAnswers {
+        OverlapAnswers::of(
+            reservations,
+            holder,
+            self.worktree(),
+            reservations
+                .iter()
+                .filter(|requester| {
+                    self.identifies_requester(requester)
+                        && requester.edit_blocking_status() == EditBlockingStatus::Blocking
+                })
+                .map(|requester| Requester::new(requester, HolderAnswerExtent::DeclaredScopes))
+                .collect(),
+            overlap_scopes,
+            path_case,
+        )
     }
 
     /// Whether this reservation is one the caller's own worktree holds.
@@ -151,65 +153,5 @@ impl AuthorizedEditingIdentity {
             },
             Self::Unidentified { .. } => false,
         }
-    }
-}
-
-/// Match answers against the same representative and complete protection the conflict reports.
-pub(super) fn reservations_authorize_scope(
-    reservations: &ReservationFacts,
-    requester: &Reservation,
-    holder: &Reservation,
-    overlap_scope: &ReservationScope,
-    path_case: PathCase,
-) -> bool {
-    let ConflictProtection::Protected {
-        representative: holder_representative,
-        contributors: holder_contributors,
-        scopes: holder_scopes,
-    } = reservations.protection_for_conflict(holder, requester.actor.worktree, path_case)
-    else {
-        return false;
-    };
-    let holder_scope_revision = OverlapScopeRevision::from(&holder_scopes);
-    requester.authorizations.iter().any(|authorization| {
-        authorization.covers(
-            holder_representative.id,
-            &holder_scope_revision,
-            overlap_scope,
-            path_case,
-        )
-    }) || reservations.answer_records_cover(
-        requester.actor.worktree,
-        holder_representative.id,
-        &holder_scope_revision,
-        overlap_scope,
-        path_case,
-    ) || match reservations.protection_for_conflict(requester, holder.actor.worktree, path_case) {
-        ConflictProtection::Clear => false,
-        ConflictProtection::Protected {
-            representative: requester_representative,
-            scopes: requester_scopes,
-            ..
-        } => {
-            let requester_scope_revision = OverlapScopeRevision::from(&requester_scopes);
-            holder_contributors
-                .iter()
-                .flat_map(|contributor| &contributor.authorizations)
-                .any(|authorization| {
-                    authorization.covers(
-                        requester_representative.id,
-                        &requester_scope_revision,
-                        overlap_scope,
-                        path_case,
-                    )
-                })
-                || reservations.answer_records_cover(
-                    holder.actor.worktree,
-                    requester_representative.id,
-                    &requester_scope_revision,
-                    overlap_scope,
-                    path_case,
-                )
-        },
     }
 }

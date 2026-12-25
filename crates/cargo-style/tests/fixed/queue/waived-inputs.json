@@ -1,0 +1,89 @@
+[
+  {
+    "exit_code": 0,
+    "name": "waived-inputs-unrelated",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "da1b197a995d866b7f610ad85f9a4b7bf425c33d",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "da1b197a995d866b7f610ad85f9a4b7bf425c33d",
+        "unit_tip": "da1b197a995d866b7f610ad85f9a4b7bf425c33d"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "waived-inputs-file",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "668add16341d09b6d744580b0fdb8a163f76d294",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "668add16341d09b6d744580b0fdb8a163f76d294",
+        "unit_tip": "668add16341d09b6d744580b0fdb8a163f76d294"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "waived-inputs-rule",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "a20aeb156ffd42755ac3b9a295b45883f91f4190",
+        "rule_pins": {
+          "local:docs/style/names.md": "af09eafa3e8325a33a8abfb793188aa9c19dbb63"
+        },
+        "synced_tip": "a20aeb156ffd42755ac3b9a295b45883f91f4190",
+        "unit_tip": "a20aeb156ffd42755ac3b9a295b45883f91f4190"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

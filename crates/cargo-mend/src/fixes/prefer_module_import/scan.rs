@@ -18,6 +18,8 @@ use super::inline_calls;
 use super::inline_calls::InlineCallCandidate;
 use super::inline_calls::InlineCallDetector;
 use super::references::BareReference;
+use super::references::ImportReference;
+use super::references::ImportedNames;
 use super::references::ReferenceCollector;
 use super::support;
 use super::support::CrateSources;
@@ -116,9 +118,11 @@ impl FunctionImportPolicy<'_> {
         }
     }
 
-    fn reference(self, name: &str, inline_mod_depth: usize) -> String {
+    /// `depth_below_import` counts the inline `mod` levels from the scope of the import to the
+    /// reference.
+    fn reference(self, name: &str, depth_below_import: usize) -> String {
         match self {
-            Self::Parent => format!("{}{name}", "super::".repeat(inline_mod_depth + 1)),
+            Self::Parent => format!("{}{name}", "super::".repeat(depth_below_import + 1)),
             Self::Module { name: module } => format!("{module}::{name}"),
         }
     }
@@ -166,12 +170,12 @@ impl<'a> RewriteBinding<'a> {
     fn collect(
         source: &ImportSource<'a>,
         candidates: &'a BTreeMap<String, Vec<RawCandidate>>,
-        references: &'a [BareReference],
+        references: &'a [ImportReference],
     ) -> Result<Vec<Self>> {
-        let mut bindings = Vec::new();
-        let mut by_name = BTreeMap::new();
+        let mut bindings: Vec<Self> = Vec::new();
+        let mut indexes_by_import_start = BTreeMap::new();
         for function in candidates.values().flatten() {
-            by_name.insert(function.function_name.as_str(), bindings.len());
+            indexes_by_import_start.insert(function.span_start, bindings.len());
             bindings.push(Self {
                 function,
                 location: FunctionSourceLocation {
@@ -185,10 +189,10 @@ impl<'a> RewriteBinding<'a> {
             });
         }
         for reference in references {
-            let index = by_name
-                .get(reference.name.as_str())
-                .context("reference has no function import candidate")?;
-            bindings[*index].references.push(reference);
+            // An import that is not a candidate stays, so its references stay too.
+            if let Some(index) = indexes_by_import_start.get(&reference.import_start) {
+                bindings[*index].references.push(&reference.bare_reference);
+            }
         }
         Ok(bindings)
     }
@@ -267,6 +271,9 @@ fn scan_file(
     path: &Path,
     module_map: &ModuleMap,
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
+    if crate_sources.sources.is_included(path) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let Some(current_module_path) =
         module_map.scannable_module_path(crate_sources.source_root, path)?
     else {
@@ -291,7 +298,8 @@ fn scan_file(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut imports = ModuleImports::from_syntax(syntax, indexed, &current_module_path)?;
+    let mut imports = ModuleImports::from_syntax(syntax, indexed, &current_module_path)?
+        .with_included_text(crate_sources.sources.included_text(path));
 
     let mut module_to_functions = fixable_function_candidates(
         &FileScope {
@@ -310,21 +318,30 @@ fn scan_file(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let imported_names: BTreeSet<String> = module_to_functions
-        .values()
-        .flatten()
-        .map(|candidate| candidate.function_name.clone())
-        .collect();
+    let imported_names = ImportedNames {
+        functions:       module_to_functions
+            .values()
+            .flatten()
+            .map(|candidate| candidate.function_name.clone())
+            .collect(),
+        written_modules: module_to_functions
+            .values()
+            .flatten()
+            .filter(|candidate| candidate.import_target == ImportTarget::OtherModule)
+            .map(|candidate| (candidate.span_start, candidate.module_name.clone()))
+            .collect(),
+    };
 
-    let mut collector = ReferenceCollector::new(indexed, &imported_names);
+    let mut collector = ReferenceCollector::new(
+        indexed,
+        crate_sources,
+        &current_module_path,
+        &imported_names,
+    );
     Visit::visit_file(&mut collector, syntax);
 
     drop_preserved_import_candidates(&collector.preserved_imports, &mut module_to_functions);
-    let references = collector
-        .references?
-        .into_iter()
-        .filter(|reference| !collector.preserved_imports.contains(&reference.name))
-        .collect::<Vec<_>>();
+    let references = collector.references?;
     let bindings = RewriteBinding::collect(indexed, &module_to_functions, &references)?;
 
     let (mut findings, mut fixes) =
@@ -396,6 +413,8 @@ fn fixable_function_candidates(
 ) -> Result<BTreeMap<String, Vec<RawCandidate>>> {
     let mut module_to_functions = group_candidates_by_module(candidates);
 
+    drop_names_of_included_text(scope.imports, &mut module_to_functions);
+
     drop_colliding_candidates(
         scope.file_context,
         scope.imports,
@@ -411,8 +430,8 @@ fn fixable_function_candidates(
         &mut module_to_functions,
     );
 
-    // `drop_candidates_colliding_with_each_other` runs last so the filters above can remove one
-    // side and eliminate a collision.
+    // `drop_candidates_colliding_with_each_other` runs after the other filters so they can remove
+    // one side and eliminate a collision.
     drop_candidates_colliding_with_each_other(&mut module_to_functions, inline_candidates);
 
     Ok(module_to_functions)
@@ -577,10 +596,29 @@ fn drop_colliding_candidates(
     Ok(())
 }
 
+/// Drop candidates whose function the text that `include!` adds can call. The rewrite
+/// cannot change those calls, so removing the import would leave them unresolved (E0425).
+fn drop_names_of_included_text(
+    imports: &ModuleImports,
+    module_to_functions: &mut BTreeMap<String, Vec<RawCandidate>>,
+) {
+    module_to_functions.retain(|_, functions| {
+        functions.retain(|candidate| {
+            !imports.included_text_can_use(
+                imports.offset_for_scope(&candidate.inline_scope),
+                &candidate.function_name,
+            )
+        });
+        !functions.is_empty()
+    });
+}
+
 /// Drop candidates whose imports `preserved_imports` keeps, because an attribute
 /// or a macro names them, or a struct field shorthand uses them. The rewrite
 /// cannot change those uses into paths, so removing the import would leave them
-/// unresolved (E0425).
+/// unresolved (E0425). `preserved_imports` also has a name whose call can reach a
+/// different binding in some build, because one path cannot name both targets. It also
+/// has a name with a call where the module name of the rewrite names something else.
 fn drop_preserved_import_candidates(
     preserved_names: &BTreeSet<String>,
     module_to_functions: &mut BTreeMap<String, Vec<RawCandidate>>,
@@ -730,6 +768,9 @@ fn build_reference_fixes(
     file_context: &ScanFileContext<'_>,
     binding: &RewriteBinding<'_>,
 ) -> Vec<UseFix> {
+    // A lookup in `LexicalScopes` finds an import only in a module that encloses the
+    // reference, so `import_depth` is never more than `inline_mod_depth`.
+    let import_depth = binding.function.inline_scope.len();
     binding
         .references
         .iter()
@@ -740,7 +781,7 @@ fn build_reference_fixes(
                 end:          reference.byte_end,
                 replacement:  binding
                     .policy()
-                    .reference(&reference.name, reference.inline_mod_depth),
+                    .reference(&reference.name, reference.inline_mod_depth - import_depth),
                 import_group: Some(binding.group.clone()),
                 finding:      None,
             }
@@ -755,8 +796,8 @@ fn build_reference_fixes(
 #[cfg(test)]
 mod tests {
     use std::cmp::Reverse;
+    use std::collections::BTreeMap;
     use std::collections::BTreeSet;
-    use std::path::Path;
 
     use anyhow::Context;
     use proc_macro2::LineColumn;
@@ -765,15 +806,10 @@ mod tests {
 
     use super::FunctionImportPolicy;
     use super::ImportRewritePlan;
+    use crate::fixes::fixture_analysis;
     use crate::fixes::imports::ImportSource;
     use crate::fixes::imports::ModuleImports;
     use crate::rust_syntax::ParsedSources;
-    use crate::selection::CARGO_TARGET_KIND_LIB;
-    use crate::selection::PackageMetadata;
-    use crate::selection::Selection;
-    use crate::selection::SelectionScope;
-    use crate::selection::TargetMetadata;
-    use crate::selection::TargetSupport;
 
     #[test]
     fn module_import_keeps_test_binding_reached_through_super() -> anyhow::Result<()> {
@@ -904,6 +940,272 @@ mod tests {
         Ok(rewritten)
     }
 
+    fn assert_scopes_rewritten(cases: &[(&str, &str)]) -> anyhow::Result<()> {
+        let modules = "mod first { pub mod tools { pub fn run() {} pub fn other() {} } }\n\
+                       mod second { pub mod helpers { pub fn run() {} } pub mod tools {} }\n";
+        for (scopes, expected) in cases {
+            assert_eq!(
+                rewrite_fixture(&format!("{modules}{scopes}"))?,
+                format!("{modules}{expected}")
+            );
+        }
+        Ok(())
+    }
+
+    /// The top-level import collides with `second::tools`, so it stays with its call. The
+    /// import in `inner` has no collision.
+    #[test]
+    fn module_import_changes_only_the_scope_without_a_collision() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             use crate::second::tools;\n\
+             fn check() { run(); }\n\
+             mod inner { use crate::first::tools::run; fn check() { run(); } }\n",
+            "use crate::first::tools::run;\n\
+             use crate::second::tools;\n\
+             fn check() { run(); }\n\
+             mod inner { use crate::first::tools; fn check() { tools::run(); } }\n",
+        )])
+    }
+
+    /// A call changed when an import in a different scope had its name (E0433).
+    #[test]
+    fn module_import_changes_calls_only_in_the_scope_of_the_import() -> anyhow::Result<()> {
+        let inner = "mod inner { use crate::first::tools::run; fn check() { run(); } }\n";
+        let rewritten_inner =
+            "mod inner { use crate::first::tools; fn check() { tools::run(); } }\n";
+        for top_import in [
+            "pub(crate) use crate::first::tools::run;",
+            "use crate::first::tools::{run, other};",
+            "use crate::first::tools::other as run;",
+        ] {
+            let top_scope = format!("{top_import}\nfn check() {{ run(); }}\n");
+            let scopes = format!("{top_scope}{inner}");
+            let expected = format!("{top_scope}{rewritten_inner}");
+            assert_scopes_rewritten(&[(scopes.as_str(), expected.as_str())])?;
+        }
+        assert_scopes_rewritten(&[
+            (
+                "fn check() { use crate::first::tools::run; run(); }\n\
+                 fn other() { run(); }\n\
+                 fn run() {}\n",
+                "fn check() { use crate::first::tools; tools::run(); }\n\
+                 fn other() { run(); }\n\
+                 fn run() {}\n",
+            ),
+            // The parent of `inner` is one level up, not one level above the file.
+            (
+                "mod outer { pub fn run() {}\n\
+                 mod inner {\nuse crate::outer::run;\nfn check() { run(); } } }\n",
+                "mod outer { pub fn run() {}\n\
+                 mod inner {\nfn check() { super::run(); } } }\n",
+            ),
+            // These calls find the top-level import through a block and through a glob.
+            (
+                "use crate::first::tools::run;\n\
+                 fn check() { { run(); } }\n\
+                 mod tests { use super::*; fn check() { run(); } }\n",
+                "use crate::first::tools;\n\
+                 fn check() { { tools::run(); } }\n\
+                 mod tests { use super::*; fn check() { tools::run(); } }\n",
+            ),
+            // A local item and a local variable hide the top-level import. A nested function
+            // does not see the variable.
+            (
+                "use crate::first::tools::run;\n\
+                 fn check() { run(); let run = || {}; run(); fn nested() { run(); } }\n\
+                 mod inner { fn run() {} fn check() { run(); } }\n",
+                "use crate::first::tools;\n\
+                 fn check() { tools::run(); let run = || {}; run(); fn nested() { tools::run(); } }\n\
+                 mod inner { fn run() {} fn check() { run(); } }\n",
+            ),
+        ])
+    }
+
+    /// All calls of one name went to the module of only one import.
+    #[test]
+    fn module_import_uses_the_module_of_each_scope() -> anyhow::Result<()> {
+        let gated_imports = "#[cfg(unix)]\nuse crate::first::tools::run;\n\
+                             #[cfg(not(unix))]\nuse crate::second::helpers::run;\n\
+                             fn check() { run(); }\n";
+        let gated_import_and_item = "#[cfg(unix)]\nuse crate::first::tools::run;\n\
+                                     #[cfg(not(unix))]\nfn run() {}\n\
+                                     fn check() { run(); }\n";
+        assert_scopes_rewritten(&[
+            (
+                "use crate::first::tools::run;\n\
+                 fn check() { run(); }\n\
+                 mod inner { use crate::second::helpers::run; fn check() { run(); } }\n",
+                "use crate::first::tools;\n\
+                 fn check() { tools::run(); }\n\
+                 mod inner { use crate::second::helpers; fn check() { helpers::run(); } }\n",
+            ),
+            // One call cannot name the target of each configuration.
+            (gated_imports, gated_imports),
+            (gated_import_and_item, gated_import_and_item),
+            // The module and the function share a name in different namespaces.
+            (
+                "mod run { pub fn run() {} }\n\
+                 mod inner {\nuse crate::run;\nuse crate::run::run;\nfn check() { run(); } }\n",
+                "mod run { pub fn run() {} }\n\
+                 mod inner {\nuse crate::run;\nfn check() { run::run(); } }\n",
+            ),
+            // Both imports have the same gate, so each build has both or none.
+            (
+                "mod run { pub fn run() {} }\n\
+                 mod inner {\n#[cfg(unix)]\nuse crate::run;\n\
+                 #[cfg(unix)]\nuse crate::run::run;\nfn check() { run(); } }\n",
+                "mod run { pub fn run() {} }\n\
+                 mod inner {\n#[cfg(unix)]\nuse crate::run;\nfn check() { run::run(); } }\n",
+            ),
+        ])
+    }
+
+    /// The nearer module import hid the function import, so the call stayed while its import
+    /// changed (E0423).
+    #[test]
+    fn module_import_looks_past_a_binding_that_is_not_a_function() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[
+            (
+                "mod reconcile { pub fn reconcile() {} pub fn other() {} }\n\
+                 mod outer {\n\
+                 use crate::reconcile::reconcile;\n\
+                 fn check() { reconcile(); }\n\
+                 mod tests { use super::*; use crate::reconcile; fn check() { reconcile(); } }\n\
+                 }\n",
+                "mod reconcile { pub fn reconcile() {} pub fn other() {} }\n\
+                 mod outer {\n\
+                 use crate::reconcile;\n\
+                 fn check() { reconcile::reconcile(); }\n\
+                 mod tests { use super::*; use crate::reconcile; fn check() { reconcile::reconcile(); } }\n\
+                 }\n",
+            ),
+            (
+                "mod reconcile { pub fn reconcile() {} pub fn other() {} }\n\
+                 mod outer {\n\
+                 use crate::reconcile::reconcile;\n\
+                 fn check() { use crate::reconcile; reconcile(); reconcile::other(); }\n\
+                 }\n",
+                "mod reconcile { pub fn reconcile() {} pub fn other() {} }\n\
+                 mod outer {\n\
+                 use crate::reconcile;\n\
+                 fn check() { use crate::reconcile; reconcile::reconcile(); reconcile::other(); }\n\
+                 }\n",
+            ),
+            // The glob brings in enum variants, not functions.
+            (
+                "use crate::first::tools::run;\n\
+                 enum Choice { First }\n\
+                 fn check() { use Choice::*; run(); }\n",
+                "use crate::first::tools;\n\
+                 enum Choice { First }\n\
+                 fn check() { use Choice::*; tools::run(); }\n",
+            ),
+            // The nearer import names the module that the rewrite writes.
+            (
+                "use crate::first::tools::run;\n\
+                 fn check() { use crate::first::tools; run(); tools::other(); }\n",
+                "use crate::first::tools;\n\
+                 fn check() { use crate::first::tools; tools::run(); tools::other(); }\n",
+            ),
+            // `drop_colliding_candidates` compares the block import with the imports of the file
+            // scope, where `tools` names a different module. The import and its call stay.
+            (
+                "use crate::second::tools;\n\
+                 fn check() { use crate::first::tools::run; run(); }\n",
+                "use crate::second::tools;\n\
+                 fn check() { use crate::first::tools::run; run(); }\n",
+            ),
+        ])
+    }
+
+    /// A nearer function that is not a candidate still owns the calls of its scope.
+    #[test]
+    fn module_import_stops_at_a_nearer_function() -> anyhow::Result<()> {
+        for (scope, function_form) in [
+            (
+                "fn other() { use crate::first::tools::other as run; run(); }",
+                "renamed",
+            ),
+            (
+                "fn other() { use crate::second::helpers::{self, run}; run(); helpers::run(); }",
+                "grouped",
+            ),
+            (
+                "mod inner { pub use crate::second::helpers::run; fn other() { run(); } }",
+                "public",
+            ),
+            (
+                "mod inner { use super::*; unsafe extern \"C\" { fn run(); } \
+                 fn other() { unsafe { run(); } } }",
+                "foreign function",
+            ),
+            (
+                "fn other() { unsafe extern \"C\" { static run: fn(); } unsafe { run(); } }",
+                "foreign static",
+            ),
+        ] {
+            let scopes =
+                format!("use crate::first::tools::run;\nfn check() {{ run(); }}\n{scope}\n");
+            let expected =
+                format!("use crate::first::tools;\nfn check() {{ tools::run(); }}\n{scope}\n");
+            assert_scopes_rewritten(&[(scopes.as_str(), expected.as_str())])
+                .context(function_form)?;
+        }
+        Ok(())
+    }
+
+    /// Some calls can use a different binding than the import. The imports and all calls of the
+    /// name stay.
+    #[test]
+    fn module_import_keeps_a_name_that_a_nearer_binding_can_change() -> anyhow::Result<()> {
+        for scopes in [
+            // `second::helpers` also has a `run`, and the glob of the block wins.
+            "use crate::first::tools::run;\n\
+             fn check() { run(); }\n\
+             fn other() { use crate::second::helpers::*; run(); }\n",
+            // The nearer binding is absent in some builds.
+            "use crate::second::helpers::run;\n\
+             fn check() { #[cfg(unix)] use crate::first::tools::run; run(); }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { run(); }\n\
+             mod inner { use super::*; #[cfg(unix)] fn run() {} fn check() { run(); } }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { #[cfg(unix)] let run = || {}; run(); }\n",
+            // The crate sources do not show what `std::mem` is.
+            "mod memory { pub fn mem() {} }\n\
+             use crate::memory::mem;\n\
+             fn check() { use std::mem; mem(); }\n",
+            // `reconcile::reconcile()` would name the module of the nearer import.
+            "mod reconcile { pub fn reconcile() {} }\n\
+             mod third { pub mod reconcile {} }\n\
+             mod outer {\n\
+             use crate::reconcile::reconcile;\n\
+             fn check() { use crate::third::reconcile; reconcile(); }\n\
+             }\n",
+            // `tools::run()` in `other` would name `second::tools`.
+            "use crate::first::tools::run;\n\
+             fn check() { run(); }\n\
+             fn other() { use crate::second::tools; run(); tools::help(); }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { run(); }\n\
+             fn other() { extern crate alloc as tools; run(); tools::vec::from_elem(1, 1); }\n",
+            // A name that is not in snake case can be a module, also of a different crate.
+            "use crate::first::tools::run;\n\
+             mod Helpers { pub fn run() {} }\n\
+             fn check() { use Helpers::*; run(); }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { use windows::Win32::WinSock::*; run(); }\n",
+            // The variant is a function too.
+            "use crate::first::tools::run;\n\
+             enum Choice { run(u8) }\n\
+             fn check() { use Choice::*; run(1); }\n",
+        ] {
+            assert_scopes_rewritten(&[(scopes, scopes)])?;
+        }
+        Ok(())
+    }
+
     fn assert_field_import_preserved(body: &str) -> anyhow::Result<()> {
         let text = format!(
             "mod helpers {{ pub fn device() -> u8 {{ 1 }} }}\n\
@@ -1012,7 +1314,8 @@ mod tests {
         ] {
             std::fs::write(root.join(file), text)?;
         }
-        let selection = selection_with_targets(&root, &["src/lib.rs", "tests/ticket.rs"]);
+        let selection =
+            fixture_analysis::fixture_selection(&root, &["src/lib.rs", "tests/ticket.rs"]);
         let sources = ParsedSources::for_selection(&selection);
         let scan = super::scan_selection(&selection, &sources)?;
         let reported = scan
@@ -1022,38 +1325,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(reported.is_empty(), "{reported:?}");
         Ok(())
-    }
-
-    fn selection_with_targets(root: &Path, crate_roots: &[&str]) -> Selection {
-        Selection {
-            manifest_path:    root.join("Cargo.toml"),
-            manifest_dir:     root.to_path_buf(),
-            workspace_root:   root.to_path_buf(),
-            target_directory: root.join("target"),
-            analysis_root:    root.to_path_buf(),
-            scope:            SelectionScope::SinglePackage,
-            package_roots:    vec![root.to_path_buf()],
-            packages:         vec![PackageMetadata {
-                id:               "switched_off_fixture".to_string(),
-                manifest_path:    root.join("Cargo.toml"),
-                root:             root.to_path_buf(),
-                dependency_names: BTreeSet::new(),
-                targets:          crate_roots
-                    .iter()
-                    .map(|crate_root| TargetMetadata {
-                        kind:              vec![CARGO_TARGET_KIND_LIB.to_string()],
-                        crate_types:       vec![CARGO_TARGET_KIND_LIB.to_string()],
-                        name:              (*crate_root).to_string(),
-                        src_path:          root.join(crate_root),
-                        edition:           "2024".to_string(),
-                        required_features: Vec::new(),
-                        doc:               TargetSupport::Enabled,
-                        doctest:           TargetSupport::Enabled,
-                        test:              TargetSupport::Enabled,
-                    })
-                    .collect(),
-            }],
-        }
     }
 
     #[test]
@@ -1262,18 +1533,17 @@ fn collect(identity: u64) {
         let text = "// é\nuse crate::util::run;\nfn f() { run(); }\n";
         let source = ImportSource::new(text);
         let syntax = syn::parse_file(text)?;
-        let (candidates, _) = super::detect_candidates(
-            super::CrateSources {
-                source_root: dir.path(),
-                sources:     &sources,
-            },
-            &source,
-            &[],
-            &syntax,
-        );
+        let crate_sources = super::CrateSources {
+            source_root: dir.path(),
+            sources:     &sources,
+        };
+        let (candidates, _) = super::detect_candidates(crate_sources, &source, &[], &syntax);
         let mut grouped = super::group_candidates_by_module(candidates);
-        let names = BTreeSet::from(["run".to_string()]);
-        let mut collector = super::ReferenceCollector::new(&source, &names);
+        let names = super::ImportedNames {
+            functions:       BTreeSet::from(["run".to_string()]),
+            written_modules: BTreeMap::new(),
+        };
+        let mut collector = super::ReferenceCollector::new(&source, crate_sources, &[], &names);
         syn::visit::Visit::visit_file(&mut collector, &syntax);
         let references = collector.references?;
         let bindings = super::RewriteBinding::collect(&source, &grouped, &references)?;
@@ -1294,13 +1564,21 @@ fn collect(identity: u64) {
             fixes[0].import_group.as_ref().map(|group| &group.full_path),
             Some(&binding.group.full_path)
         );
-        let unbound = [super::BareReference {
-            name:             "unbound".to_string(),
-            byte_start:       0,
-            byte_end:         0,
-            inline_mod_depth: 0,
+        let unbound = [super::ImportReference {
+            import_start:   LineColumn {
+                line:   3,
+                column: 0,
+            },
+            bare_reference: super::BareReference {
+                name:             "run".to_string(),
+                byte_start:       0,
+                byte_end:         0,
+                inline_mod_depth: 0,
+            },
         }];
-        assert!(super::RewriteBinding::collect(&source, &grouped, &unbound).is_err());
+        let bindings = super::RewriteBinding::collect(&source, &grouped, &unbound)?;
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].references.is_empty());
         for position in [
             LineColumn {
                 line:   0,

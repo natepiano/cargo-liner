@@ -1,0 +1,11 @@
+[
+  {
+    "diagnostic": [
+      "overlap: crates/alpha/src/lib.rs held by ticket 2"
+    ],
+    "exit_code": 1,
+    "expectation": "refusal",
+    "name": "empty-structure-with-reserved-file",
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

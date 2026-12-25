@@ -10,8 +10,8 @@ use serde_json::json;
 
 use super::paths::OpenTicketReservations;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {
@@ -119,10 +119,11 @@ fn updates(db: &Connection, repo: &str, commit: &str) -> Result<Value, WriteErro
     let mut attributes = None;
     for (index, plan) in plans.iter().enumerate() {
         let names: Vec<String> = serde_json::from_value(plan["names"].clone())?;
-        let mut found = HashSet::new();
-        if !names.is_empty() {
-            found = references(repo, commit, &names, true)?;
-        }
+        let mut found = if names.is_empty() {
+            HashSet::new()
+        } else {
+            references(repo, commit, &names, true)?
+        };
         if plan["attributes"] == true {
             if attributes.is_none() {
                 attributes = Some(references(repo, commit, &["path".into()], false)?);
@@ -154,9 +155,9 @@ fn updates(db: &Connection, repo: &str, commit: &str) -> Result<Value, WriteErro
                 .map(|path| (path.clone(), "reference update".to_owned())),
         );
         if entries.len() != count {
-            let mut updated = plan.clone();
-            updated["paths"] = json!(entries);
-            updates.push(json!([id, updated]));
+            let mut revised_plan = plan.clone();
+            revised_plan["paths"] = json!(entries);
+            updates.push(json!([id, revised_plan]));
         }
         held[index].2.paths.extend(found);
     }

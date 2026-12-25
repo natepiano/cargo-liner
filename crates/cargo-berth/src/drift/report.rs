@@ -1,5 +1,6 @@
 //! The serialized drift report, its per-reservation results, and their effects.
 
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
@@ -10,6 +11,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::identity::DriftScopeAcquisition;
+use crate::feedback_effect::FactEffect;
+use crate::feedback_effect::StopCause;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -19,6 +22,7 @@ use crate::ledger::ForeignReservationIdSet;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IncursionPathSet;
 use crate::ledger::ReservationScopeAdditionSet;
+use crate::ledger::ReservationScopeRemovalSet;
 use crate::ledger::ReservationScopeSet;
 use crate::reservation::ReservationConflict;
 use crate::verb::claim::ReservationAcquisition;
@@ -69,6 +73,11 @@ pub(crate) struct DriftReport {
     /// beside them rather than in place of them: a refused run's report still states every
     /// consequence the commit had, and states the refusal too.
     pub(crate) scope_acquisition: DriftScopeAcquisition,
+    /// The files that commits before `HEAD` changed and no reservation holds.
+    ///
+    /// Only the message names them. They are no effect, and they stop no run.
+    #[serde(skip)]
+    pub(crate) unreserved_files:  Vec<ReservationScopePath>,
 }
 
 impl DriftReport {
@@ -80,6 +89,7 @@ impl DriftReport {
             comparison:        drift_comparison_mode,
             path_attribution:  DriftPathAttributionOutcome::NotNeeded,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            unreserved_files:  Vec::new(),
             results:           reservation_ids
                 .iter()
                 .map(|reservation_id| ReservationDriftResult::Unchanged {
@@ -98,6 +108,61 @@ impl DriftReport {
         ) || self.results.iter().any(ReservationDriftResult::blocks)
     }
 
+    /// Return each cause this report has to stop the run, except its [`DriftEffect::Incursion`]
+    /// effects.
+    ///
+    /// A later reconciliation decides whether a [`DriftEffect::Incursion`] still stops the run. The
+    /// causes come from these facts and not from the rendered lines, because one line can state
+    /// several of them.
+    /// The code names each field of [`DriftReport`] and each variant of [`ReservationDriftResult`],
+    /// and each `fact_effect` names each variant of its type. A new fact then cannot compile
+    /// without a decision about its [`FactEffect`].
+    pub(crate) fn stop_causes_beside_incursion_effects(&self) -> BTreeSet<StopCause> {
+        let Self {
+            comparison: _,
+            path_attribution,
+            results,
+            scope_acquisition: _,
+            unreserved_files: _,
+        } = self;
+        let mut fact_effects = vec![
+            path_attribution.fact_effect(),
+            self.scope_acquisition_effect(),
+        ];
+        for result in results {
+            match result {
+                ReservationDriftResult::Changed { effects, .. } => fact_effects.extend(
+                    effects
+                        .as_slice()
+                        .iter()
+                        .filter(|drift_effect| {
+                            !matches!(drift_effect, DriftEffect::Incursion { .. })
+                        })
+                        .map(DriftEffect::fact_effect),
+                ),
+                ReservationDriftResult::Unchanged { .. }
+                | ReservationDriftResult::PhaseStartObjectUnknown { .. } => {},
+            }
+        }
+        fact_effects
+            .into_iter()
+            .filter_map(|fact_effect| match fact_effect {
+                FactEffect::Stop(stop_cause) => Some(stop_cause),
+                FactEffect::Notice => None,
+            })
+            .collect()
+    }
+
+    /// Return whether [`Self::scope_acquisition`] stops the run.
+    pub(crate) const fn scope_acquisition_effect(&self) -> FactEffect {
+        match self.scope_acquisition {
+            DriftScopeAcquisition::RefusedToSecondRun { .. } => {
+                FactEffect::Stop(StopCause::ScopeAcquisitionRefused)
+            },
+            DriftScopeAcquisition::Permitted => FactEffect::Notice,
+        }
+    }
+
     /// Return whether this report has a drift effect or unresolved attribution to render.
     pub(crate) fn has_reportable_effect(&self) -> bool {
         matches!(
@@ -111,6 +176,47 @@ impl DriftReport {
                 ReservationDriftResult::Unchanged { .. }
             )
         })
+    }
+
+    /// Return whether a hook states this report to its session.
+    ///
+    /// The removal of an unchanged file needs no action, so a hook does not state it.
+    pub(crate) fn has_hook_effect(&self) -> bool {
+        self.has_reportable_effect()
+            && !(matches!(
+                self.path_attribution,
+                DriftPathAttributionOutcome::NotNeeded
+                    | DriftPathAttributionOutcome::Attributed { .. }
+            ) && self
+                .results
+                .iter()
+                .all(ReservationDriftResult::only_narrows))
+    }
+
+    /// Add the files that one reservation no longer holds to its result.
+    pub(super) fn record_narrowing(
+        &mut self,
+        reservation_id: ReservationId,
+        removed_scopes: ReservationScopeRemovalSet,
+    ) {
+        let Some(result) = self
+            .results
+            .iter_mut()
+            .find(|result| result.reservation_id() == reservation_id)
+        else {
+            return;
+        };
+        let narrowed = DriftEffect::Narrowed { removed_scopes };
+        match result {
+            ReservationDriftResult::Changed { effects, .. } => effects.0.push(narrowed),
+            ReservationDriftResult::Unchanged { .. } => {
+                *result = ReservationDriftResult::Changed {
+                    reservation_id,
+                    effects: DriftEffectSet(vec![narrowed]),
+                };
+            },
+            ReservationDriftResult::PhaseStartObjectUnknown { .. } => {},
+        }
     }
 
     /// Return every reservation selected by this comparison.
@@ -175,6 +281,19 @@ pub(crate) enum DriftPathAttributionOutcome {
     },
 }
 
+impl DriftPathAttributionOutcome {
+    /// Return whether this outcome stops the run.
+    pub(crate) const fn fact_effect(&self) -> FactEffect {
+        match self {
+            Self::IncursionDetected { .. } => FactEffect::Stop(StopCause::Incursion),
+            Self::Ambiguous { .. } => FactEffect::Stop(StopCause::AttributionRequired),
+            Self::NotNeeded | Self::Attributed { .. } | Self::FirstTouchReserved { .. } => {
+                FactEffect::Notice
+            },
+        }
+    }
+}
+
 /// The protection result for free paths observed alongside a post-write incursion.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -194,8 +313,8 @@ pub(crate) enum PostWriteFreePathProtection {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum ReservationDriftResult {
-    /// No path requires a consequence because every changed path is already
-    /// covered by a reservation with this reservation's run and worktree identity.
+    /// The check found no new consequence for this reservation. A path that an earlier commit
+    /// changed can still have no reservation. The message names such a path.
     Unchanged {
         /// The reservation compared with the observed paths.
         reservation_id: ReservationId,
@@ -222,6 +341,26 @@ impl ReservationDriftResult {
             Self::Unchanged { reservation_id }
             | Self::PhaseStartObjectUnknown { reservation_id, .. }
             | Self::Changed { reservation_id, .. } => *reservation_id,
+        }
+    }
+
+    /// Return whether this result carries an effect that `matches_effect` accepts.
+    pub(crate) fn has_effect(&self, matches_effect: impl Fn(&DriftEffect) -> bool) -> bool {
+        match self {
+            Self::Unchanged { .. } | Self::PhaseStartObjectUnknown { .. } => false,
+            Self::Changed { effects, .. } => effects.as_slice().iter().any(matches_effect),
+        }
+    }
+
+    /// Return whether nothing more than a removal of unchanged files happened.
+    fn only_narrows(&self) -> bool {
+        match self {
+            Self::Unchanged { .. } => true,
+            Self::PhaseStartObjectUnknown { .. } => false,
+            Self::Changed { effects, .. } => effects
+                .as_slice()
+                .iter()
+                .all(|effect| matches!(effect, DriftEffect::Narrowed { .. })),
         }
     }
 
@@ -253,7 +392,7 @@ impl ReservationDriftResult {
                         foreign_reservation_ids,
                         ..
                     } => foreign_reservation_ids.as_slice().to_vec(),
-                    DriftEffect::Widened { .. } => Vec::new(),
+                    DriftEffect::Widened { .. } | DriftEffect::Narrowed { .. } => Vec::new(),
                 })
                 .collect(),
         }
@@ -268,6 +407,11 @@ pub(crate) enum DriftEffect {
     Widened {
         /// The exact complete scopes appended to the journal.
         added_scopes: ReservationScopeAdditionSet,
+    },
+    /// Files that a drift check added left the reservation, because they hold no work.
+    Narrowed {
+        /// The exact complete scopes removed in the journal.
+        removed_scopes: ReservationScopeRemovalSet,
     },
     /// Writes entered paths held by foreign edit-blocking reservations.
     Incursion {
@@ -290,6 +434,17 @@ pub(crate) enum DriftEffect {
         /// The paths that could not be widened.
         paths:                   CollisionPathSet,
     },
+}
+
+impl DriftEffect {
+    /// Return whether this effect stops the run.
+    pub(crate) const fn fact_effect(&self) -> FactEffect {
+        match self {
+            Self::Incursion { .. } => FactEffect::Stop(StopCause::Incursion),
+            Self::Collision { .. } => FactEffect::Stop(StopCause::ScopeOverlap),
+            Self::Widened { .. } | Self::Narrowed { .. } => FactEffect::Notice,
+        }
+    }
 }
 
 /// One commit in a reservation's phase range that introduced entered paths.
@@ -440,6 +595,7 @@ nonempty_drift_set!(
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
+    clippy::panic,
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
@@ -447,13 +603,14 @@ mod tests {
     use serde_json::json;
 
     use super::DriftReport;
-    use crate::drift::DriftOutcome;
-    use crate::output::OutputEnvelope;
+    use crate::alert::Alert;
+    use crate::drift::test_support;
+    use crate::ids::ReservationId;
+    use crate::output::PostToolUseRendering;
 
     const INCUMBENT_RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
     const INCUMBENT_RUN_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
     const ISSUING_RUN_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20";
-    const PHASE_START: &str = "1111111111111111111111111111111111111111";
     const SUBJECT_RESERVATION_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a21";
     const WORKTREE_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 
@@ -486,10 +643,8 @@ mod tests {
                 refused_report(&ambiguous_attribution(), &unreadable_phase_start()),
             ),
         ] {
-            let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
-                Box::new(report),
-            )))
-            .expect("a drift envelope should serialize");
+            let envelope = serde_json::to_value(test_support::drift_envelope(report))
+                .expect("a drift envelope should serialize");
             assert_eq!(
                 envelope["status"], "scope_acquisition_refused",
                 "the refusal must outrank {condition}: {envelope}"
@@ -505,10 +660,8 @@ mod tests {
     #[test]
     fn the_outranked_conditions_still_decide_a_permitted_run() {
         let attribution_only = permitted_report(&ambiguous_attribution(), &json!([]));
-        let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
-            Box::new(attribution_only),
-        )))
-        .expect("a drift envelope should serialize");
+        let envelope = serde_json::to_value(test_support::drift_envelope(attribution_only))
+            .expect("a drift envelope should serialize");
         assert_eq!(
             envelope["status"], "drift_attribution_required",
             "{envelope}"
@@ -516,31 +669,164 @@ mod tests {
 
         let phase_start_only =
             permitted_report(&json!({"status": "not_needed"}), &unreadable_phase_start());
-        let envelope = serde_json::to_value(OutputEnvelope::drift(DriftOutcome::Checked(
-            Box::new(phase_start_only),
-        )))
-        .expect("a drift envelope should serialize");
+        let envelope = serde_json::to_value(test_support::drift_envelope(phase_start_only))
+            .expect("a drift envelope should serialize");
         assert_eq!(envelope["status"], "object_unknown", "{envelope}");
     }
 
-    fn ambiguous_attribution() -> Value {
+    /// Each line of a stop gives its own cause, and one line can give more than one.
+    #[test]
+    fn a_stop_gives_every_cause_of_its_report() {
+        for (condition, report, causes) in [
+            (
+                "a post-write incursion",
+                permitted_report(&post_write_incursion(), &json!([])),
+                json!(["incursion"]),
+            ),
+            (
+                "a post-write incursion of a refused run",
+                refused_report(&post_write_incursion(), &json!([])),
+                json!(["incursion", "scope_acquisition_refused"]),
+            ),
+            (
+                "a collision",
+                permitted_report(&json!({"status": "not_needed"}), &collision()),
+                json!(["scope_overlap"]),
+            ),
+            (
+                "an ambiguous attribution",
+                permitted_report(&ambiguous_attribution(), &json!([])),
+                json!(["attribution_required"]),
+            ),
+            (
+                "a refusal alone",
+                refused_report(&json!({"status": "not_needed"}), &json!([])),
+                json!(["scope_acquisition_refused"]),
+            ),
+            (
+                "a post-write incursion and a collision of a refused run",
+                refused_report(&post_write_incursion(), &collision()),
+                json!(["incursion", "scope_overlap", "scope_acquisition_refused"]),
+            ),
+        ] {
+            assert_eq!(stop_causes(report, Vec::new()), causes, "{condition}");
+        }
+    }
+
+    /// An alert joins the lines of a stop, but it is no cause of the stop.
+    #[test]
+    fn an_alert_or_a_notice_is_no_cause() {
+        let not_needed = json!({"status": "not_needed"});
+        for (condition, report, alerts, causes) in [
+            (
+                "a collision beside an alert",
+                permitted_report(&not_needed, &collision()),
+                vec![unavailable_protection()],
+                json!(["scope_overlap"]),
+            ),
+            (
+                "an alert alone",
+                permitted_report(&not_needed, &json!([])),
+                vec![unavailable_protection()],
+                Value::Null,
+            ),
+            (
+                "a widening",
+                permitted_report(&not_needed, &widening()),
+                Vec::new(),
+                Value::Null,
+            ),
+            (
+                "an unreadable phase start",
+                permitted_report(&not_needed, &unreadable_phase_start()),
+                Vec::new(),
+                Value::Null,
+            ),
+        ] {
+            assert_eq!(stop_causes(report, alerts), causes, "{condition}");
+        }
+    }
+
+    /// When the hook cannot read the current incidents, the other causes of the report stay in the
+    /// list.
+    #[test]
+    fn a_report_without_its_incursions_keeps_the_other_causes() {
+        let envelope = test_support::drift_envelope(refused_report(
+            &json!({"status": "not_needed"}),
+            &collision(),
+        ));
+        assert_eq!(
+            rendered_stop_causes(envelope.post_tool_use_rendering_without_live_incursions()),
+            json!(["scope_overlap", "scope_acquisition_refused"])
+        );
+    }
+
+    /// Read the causes of one answer. A notice has no causes and gives `null`.
+    fn stop_causes(report: DriftReport, alerts: Vec<Alert>) -> Value {
+        rendered_stop_causes(
+            test_support::drift_envelope(report)
+                .with_alerts(alerts)
+                .post_tool_use_rendering()
+                .expect("the report should have no undecided incursion"),
+        )
+    }
+
+    fn rendered_stop_causes(rendering: PostToolUseRendering) -> Value {
+        let PostToolUseRendering::Feedback { effect, .. } = rendering else {
+            panic!("the report should give feedback");
+        };
+        serde_json::to_value(effect.stop_causes()).expect("the stop causes should serialize")
+    }
+
+    fn unavailable_protection() -> Alert {
+        Alert::MergeExtentUnavailable {
+            reservation_id: subject_reservation_id(),
+            failure:        "the holder folder moved".to_owned(),
+        }
+    }
+
+    fn post_write_incursion() -> Value {
         json!({
-            "status": "ambiguous",
-            "candidates": [SUBJECT_RESERVATION_ID, INCUMBENT_RESERVATION_ID],
+            "status": "post_write_incursion",
             "paths": ["src/lib.rs"],
+            "conflicts": [],
+            "protection": {"status": "not_acquired"},
         })
     }
 
+    fn collision() -> Value {
+        json!([test_support::collision(
+            subject_reservation_id(),
+            incumbent_reservation_id()
+        )])
+    }
+
+    fn widening() -> Value { json!([test_support::widening(subject_reservation_id())]) }
+
+    fn ambiguous_attribution() -> Value {
+        test_support::ambiguous_attribution([subject_reservation_id(), incumbent_reservation_id()])
+    }
+
     fn unreadable_phase_start() -> Value {
-        json!([{
-            "status": "phase_start_object_unknown",
-            "reservation_id": SUBJECT_RESERVATION_ID,
-            "phase_start": PHASE_START,
-        }])
+        json!([test_support::unreadable_phase_start(
+            subject_reservation_id()
+        )])
+    }
+
+    fn subject_reservation_id() -> ReservationId {
+        SUBJECT_RESERVATION_ID
+            .parse()
+            .expect("the subject reservation id should parse")
+    }
+
+    fn incumbent_reservation_id() -> ReservationId {
+        INCUMBENT_RESERVATION_ID
+            .parse()
+            .expect("the incumbent reservation id should parse")
     }
 
     fn refused_report(path_attribution: &Value, results: &Value) -> DriftReport {
-        report(
+        test_support::report(
             path_attribution,
             results,
             &json!({
@@ -560,19 +846,11 @@ mod tests {
                 },
             }),
         )
+        .expect("the drift report fixture should deserialize")
     }
 
     fn permitted_report(path_attribution: &Value, results: &Value) -> DriftReport {
-        report(path_attribution, results, &json!({"status": "permitted"}))
-    }
-
-    fn report(path_attribution: &Value, results: &Value, scope_acquisition: &Value) -> DriftReport {
-        serde_json::from_value(json!({
-            "comparison": "cheap_delta",
-            "widening": path_attribution,
-            "results": results,
-            "scope_acquisition": scope_acquisition,
-        }))
-        .expect("the drift report fixture should deserialize")
+        test_support::permitted_report(path_attribution, results)
+            .expect("the drift report fixture should deserialize")
     }
 }

@@ -13,6 +13,7 @@ use super::rows::BoardReservationVisibility;
 use crate::alert;
 use crate::alert::Alert;
 use crate::alert::BranchRefStatus;
+use crate::alert::IncursionStatement;
 use crate::alert::LostEvidenceRecovery;
 use crate::alert::LostIntegrationEvidenceStatus;
 use crate::alert::ObjectAvailability;
@@ -107,7 +108,7 @@ pub(super) enum UnrecordedSkippedHolds {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(super) struct OutstandingIncursion {
-    pub(super) incident_id:  IncursionIncidentId,
+    incident_id:             IncursionIncidentId,
     straying_reservation_id: ReservationId,
     foreign_reservation_ids: Vec<ReservationId>,
     entered_paths:           Vec<ReservationScopePath>,
@@ -130,7 +131,7 @@ struct IncursionResolutionAction {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(super) struct RecordedIncursionAnswer {
-    pub(super) incident_id:  IncursionIncidentId,
+    incident_id:             IncursionIncidentId,
     straying_reservation_id: ReservationId,
     foreign_reservation_ids: Vec<ReservationId>,
     entered_paths:           Vec<ReservationScopePath>,
@@ -294,7 +295,16 @@ impl BoardAlert {
     }
 }
 
-pub(super) fn outstanding_incursion_detail(incursion: &OutstandingIncursion) -> String {
+impl OutstandingIncursion {
+    pub(super) const fn straying_reservation_id(&self) -> ReservationId {
+        self.straying_reservation_id
+    }
+}
+
+pub(super) fn outstanding_incursion_detail(
+    incursion: &OutstandingIncursion,
+    incursion_statement: IncursionStatement,
+) -> String {
     let entered_paths = incursion
         .entered_paths
         .iter()
@@ -315,6 +325,7 @@ pub(super) fn outstanding_incursion_detail(incursion: &OutstandingIncursion) -> 
             incident_action:   &incursion.resolution.flag,
             every_action:      &incursion.resolution.every_flag,
         },
+        incursion_statement,
     )
 }
 

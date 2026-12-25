@@ -1,0 +1,97 @@
+//! The identity and the state of a process.
+
+mod constants;
+mod error;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests;
+
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+pub(crate) use self::error::ProcessError;
+#[cfg(target_os = "linux")]
+use self::linux as platform;
+#[cfg(target_os = "macos")]
+use self::macos as platform;
+use crate::budget::Budget;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Pid(u32);
+
+impl From<u32> for Pid {
+    fn from(pid: u32) -> Self { Self(pid) }
+}
+
+impl Display for Pid {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { self.0.fmt(formatter) }
+}
+
+/// The start of a process in the form of `procStart` in a Claude session record: clock ticks on
+/// Linux and the `lstart` text of `ps` on macOS. A `Pid` and its start name one process.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProcessStart(String);
+
+/// Whether the process that had a `Pid` and a `ProcessStart` still runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Liveness {
+    /// It runs, or the system refused the read and nothing proves its end.
+    Alive,
+    /// It exited. Its parent can still have to collect its status.
+    Gone,
+    /// Another process has its `Pid` now.
+    Replaced,
+}
+
+/// The part of the system record of a process that both platforms have.
+struct ProcessRecord {
+    start:  ProcessStart,
+    parent: Pid,
+}
+
+pub(crate) fn process_start(pid: Pid, budget: &mut Budget) -> Result<ProcessStart, ProcessError> {
+    platform::record(pid, budget).map(|record| record.start)
+}
+
+pub(crate) fn parent(pid: Pid, budget: &mut Budget) -> Result<Pid, ProcessError> {
+    platform::record(pid, budget).map(|record| record.parent)
+}
+
+/// On Linux, `ProcessError::Gone` can also mean that only the first thread of the process ended.
+pub(crate) fn executable(pid: Pid) -> Result<PathBuf, ProcessError> { platform::executable(pid) }
+
+/// The process that connected the other end of `socket`.
+pub(crate) fn peer(socket: &UnixStream) -> Result<Pid, ProcessError> {
+    platform::peer(socket).map_err(ProcessError::Peer)
+}
+
+/// Gives `ProcessError::Budget` when the budget does not permit the read.
+///
+/// Only processes of the current user are recorded, so `ProcessError::OtherUser` means that another
+/// process has the `Pid` now.
+pub(crate) fn liveness(
+    pid: Pid,
+    start: &ProcessStart,
+    budget: &mut Budget,
+) -> Result<Liveness, ProcessError> {
+    match process_start(pid, budget) {
+        Ok(found) if found == *start => Ok(Liveness::Alive),
+        Ok(_) | Err(ProcessError::OtherUser(_)) => Ok(Liveness::Replaced),
+        Err(ProcessError::Gone(_)) => Ok(Liveness::Gone),
+        Err(error @ ProcessError::Budget { .. }) => Err(error),
+        Err(_) => Ok(Liveness::Alive),
+    }
+}

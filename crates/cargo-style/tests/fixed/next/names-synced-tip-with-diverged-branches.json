@@ -1,0 +1,52 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "names-diverged",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "b14186d8bb1b1742dc43d41cb7ea6eebb369c3e6",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+      },
+      "synced_tip": "b14186d8bb1b1742dc43d41cb7ea6eebb369c3e6",
+      "unit_tip": "69111f93407ef253f48a9203fbf45e049c7dfbed"
+    },
+    "outcome": {
+      "families": [
+        {
+          "family": "names",
+          "reason": "merge the style branch first"
+        }
+      ],
+      "status": "unit_needs_synced_tip",
+      "synced_tip": "b14186d8bb1b1742dc43d41cb7ea6eebb369c3e6",
+      "unit_tip": "69111f93407ef253f48a9203fbf45e049c7dfbed"
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

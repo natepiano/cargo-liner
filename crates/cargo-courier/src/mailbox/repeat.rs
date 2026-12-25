@@ -1,0 +1,188 @@
+//! The record of repeated texts. The last counted messages of a text are not counted again.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::constants::REPEAT_COPIES;
+use super::constants::REPEAT_FILE;
+use super::constants::REPEAT_LIMITS;
+use super::constants::REPEAT_TEXTS;
+use super::durable;
+use super::lock::MailboxLock;
+use super::record;
+use super::record::RecordError;
+use super::settlement;
+use crate::budget::Budget;
+use crate::config::Settings;
+use crate::identity::Checksum;
+use crate::identity::MessageId;
+use crate::message::Protection;
+use crate::message::SenderKey;
+use crate::message::StoredMessage;
+use crate::message::Timestamp;
+
+/// Whether the repeat rule holds a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RepeatDecision {
+    Pass,
+    /// The message is copy number `copy` of one text from one sender.
+    Hold {
+        copy: u64,
+    },
+}
+
+/// One counted message.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountedCopy {
+    id: MessageId,
+    at: Timestamp,
+}
+
+/// One text of one sender.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepeatEntry {
+    /// The checksum of the sender key and the body.
+    fingerprint: Checksum,
+    count:       u64,
+    /// The last counted copies in the order of their count, stored or held. The number of copies
+    /// has the limit `REPEAT_COPIES`.
+    copies:      Vec<CountedCopy>,
+}
+
+impl RepeatEntry {
+    /// Whether the last copy is inside the window at `now`. A copy from the future is inside only
+    /// when the permitted difference of two clocks explains it.
+    fn is_recent(&self, now: Timestamp, settings: &Settings) -> bool {
+        self.copies.last().is_some_and(|last| {
+            now < last.at.plus(settings.repeats.window) && last.at.since(now) <= settings.clock_skew
+        })
+    }
+
+    /// The number that message `id` had when it was counted.
+    fn number_of(&self, id: MessageId) -> Option<u64> {
+        let later = self.copies.iter().rev().position(|copy| copy.id == id)?;
+        Some(self.count.saturating_sub(later as u64))
+    }
+}
+
+/// The texts of the last window. The text with the oldest last copy is the first one.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepeatRecord {
+    entries: Vec<RepeatEntry>,
+}
+
+impl RepeatRecord {
+    /// Reads the record. An absent or damaged one is empty, because it only counts copies and must
+    /// stop no mail.
+    fn read(lock: &MailboxLock, budget: &mut Budget) -> Result<Self, RecordError> {
+        match record::read(&lock.folder().join(REPEAT_FILE), REPEAT_LIMITS, budget) {
+            Err(error) if error.is_lost() => Ok(Self::default()),
+            record => record,
+        }
+    }
+
+    /// Stores the record. An error stops no mail. The next count then uses the record that stays.
+    fn save(&self, lock: &MailboxLock) {
+        if let Ok(json) = record::to_bytes(self, REPEAT_LIMITS) {
+            let _ = durable::replace(lock, REPEAT_FILE, &json);
+        }
+    }
+
+    /// Removes the entry of a text.
+    fn take(&mut self, fingerprint: &Checksum) -> Option<RepeatEntry> {
+        let position = self
+            .entries
+            .iter()
+            .position(|entry| entry.fingerprint == *fingerprint)?;
+        Some(self.entries.remove(position))
+    }
+}
+
+/// Counts `message` as one more copy of its text. The same message again gets the same decision and
+/// is not counted.
+pub(super) fn count(
+    lock: &MailboxLock,
+    message: &StoredMessage,
+    protection: Protection,
+    now: Timestamp,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<RepeatDecision, RecordError> {
+    if protection == Protection::Protected {
+        return Ok(RepeatDecision::Pass);
+    }
+    let mut record = RepeatRecord::read(lock, budget)?;
+    record
+        .entries
+        .retain(|entry| entry.is_recent(now, settings));
+    let fingerprint = fingerprint(message);
+    let mut entry = record.take(&fingerprint).unwrap_or(RepeatEntry {
+        fingerprint,
+        count: 0,
+        copies: Vec::new(),
+    });
+    if let Some(number) = entry.number_of(message.id) {
+        return Ok(decision(number, settings));
+    }
+    entry.count = entry.count.saturating_add(1);
+    entry.copies.push(CountedCopy {
+        id: message.id,
+        at: now,
+    });
+    drop_oldest(&mut entry.copies, REPEAT_COPIES);
+    let decision = decision(entry.count, settings);
+    record.entries.push(entry);
+    let keys = usize::try_from(settings.repeats.keys).unwrap_or(usize::MAX);
+    drop_oldest(&mut record.entries, keys.min(REPEAT_TEXTS));
+    record.save(lock);
+    Ok(decision)
+}
+
+/// Removes the message `id` from the copies of each text, because it did not enter for a reason
+/// other than its text. It has a budget of its own, because that reason can be the end of the
+/// budget. After an error the text only has one copy more.
+pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) {
+    let Ok(mut record) = RepeatRecord::read(lock, &mut settlement::budget(settings)) else {
+        return;
+    };
+    if record
+        .entries
+        .iter()
+        .all(|entry| entry.number_of(id).is_none())
+    {
+        return;
+    }
+    for entry in &mut record.entries {
+        if let Some(position) = entry.copies.iter().position(|copy| copy.id == id) {
+            entry.copies.remove(position);
+            entry.count = entry.count.saturating_sub(1);
+        }
+    }
+    record.entries.retain(|entry| !entry.copies.is_empty());
+    // The text with the oldest last copy stays the first one.
+    record
+        .entries
+        .sort_by_key(|entry| entry.copies.last().map(|copy| copy.at));
+    record.save(lock);
+}
+
+fn fingerprint(message: &StoredMessage) -> Checksum {
+    Checksum::of(format!("{}\n{}", SenderKey::from(message), message.body))
+}
+
+/// Keeps the last `limit` items.
+fn drop_oldest<T>(items: &mut Vec<T>, limit: usize) {
+    let excess = items.len().saturating_sub(limit);
+    items.drain(..excess);
+}
+
+const fn decision(copy: u64, settings: &Settings) -> RepeatDecision {
+    if copy < settings.repeats.count {
+        RepeatDecision::Pass
+    } else {
+        RepeatDecision::Hold { copy }
+    }
+}

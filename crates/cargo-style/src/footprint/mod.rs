@@ -2,6 +2,7 @@
 
 mod checkout_crates;
 mod constants;
+mod footprint_paths;
 mod footprint_reader;
 mod name_search;
 mod paths;

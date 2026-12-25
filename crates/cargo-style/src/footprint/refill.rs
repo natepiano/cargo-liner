@@ -9,10 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::cells;
-use super::cells::Publication;
-use super::paths::FootprintPaths;
-use super::store::WriteError;
+use super::footprint_paths::FootprintPaths;
+use super::refill_rows;
+use super::refill_rows::Publication;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 struct FindingSources {
@@ -107,7 +107,10 @@ fn follow_inputs(db: &Connection, request: &str) -> Result<Value, WriteError> {
 }
 
 fn word(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|character| character == '_' || character.is_alphanumeric())
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character == '_' || character.is_alphanumeric())
 }
 
 fn inventory(patterns: &[String]) -> &'static str {
@@ -124,7 +127,9 @@ fn search_plan(request: &str) -> Result<Value, WriteError> {
         serde_json::from_str(request)?;
     let files = inventory(&patterns);
     if files == "custom" {
-        return Err(WriteError::Refused("unsupported ticket search patterns".into()));
+        return Err(WriteError::Refused(
+            "unsupported ticket search patterns".into(),
+        ));
     }
     let indexed = files != "markdown" && word(&name);
     let action = if cached {
@@ -147,10 +152,16 @@ fn domain_paths(request: &str) -> Result<Value, WriteError> {
             continue;
         }
         let include = match files.as_str() {
-            "rust" => path.ends_with(".rs"),
-            "rust_and_markdown" => path.ends_with(".rs") || path.ends_with(".md"),
-            "markdown" => path.ends_with(".md"),
-            _ => return Err(WriteError::Refused("unsupported ticket search patterns".into())),
+            "rust" => path.as_bytes().ends_with(b".rs"),
+            "rust_and_markdown" => {
+                path.as_bytes().ends_with(b".rs") || path.as_bytes().ends_with(b".md")
+            },
+            "markdown" => path.as_bytes().ends_with(b".md"),
+            _ => {
+                return Err(WriteError::Refused(
+                    "unsupported ticket search patterns".into(),
+                ));
+            },
         };
         if include {
             selected.insert(path);
@@ -162,42 +173,20 @@ fn domain_paths(request: &str) -> Result<Value, WriteError> {
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-search-plan" => search_plan(request),
-        "decide-search-references" => {
-            let [names]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
-            let missing = names.into_iter().filter_map(|(name, cached)| {
-                (!cached && name.is_ascii() && word(&name)).then_some(name)
-            });
-            Ok(json!(missing.collect::<BTreeSet<_>>()))
-        },
-        "decide-search-domain" => {
-            let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
-                serde_json::from_str(request)?;
-            let files = inventory(&patterns);
-            let snapshot = !locked && !publishing && !maintain && !follow && matches!(files, "rust" | "rust_and_markdown");
-            Ok(json!([files, snapshot]))
-        },
+        "decide-search-domain" => search_domain(request),
         "decide-search-paths" => domain_paths(request),
         "decide-search-matches" => {
-            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) = serde_json::from_str(request)?;
-            if paths.is_empty() && let Some(blob) = missing.first() {
+            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) =
+                serde_json::from_str(request)?;
+            if paths.is_empty()
+                && let Some(blob) = missing.first()
+            {
                 return Ok(json!([blob, paths]));
             }
             Ok(json!(["", paths]))
         },
         "decide-search-follow" => follow_inputs(db, request),
-        "decide-search-roots" => {
-            let [paths]: [Vec<String>; 1] = serde_json::from_str(request)?;
-            let mut roots = BTreeSet::new();
-            for path in paths {
-                if path.ends_with(".rs") {
-                    roots.insert(".".to_owned());
-                    for (index, _) in path.match_indices('/') {
-                        roots.insert(path[..index].to_owned());
-                    }
-                }
-            }
-            Ok(json!(roots))
-        },
+        "decide-search-roots" => search_roots(request),
         "decide-search-maintain" => {
             let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
             Ok(json!(enabled && !locked && depth == 0))
@@ -213,33 +202,15 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let needs = paths.collect::<Result<Vec<_>, _>>()?;
             Ok(json!([path, kind, before, after, needs, inputs, locale]))
         },
-        "lookup-footprint-dependencies" => {
-            let [objects]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
-            if objects.iter().any(|(_, available)| !available) {
-                return Ok(Value::Null);
-            }
-            Ok(json!(objects.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>()))
-        },
+        "lookup-footprint-dependencies" => dependencies(request),
         "lookup-footprint-valid" => {
             let (available, approvals): (bool, Vec<[bool; 2]>) = serde_json::from_str(request)?;
-            Ok(json!(available && approvals.iter().all(|[old, new]| old == new)))
+            Ok(json!(
+                available && approvals.iter().all(|[old, new]| old == new)
+            ))
         },
         "lookup-footprint-edges" => edges(request),
-        "lookup-footprint-paths" => {
-            let (finding, computed): (String, Vec<String>) = serde_json::from_str(request)?;
-            let mut files = FootprintPaths::default();
-            for path in computed {
-                files.add(&path);
-            }
-            let mut query = db.prepare(
-                "SELECT path FROM finding_needs WHERE finding_id=?1
-                UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 ORDER BY path",
-            )?;
-            for path in query.query_map([finding], |row| row.get::<_, String>(0))? {
-                files.add(&path?);
-            }
-            Ok(json!(files.paths))
-        },
+        "lookup-footprint-paths" => footprint_paths(db, request),
         "lookup-footprint-objects" => {
             let [catalog]: [String; 1] = serde_json::from_str(request)?;
             let mut query = db.prepare(
@@ -249,35 +220,14 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
-            let key: [String; 2] = serde_json::from_str(request)?;
-            // The stored proofs use the original Python type names.
-            let projection = if action == "lookup-footprint-follow-outcome" {
-                "CASE json_extract(r.result,'$.tuple[0].type')
-                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
-                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
-                 ELSE json_extract(r.result,'$.tuple[0]') END"
-            } else {
-                "r.result"
-            };
-            let proof = db
-                .query_row(
-                    &format!("SELECT {projection},f.objects,f.approvals FROM refill_findings f
-                JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"),
-                    key,
-                    |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
-                )
-                .optional()?;
-            Ok(json!(proof))
-        },
+        "lookup-footprint" => lookup_footprint(db, request),
         _ => Err(WriteError::Refused("unknown footprint lookup".into())),
     }
 }
 
 pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     let (mut publication, encoded): (Publication, String) = serde_json::from_str(request)?;
-    if cells::versions(db)? != publication.versions {
+    if refill_rows::versions(db)? != publication.versions {
         return Ok(());
     }
     let field = |name: &str| {
@@ -290,11 +240,13 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     };
     let key = field("consumer_key")?;
     let digest = field("result")?;
-    let finding = field("finding_id")?;
-    publication.edges.insert(
-        0,
-        ["finding_needs_membership".into(), finding, String::new()],
-    );
+    if field("view")?.starts_with("footprint:") {
+        let finding = field("finding_id")?;
+        publication.edges.insert(
+            0,
+            ["finding_needs_membership".into(), finding, String::new()],
+        );
+    }
     let previous = db
         .query_row(
             "SELECT result FROM refill_findings WHERE consumer_key=?",
@@ -306,7 +258,7 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
         "INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)",
         [&digest, &encoded],
     )?;
-    cells::replace(db, "refill_findings", publication)?;
+    refill_rows::replace(db, "refill_findings", &publication)?;
     if let Some(old) = previous.filter(|old| *old != digest) {
         db.execute(
             "DELETE FROM refill_finding_results WHERE digest=?1
@@ -315,4 +267,73 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
         )?;
     }
     Ok(())
+}
+
+fn search_domain(request: &str) -> Result<Value, WriteError> {
+    let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
+        serde_json::from_str(request)?;
+    let files = inventory(&patterns);
+    let snapshot = !locked
+        && !publishing
+        && !maintain
+        && !follow
+        && matches!(files, "rust" | "rust_and_markdown");
+    Ok(json!([files, snapshot]))
+}
+
+fn search_roots(request: &str) -> Result<Value, WriteError> {
+    let [paths]: [Vec<String>; 1] = serde_json::from_str(request)?;
+    let mut roots = BTreeSet::new();
+    for path in paths {
+        if path.as_bytes().ends_with(b".rs") {
+            roots.insert(".".to_owned());
+            for (index, _) in path.match_indices('/') {
+                roots.insert(path[..index].to_owned());
+            }
+        }
+    }
+    Ok(json!(roots))
+}
+
+fn dependencies(request: &str) -> Result<Value, WriteError> {
+    let [objects]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
+    if objects.iter().any(|(_, available)| !available) {
+        return Ok(Value::Null);
+    }
+    Ok(json!(
+        objects
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<BTreeSet<_>>()
+    ))
+}
+
+fn footprint_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (finding, computed): (String, Vec<String>) = serde_json::from_str(request)?;
+    let mut files = FootprintPaths::default();
+    for path in computed {
+        files.add(&path);
+    }
+    let mut query = db.prepare(
+        "SELECT path FROM finding_needs WHERE finding_id=?1
+                UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 ORDER BY path",
+    )?;
+    for path in query.query_map([finding], |row| row.get::<_, String>(0))? {
+        files.add(&path?);
+    }
+    Ok(json!(files.paths))
+}
+
+fn lookup_footprint(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let key: [String; 2] = serde_json::from_str(request)?;
+    let proof = db
+        .query_row(
+            "SELECT r.result,f.objects,f.approvals FROM refill_findings f
+                JOIN refill_finding_results r ON r.digest=f.result
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+            key,
+            |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
+        )
+        .optional()?;
+    Ok(json!(proof))
 }

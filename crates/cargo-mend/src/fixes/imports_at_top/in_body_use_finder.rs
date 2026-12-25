@@ -29,6 +29,7 @@ use crate::reporting::Finding;
 use crate::reporting::FixSupport;
 use crate::reporting::ItemVisibility;
 use crate::reporting::Severity;
+use crate::rust_syntax::IncludedText;
 
 /// An active module scope required by every import move and insertion.
 /// The file scan installs the root scope, and entering a module replaces it
@@ -294,7 +295,14 @@ pub(super) fn scan(
     path: &Path,
     display_path: &str,
 ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
-    scan_at_module(syntax, text, path, display_path, &[])
+    scan_at_module(
+        syntax,
+        text,
+        path,
+        display_path,
+        &[],
+        IncludedText::default(),
+    )
 }
 
 pub(super) fn scan_at_module(
@@ -303,6 +311,7 @@ pub(super) fn scan_at_module(
     path: &Path,
     display_path: &str,
     module: &[String],
+    included_text: IncludedText,
 ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
     let indexed = ImportSource::new(text);
     let root_scope = compute_scope_for_items(&syntax.items, text, &indexed, "", 0)?;
@@ -312,7 +321,8 @@ pub(super) fn scan_at_module(
         path,
         display_path,
         scope: root_scope,
-        imports: ModuleImports::from_syntax(syntax, &indexed, module)?,
+        imports: ModuleImports::from_syntax(syntax, &indexed, module)?
+            .with_included_text(included_text),
         conditional_attributes: ConditionalAttributes::default(),
         result: Ok(()),
         findings: Vec::new(),

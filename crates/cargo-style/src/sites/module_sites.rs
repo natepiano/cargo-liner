@@ -6,9 +6,9 @@ use std::path::Path;
 use regex::Regex;
 
 use super::constants::ANTI_PATTERN_MODULE_STEMS;
+use super::constants::COMMITTED_TREE_ROOT;
 use super::constants::MODULE_ROOT_ITEM_KINDS;
 use super::constants::MODULE_ROOT_PREVIEW_LIMIT;
-use super::constants::PYTHON_INPUT_ROOT;
 use super::failure::SitesFailure;
 use super::item_scan;
 use super::ledger::ListedCoordinate;
@@ -106,7 +106,7 @@ pub(super) fn module_root_items(
 }
 
 pub(super) fn submodule_names(tree: &SourceTree) -> Vec<ListedCoordinate> {
-    let root_name = Path::new(PYTHON_INPUT_ROOT)
+    let root_name = Path::new(COMMITTED_TREE_ROOT)
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();

@@ -1,5 +1,6 @@
 use std::io::Error;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::time::Duration;
 
 use super::Environment;
@@ -53,7 +54,14 @@ pub(super) struct Versions {
 }
 
 pub(super) fn versions(env: &Environment, limit: Duration) -> LintVersions {
-    Versions::read(env, limit).map_or_else(LintVersions::Unknown, LintVersions::Known)
+    LintVersions::collect(|tool| tool.version(env, limit))
+}
+
+impl LintVersions {
+    /// Ask `version` for the identity of each tool, and stop at the first error.
+    pub(super) fn collect(version: impl Fn(LintTool) -> Result<String, ToolError>) -> Self {
+        Versions::collect(version).map_or_else(Self::Unknown, Self::Known)
+    }
 }
 
 impl LintTool {
@@ -77,11 +85,17 @@ impl LintTool {
             ChildError::Read(source) => ToolError::Read { tool, source },
             ChildError::Timeout(_) => ToolError::Timeout { tool },
         })?;
-        let text = String::from_utf8(result.stdout).map_err(|_| ToolError::BadText { tool })?;
+        tool.identity(result.status, result.stdout)
+    }
+
+    /// Judge the output of the version command of this tool.
+    pub(super) fn identity(self, status: ExitStatus, stdout: Vec<u8>) -> Result<String, ToolError> {
+        let tool = self;
+        let text = String::from_utf8(stdout).map_err(|_| ToolError::BadText { tool })?;
         if text.contains('\0') {
             return Err(ToolError::BadText { tool });
         }
-        if !result.status.success() || text.trim().is_empty() {
+        if !status.success() || text.trim().is_empty() {
             return Err(ToolError::NoVersion { tool });
         }
         let text = text.trim();
@@ -101,12 +115,12 @@ impl LintTool {
 }
 
 impl Versions {
-    fn read(env: &Environment, limit: Duration) -> Result<Self, ToolError> {
+    fn collect(version: impl Fn(LintTool) -> Result<String, ToolError>) -> Result<Self, ToolError> {
         Ok(Self {
-            mend:    LintTool::Mend.version(env, limit)?,
-            taplo:   LintTool::Taplo.version(env, limit)?,
-            rustfmt: LintTool::Rustfmt.version(env, limit)?,
-            clippy:  LintTool::Clippy.version(env, limit)?,
+            mend:    version(LintTool::Mend)?,
+            taplo:   version(LintTool::Taplo)?,
+            rustfmt: version(LintTool::Rustfmt)?,
+            clippy:  version(LintTool::Clippy)?,
         })
     }
     pub(super) fn add(&self, parts: &mut Parts) {

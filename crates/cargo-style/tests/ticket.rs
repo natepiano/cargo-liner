@@ -2,18 +2,28 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
+// The extension is a separate workspace. cargo fmt follows this module,
+// so it checks the extension files. Nothing compiles it.
+#[cfg(false)]
+#[path = "../src/ticket/extension/extension.rs"]
+mod extension;
 #[path = "support/git_command.rs"]
 mod git_command;
+#[path = "support/host.rs"]
+mod host;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/test_files.rs"]
 mod test_files;
+#[path = "support/ticket_fixture.rs"]
+mod ticket_fixture;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
 #[path = "support/yield_decisions.rs"]
 mod yield_decisions;
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
 
@@ -24,44 +34,8 @@ use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
-
-const SCHEMA: &str = "
-    CREATE TABLE schema_version(version INTEGER NOT NULL);
-    INSERT INTO schema_version VALUES(54);
-    CREATE TABLE ticket_counter(id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-    INSERT INTO ticket_counter VALUES(1, 0);
-    CREATE TABLE tickets(id TEXT PRIMARY KEY, unit TEXT, kind TEXT, family TEXT, rule TEXT,
-        crate TEXT, files TEXT, sites TEXT, rules TEXT, rule_blobs TEXT, state TEXT,
-        branch TEXT, checkpoint TEXT, created_at TEXT, updated_at TEXT, proposal TEXT,
-        cells TEXT, finding_ids TEXT, base TEXT DEFAULT '');
-    CREATE TABLE ticket_proposals(ticket TEXT, proposal TEXT, PRIMARY KEY(ticket, proposal));
-    CREATE TABLE ticket_reservations(ticket TEXT PRIMARY KEY, plan TEXT);
-    CREATE TABLE ticket_publications(ticket TEXT PRIMARY KEY);
-    CREATE TABLE ticket_predecessors(ticket TEXT, predecessor TEXT, PRIMARY KEY(ticket,predecessor));
-    CREATE TABLE blocked_finding_needs(finding_id TEXT, path TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE ticket_batch_owners(ticket TEXT PRIMARY KEY, batch TEXT);
-    CREATE TABLE rule_texts(blob TEXT PRIMARY KEY, text BLOB);
-    CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY, rule TEXT, path TEXT, state TEXT,
-        proposal TEXT, build_ticket TEXT, updated_at TEXT);
-    INSERT INTO held_findings VALUES('finding','rule','src/lib.rs','filed','proposal.md','','');
-    CREATE TABLE ledger_revision(revision INTEGER);
-    INSERT INTO ledger_revision VALUES(0);
-    CREATE TRIGGER ticket_revision AFTER INSERT ON tickets BEGIN
-        UPDATE ledger_revision SET revision=revision+1;
-    END;";
-
-fn draft() -> Value {
-    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    json!({
-        "id": "1", "unit": "names", "kind": "proposal", "family": "names", "member": ".",
-        "files": "[\"src/lib.rs\"]", "rules": "[\"rule\"]", "rule": "", "sites": "[]",
-        "cells": "[]", "proposal": "proposal.md", "decisions": ["proposal.md"],
-        "batch": "batch", "recorded_at": "stamp", "finding_ids": "[\"finding\"]",
-        "pins": [{"rule": "rule", "text": [], "blob": blob}],
-        "rule_blobs": format!("{{\"rule\": \"{blob}\"}}")
-    })
-}
+use ticket_fixture::SCHEMA;
+use ticket_fixture::draft;
 
 fn call(database: &Path, action: &str, request: &Value) -> TestResult<Output> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
@@ -153,9 +127,13 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     Ok(())
 }
 
+fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
+
 #[test]
-#[ignore = "requires the host Python with SQLite extension support and the offline Cargo cache"]
-fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
+fn installed_extension_respects_host_transactions() -> TestResult<()> {
+    if let Some(root) = std::env::var_os(host::CLAIM_ROOT_ENV) {
+        return host::hold_claim(Path::new(&root));
+    }
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
     {
@@ -175,13 +153,12 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "build",
-            "--offline",
             "--locked",
             "--manifest-path",
             "src/ticket/extension/Cargo.toml",
             "--target-dir",
         ])
-        .arg(root.path());
+        .arg(extension_target());
     let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
     assert!(
         build_output.status.success(),
@@ -189,18 +166,17 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         String::from_utf8_lossy(&build_output.stderr)
     );
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
-    let library = root.path().join("debug").join(&filename);
-    let launcher =
-        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
+    let library = extension_target().join("debug").join(&filename);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut install = FixtureCommand::new(&launcher);
+    let mut install = FixtureCommand::new("python3");
     install
+        .args(["-I", "-B", "-S"])
+        .env("HOME", root.path())
         .arg(manifest.join("tests/ticket_install.py"))
         .arg(manifest.join("../.."))
         .arg(env!("CARGO_BIN_EXE_cargo-style"))
         .arg(&library)
         .arg(&database)
-        .arg(draft().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1");
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
     println!("{}", String::from_utf8_lossy(&installed.stdout));
@@ -209,89 +185,32 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         "{}",
         String::from_utf8_lossy(&installed.stderr)
     );
-    let mut python = FixtureCommand::new(launcher);
-    python
-        .args(["-c", HOST_PROOF])
-        .arg(root.path().join("cargo/bin").join(filename))
-        .arg(database)
-        .arg(draft().to_string());
-    let output = python.output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    host::check(root.path())?;
     Ok(())
 }
 
-const HOST_PROOF: &str = r#"
-import json, sqlite3, sys
-library, ledger, draft = sys.argv[1:]
-db = sqlite3.connect(ledger)
-db.enable_load_extension(True)
-try:
-    db.load_extension(library, entrypoint="sqlite3_styleticket_init")
-finally:
-    db.enable_load_extension(False)
-
-def write(action, request):
-    return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
-
-assert db.execute("SELECT style_ticket_protocol()").fetchone() == (2,)
-try:
-    write("reserve-id", "{}")
-except sqlite3.OperationalError as error:
-    assert "write transaction" in str(error), error
-else:
-    raise AssertionError("The extension accepted a write outside the caller's transaction")
-db.execute("BEGIN IMMEDIATE")
-assert write("reserve-id", "{}")["id"] == "1"
-db.execute("SAVEPOINT add_ticket")
-assert write("add", draft)["status"] == "queued"
-assert write("add", draft)["status"] == "matching"
-assert db.execute("SELECT build_ticket FROM held_findings").fetchone() == ("1",)
-candidate = dict(ticket="1", unit="names", path="a.rs", line=1, idea="test", now="now")
-write("candidate", json.dumps(candidate))
-write("candidate", json.dumps(candidate))
-assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
-listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
-write("listed-sites", json.dumps(listing))
-assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
-paths = [(path, path, True) for path in ("src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs")]
-sites = write("decide-record-site-paths", json.dumps([paths, ["src/generated"], ["src"], "."]))
-assert sites == {"result": ["src", None, None, "src"]}
-catalog = [["listed", "B", "partial"], ["module", "D", ""]]
-names = ["module", "listed#uncovered", "listed"]
-assert write("decide-record-rules", json.dumps([names, catalog])) == {"result": [[1, "D"], [0, "C"], [0, "B"]]}
-metadata = [["file", ".", True], ["module", ".", False]]
-components = write("decide-record-components", json.dumps([names + ["missing"], catalog, metadata]))
-assert components == {"result": [True, [["module", "D", "module", ".", False],
-                                       ["listed#uncovered", "C", "file", ".", False],
-                                       ["listed", "B", "file", ".", True]]]}
-for declared, path, expected in (("file", "src/a.rs", "module"), ("file", "src", "crate"),
-                                 ("manifest", "src/a.rs", "manifest"), ("file", "src/a.txt", "file")):
-    scope = write("decide-record-deletion-scope", json.dumps(["D", declared, path, ["src"]]))
-    assert scope == {"result": expected}
-other = sqlite3.connect(ledger, timeout=0)
-try:
-    other.execute("BEGIN IMMEDIATE")
-except sqlite3.OperationalError as error:
-    assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
-else:
-    raise AssertionError("A second writer acquired the write lock")
-db.execute("ROLLBACK TO add_ticket")
-db.execute("RELEASE add_ticket")
-db.commit()
-assert other.execute("SELECT value FROM ticket_counter").fetchone() == (1,)
-assert other.execute("SELECT revision FROM ledger_revision").fetchone() == (0,)
-assert other.execute("SELECT build_ticket FROM held_findings").fetchone() == ("",)
-for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"):
-    assert not other.execute("SELECT * FROM " + table).fetchall(), table
-for table in ("rule_candidates", "listed_rules", "listed_sites"):
-    assert not other.execute("SELECT * FROM " + table).fetchall(), table
-other.close()
-db.close()
-"#;
+#[test]
+fn ticket_extension_clippy() -> TestResult<()> {
+    let mut lint = FixtureCommand::new(env!("CARGO"));
+    lint.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "clippy",
+            "--locked",
+            "--message-format=short",
+            "--manifest-path",
+            "src/ticket/extension/Cargo.toml",
+            "--target-dir",
+        ])
+        .arg(extension_target())
+        .args(["--", "-D", "warnings"]);
+    let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    Ok(())
+}
 
 fn assignment(branch: &str) -> Value {
     json!({

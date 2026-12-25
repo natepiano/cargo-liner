@@ -254,6 +254,7 @@ impl BoardFixture {
                 reservation_id,
                 protected_tip: ProtectedReservationTip::from(protected_tip),
                 trunk_snapshot,
+                accepted_files: Vec::new(),
             },
         )
     }

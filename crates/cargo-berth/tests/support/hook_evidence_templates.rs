@@ -15,6 +15,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::spawn_hook_verb;
 
 use super::hook_repository;
@@ -30,6 +31,7 @@ const GIT: GitDriver = GitDriver {
 };
 pub(super) const EVIDENCE_SESSION: &str = "evidence-session";
 pub(super) const INCURSION_SESSION: &str = "incursion-session";
+pub(super) const HOLDER_SESSION: &str = "holder-session";
 pub(super) const STATE: &str = ".git/hook-evidence-state.json";
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -138,6 +140,42 @@ pub(super) const PENDING_SIBLING: LedgerTemplate = LedgerTemplate {
     ..INCURSION_ANSWERED_LOST_EVIDENCE
 };
 
+/// A reported incursion, and a second worktree that holds each of `STOP_TEXT_FILES`.
+pub(super) const INCURSION_BESIDE_STOP_TEXT_FILES: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "hook-incursion-beside-stop-text-files",
+        build: |root| {
+            let built = build_incursion_beside_stop_text_files(root);
+            assert!(built.is_ok(), "stop text fixture failed: {built:?}");
+        },
+        ..INCURSION_ANSWERED_LOST_EVIDENCE.repository
+    },
+    ..INCURSION_ANSWERED_LOST_EVIDENCE
+};
+
+/// File names that contain the text that ends the facts of an incursion line.
+pub(super) const STOP_TEXT_FILES: [&str; 2] = ["NOTES STOP.first.md", "NOTES STOP.second.md"];
+pub(super) const STRAYING_CHECKOUT: &str = ".git/fixture-worktrees/straying";
+
+fn build_incursion_beside_stop_text_files(root: &Path) -> TestResult {
+    CONFIGURED_REPOSITORY.restore_into(root);
+    let incursion = prepare_incursion(root, 1)?;
+    hook_repository::require_success(&incursion.output, "incursion hook")?;
+    let second = root.join(".git/fixture-worktrees/second-holder");
+    hook_repository::add_named_worktree(root, "second-holder", &second)?;
+    for path in STOP_TEXT_FILES {
+        hook_repository::dirty_source(&second, path)?;
+        let scope = format!("file:{path}");
+        let claimed = hook_repository::run_berth_with_session(
+            &second,
+            &["claim", &scope, "--json"],
+            HOLDER_SESSION,
+        )?;
+        hook_repository::require_success(&claimed, "claim")?;
+    }
+    Ok(())
+}
+
 pub(super) const PENDING_SIBLING_STATE: &str = ".git/hook-pending-sibling.json";
 pub(super) const PENDING_SIBLING_REQUESTER: &str = ".git/fixture-worktrees/parallel-requester";
 
@@ -171,7 +209,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
     ] {
         let checkpoint =
             hook_repository::run_berth_with_session(&holder, &["release", id, "--json"], session)?;
-        hook_repository::require_success(&checkpoint, "phase checkpoint")?;
+        assert_reservation_open(&checkpoint);
         let checkpoint = hook_repository::json_output(&checkpoint)?;
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -256,6 +294,33 @@ pub(super) fn prepare_incursion(
     repository: &Path,
     path_count: usize,
 ) -> TestResult<IncursionObservation> {
+    let UncheckedStray {
+        straying_reservation_id,
+        straying_root,
+        payload,
+    } = stray_into_held_files(repository, path_count)?;
+    let output = hook_repository::run_post_tool_use(&straying_root, &payload)?;
+    let incidents = observed_incursions(repository, path_count)?;
+    Ok(IncursionObservation {
+        output,
+        straying_reservation_id,
+        incidents,
+        straying_root,
+    })
+}
+
+/// One Bash call that changed files of other holders, before its hook ran.
+pub(super) struct UncheckedStray {
+    pub(super) straying_reservation_id: String,
+    pub(super) straying_root:           PathBuf,
+    pub(super) payload:                 serde_json::Value,
+}
+
+/// Change `path_count` files that other worktrees hold, and leave the hook to the caller.
+pub(super) fn stray_into_held_files(
+    repository: &Path,
+    path_count: usize,
+) -> TestResult<UncheckedStray> {
     let worktrees = repository.join(".git/fixture-worktrees");
     fs::create_dir_all(&worktrees)?;
     for index in 0..path_count {
@@ -270,7 +335,7 @@ pub(super) fn prepare_incursion(
         )?;
         hook_repository::require_success(&holder, "incursion holder claim")?;
     }
-    let straying_root = worktrees.join("straying");
+    let straying_root = repository.join(STRAYING_CHECKOUT);
     hook_repository::add_named_worktree(repository, "straying", &straying_root)?;
     let straying = hook_repository::run_berth_with_session(
         &straying_root,
@@ -286,16 +351,13 @@ pub(super) fn prepare_incursion(
             "// entered\n",
         )?;
     }
-
-    let output = hook_repository::run_post_tool_use(&straying_root, &payload)?;
-    let incidents = observed_incursions(repository, path_count)?;
-    Ok(IncursionObservation {
-        output,
+    Ok(UncheckedStray {
         straying_reservation_id,
-        incidents,
         straying_root,
+        payload,
     })
 }
+
 pub(super) fn observed_incursions(
     repository_root: &Path,
     path_count: usize,
@@ -393,7 +455,7 @@ pub(super) fn settle_integration_evidence(
     let reservation_id = hook_repository::claimed_reservation_id(&claimed)?;
     let released =
         hook_repository::run_berth(&integrated_root, &["release", &reservation_id, "--json"])?;
-    hook_repository::require_success(&released, "released work release")?;
+    assert_reservation_open(&released);
     let protected_tip = hook_repository::required_string(
         &hook_repository::json_output(&released)?,
         "/payload/data/protected_tip",

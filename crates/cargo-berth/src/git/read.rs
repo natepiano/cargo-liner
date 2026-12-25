@@ -8,27 +8,41 @@ const COMPARE_GIT_TREES: &str = "compare Git trees";
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::env::VarError;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::bstr::BStr;
+use gix::bstr::BString;
 use gix::config::File;
 use gix::config::Source;
 use gix::diff::index::Change;
+use gix::fs::Capabilities;
+use gix::index::Entry;
+use gix::index::entry::Flags;
+use gix::index::entry::Stat;
+use gix::index::entry::stat::Options;
+use gix::index::fs::Metadata;
 use gix::object::Kind;
+use gix::object::tree::EntryMode;
 use gix::progress::Discard;
 use gix::remote::Direction;
 use gix::sec::Permission;
 use gix::status::Item;
+use gix::status::Platform;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::iter::Summary;
 use gix::status::tree_index::TrackRenames;
+use gix::worktree::Index;
 use gix::worktree::IndexPersistedOrInMemory;
 
 use super::command;
@@ -37,6 +51,7 @@ use super::constants::GIT_BRANCH_MERGE_KEY;
 use super::constants::GIT_BRANCH_REMOTE_KEY;
 use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
+use super::constants::GIT_CONFIG_COMMAND;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_FALSE_VALUE;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
@@ -48,28 +63,35 @@ use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
+use super::constants::GIT_GRAFTS_PATH;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_INHERITED_READ_ENVIRONMENT;
+use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_LOCAL_REMOTE_VALUE;
 use super::constants::GIT_MAINTENANCE_AUTO_KEY;
 use super::constants::GIT_OBJECT_FORMAT_KEY;
 use super::constants::GIT_REF_STORAGE_KEY;
 use super::constants::GIT_REFTABLE_STORAGE_VALUE;
+use super::constants::GIT_REMOTE_ADDRESS_KEY;
+use super::constants::GIT_REMOTE_CONFIGURATION_SECTION;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
 use super::constants::GIT_SPARSE_CHECKOUT_KEY;
 use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
+use super::constants::MAXIMUM_HEAD_LOOKUPS;
+use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::constants::RENAME_TRACKING_ENABLED;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::error::GitText;
 use super::installation;
+use super::merge_base::MergeRequired;
+use super::merge_base::SharedHistory;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
-use super::reachability;
-use super::reachability::MergeRequired;
 use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
@@ -403,11 +425,8 @@ fn status(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError> {
     })
 }
 
-/// Read the no-renames porcelain columns that drift uses.
-pub(super) fn status_for_pathspecs(
-    root: &Path,
-    pathspecs: &[String],
-) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+/// Open a checkout and its index if the status of the checkout needs no Git process.
+fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitError> {
     let repository = match open(root)? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
@@ -433,16 +452,37 @@ pub(super) fn status_for_pathspecs(
             GitReadRequirement::SubmoduleStatus,
         ));
     }
+    Ok(RepositoryRead::InProcess((repository, index)))
+}
+
+/// Configure a status that names each untracked file and finds no renames in the worktree.
+fn status_platform<'repository>(
+    root: &Path,
+    repository: &'repository Repository,
+    index: Index,
+) -> Result<Platform<'repository, Discard>, GitError> {
     let dirwalk = repository
         .dirwalk_options()
         .map_err(|error| failure(root, "configure untracked files", error))?;
-    let changes = repository
+    Ok(repository
         .status(Discard)
         .map_err(|error| failure(root, "configure status", error))?
         .index(IndexPersistedOrInMemory::Persisted(index))
         .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
         .untracked_files(UntrackedFiles::Files)
-        .index_worktree_rewrites(None)
+        .index_worktree_rewrites(None))
+}
+
+/// Read the no-renames porcelain columns that drift uses.
+pub(super) fn status_for_pathspecs(
+    root: &Path,
+    pathspecs: &[String],
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    let (repository, index) = match status_index(root)? {
+        RepositoryRead::InProcess(read) => read,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let changes = status_platform(root, &repository, index)?
         .tree_index_track_renames(TrackRenames::Disabled)
         .into_iter(
             pathspecs
@@ -450,61 +490,280 @@ pub(super) fn status_for_pathspecs(
                 .map(|pathspec| gix::bstr::BString::from(pathspec.as_bytes())),
         )
         .map_err(|error| failure(root, "read status", error))?;
-    let mut paths: BTreeMap<Vec<u8>, [u8; 2]> = BTreeMap::new();
-    let mut untracked = BTreeSet::new();
-    let rename_error = |step| failure(root, step, "rename tracking remained enabled");
+    let mut columns = StatusColumns::default();
     for change in changes {
         let change = change.map_err(|error| failure(root, "read status entry", error))?;
         let path = change.location().to_vec();
-        let columns = paths.entry(path.clone()).or_insert(*b"  ");
         match change {
             Item::TreeIndex(change) => {
-                columns[0] = match change {
+                let column = match change {
                     Change::Addition { .. } => b'A',
                     Change::Deletion { .. } => b'D',
                     Change::Modification {
                         previous_entry_mode,
                         entry_mode,
                         ..
-                    } => {
-                        if previous_entry_mode.bits() & GIT_FILE_TYPE_MASK
-                            == entry_mode.bits() & GIT_FILE_TYPE_MASK
-                        {
-                            b'M'
-                        } else {
-                            b'T'
-                        }
-                    },
+                    } => modification_column(previous_entry_mode.bits(), entry_mode.bits()),
                     Change::Rewrite { .. } => {
-                        return Err(rename_error("read index changes"));
+                        return Err(failure(root, "read index changes", RENAME_TRACKING_ENABLED));
                     },
                 };
+                columns.of(path)[0] = column;
             },
-            Item::IndexWorktree(change) => match change.summary() {
-                Some(Summary::Added) => {
-                    untracked.insert(path);
-                },
-                Some(Summary::Removed) => columns[1] = b'D',
-                Some(Summary::TypeChange) => columns[1] = b'T',
-                Some(Summary::Modified) => columns[1] = b'M',
-                Some(Summary::Conflict) => {
-                    return Ok(RepositoryRead::GitRequired(
-                        GitReadRequirement::UnmergedIndex,
-                    ));
-                },
-                Some(Summary::IntentToAdd) => {
-                    return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
-                },
-                Some(Summary::Renamed | Summary::Copied) => {
-                    return Err(rename_error("read worktree changes"));
-                },
-                None => {},
+            Item::IndexWorktree(change) => {
+                if let RepositoryRead::GitRequired(reason) =
+                    columns.record_worktree(root, path, change.summary())?
+                {
+                    return Ok(RepositoryRead::GitRequired(reason));
+                }
             },
         }
     }
-    Ok(RepositoryRead::InProcess(checkout_status(
-        root, paths, untracked,
-    )))
+    Ok(RepositoryRead::InProcess(columns.into_status(root)))
+}
+
+/// Whether a symbolic link is in the path from the checkout root to a folder.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FolderPath {
+    Real,
+    /// The path has a symbolic link, or the folder is not available.
+    Linked,
+}
+
+/// Proves from file metadata alone that the worktree agrees with the index.
+struct IndexedMetadata<'read> {
+    root:         &'read Path,
+    actual_root:  PathBuf,
+    index:        &'read Index,
+    stat:         Options,
+    filesystem:   Capabilities,
+    folder_paths: HashMap<PathBuf, FolderPath>,
+}
+
+impl<'read> IndexedMetadata<'read> {
+    fn new(
+        root: &'read Path,
+        repository: &Repository,
+        index: &'read Index,
+    ) -> Result<Self, GitError> {
+        Ok(Self {
+            root,
+            actual_root: root
+                .canonicalize()
+                .map_err(|error| failure(root, "resolve the checkout", error))?,
+            index,
+            stat: repository
+                .stat_options()
+                .map_err(|error| failure(root, "configure file metadata", error))?,
+            filesystem: repository
+                .filesystem_options()
+                .map_err(|error| failure(root, "configure the file system", error))?,
+            folder_paths: HashMap::new(),
+        })
+    }
+
+    /// Whether the file certainly has no change against its index entry.
+    ///
+    /// `false` is no proof of a change. Git compares the content of such a file, or its ignore
+    /// rules.
+    fn agrees(&mut self, file: &ReservationScopePath, entry: Option<&Entry>) -> bool {
+        let metadata = Metadata::from_path_no_follow(&self.root.join(file.as_str()));
+        let Some(entry) = entry else {
+            return metadata.is_err_and(|error| {
+                matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+            });
+        };
+        let Ok(metadata) = metadata else {
+            return false;
+        };
+        // Git sets the size to zero when the recorded metadata proves nothing.
+        entry.stat.size != 0
+            && self.stat.check_stat
+            && !entry.flags.intersects(
+                Flags::INTENT_TO_ADD | Flags::ASSUME_VALID | Flags::SKIP_WORKTREE | Flags::REMOVE,
+            )
+            && entry
+                .mode
+                .change_to_match_fs(
+                    &metadata,
+                    self.filesystem.symlink,
+                    self.filesystem.executable_bit,
+                )
+                .is_none()
+            && Stat::from_fs(&metadata).is_ok_and(|current| {
+                current.matches(&entry.stat, self.stat)
+                    && !current.is_racy(self.index.timestamp(), self.stat)
+            })
+            && self.is_in_real_folder(file)
+    }
+
+    /// A moved folder keeps the metadata of its files. A link at its old place then shows them.
+    fn is_in_real_folder(&mut self, file: &ReservationScopePath) -> bool {
+        let Some(folder) = Path::new(file.as_str()).parent() else {
+            return true;
+        };
+        if let Some(folder_path) = self.folder_paths.get(folder) {
+            return *folder_path == FolderPath::Real;
+        }
+        let is_real = self
+            .root
+            .join(folder)
+            .canonicalize()
+            .is_ok_and(|actual| actual == self.actual_root.join(folder));
+        let folder_path = if is_real {
+            FolderPath::Real
+        } else {
+            FolderPath::Linked
+        };
+        self.folder_paths.insert(folder.to_owned(), folder_path);
+        is_real
+    }
+}
+
+/// Read the porcelain columns of some files. Each file is a literal path from the checkout root.
+///
+/// A complete status decodes every tree of `HEAD`, reads the metadata of every tracked file and
+/// lists every folder. This read does each of these steps only for `files`. A file that its
+/// metadata proves unchanged costs one metadata read and one index lookup. While the index has a
+/// staged change, each file also costs a lookup in the trees of `HEAD`. Above
+/// `MAXIMUM_HEAD_LOOKUPS` of these files or `MAXIMUM_STATUS_PATHSPECS` files without that proof,
+/// the complete status is cheaper, and this read returns it.
+pub(super) fn status_for_files(
+    root: &Path,
+    files: &[ReservationScopePath],
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    let (mut repository, index) = match status_index(root)? {
+        RepositoryRead::InProcess(read) => read,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    // The files share most of their parent trees.
+    repository
+        .object_cache_size_if_unset(repository.compute_object_cache_size_for_tree_diffs(&index));
+    let head = repository
+        .head_tree()
+        .map_err(|error| failure(root, "read the HEAD tree", error))?;
+    // Git records in the index which tree it holds, until a staged change ends that record.
+    let nothing_staged = index
+        .tree()
+        .is_some_and(|tree| tree.num_entries.is_some() && tree.id == head.id);
+    if !nothing_staged && files.len() > MAXIMUM_HEAD_LOOKUPS {
+        return status_for_pathspecs(root, &[]);
+    }
+    let mut columns = StatusColumns::default();
+    let mut metadata = IndexedMetadata::new(root, &repository, &index)?;
+    let mut unproven = Vec::new();
+    for file in files {
+        let entry = index.entry_by_path(file.as_str().into());
+        if !metadata.agrees(file, entry) {
+            unproven.push(file);
+        }
+        if nothing_staged {
+            continue;
+        }
+        let committed = head
+            .lookup_entry_by_path(file.as_str())
+            .map_err(|error| failure(root, "read a HEAD tree entry", error))?
+            .filter(|entry| !entry.mode().is_tree())
+            .map(|entry| {
+                let mode = EntryMode::from(entry.mode().kind());
+                (u32::from(mode.value()), entry.object_id())
+            });
+        let staged = entry
+            // Git reports a file with only an intent to add as not staged.
+            .filter(|entry| !entry.flags.contains(Flags::INTENT_TO_ADD))
+            .map(|entry| (entry.mode.bits(), entry.id));
+        let column = match (committed, staged) {
+            (None, Some(_)) => b'A',
+            (Some(_), None) => b'D',
+            (Some(committed), Some(staged)) if committed != staged => {
+                modification_column(committed.0, staged.0)
+            },
+            _ => continue,
+        };
+        columns.of(file.as_str().into())[0] = column;
+    }
+    // Git reads an empty pathspec list as every file.
+    if unproven.is_empty() {
+        return Ok(RepositoryRead::InProcess(columns.into_status(root)));
+    }
+    if unproven.len() > MAXIMUM_STATUS_PATHSPECS {
+        return status_for_pathspecs(root, &[]);
+    }
+    let changes = status_platform(root, &repository, index)?
+        .into_index_worktree_iter(
+            unproven
+                .into_iter()
+                .map(|file| BString::from(format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))),
+        )
+        .map_err(|error| failure(root, "read status", error))?;
+    for change in changes {
+        let change = change.map_err(|error| failure(root, "read status entry", error))?;
+        let path = change.rela_path().to_vec();
+        if let RepositoryRead::GitRequired(reason) =
+            columns.record_worktree(root, path, change.summary())?
+        {
+            return Ok(RepositoryRead::GitRequired(reason));
+        }
+    }
+    Ok(RepositoryRead::InProcess(columns.into_status(root)))
+}
+
+/// The porcelain letter for a file whose recorded mode or content changed.
+const fn modification_column(previous_mode: u32, mode: u32) -> u8 {
+    if previous_mode & GIT_FILE_TYPE_MASK == mode & GIT_FILE_TYPE_MASK {
+        b'M'
+    } else {
+        b'T'
+    }
+}
+
+/// The porcelain columns of each tracked change, and each untracked path.
+#[derive(Default)]
+struct StatusColumns {
+    tracked:   BTreeMap<Vec<u8>, [u8; 2]>,
+    untracked: BTreeSet<Vec<u8>>,
+}
+
+impl StatusColumns {
+    fn of(&mut self, path: Vec<u8>) -> &mut [u8; 2] { self.tracked.entry(path).or_insert(*b"  ") }
+
+    /// Record one difference between the index and the worktree, or name why Git must report it.
+    fn record_worktree(
+        &mut self,
+        root: &Path,
+        path: Vec<u8>,
+        change: Option<Summary>,
+    ) -> Result<RepositoryRead<()>, GitError> {
+        match change {
+            Some(Summary::Added) => {
+                self.untracked.insert(path);
+            },
+            Some(Summary::Removed) => self.of(path)[1] = b'D',
+            Some(Summary::TypeChange) => self.of(path)[1] = b'T',
+            Some(Summary::Modified) => self.of(path)[1] = b'M',
+            Some(Summary::Conflict) => {
+                return Ok(RepositoryRead::GitRequired(
+                    GitReadRequirement::UnmergedIndex,
+                ));
+            },
+            Some(Summary::IntentToAdd) => {
+                return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
+            },
+            Some(Summary::Renamed | Summary::Copied) => {
+                return Err(failure(
+                    root,
+                    "read worktree changes",
+                    RENAME_TRACKING_ENABLED,
+                ));
+            },
+            None => {},
+        }
+        Ok(RepositoryRead::InProcess(()))
+    }
+
+    fn into_status(self, root: &Path) -> CheckoutStatus {
+        checkout_status(root, self.tracked, self.untracked)
+    }
 }
 
 fn checkout_status(
@@ -541,16 +800,56 @@ fn porcelain_status(paths: BTreeMap<Vec<u8>, [u8; 2]>) -> Vec<u8> {
     bytes
 }
 
+/// Return the `files` whose change a status certainly shows.
+///
+/// A status is silent about an ignored file, and about a tracked file that the index marks as
+/// unchanged without a look at it. No file is in the result when only Git can read the status.
+pub(crate) fn files_that_status_can_show(
+    root: &Path,
+    mut files: Vec<ReservationScopePath>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let RepositoryRead::InProcess((_, index)) = status_index(root)? else {
+        return Ok(Vec::new());
+    };
+    files.retain(|file| {
+        index.entry_by_path(file.as_str().into()).map_or_else(
+            || {
+                Metadata::from_path_no_follow(&root.join(file.as_str())).is_err_and(|error| {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                })
+            },
+            |entry| {
+                !entry
+                    .flags
+                    .intersects(Flags::ASSUME_VALID | Flags::SKIP_WORKTREE)
+            },
+        )
+    });
+    Ok(files)
+}
+
+/// Require Git for a history whose parent links the shallow file or [`GIT_GRAFTS_PATH`] replaces.
+pub(super) fn history_overrides(repository: &Repository) -> Result<RepositoryRead<()>, GitError> {
+    let shallow = repository
+        .is_shallow()
+        .map_err(|error| failure(repository.git_dir(), "read shallow boundary", error))?;
+    Ok(
+        if shallow || repository.common_dir().join(GIT_GRAFTS_PATH).exists() {
+            RepositoryRead::GitRequired(GitReadRequirement::HistoryOverrides)
+        } else {
+            RepositoryRead::InProcess(())
+        },
+    )
+}
+
 /// Verify both sides of a ref update without using cached parent links.
 pub(crate) fn has_complete_history(root: &Path, tips: &[&GitObjectId]) -> bool {
     let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
         return false;
     };
-    if !repository.is_shallow().is_ok_and(|shallow| !shallow)
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return false;
-    }
+    };
     let ids = tips
         .iter()
         .map(|tip| gix::ObjectId::from_hex(tip.to_string().as_bytes()))
@@ -762,22 +1061,25 @@ pub(super) fn dirty_file_changes(
     acting: &GitObjectId,
     holder: &GitObjectId,
     requested: &[&ReservationScopePath],
+    shared_history: &Mutex<SharedHistory>,
 ) -> Result<Vec<ReservationScopePath>, MergeRequired> {
     let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
         return Err(MergeRequired);
     };
-    if repository.is_shallow().map_err(|_| MergeRequired)?
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return Err(MergeRequired);
-    }
+    };
     let oid = |id: &GitObjectId| {
         gix::ObjectId::from_hex(id.to_string().as_bytes()).map_err(|_| MergeRequired)
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = linear_merge_base(&repository, local, foreign)
-        .or_else(|_| oid(&reachability::unique_merge_base(root, acting, holder)?))?;
+    let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
+        shared_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unique_merge_base(&repository, local, foreign)
+    })?;
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -919,12 +1221,40 @@ pub(super) fn upstreams(
                     &name.as_bstr().to_string(),
                 )?,
                 Some(Err(error)) => return Err(failure(root, "read tracking reference", error)),
-                None => BranchUpstream::Unconfigured,
+                None => unmapped_upstream(config.plumbing(), root, short)?,
             }
         };
         upstreams.insert(branch.name().as_bstr().to_string(), upstream);
     }
     Ok(RepositoryRead::InProcess(upstreams))
+}
+
+/// Read the upstream of a branch that no fetch refspec of its remote copies.
+fn unmapped_upstream(
+    config: &File,
+    root: &Path,
+    branch: &BStr,
+) -> Result<BranchUpstream, GitError> {
+    let value = |key| config.string_by(GIT_BRANCH_CONFIGURATION_SECTION, Some(branch), key);
+    let (Some(remote), Some(merge)) = (value(GIT_BRANCH_REMOTE_KEY), value(GIT_BRANCH_MERGE_KEY))
+    else {
+        return Ok(BranchUpstream::Unconfigured);
+    };
+    if config
+        .string_by(
+            GIT_REMOTE_CONFIGURATION_SECTION,
+            Some(remote.as_ref()),
+            GIT_REMOTE_ADDRESS_KEY,
+        )
+        .is_none()
+    {
+        return Ok(BranchUpstream::Unconfigured);
+    }
+    BranchUpstream::unmapped(
+        GitOutputSource::InProcess(GIT_CONFIG_COMMAND, root),
+        &remote.to_string(),
+        &merge.to_string(),
+    )
 }
 
 /// Match direct local branch tips; symbolic refs and tag objects keep Git's peeling rules.
@@ -976,8 +1306,10 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::process::Stdio;
+    use std::sync::Mutex;
     use std::sync::mpsc;
     use std::time::Duration;
+    use std::time::SystemTime;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use gix::config::Source;
@@ -985,11 +1317,16 @@ mod tests {
     use super::CommitRepositoryReader;
     use super::GitOutputSource;
     use super::GitReadRequirement;
+    use super::MAXIMUM_HEAD_LOOKUPS;
+    use super::MAXIMUM_STATUS_PATHSPECS;
     use super::RepositoryRead;
+    use super::SharedHistory;
+    use super::dirty_file_changes;
     use super::status;
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
     use crate::git::command;
+    use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1000,6 +1337,9 @@ mod tests {
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
+
+    /// The one modification time of the files that a test compares by their metadata.
+    const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
 
     enum EnvironmentTestRole {
         Child,
@@ -1217,6 +1557,16 @@ mod tests {
         }
     }
 
+    fn set_fixed_modification_time(
+        fixture: &PatchEquivalenceFixture,
+        path: &str,
+    ) -> std::io::Result<()> {
+        std::fs::File::options()
+            .write(true)
+            .open(fixture.root().join(path))?
+            .set_modified(SystemTime::UNIX_EPOCH + FIXED_MODIFICATION_TIME)
+    }
+
     fn git_status(fixture: &PatchEquivalenceFixture) -> FixtureResult<Vec<u8>> {
         let output = command::git_output(
             fixture.root(),
@@ -1264,6 +1614,199 @@ mod tests {
     }
 
     #[test]
+    fn the_status_of_some_files_agrees_with_the_complete_status() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        for path in [
+            "clean",
+            "deep/er/file",
+            "gone",
+            "kept",
+            "linked/child",
+            "mode",
+            "odd[1]*.rs",
+            "to-file/child",
+            "to-folder",
+            "to-link",
+        ] {
+            fixture.write(path, "committed\n")?;
+            // The index then proves an unchanged file by its metadata.
+            set_fixed_modification_time(&fixture, path)?;
+        }
+        fixture.commit("before the changes")?;
+        fixture.write(PRIMARY_PATH, "staged\n")?;
+        fixture.write("added", "staged\n")?;
+        fixture.git(&["add", PRIMARY_PATH, "added"])?;
+        fixture.write(PRIMARY_PATH, "unstaged\n")?;
+        fixture.git(&["rm", "--quiet", "--cached", "kept"])?;
+        fixture.git(&["rm", "--quiet", "gone"])?;
+        fixture.set_executable("mode")?;
+        fixture.write("deep/er/file", "changed\n")?;
+        fixture.write("deep/er/new", "untracked\n")?;
+        fixture.remove("to-folder")?;
+        fixture.write("to-folder/child", "untracked\n")?;
+        fixture.write("odd[1]*.rs", "changed\n")?;
+        fixture.remove("to-file/child")?;
+        std::fs::remove_dir(fixture.root().join("to-file"))?;
+        fixture.write("to-file", "untracked\n")?;
+        fixture.remove("to-link")?;
+        std::os::unix::fs::symlink("clean", fixture.root().join("to-link"))?;
+        std::fs::rename(fixture.root().join("linked"), fixture.root().join("moved"))?;
+        std::os::unix::fs::symlink("moved", fixture.root().join("linked"))?;
+        fixture.write("intended", "not added\n")?;
+        fixture.git(&["add", "--intent-to-add", "intended"])?;
+        fixture.remove("intended")?;
+        fixture.write(".gitignore", "ignored\n")?;
+        fixture.write("ignored", "ignored\n")?;
+        let complete = git_status(&fixture)?;
+        let complete = String::from_utf8(complete)?;
+        let records = |porcelain: &str, path: &str| {
+            porcelain
+                .split_terminator('\0')
+                .filter(|record| record.get(3..) == Some(path))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let paths = [
+            PRIMARY_PATH,
+            "added",
+            "clean",
+            "deep/er/file",
+            "deep/er/new",
+            "gone",
+            "ignored",
+            "intended",
+            "kept",
+            "linked",
+            "linked/child",
+            "missing",
+            "missing/child",
+            "clean/child",
+            "mode",
+            "odd[1]*.rs",
+            "to-file",
+            "to-file/child",
+            "to-folder",
+            "to-folder/child",
+            "to-link",
+        ];
+        let files = paths
+            .iter()
+            .map(|path| path.parse())
+            .collect::<Result<Vec<_>, _>>()?;
+        let together = in_process(super::status_for_files(fixture.root(), &files)?)?;
+        let together = String::from_utf8(together.porcelain)?;
+        for (path, file) in paths.into_iter().zip(files) {
+            let alone = in_process(super::status_for_files(fixture.root(), &[file])?)?;
+            let alone = String::from_utf8(alone.porcelain)?;
+            assert_eq!(records(&alone, path), records(&complete, path), "{path}");
+            assert_eq!(records(&together, path), records(&complete, path), "{path}");
+        }
+        Ok(())
+    }
+
+    /// The status of `file` alone must agree with the complete status. Return its record.
+    fn agreed_record(fixture: &PatchEquivalenceFixture, file: &str) -> FixtureResult<String> {
+        let alone = in_process(super::status_for_files(fixture.root(), &[file.parse()?])?)?;
+        let complete = git_status(fixture)?;
+        assert_eq!(alone.porcelain, complete, "{file}");
+        Ok(String::from_utf8(complete)?)
+    }
+
+    /// Git reports a changed file as unchanged while its entry has one of these flags. The status
+    /// shows the change again when the flag is removed.
+    #[test]
+    fn a_flagged_entry_hides_its_change_as_in_the_complete_status() -> FixtureResult {
+        for (set, clear) in [
+            ("--skip-worktree", "--no-skip-worktree"),
+            ("--assume-unchanged", "--no-assume-unchanged"),
+        ] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            fixture.git(&["update-index", set, PRIMARY_PATH])?;
+            fixture.write(PRIMARY_PATH, "changed\n")?;
+            assert_eq!(agreed_record(&fixture, PRIMARY_PATH)?, "", "{set}");
+            fixture.remove(PRIMARY_PATH)?;
+            assert_eq!(agreed_record(&fixture, PRIMARY_PATH)?, "", "{set}");
+            fixture.write(PRIMARY_PATH, "changed\n")?;
+            fixture.git(&["update-index", clear, PRIMARY_PATH])?;
+            assert_eq!(
+                agreed_record(&fixture, PRIMARY_PATH)?,
+                format!(" M {PRIMARY_PATH}\0"),
+                "{clear}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A write in the second of the index file can keep each metadata value of the entry. Later,
+    /// Git records the size zero for this entry when it writes the index again.
+    #[test]
+    fn a_racy_entry_with_equal_metadata_shows_its_change() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        // The change time of a file cannot be set, so the comparison must not read it.
+        fixture.git(&["config", "core.trustctime", "false"])?;
+        fixture.write("racy", "before\n")?;
+        set_fixed_modification_time(&fixture, "racy")?;
+        fixture.commit("the file before the racy write")?;
+        fixture.write("racy", "after!\n")?;
+        set_fixed_modification_time(&fixture, "racy")?;
+        set_fixed_modification_time(&fixture, ".git/index")?;
+        let status = in_process(super::status_for_files(fixture.root(), &["racy".parse()?])?)?;
+        assert_eq!(status.porcelain, b" M racy\0");
+
+        fixture.git(&["update-index", "--force-write-index"])?;
+        assert_eq!(agreed_record(&fixture, "racy")?, " M racy\0");
+        Ok(())
+    }
+
+    /// Only the complete status names the file that no caller asked for.
+    #[test]
+    fn a_status_of_more_files_than_the_lookup_limit_is_complete_beside_a_staged_change()
+    -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.write("other", "untracked\n")?;
+        let files = (0..=MAXIMUM_HEAD_LOOKUPS)
+            .map(|number| format!("missing-{number}").parse())
+            .collect::<Result<Vec<_>, _>>()?;
+        let at_limit = files.get(..MAXIMUM_HEAD_LOOKUPS).ok_or("too few files")?;
+        let names_other = |files: &[_]| -> FixtureResult<bool> {
+            let status = in_process(super::status_for_files(fixture.root(), files)?)?;
+            Ok(status.porcelain.ends_with(b"?? other\0"))
+        };
+        assert!(!names_other(&files)?);
+        fixture.write("staged", "staged\n")?;
+        fixture.git(&["add", "staged"])?;
+        assert!(!names_other(at_limit)?);
+        assert!(names_other(&files)?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_status_of_more_changed_files_than_the_pathspec_limit_is_complete() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.write("other", "untracked\n")?;
+        let mut files = Vec::new();
+        for number in 0..=MAXIMUM_STATUS_PATHSPECS {
+            let path = format!("changed-{number}");
+            fixture.write(&path, "untracked\n")?;
+            files.push(path.parse()?);
+        }
+        let records = |files: &[_]| -> FixtureResult<usize> {
+            let status = RepositorySnapshot::file_status_at(fixture.root(), files)?;
+            Ok(status.porcelain.split(|byte| *byte == 0).count() - 1)
+        };
+        let at_limit = files
+            .get(..MAXIMUM_STATUS_PATHSPECS)
+            .ok_or("too few files")?;
+        // Git answers for a sparse checkout.
+        for sparse in ["false", "true"] {
+            fixture.git(&["config", "core.sparseCheckout", sparse])?;
+            assert_eq!(records(at_limit)?, MAXIMUM_STATUS_PATHSPECS);
+            assert_eq!(records(&files)?, files.len() + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dirty_file_comparisons_match_full_merges_for_foreign_changes() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         let base = &fixture.phase_start_head;
@@ -1301,6 +1844,27 @@ mod tests {
                 merged.contains(&path),
                 "{acting} and {holder}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_comparisons_refuse_a_changed_history() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "later")?;
+        let later = fixture.commit("later")?;
+        let path = PRIMARY_PATH.parse()?;
+        let shared_history = Mutex::new(SharedHistory::default());
+        let is_decided =
+            || dirty_file_changes(fixture.root(), base, &later, &[&path], &shared_history).is_ok();
+        assert!(is_decided());
+        for file in [".git/shallow", ".git/info/grafts"] {
+            let file = fixture.root().join(file);
+            std::fs::write(&file, format!("{later}\n"))?;
+            assert!(!is_decided(), "{}", file.display());
+            std::fs::remove_file(file)?;
+            assert!(is_decided());
         }
         Ok(())
     }
@@ -1613,7 +2177,7 @@ mod tests {
                     git.arg("--version");
                     command::spawn_with_piped_output(&mut git)?.output(
                         Vec::new(),
-                        super::super::child::GIT_COMMAND_DEADLINE,
+                        GIT_COMMAND_DEADLINE,
                         |_| {},
                     )
                 })
@@ -1880,6 +2444,47 @@ mod tests {
             crate::git::local_target_upstream(&objects, "local")?,
             crate::git::LocalTargetUpstream::Available(commit) if commit == fixture.phase_start_head
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_remote_branch_without_a_fetch_refspec_is_an_upstream() -> FixtureResult {
+        for refspec in [None, Some("+refs/heads/other:refs/remotes/origin/other")] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            fixture.git(&["branch", "address"])?;
+            fixture.git(&["config", "remote.origin.url", "."])?;
+            if let Some(refspec) = refspec {
+                fixture.git(&["config", "remote.origin.fetch", refspec])?;
+            }
+            fixture.git(&["config", "branch.main.remote", "origin"])?;
+            fixture.git(&["config", "branch.main.merge", "refs/heads/trunk"])?;
+            fixture.git(&[
+                "config",
+                "branch.address.remote",
+                "https://example.invalid/r",
+            ])?;
+            fixture.git(&["config", "branch.address.merge", "refs/heads/trunk"])?;
+            let upstreams = in_process(super::upstreams(fixture.root())?)?;
+            assert_eq!(
+                upstreams["refs/heads/main"],
+                BranchUpstream::Unmapped("refs/remotes/origin/trunk".parse()?)
+            );
+            // No remote name exists for the copy of a branch at an address.
+            assert_eq!(
+                upstreams["refs/heads/address"],
+                BranchUpstream::Unconfigured
+            );
+
+            fixture.git(&["config", "--add", "branch.main.merge", "refs/heads/trunk"])?;
+            assert!(matches!(
+                super::upstreams(fixture.root())?,
+                RepositoryRead::GitRequired(GitReadRequirement::MultipleUpstreamBranches)
+            ));
+            assert_eq!(
+                OperationObjectReader::new(fixture.root()).upstream_references()?,
+                &upstreams
+            );
+        }
         Ok(())
     }
 

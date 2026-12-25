@@ -2,19 +2,33 @@
 
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
+use std::process::Output;
 
 use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
 
+const GIT: GitDriver = GitDriver {
+    executable:          env!("CARGO_BIN_EXE_cargo-berth"),
+    optional_locks:      OptionalLocks::Refused,
+    cleared_environment: &[
+        "CARGO_BERTH_RUN",
+        "CARGO_BERTH_SESSION_ID",
+        "CARGO_BERTH_BYPASS",
+    ],
+};
 pub(super) const STATE: &str = ".git/integration-preparation-id";
 
 pub(super) const ENDED_FIRST_COVER: LedgerTemplate = LedgerTemplate {
@@ -380,7 +394,7 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
     repo.commit_file(&holder, "later.rs", "later phase\n", "later phase");
     let later_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let checkpoint = repo.run(&holder, &["release", &later_id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert_eq!(json(&checkpoint)["status"], "outstanding");
     if !matches!(kept_work, KeptWork::Checkpoint) {
         repo.commit_file(&holder, "later.rs", "kept suffix\n", "kept suffix");
@@ -424,14 +438,20 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
     if matches!(kept_work, KeptWork::PrunedBranch | KeptWork::SharedAncestor) {
         let _ = repo.board();
         if matches!(kept_work, KeptWork::SharedAncestor) {
-            repo.git(
+            // The active reservation also keeps the tip, because its holder left that commit.
+            let references = repo.git_stdout(
                 repo.root(),
                 &[
-                    "update-ref",
-                    "-d",
-                    &format!("refs/cargo-berth/kept-work/{later_id}"),
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "--points-at",
+                    &kept_tip,
+                    "refs/cargo-berth/",
                 ],
             );
+            for reference in references.lines() {
+                repo.git(repo.root(), &["update-ref", "-d", reference]);
+            }
         }
         repo.git(repo.root(), &["reflog", "expire", "--expire=now", "--all"]);
         repo.git(repo.root(), &["gc", "--prune=now"]);
@@ -460,6 +480,142 @@ pub(super) const DIRECTOR_PLAN_AND_PHASE_CHECKPOINT: LedgerTemplate = LedgerTemp
     },
     ..CHECKPOINT_WITH_LATER_WORK
 };
+
+/// A unit alone in its worktree, with one commit of its reserved file. `old.rs` is on `main`.
+pub(super) const LONE_UNIT_WITH_PHASE_WORK: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-with-phase-work",
+        build: |root| build_lone_unit(root, LoneUnitStage::PhaseWork),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same unit after its first release.
+pub(super) const LONE_UNIT_AFTER_FIRST_RELEASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-after-first-release",
+        build: |root| build_lone_unit(root, LoneUnitStage::FirstRelease),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same unit after a later commit of its reserved file and a second release.
+pub(super) const LONE_UNIT_AFTER_SECOND_RELEASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-after-second-release",
+        build: |root| build_lone_unit(root, LoneUnitStage::SecondRelease),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The released commit of this unit also adds `other.rs`, which no reservation holds. Only
+/// `phase.rs` is on `main`, and the worktree is detached there.
+pub(super) const LONE_UNIT_WITH_ONE_FILE_LANDED: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-with-one-file-landed",
+        build: |root| build_lone_unit(root, LoneUnitStage::OneFileLanded),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same unit after a commit of `held.rs`, which another worktree holds.
+pub(super) const LONE_UNIT_WITH_FOREIGN_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-with-foreign-file",
+        build: |root| build_lone_unit(root, LoneUnitStage::FileOfAnotherWorktree),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+#[derive(Clone, Copy)]
+enum LoneUnitStage {
+    PhaseWork,
+    FirstRelease,
+    SecondRelease,
+    OneFileLanded,
+    FileOfAnotherWorktree,
+}
+
+/// A second unit committed `other.rs`. The worktree then left the claim branch and detached at
+/// `main`.
+pub(super) const SECOND_UNIT_LEFT_CLAIM_BRANCH: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-left-claim-branch",
+        build: |root| build_second_unit_work(root, SecondUnitStage::LeftClaimBranch),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// A second unit saved a checkpoint of `other.rs` and then committed the file again.
+pub(super) const SECOND_UNIT_COMMIT_AFTER_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-commit-after-checkpoint",
+        build: |root| build_second_unit_work(root, SecondUnitStage::CommitAfterCheckpoint),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// A second unit saved a checkpoint of `other.rs` for the branch `LANDING_LANE`.
+pub(super) const SECOND_UNIT_CHECKPOINT_FOR_LANDING: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-checkpoint-for-landing",
+        build: |root| build_second_unit_work(root, SecondUnitStage::CheckpointForLanding),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+#[derive(Clone, Copy)]
+enum SecondUnitStage {
+    LeftClaimBranch,
+    CommitAfterCheckpoint,
+    CheckpointForLanding,
+}
+
+/// A holder with a saved checkpoint of `branch.rs` on its claim branch.
+pub(super) const SAVED_ON_CLAIM_BRANCH: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "saved-on-claim-branch",
+        build: |root| build_saved_holder(root, HolderHead::ClaimBranch),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same checkpoint of a holder that was detached before its claim.
+pub(super) const SAVED_ON_DETACHED_HEAD: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "saved-on-detached-head",
+        build: |root| build_saved_holder(root, HolderHead::Detached),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same checkpoint after two earlier commits without a reservation. The first one had a line
+/// that the second one removed. `main` has the squash of the checkpoint, and the claim branch is
+/// gone.
+pub(super) const UNDONE_LINE_BEFORE_CLAIM: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "undone-line-before-claim",
+        build: build_undone_line_before_claim,
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+#[derive(Clone, Copy)]
+enum HolderHead {
+    ClaimBranch,
+    Detached,
+}
 
 pub(super) const DIRECTOR_AND_PHASE_ON_TARGET: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
@@ -657,6 +813,13 @@ pub(super) const MIXED_WORK_FROM_DIFFERENT_NESTED_SESSIONS: LedgerTemplate = Led
 pub(super) const DIRECTOR_RESERVATION_ID: &str = ".git/director-reservation-id";
 pub(super) const FOREIGN_RESERVATION_ID: &str = ".git/foreign-reservation-id";
 pub(super) const SIBLING_PHASE_RESERVATION_ID: &str = ".git/sibling-phase-reservation-id";
+pub(super) const SECOND_UNIT_RESERVATION_ID: &str = ".git/second-unit-reservation-id";
+/// The session of a unit that does not own the phase under test.
+pub(super) const SECOND_UNIT_SESSION: &str = "second-unit";
+/// The branch that receives the work of the second unit.
+pub(super) const LANDING_LANE: &str = "landing";
+/// The branch and the folder name of the holder of a saved checkpoint.
+pub(super) const SAVED_HOLDER: &str = "holder";
 const PHASE_PATH: &str = "phase.rs";
 const PLAN_PATH: &str = "plan.md";
 
@@ -742,6 +905,148 @@ fn build_director_plan_and_phase_checkpoint(root: &Path) {
     let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     record_checkpoint_fixture(root, &repo, phase, tip);
     fs::write(root.join(DIRECTOR_RESERVATION_ID), director).expect("director ID should write");
+}
+
+fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
+    let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+    repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+    repo.commit_file(repo.root(), "old.rs", "old work\n", "old work");
+    let holder = repo.main_lane(CHECKPOINT_LANE);
+    let phase = claim_for_session(&holder, PHASE_PATH, "unit.phase-1");
+    repo.commit_file(&holder, PHASE_PATH, "phase work\n", "phase work");
+    let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+    match stage {
+        LoneUnitStage::PhaseWork => record_checkpoint_fixture(root, &repo, phase, tip),
+        LoneUnitStage::FirstRelease => {
+            release_unlanded(&holder, &phase);
+            record_checkpoint_fixture(root, &repo, phase, tip);
+        },
+        LoneUnitStage::SecondRelease => {
+            release_unlanded(&holder, &phase);
+            repo.commit_file(&holder, PHASE_PATH, "later phase work\n", "later work");
+            release_unlanded(&holder, &phase);
+            let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+            record_checkpoint_fixture(root, &repo, phase, tip);
+        },
+        LoneUnitStage::OneFileLanded => {
+            fs::write(holder.join("other.rs"), "work without a reservation\n")
+                .expect("unreserved file should write");
+            repo.git(&holder, &["add", "other.rs"]);
+            repo.git(&holder, &["commit", "--amend", "--quiet", "--no-edit"]);
+            release_unlanded(&holder, &phase);
+            let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+            let take = ["checkout", "--quiet", CHECKPOINT_LANE, "--", PHASE_PATH];
+            repo.git(repo.root(), &take);
+            repo.git(repo.root(), &["commit", "--quiet", "-m", PHASE_PATH]);
+            repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
+            record_checkpoint_fixture(root, &repo, phase, tip);
+        },
+        LoneUnitStage::FileOfAnotherWorktree => {
+            let other = repo.main_lane("other-holder");
+            let claimed = repo.claim(&other, "file:held.rs", SECOND_RUN, None);
+            assert_success(&claimed);
+            let held = "work on a file of another worktree\n";
+            repo.commit_file(&holder, "held.rs", held, "foreign file");
+            record_checkpoint_fixture(root, &repo, phase, tip);
+            fs::write(root.join(FOREIGN_RESERVATION_ID), claim_id(&claimed))
+                .expect("foreign ID should write");
+        },
+    }
+}
+
+/// Release a reservation whose work is not on the target, so it stays open.
+fn release_unlanded(holder: &Path, reservation: &str) {
+    let release = berth(holder, &["release", reservation, "--json"], FIRST_RUN);
+    assert_reservation_open(&release);
+}
+
+fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
+    let repo = IntegrationRepository::from_recorded_template(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+    let unit = claim_for_session(&holder, "other.rs", SECOND_UNIT_SESSION);
+    if matches!(stage, SecondUnitStage::CheckpointForLanding) {
+        let _ = repo.main_lane(LANDING_LANE);
+        let retarget = ["retarget", &unit, "--target", LANDING_LANE, "--json"];
+        assert_success(&berth(&holder, &retarget, FIRST_RUN));
+    }
+    let work = "work of the second unit\n";
+    repo.commit_file(&holder, "other.rs", work, "second unit");
+    match stage {
+        SecondUnitStage::LeftClaimBranch => {
+            repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
+            let _ = repo.board();
+        },
+        SecondUnitStage::CommitAfterCheckpoint | SecondUnitStage::CheckpointForLanding => {
+            release_unlanded(&holder, &unit);
+        },
+    }
+    if matches!(stage, SecondUnitStage::CommitAfterCheckpoint) {
+        let work = "later work of the second unit\n";
+        repo.commit_file(&holder, "other.rs", work, "later work");
+        let _ = repo.board();
+    }
+    repo.write_recorded_template(root);
+    fs::write(root.join(SECOND_UNIT_RESERVATION_ID), unit).expect("second unit ID should write");
+}
+
+fn build_saved_holder(root: &Path, head: HolderHead) {
+    let holder = add_saved_holder(root);
+    if matches!(head, HolderHead::Detached) {
+        GIT.run(&holder, ["checkout", "--quiet", "--detach"]);
+    }
+    save_checkpoint(root, &holder);
+}
+
+fn build_undone_line_before_claim(root: &Path) {
+    let holder = add_saved_holder(root);
+    commit_work(&holder, "earlier.rs", "earlier work\ndraft\n");
+    commit_work(&holder, "earlier.rs", "earlier work\n");
+    save_checkpoint(root, &holder);
+
+    GIT.run(root, ["merge", "--quiet", "--squash", SAVED_HOLDER]);
+    GIT.run(root, ["commit", "--quiet", "-m", "squash"]);
+    GIT.run(&holder, ["switch", "--quiet", "--detach", "main"]);
+    GIT.run(root, ["branch", "--quiet", "-D", SAVED_HOLDER]);
+}
+
+/// Create `main` and the worktree `SAVED_HOLDER` on its own branch.
+fn add_saved_holder(root: &Path) -> PathBuf {
+    IntegrationRepository::build_merge_extent_main(root, env!("CARGO_BIN_EXE_cargo-berth"));
+    let holder = root.join(".git/fixture-worktrees").join(SAVED_HOLDER);
+    GIT.add_worktree_without_hooks(root, &holder, SAVED_HOLDER, "main");
+    holder
+}
+
+/// Reserve `branch.rs`, commit it, and release it before it lands. Record the reservation and the
+/// saved commit below `root`.
+fn save_checkpoint(root: &Path, holder: &Path) {
+    let claim = ["claim", "file:branch.rs", "--run", FIRST_RUN, "--json"];
+    let claimed = berth(holder, &claim, FIRST_RUN);
+    assert_success(&claimed);
+    let id = claim_id(&claimed);
+    commit_work(holder, "branch.rs", "saved work\n");
+    let saved = berth(holder, &["release", &id, "--json"], FIRST_RUN);
+    assert_reservation_open(&saved);
+    assert_eq!(json(&saved)["payload"]["reservation_state"], "open");
+    record_checkpoint_state(root, id, GIT.stdout(holder, ["rev-parse", "HEAD"]));
+}
+
+fn commit_work(checkout: &Path, file: &str, contents: &str) {
+    fs::write(checkout.join(file), contents).expect("the work should write");
+    GIT.run(checkout, ["add", file]);
+    GIT.run(checkout, ["commit", "--quiet", "-m", file]);
+}
+
+/// Run `cargo-berth` in `checkout` as `run`, without a session.
+pub(super) fn berth(checkout: &Path, arguments: &[&str], run: &str) -> Output {
+    berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
+        .args(arguments)
+        .current_dir(checkout)
+        .env("CARGO_BERTH_RUN", run)
+        .env_remove("CARGO_BERTH_SESSION_ID")
+        .env_remove("CARGO_BERTH_BYPASS")
+        .output()
+        .expect("fixture command should run")
 }
 
 fn build_phases_of_one_base_mixed_work(root: &Path) {
@@ -1011,7 +1316,7 @@ fn build_inspectors_p17_with_unlanded_foreign_work(root: &Path) {
         "earlier work\n",
         "record prior checkpoint",
     );
-    assert_success(&repo.run(&holder, &["release", &earlier, "--json"]));
+    assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
     let landing = claim_for_session(&holder, "landing.rs", "inspectors.phase-landing");
     repo.commit_file(repo.root(), "trunk.rs", "landed work\n", "advance trunk");
     merge_for_rename_fixture(&repo, &holder, "main");
@@ -1137,7 +1442,7 @@ fn build_foreign_checkpoint_on_trunk_only(root: &Path) {
         "checkpoint foreign work",
     );
     let release = repo.run(&foreign, &["release", &foreign_id, "--json"]);
-    assert_success(&release);
+    assert_reservation_open(&release);
     assert_eq!(json(&release)["status"], "outstanding");
 
     let holder = repo.main_lane(CHECKPOINT_LANE);
@@ -1217,7 +1522,7 @@ fn build_landed_checkpoint_history(root: &Path, history: LandedCheckpointHistory
         "checkpoint earlier phase",
     );
     let release = repo.run(&holder, &["release", &earlier, "--json"]);
-    assert_success(&release);
+    assert_reservation_open(&release);
     assert_eq!(json(&release)["status"], "outstanding");
     let landing = match history {
         LandedCheckpointHistory::SeparateTargets => repo.lane("phase-landing", "integration"),
@@ -1373,7 +1678,7 @@ fn build_two_outstanding_in_one_checkout(root: &Path) {
     );
     for id in [&oldest, &newer] {
         let released = repo.run(&holder, &["release", id, "--json"]);
-        assert_success(&released);
+        assert_reservation_open(&released);
         assert_eq!(json(&released)["status"], "outstanding");
     }
     record_checkpoint_fixture(root, &repo, oldest, first_tip);
@@ -1465,13 +1770,13 @@ fn build_shared_phase_history(root: &Path, earlier: EarlierPhase) {
         },
         EarlierPhase::SharedStart => "later.rs",
         EarlierPhase::Checkpointed => {
-            assert_success(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+            assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
             repo.git(repo.root(), &["config", "core.ignorecase", "true"]);
             assert_success(&repo.claim(&holder, "file:LATER.rs", SECOND_RUN, None));
             "later.rs"
         },
         EarlierPhase::EditedBeforeOverlap => {
-            assert_success(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+            assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
             fs::write(holder.join("phase.rs"), "first phase pending edit\n")
                 .expect("pending edit should write");
             assert_success(&repo.claim(&holder, "file:phase.rs", SECOND_RUN, None));
@@ -1518,7 +1823,7 @@ fn build_active_after_outstanding_phase(root: &Path) {
     assert_success(&earlier);
     let earlier = claim_id(&earlier);
     repo.commit_file(&holder, "b.rs", "first checkpoint\n", "first checkpoint");
-    assert_success(&repo.run(&holder, &["release", &earlier, "--json"]));
+    assert_reservation_open(&repo.run(&holder, &["release", &earlier, "--json"]));
     let claimed = repo.claim(&holder, "file:a.rs", FIRST_RUN, None);
     assert_success(&claimed);
     repo.commit_file(
@@ -1529,7 +1834,7 @@ fn build_active_after_outstanding_phase(root: &Path) {
     );
     let earlier_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
     let updated = repo.run(&holder, &["release", &earlier, "--json"]);
-    assert_success(&updated);
+    assert_reservation_open(&updated);
     assert_eq!(
         repo.git_stdout(
             repo.root(),
@@ -1596,7 +1901,7 @@ fn build_foreign_kept_release(root: &Path, checkpoint: ForeignCheckpoint) {
     if matches!(checkpoint, ForeignCheckpoint::Landed) {
         repo.commit_file(&foreign, "b.rs", "checkpoint work\n", "foreign checkpoint");
         let release = repo.run(&foreign, &["release", &foreign_id, "--json"]);
-        assert_success(&release);
+        assert_reservation_open(&release);
         assert_eq!(json(&release)["status"], "outstanding");
         repo.git(
             repo.root(),
@@ -1673,7 +1978,7 @@ fn build_checkpoint_before_backdated_claim(root: &Path) {
     let reservation_id = claim_id(&claim);
     repo.commit_file(&holder, "phase.rs", "first phase\n", "first phase");
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    assert_success(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+    assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
     repo.commit_file(
         &holder,
         "phase.rs",
@@ -1720,7 +2025,7 @@ fn build_checkpoint_with_foreign_merge(root: &Path) {
         "first phase",
     );
     let checkpoint_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-    assert_success(&repo.run(&holder, &["release", &reservation_id, "--json"]));
+    assert_reservation_open(&repo.run(&holder, &["release", &reservation_id, "--json"]));
     assert_success(&repo.run(
         &outsider,
         &[
@@ -1759,7 +2064,7 @@ fn build_checkpoint_with_later_work(root: &Path, target: &str) {
         .to_owned();
     repo.commit_file(&lane, "checkpoint.txt", "checkpoint\n", "checkpoint work");
     let checkpoint_tip = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
-    assert_success(&repo.run(&lane, &["release", &reservation_id, "--json"]));
+    assert_reservation_open(&repo.run(&lane, &["release", &reservation_id, "--json"]));
     repo.commit_file(&lane, "later.txt", "later\n", "later work");
     record_checkpoint_fixture(root, &repo, reservation_id, checkpoint_tip);
 }
@@ -1771,6 +2076,10 @@ fn record_checkpoint_fixture(
     checkpoint_tip: String,
 ) {
     repo.write_recorded_template(root);
+    record_checkpoint_state(root, reservation_id, checkpoint_tip);
+}
+
+fn record_checkpoint_state(root: &Path, reservation_id: String, checkpoint_tip: String) {
     let state = CheckpointWithLaterWork {
         reservation_id,
         checkpoint_tip,

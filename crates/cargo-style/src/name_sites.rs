@@ -20,7 +20,7 @@ pub(crate) enum UnreadableBody {
     Unreadable,
 }
 
-/// A body's name offsets, or the Python unreadable-body result.
+/// A body's name offsets, or the unreadable-body result.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum NameSiteReading {
@@ -71,7 +71,7 @@ fn source_lines(source: &[char]) -> Vec<&[char]> {
     lines
 }
 
-/// Join lines with one newline, as the Python body reader does.
+/// Join lines with one newline.
 fn joined_lines<'a>(lines: impl IntoIterator<Item = &'a [char]>) -> Vec<char> {
     let mut result = Vec::new();
     for (index, line) in lines.into_iter().enumerate() {

@@ -27,21 +27,20 @@ use std::time::Instant;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
+use rustix::process::Signal;
 use rustix::process::WaitId;
 
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_BINARY;
+#[cfg(test)]
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIR_PREFIX;
+use super::constants::OUTPUT_END;
 use super::constants::OUTPUT_READ_BUFFER_SIZE;
-
-/// Repository history walks and hooks may need seconds on a loaded host.
-pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
-/// Adopted fixture children may have pipe writers outside a group we own.
-pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup is bounded independently of the operation that failed.
-const REAP_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup checks exit without allocating descriptors or workers.
-const REAP_CHECK_INTERVAL: Duration = Duration::from_millis(1);
+use super::constants::PIPE_EOF_DEADLINE;
+use super::constants::REAP_CHECK_INTERVAL;
+use super::constants::REAP_DEADLINE;
+use super::constants::TERMINATION_DEADLINE;
 use super::with_spawn_lock;
 
 #[cfg(test)]
@@ -178,25 +177,25 @@ pub(super) enum PipeCompletion {
 }
 
 impl PipeCompletion {
-    /// Collect a worker after owned writers have stopped, without a scheduling deadline.
+    /// Collect a worker after owned writers have stopped. A process that left the group can
+    /// still hold a pipe, so the wait ends at the command's deadline.
     ///
     /// # Errors
-    /// Returns the worker's I/O error, a disconnected worker, or an unowned-pipe timeout.
+    /// Returns the worker's I/O error, a disconnected worker, or a named timeout.
     pub(super) fn receive<T>(
         &self,
-        command: &str,
+        deadline: &ChildDeadline,
         receiver: &Receiver<io::Result<T>>,
     ) -> io::Result<T> {
         if matches!(self, Self::UnownedWriters) {
-            return ChildDeadline::new(command, "unowned child output EOF", PIPE_EOF_DEADLINE)
-                .receive(receiver);
-        }
-        receiver.recv().map_err(|_| {
-            process_error(
-                command,
-                io::Error::other("worker ended while collecting child output EOF"),
+            return ChildDeadline::new(
+                &deadline.command,
+                "unowned child output EOF",
+                PIPE_EOF_DEADLINE,
             )
-        })?
+            .receive(receiver);
+        }
+        deadline.receive(receiver)
     }
 
     /// Report inherited pipe writers independently of worker scheduling.
@@ -220,7 +219,7 @@ impl PipeCompletion {
 pub(super) struct OwnedProcessGroup;
 
 impl DescendantCleanup for OwnedProcessGroup {
-    fn stop_descendants(&self, child_id: u32) { signal_group(child_id); }
+    fn stop_descendants(&self, child_id: u32) { signal_group(child_id, Signal::KILL); }
 
     fn owns_process_group(&self) -> bool { true }
 }
@@ -275,6 +274,13 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     #[must_use]
     pub(super) fn command(&self) -> &str { &self.command }
 
+    /// Limit the collection of this command's output. Create it before the wait for the exit,
+    /// so that the exit and the output share one time limit.
+    #[must_use]
+    pub(super) fn output_deadline(&self, duration: Duration) -> ChildDeadline {
+        ChildDeadline::new(&self.command, OUTPUT_END, duration)
+    }
+
     /// Wait for exit without letting a stalled child block the caller indefinitely.
     ///
     /// # Errors
@@ -282,9 +288,18 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     pub(super) fn wait(&mut self, duration: Duration) -> io::Result<ExitStatus> {
         let result = wait_for_exit(&mut self.child, &self.command, duration);
         if result.is_err() {
+            self.terminate();
             self.stop();
         }
         result
+    }
+
+    /// Let a late child remove its lock files before `stop` kills it.
+    fn terminate(&mut self) {
+        if self.group.owns_process_group() {
+            signal_group(self.child.id(), Signal::TERM);
+            let _ = wait_for_exit(&mut self.child, &self.command, TERMINATION_DEADLINE);
+        }
     }
 
     /// Collect output while independently draining both pipes and supplying input.
@@ -297,6 +312,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         duration: Duration,
         after_exit: impl FnOnce(&mut Self),
     ) -> io::Result<Output> {
+        let deadline = self.output_deadline(duration);
         let output = collect_output(
             self.child.stdout.take().map(OwnedFd::from),
             self.child.stderr.take().map(OwnedFd::from),
@@ -309,8 +325,8 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         let status = self.wait(duration)?;
         after_exit(&mut self);
         let completion = self.finish_output()?;
-        let OutputStreams { stdout, stderr } = output.receive(&completion, self.command())?;
-        let written = completion.receive(self.command(), &written);
+        let OutputStreams { stdout, stderr } = output.receive(&completion, &deadline)?;
+        let written = completion.receive(&deadline, &written);
         completion.check(self.command())?;
         match written {
             Err(error) if error.kind() == ErrorKind::BrokenPipe && !status.success() => {},
@@ -379,11 +395,11 @@ impl<Cleanup: DescendantCleanup> Drop for ChildProcess<Cleanup> {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn signal_group(group: u32) {
+fn signal_group(group: u32, signal: Signal) {
     if let Ok(group) = i32::try_from(group)
         && let Some(group) = rustix::process::Pid::from_raw(group)
     {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let _ = rustix::process::kill_process_group(group, signal);
     }
 }
 
@@ -461,21 +477,25 @@ enum CommandOutputPipes {
 }
 
 impl CommandOutputPipes {
-    fn receive(self, completion: &PipeCompletion, command: &str) -> io::Result<OutputStreams> {
+    fn receive(
+        self,
+        completion: &PipeCompletion,
+        deadline: &ChildDeadline,
+    ) -> io::Result<OutputStreams> {
         match self {
             Self::NoPipes => Ok(OutputStreams {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
             }),
             Self::Stdout(output) => Ok(OutputStreams {
-                stdout: completion.receive(command, &output)?,
+                stdout: completion.receive(deadline, &output)?,
                 stderr: Vec::new(),
             }),
             Self::Stderr(output) => Ok(OutputStreams {
                 stdout: Vec::new(),
-                stderr: completion.receive(command, &output)?,
+                stderr: completion.receive(deadline, &output)?,
             }),
-            Self::Both(output) => completion.receive(command, &output),
+            Self::Both(output) => completion.receive(deadline, &output),
         }
     }
 }
@@ -706,6 +726,7 @@ impl ExitNotification {
 mod tests {
     use std::error::Error;
     use std::io::ErrorKind;
+    use std::io::Read as _;
     use std::process::Command;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -730,6 +751,40 @@ mod tests {
         ClosedDescendant,
         BufferedStreams,
         ContinuousStdout,
+    }
+
+    #[test]
+    fn a_late_child_can_remove_its_lock_file() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock = directory.path().join("main.lock");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap 'rm -f \"$1\"; exit 1' TERM; : > \"$1\"; echo locked; while :; do sleep 0.01; done",
+                "lock",
+            ])
+            .arg(&lock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = with_spawn_lock(|| ChildProcess::spawn(&mut command))??;
+        let mut ready = [0; 7];
+        child
+            .child_mut()
+            .stdout
+            .as_mut()
+            .ok_or("the child must have an output pipe")?
+            .read_exact(&mut ready)?;
+        assert!(lock.exists());
+
+        let Err(error) = child.wait(Duration::ZERO) else {
+            return Err("a running child must keep its deadline".into());
+        };
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(!lock.exists());
+        Ok(())
     }
 
     #[test]
@@ -836,6 +891,38 @@ mod tests {
         assert!(output.status.success());
         assert_eq!(output.stdout, b"stdout");
         assert_eq!(output.stderr, b"stderr");
+        Ok(())
+    }
+
+    /// Job control puts the background reader in its own group, which the group stop cannot reach.
+    /// The reader holds both output pipes until the test closes its input.
+    #[test]
+    fn a_writer_outside_the_group_cannot_hold_the_command_past_its_deadline()
+    -> Result<(), Box<dyn Error>> {
+        for stop_before_the_read in [false, true] {
+            let mut command = Command::new("bash");
+            command
+                .args(["-c", "set -m; cat <&0 & exit 0"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = with_spawn_lock(|| ChildProcess::spawn(&mut command))??;
+            let held_open = child.child_mut().stdin.take();
+            assert!(child.wait(GIT_COMMAND_DEADLINE)?.success());
+
+            let result = child.output(Vec::new(), Duration::from_millis(50), |child| {
+                if stop_before_the_read {
+                    child.stop();
+                }
+            });
+
+            let Err(error) = result else {
+                return Err("a held pipe must end at the deadline".into());
+            };
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+            assert!(error.to_string().contains(super::OUTPUT_END), "{error}");
+            drop(held_open);
+        }
         Ok(())
     }
 

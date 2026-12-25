@@ -1,0 +1,24 @@
+//! The seam between the delivery rules and the routes to a conversation.
+
+pub(crate) mod claude;
+mod codex;
+mod error;
+mod route;
+mod submission;
+
+pub(crate) use error::RouteError;
+#[cfg(test)]
+use route::ConversationOwner;
+pub(crate) use route::Destination;
+pub(crate) use route::ProvenRoute;
+pub(crate) use route::RouteState;
+pub(crate) use route::Transport;
+pub(crate) use route::for_family;
+pub(crate) use submission::PreWrite;
+pub(crate) use submission::ReceiptCheck;
+pub(crate) use submission::RejectionReason;
+pub(crate) use submission::StopReason;
+pub(crate) use submission::Submission;
+pub(crate) use submission::SubmitResult;
+pub(crate) use submission::UncertainReason;
+use submission::cause;

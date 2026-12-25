@@ -58,6 +58,9 @@ fn scan_file(
     parsed_sources: &ParsedSources,
     module: &[String],
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
+    if parsed_sources.is_included(path) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let parsed_source = parsed_sources
         .source(path)
         .with_context(|| format!("failed to read {}", path.display()))?;
@@ -66,7 +69,14 @@ fn scan_file(
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let display_path = parsed_sources.display_path(analysis_root, path);
 
-    in_body_use_finder::scan_at_module(file, parsed_source.text(), path, &display_path, module)
+    in_body_use_finder::scan_at_module(
+        file,
+        parsed_source.text(),
+        path,
+        &display_path,
+        module,
+        parsed_sources.included_text(path),
+    )
 }
 
 #[cfg(test)]

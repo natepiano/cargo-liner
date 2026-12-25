@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde::Deserialize;
 
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,14 +46,14 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
                 params![rule, blob],
             )?;
         },
-        "record" => record(db, serde_json::from_str(input)?)?,
-        "correct" => correct(db, serde_json::from_str(input)?)?,
+        "record" => record(db, &serde_json::from_str(input)?)?,
+        "correct" => correct(db, &serde_json::from_str(input)?)?,
         _ => return Err(WriteError::Refused("unknown judgment operation".into())),
     }
     Ok(Reply::Applied)
 }
 
-fn record(db: &Connection, row: Judgment) -> Result<(), WriteError> {
+fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
     let mut sql = String::from(
         r#"INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
            verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation)
@@ -68,14 +68,26 @@ fn record(db: &Connection, row: Judgment) -> Result<(), WriteError> {
     db.execute(
         &sql,
         params![
-            row.rule, row.blob, row.scope, row.fingerprint, row.path, row.commit, row.verdict,
-            row.detail, row.ticket, row.worker, row.recorded_at, row.declared, row.reads, row.generation,
+            row.rule,
+            row.blob,
+            row.scope,
+            row.fingerprint,
+            row.path,
+            row.commit,
+            row.verdict,
+            row.detail,
+            row.ticket,
+            row.worker,
+            row.recorded_at,
+            row.declared,
+            row.reads,
+            row.generation,
         ],
     )?;
     Ok(())
 }
 
-fn correct(db: &Connection, row: Correction) -> Result<(), WriteError> {
+fn correct(db: &Connection, row: &Correction) -> Result<(), WriteError> {
     if db.execute(
         "UPDATE judgments SET verdict='held' WHERE id=? AND ticket=? AND rule=? AND path=? AND verdict='clean'",
         params![row.judgment, row.ticket, row.rule, row.path],
@@ -86,7 +98,14 @@ fn correct(db: &Connection, row: Correction) -> Result<(), WriteError> {
         "INSERT INTO held_cell_corrections
          (judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at)
          VALUES (?,?,?,?,'clean','held',?,?)",
-        params![row.judgment, row.ticket, row.rule, row.path, row.identities, row.now],
+        params![
+            row.judgment,
+            row.ticket,
+            row.rule,
+            row.path,
+            row.identities,
+            row.now
+        ],
     )?;
     Ok(())
 }

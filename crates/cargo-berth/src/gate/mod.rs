@@ -10,6 +10,7 @@ mod reference_transaction;
 mod rewrite;
 pub(crate) mod rewrite_map;
 
+pub(crate) use decision::EnteringWork;
 pub(crate) use decision::GateDecision;
 pub(crate) use decision::GateResult;
 pub(crate) use decision::IntegrationRequest;
@@ -30,6 +31,7 @@ pub(crate) use reference_transaction::parse_reference_transaction;
 pub(crate) use rewrite::RewriteBase;
 #[cfg(test)]
 pub(crate) use rewrite::capture_rewrite_created_commits;
+pub(crate) use rewrite::rewrite_commits_after;
 pub(crate) use rewrite::rewrite_phase_commits;
 pub(crate) use rewrite::rewritten_first_parent_history;
 pub(crate) use rewrite_map::RewriteCreatedCommits;

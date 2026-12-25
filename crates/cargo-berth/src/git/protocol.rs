@@ -16,7 +16,7 @@ use std::time::Duration;
 use super::child;
 use super::child::ChildDeadline;
 use super::child::ChildProcess;
-use super::child::GIT_COMMAND_DEADLINE;
+use super::constants::GIT_COMMAND_DEADLINE;
 
 impl ChildProcess {
     /// Read the first reply after process startup and restore stdout for later capture.

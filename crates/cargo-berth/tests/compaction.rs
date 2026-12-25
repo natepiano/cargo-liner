@@ -5,18 +5,18 @@
 //! holder observations accumulate, then an incursion, its resolution, and a release.
 
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::Output;
-use std::process::Stdio;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -31,6 +31,7 @@ use compaction_fixture::run;
 const SESSION: &str = "compaction";
 const JOURNAL_BYTE_OFFSET: &str = "journal_byte_offset";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+const OPERATIONS_PATH: &str = ".git/cargo-berth/journal-operations.json";
 const LAST_ACTIVITY_AT: &str = "last_activity_at";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
@@ -62,6 +63,24 @@ fn compaction_changes_no_reader_output_and_a_second_run_finds_nothing() -> TestR
         .as_u64()
         .ok_or("remaining bytes")?;
     assert_eq!(removed_bytes + remaining_bytes, journal_before);
+    let operations = data["operations"].as_array().ok_or("operations")?;
+    for part in ["removed", "remaining"] {
+        for unit in ["records", "bytes"] {
+            let total = operations
+                .iter()
+                .map(|operation| operation[part][unit].as_u64())
+                .sum::<Option<u64>>();
+            assert_eq!(
+                total,
+                data[part][unit].as_u64(),
+                "{part} {unit}: {compacted}"
+            );
+        }
+    }
+    // A person reads the same counts of an automatic compaction in this file.
+    let report: Value = serde_json::from_slice(&fs::read(root.join(OPERATIONS_PATH))?)?;
+    assert_eq!(report["rewrite"], "started");
+    assert_eq!(report["operations"], data["operations"]);
     assert_eq!(
         std::fs::metadata(root.join(JOURNAL_PATH))?.len(),
         remaining_bytes
@@ -207,21 +226,13 @@ impl CompactionFixture {
 }
 
 fn hook(checkout: &Path, event: &str, payload: &Value) -> TestResult<Output> {
-    let mut child = berth_command(EXECUTABLE)
-        .args(["hook", event])
-        .current_dir(checkout)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("hook stdin is piped")?
-        .write_all(&serde_json::to_vec(payload)?)?;
-    Ok(child.wait_with_output()?)
+    spawn_hook_verb(
+        Path::new(EXECUTABLE),
+        checkout,
+        event,
+        &serde_json::to_vec(payload)?,
+        &AmbientHarnessSession::Absent,
+    )
 }
 
 /// Standard output with its `journal_byte_offset` values, the one field a compaction may

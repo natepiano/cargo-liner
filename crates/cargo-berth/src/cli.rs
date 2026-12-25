@@ -868,8 +868,7 @@ impl Cli {
     /// Execute the parsed command and return its published process exit status.
     fn run(self) -> ExitCode {
         self.command.invocation().select_harness_session();
-        if !matches!(&self.command, Command::Init(args)
-            if matches!(args.initialization_request(), InitializationRequest::Initialize))
+        if !self.command.prepares_ledger_itself()
             && let Ok(directory) = env::current_dir()
         {
             ledger::engine::prepare(&directory);
@@ -918,6 +917,24 @@ impl CliInvocation {
 }
 
 impl Command {
+    /// Whether this command prepares the ledger, so [`Cli::run`] does not.
+    ///
+    /// The two tool hooks do it inside their own time limit. An edit that uses
+    /// `CARGO_BERTH_BYPASS=1` does not do it.
+    const fn prepares_ledger_itself(&self) -> bool {
+        match self {
+            Self::Init(arguments) => matches!(
+                arguments.initialization_request(),
+                InitializationRequest::Initialize
+            ),
+            Self::Hook(arguments) => matches!(
+                arguments.command,
+                HookCommand::PreToolUse | HookCommand::PostToolUse
+            ),
+            _ => false,
+        }
+    }
+
     /// Execute this command after its output representation is resolved.
     fn execute(
         self,
@@ -976,7 +993,8 @@ impl Command {
             },
             Self::Release(arguments) => match arguments.into_release_request() {
                 Ok(request) => release::execute(&request),
-                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error),
+                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error)
+                    .with_release_reservation_state_or_unknown(),
             },
             Self::Sequence(sequence_arguments) => {
                 match sequence_arguments.into_sequence_request() {
@@ -2526,10 +2544,13 @@ fn exit_for_reference_transaction_results(results: Vec<GateResult>) -> ExitCode 
     for result in results {
         match result.decision {
             GateDecision::Observed { violations, .. } => {
-                write_reference_transaction_diagnostic(format_args!(
+                write_observe_only_diagnostic(format_args!(
                     "{}",
                     observe_only_gate_line(&result.target, violations.len())
                 ));
+                for replaced_tip in violations.iter().filter_map(output::replaced_tip_text) {
+                    write_observe_only_diagnostic(format_args!("{replaced_tip}"));
+                }
             },
             GateDecision::Blocked { violations, .. } => {
                 blocked = true;
@@ -2555,8 +2576,14 @@ fn exit_for_reference_transaction_results(results: Vec<GateResult>) -> ExitCode 
     }
 }
 
-/// The one line an observe-only gate states for an update enforcing mode would refuse.
+/// Write one line of an observe-only gate with the prefix that identifies the mode.
+fn write_observe_only_diagnostic(arguments: Arguments<'_>) {
+    write_reference_transaction_diagnostic(format_args!("cargo-berth (observe-only): {arguments}"));
+}
+
+/// The line an observe-only gate states for an update that enforcing mode would refuse.
 ///
+/// `output::replaced_tip_text` adds one line for each held reservation that a replaced tip brings.
 /// Observe-only mode permits the update, so the holds are the board's to explain; a refusal's
 /// full explanation for every held reservation restated them on each update of the target.
 fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) -> String {
@@ -2565,7 +2592,7 @@ fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) 
         count => format!("{count} entering reservations are held"),
     };
     format!(
-        "cargo-berth (observe-only): enforcing mode would refuse this update of {}, where {held}; see `cargo-berth board`.",
+        "enforcing mode would refuse this update of {}, where {held}; see `cargo-berth board`.",
         target.reference()
     )
 }

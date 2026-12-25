@@ -250,6 +250,27 @@ enum AlertConcern {
     NoLiveHolder,
 }
 
+/// How one response states an outstanding incursion to its reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IncursionStatement {
+    /// The reader must resolve the incident before it changes more files.
+    Stop,
+    /// The straying reservation has the concern [`AlertConcern::NoLiveHolder`]: no worktree that
+    /// git validates as [`WorktreeLiveness::Live`] holds it. Any reader can then answer the
+    /// incident, but its own work continues.
+    OwnerlessNotice,
+}
+
+/// Whether one response states the work of some reservations, and how it states their incursions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AlertDelivery {
+    /// The response states the alerts, and it states each incursion as this [`IncursionStatement`].
+    Delivered(IncursionStatement),
+    /// This response states nothing. A response to another worktree or on another
+    /// [`EngineAnswerOccasion`] states the work.
+    LeftToOtherResponse,
+}
+
 /// Which alerts one response delivers, decided by the [`EngineAnswerOccasion`] it answers on.
 ///
 /// A verb run by hand answers for the whole repository, so it delivers every alert. A harness
@@ -286,15 +307,25 @@ impl AlertRouting {
 
     /// Whether an alert naming these reservations reaches this response's reader.
     pub(crate) fn delivers(&self, reservation_ids: &[ReservationId]) -> bool {
-        match self.occasion {
-            EngineAnswerOccasion::DirectInvocation => true,
-            EngineAnswerOccasion::CompletedBashCall => {
-                self.concern(reservation_ids) == AlertConcern::InvokingWorktree
+        matches!(self.delivery(reservation_ids), AlertDelivery::Delivered(_))
+    }
+
+    /// How this response states the alerts and the incursions of these reservations.
+    pub(crate) fn delivery(&self, reservation_ids: &[ReservationId]) -> AlertDelivery {
+        match (self.occasion, self.concern(reservation_ids)) {
+            (EngineAnswerOccasion::DirectInvocation, _) | (_, AlertConcern::InvokingWorktree) => {
+                AlertDelivery::Delivered(IncursionStatement::Stop)
             },
-            EngineAnswerOccasion::OpeningSession => matches!(
-                self.concern(reservation_ids),
-                AlertConcern::InvokingWorktree | AlertConcern::NoLiveHolder
-            ),
+            (EngineAnswerOccasion::OpeningSession, AlertConcern::NoLiveHolder) => {
+                AlertDelivery::Delivered(IncursionStatement::OwnerlessNotice)
+            },
+            (
+                EngineAnswerOccasion::CompletedBashCall,
+                AlertConcern::LiveHolderElsewhere | AlertConcern::NoLiveHolder,
+            )
+            | (EngineAnswerOccasion::OpeningSession, AlertConcern::LiveHolderElsewhere) => {
+                AlertDelivery::LeftToOtherResponse
+            },
         }
     }
 
@@ -878,9 +909,11 @@ mod tests {
 
     use super::Alert;
     use super::AlertConcern;
+    use super::AlertDelivery;
     use super::AlertHolder;
     use super::AlertRouting;
     use super::BranchRefStatus;
+    use super::IncursionStatement;
     use super::LostEvidenceRecovery;
     use super::LostEvidenceRecoveryCommand;
     use super::LostEvidenceRetirementCommand;
@@ -1192,54 +1225,66 @@ mod tests {
 
     #[test]
     fn alert_concern_names_the_invoking_worktree_before_any_other_holder() {
-        let reservations = RoutedReservations::new();
-        let routing = reservations.routing(EngineAnswerOccasion::DirectInvocation);
+        let routed_reservations = RoutedReservations::new();
+        let alert_routing = routed_reservations.routing(EngineAnswerOccasion::DirectInvocation);
         let mut cases = vec![
-            (vec![reservations.held_here], AlertConcern::InvokingWorktree),
             (
-                vec![reservations.held_elsewhere, reservations.held_here],
+                vec![routed_reservations.held_here],
                 AlertConcern::InvokingWorktree,
             ),
             (
-                vec![reservations.held_elsewhere],
+                vec![
+                    routed_reservations.held_elsewhere,
+                    routed_reservations.held_here,
+                ],
+                AlertConcern::InvokingWorktree,
+            ),
+            (
+                vec![routed_reservations.held_elsewhere],
                 AlertConcern::LiveHolderElsewhere,
             ),
             (
                 [
-                    reservations.held_by_absent.clone(),
-                    vec![reservations.held_elsewhere],
+                    routed_reservations.held_by_absent.clone(),
+                    vec![routed_reservations.held_elsewhere],
                 ]
                 .concat(),
                 AlertConcern::LiveHolderElsewhere,
             ),
             (
-                reservations.held_by_absent.clone(),
+                routed_reservations.held_by_absent.clone(),
                 AlertConcern::NoLiveHolder,
             ),
             (vec![ReservationId::new()], AlertConcern::NoLiveHolder),
             (Vec::new(), AlertConcern::NoLiveHolder),
         ];
         cases.extend(
-            reservations
+            routed_reservations
                 .held_by_absent
                 .iter()
                 .map(|reservation_id| (vec![*reservation_id], AlertConcern::NoLiveHolder)),
         );
         for (reservation_ids, expected) in cases {
-            assert_eq!(routing.concern(&reservation_ids), expected);
+            assert_eq!(alert_routing.concern(&reservation_ids), expected);
         }
     }
 
     #[test]
     fn alert_routing_delivers_each_concern_by_occasion() {
-        let reservations = RoutedReservations::new();
+        let routed_reservations = RoutedReservations::new();
         let concerns = [
-            (reservations.held_here, AlertConcern::InvokingWorktree),
             (
-                reservations.held_elsewhere,
+                routed_reservations.held_here,
+                AlertConcern::InvokingWorktree,
+            ),
+            (
+                routed_reservations.held_elsewhere,
                 AlertConcern::LiveHolderElsewhere,
             ),
-            (reservations.held_by_absent[0], AlertConcern::NoLiveHolder),
+            (
+                routed_reservations.held_by_absent[0],
+                AlertConcern::NoLiveHolder,
+            ),
         ];
         for (occasion, occasion_name) in [
             (EngineAnswerOccasion::DirectInvocation, "direct invocation"),
@@ -1249,7 +1294,7 @@ mod tests {
             ),
             (EngineAnswerOccasion::OpeningSession, "opening session"),
         ] {
-            let routing = reservations.routing(occasion);
+            let alert_routing = routed_reservations.routing(occasion);
             for (reservation_id, concern) in concerns {
                 let expected = match (occasion, concern) {
                     (EngineAnswerOccasion::DirectInvocation, _)
@@ -1264,7 +1309,7 @@ mod tests {
                     },
                 };
                 assert_eq!(
-                    routing.delivers(&[reservation_id]),
+                    alert_routing.delivers(&[reservation_id]),
                     expected,
                     "{occasion_name} delivering {concern:?}"
                 );
@@ -1273,32 +1318,65 @@ mod tests {
     }
 
     #[test]
+    fn an_opening_session_states_each_incursion_by_its_owner() {
+        let routed_reservations = RoutedReservations::new();
+        let alert_routing = routed_reservations.routing(EngineAnswerOccasion::OpeningSession);
+        assert_eq!(
+            alert_routing.delivery(&[routed_reservations.held_here]),
+            AlertDelivery::Delivered(IncursionStatement::Stop)
+        );
+        assert_eq!(
+            alert_routing.delivery(&[routed_reservations.held_elsewhere]),
+            AlertDelivery::LeftToOtherResponse
+        );
+        for ownerless in routed_reservations
+            .held_by_absent
+            .iter()
+            .copied()
+            .chain([ReservationId::new()])
+        {
+            assert_eq!(
+                alert_routing.delivery(&[ownerless]),
+                AlertDelivery::Delivered(IncursionStatement::OwnerlessNotice)
+            );
+        }
+        let by_hand = routed_reservations.routing(EngineAnswerOccasion::DirectInvocation);
+        assert_eq!(
+            by_hand.delivery(&[routed_reservations.held_elsewhere]),
+            AlertDelivery::Delivered(IncursionStatement::Stop)
+        );
+    }
+
+    #[test]
     fn alert_routing_routes_an_uncovered_target_to_every_waiting_holder()
     -> Result<(), Box<dyn Error>> {
-        let reservations = RoutedReservations::new();
+        let routed_reservations = RoutedReservations::new();
         let uncovered = Alert::TargetUncovered {
             target:               IntegrationTarget::from_branch_argument("integration")?,
-            waiting_reservations: vec![reservations.held_elsewhere, reservations.held_here],
+            waiting_reservations: vec![
+                routed_reservations.held_elsewhere,
+                routed_reservations.held_here,
+            ],
         };
         let elsewhere = Alert::MergeExtentUnavailable {
-            reservation_id: reservations.held_elsewhere,
+            reservation_id: routed_reservations.held_elsewhere,
             failure:        "status failed".to_owned(),
         };
         let alerts = vec![uncovered.clone(), elsewhere.clone()];
         assert_eq!(
-            reservations
+            routed_reservations
                 .routing(EngineAnswerOccasion::CompletedBashCall)
                 .route(alerts.clone()),
             vec![uncovered]
         );
         assert_eq!(
-            reservations
+            routed_reservations
                 .routing(EngineAnswerOccasion::DirectInvocation)
                 .route(alerts.clone()),
             alerts
         );
         assert_eq!(
-            reservations
+            routed_reservations
                 .routing(EngineAnswerOccasion::OpeningSession)
                 .route(vec![elsewhere]),
             Vec::new()

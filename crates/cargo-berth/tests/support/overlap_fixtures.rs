@@ -6,6 +6,8 @@ pub(super) use cargo_berth_test_support::IntegrationRepository;
 pub(super) use cargo_berth_test_support::OptionalLocks;
 pub(super) use cargo_berth_test_support::RepositoryTemplate;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::assert_reservation_open;
 pub(super) use cargo_berth_test_support::assert_success;
 pub(super) use cargo_berth_test_support::berth_command;
 pub(super) use cargo_berth_test_support::json;
@@ -48,8 +50,6 @@ use crate::recorded_history;
 pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) fn initialized_repository() -> TempDir {
     INITIALIZED_REPOSITORY.before_run().instantiate()
@@ -146,7 +146,7 @@ fn build_before_check_uses_the_current_runs_target_when_an_older_run_is_still_ou
         "lane changes target path",
     );
     let checkpoint = repo.run(&lane, &["release", &older_id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let current = repo.claim(&lane, "file:current.txt", SECOND_RUN, None);
     assert_success(&current);
     let _ = repo.board();

@@ -13,9 +13,9 @@ use super::constants::CONFIG_FINGERPRINT_ENV;
 use super::constants::CONFIG_JSON_ENV;
 use super::constants::CONFIG_ROOT_ENV;
 use super::constants::GIT_HASH_FALLBACK;
-use super::constants::PACKAGE_ROOT_ENV;
 use super::constants::SCOPE_FINGERPRINT_ENV;
 use crate::config::VisibilityConfig;
+use crate::constants::PACKAGE_ROOT_ENV;
 
 #[derive(Debug, Clone)]
 pub(super) struct DriverSettings {

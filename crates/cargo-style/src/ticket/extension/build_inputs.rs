@@ -1,8 +1,9 @@
 //! Read the build and its linked checkpoints before the repository proof.
 
-use std::error::Error;
+use std::collections::BTreeMap;
 
 use rusqlite::Connection;
+use rusqlite::Error;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
@@ -12,10 +13,10 @@ use super::build_marks;
 use super::build_marks::BuildEdit;
 use super::build_marks::BuildInputs;
 use super::findings;
+use super::findings::HeldSelection;
 use super::store;
 use super::store::Reply;
-use super::store::WriteError;
-use super::findings::HeldSelection;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -37,22 +38,23 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     match request.read(db) {
         Ok(reply) => Ok(reply),
         // The full reader resolves the merge before it checks the finding names and states.
-        Err(_) if merge => Ok(json!({"status":"full_proof"})),
-        Err(error) => Err(WriteError::Refused(error.to_string())),
+        Err(WriteError::Refused(_)) if merge => Ok(json!({"status":"full_proof"})),
+        Err(error) => Err(error),
     }
 }
 
 impl Build {
-    fn read(self, db: &Connection) -> Result<Value, Box<dyn Error>> {
+    fn read(self, db: &Connection) -> Result<Value, WriteError> {
         let revision =
             db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |r| {
                 r.get::<_, i64>(0)
             })?;
-        let revision = u64::try_from(revision)?;
+        let revision =
+            u64::try_from(revision).map_err(|_| Error::IntegralValueOutOfRange(0, revision))?;
         let (ids, ticket, target, tip, by) = match self {
             Self::Named(names) => {
                 let ids = build_marks::named(db, &names)?;
-                return Ok(findings::held_rows(db, HeldSelection::Reservation(ids))?);
+                return findings::held_rows(db, HeldSelection::Reservation(ids));
             },
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {
@@ -67,7 +69,9 @@ impl Build {
                         r.get::<_, String>(0)
                     })
                     .optional()?
-                    .ok_or("no synced tip; run set-tip first")?;
+                    .ok_or_else(|| {
+                        WriteError::Refused("no synced tip; run set-tip first".into())
+                    })?;
                 let ids = build_marks::named(db, &names)?;
                 for id in &ids {
                     build_marks::filed(db, id, false)?;
@@ -89,7 +93,7 @@ impl Build {
                     before:  r.get(2)?,
                     after:   r.get(3)?,
                     judging: [r.get(4)?, r.get(5)?],
-                    links:   Default::default(),
+                    links:   BTreeMap::default(),
                 })
             })?);
         }
@@ -115,18 +119,28 @@ impl Build {
     }
 }
 
-
 // Keep the write protocol for a single mark. All marks share the caller's transaction.
 pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     let mut request: Value = serde_json::from_str(input)?;
-    let Some(effects) = request.as_object_mut().and_then(|row| row.remove("effects")) else {
+    let Some(effects) = request
+        .as_object_mut()
+        .and_then(|row| row.remove("effects"))
+    else {
         return store::write(db, "build-change", input);
     };
     let effects: Vec<Value> = serde_json::from_value(effects)?;
-    let mut revision = db.prepare("SELECT revision FROM main.ledger_revision WHERE id=1")?;
+    if effects.is_empty() {
+        // An empty recheck validates the schema and revision without changing a row.
+        request["effect"] = json!({"recheck":[]});
+        return store::write(db, "build-change", &serde_json::to_string(&request)?);
+    }
     for (index, effect) in effects.into_iter().enumerate() {
         if index > 0 {
-            request["revision"] = json!(revision.query_row([], |row| row.get::<_, i64>(0))?);
+            request["revision"] = json!(db.query_row(
+                "SELECT revision FROM main.ledger_revision WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?);
         }
         request["effect"] = effect;
         let _ = store::write(db, "build-change", &serde_json::to_string(&request)?)?;

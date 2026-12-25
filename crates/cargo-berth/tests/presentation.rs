@@ -2,6 +2,8 @@
 
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::deferring_run_scope;
 
@@ -16,7 +18,6 @@ use std::process::Output;
 
 use presentation_templates::CONFIGURATION_PATH;
 use presentation_templates::IntegrationPhase;
-use presentation_templates::SESSION_ENVIRONMENT;
 use presentation_templates::TestResult;
 use presentation_templates::add_worktree;
 use presentation_templates::claim;
@@ -208,7 +209,10 @@ fn claimed_marker_failure_renders_its_diagnostic_and_restore_action() -> TestRes
     let seed_envelope = json_output(&seed)?;
     let seed_id = required_string(&seed_envelope, "/payload/data/reservation_id")?;
     let released = run_berth(&worktree_root, &["release", seed_id, "--json"])?;
-    require_success(&released, "marker fixture seed release")?;
+    assert_reservation_open(&released);
+    // Settle the seed here, so that the claim below reports only its own marker.
+    let settled = run_berth(&worktree_root, &["board", "--json"])?;
+    require_success(&settled, "marker fixture seed settlement")?;
 
     let git_directory = linked_worktree_git_directory(&worktree_root)?;
     let original_permissions = fs::metadata(&git_directory)?.permissions();
@@ -281,7 +285,7 @@ fn release_resolve_and_renew_presentations_are_engine_considered() -> TestResult
     let releasable_envelope = json_output(&releasable)?;
     let releasable_id = required_string(&releasable_envelope, "/payload/data/reservation_id")?;
     let released = run_berth(repository.path(), &["release", releasable_id, "--json"])?;
-    require_success(&released, "release")?;
+    assert_reservation_open(&released);
     assert_nonempty_rendered_blocks(&json_output(&released)?, "release")
 }
 
@@ -394,7 +398,7 @@ fn successful_integrate_presentation_is_engine_considered() -> TestResult {
     )?)?;
 
     let checkpoint = run_berth(&phase_root, &["release", &reservation_id, "--json"])?;
-    require_success(&checkpoint, "integration checkpoint")?;
+    assert_reservation_open(&checkpoint);
     let integrated = run_berth(&phase_root, &["integrate", &reservation_id, "--json"])?;
     require_success(&integrated, "integrate")?;
     let envelope = json_output(&integrated)?;

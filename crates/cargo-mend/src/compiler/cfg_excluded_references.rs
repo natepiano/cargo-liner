@@ -484,9 +484,12 @@ mod tests {
 
     #[test]
     fn cfg_presence_and_predicate_evaluation_preserve_short_circuit_order() -> anyhow::Result<()> {
-        let cfg = active_cfg();
-        assert_eq!(cfg.presence("unix", None), CfgAtomPresence::Present);
-        assert_eq!(cfg.presence("windows", None), CfgAtomPresence::Absent);
+        let active_cfg = active_cfg();
+        assert_eq!(active_cfg.presence("unix", None), CfgAtomPresence::Present);
+        assert_eq!(
+            active_cfg.presence("windows", None),
+            CfgAtomPresence::Absent
+        );
         for (source, expected) in [
             ("unix", PredicateEvaluation::Satisfied),
             ("windows", PredicateEvaluation::Unsatisfied),
@@ -510,18 +513,18 @@ mod tests {
         ] {
             let predicate = syn::parse_str(source)?;
             assert_eq!(
-                evaluate_predicate(&predicate, &cfg, TestCfg::Disabled),
+                evaluate_predicate(&predicate, &active_cfg, TestCfg::Disabled),
                 expected,
                 "{source}"
             );
         }
         let test = syn::parse_str("test")?;
         assert_eq!(
-            evaluate_predicate(&test, &cfg, TestCfg::Enabled),
+            evaluate_predicate(&test, &active_cfg, TestCfg::Enabled),
             PredicateEvaluation::Satisfied
         );
         assert_eq!(
-            evaluate_predicate(&test, &cfg, TestCfg::Disabled),
+            evaluate_predicate(&test, &active_cfg, TestCfg::Disabled),
             PredicateEvaluation::Unsatisfied
         );
         Ok(())
@@ -556,7 +559,7 @@ mod tests {
 
     #[test]
     fn atom_free_and_unmodelled_predicates_keep_regions_included() -> anyhow::Result<()> {
-        let cfg = active_cfg();
+        let active_cfg = active_cfg();
         for (source, expected) in [
             ("any()", AtomReference::Absent),
             ("all(any())", AtomReference::Absent),
@@ -585,7 +588,11 @@ mod tests {
         ] {
             let item: ItemFn = syn::parse_str(&format!("#[cfg({source})] fn f() {{}}"))?;
             for attribute in &item.attrs {
-                assert_eq!(attribute_exclusion(attribute, &cfg), expected, "{source}");
+                assert_eq!(
+                    attribute_exclusion(attribute, &active_cfg),
+                    expected,
+                    "{source}"
+                );
             }
         }
         Ok(())
@@ -593,7 +600,7 @@ mod tests {
 
     #[test]
     fn a_conditional_cfg_excludes_its_region_when_its_predicate_applies() -> anyhow::Result<()> {
-        let cfg = active_cfg();
+        let active_cfg = active_cfg();
         for (attribute, expected) in [
             ("#[cfg_attr(true, cfg(windows))]", CfgExclusion::Excluded),
             ("#[cfg_attr(unix, cfg(windows))]", CfgExclusion::Excluded),
@@ -606,7 +613,7 @@ mod tests {
             let item: ItemFn = syn::parse_str(&format!("{attribute} fn f() {{}}"))?;
             for item_attribute in &item.attrs {
                 assert_eq!(
-                    attribute_exclusion(item_attribute, &cfg),
+                    attribute_exclusion(item_attribute, &active_cfg),
                     expected,
                     "{attribute}"
                 );

@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde::Serializer;
 
 use crate::answer::OrderingReplacement;
+use crate::constants::MAXIMUM_NAMED_UNCLAIMED_FILES;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -553,6 +554,21 @@ pub(crate) struct IssuingWorktreeRun {
     pub(crate) worktree_id:         WorktreeId,
 }
 
+/// The work of the issuing checkout, read for a refused check after a Bash call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IssuingWorktreeWork {
+    /// The command did not read the work, or Git could not answer.
+    #[default]
+    Unknown,
+    /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
+    Nothing,
+    /// A file is dirty, or `HEAD` has a commit that is in no such place.
+    Present {
+        /// The dirty files that no active claim of this checkout covers.
+        unclaimed_files: Vec<ReservationScopePath>,
+    },
+}
+
 /// The complete holder and issuer facts for a session-to-worktree mismatch.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "session_worktree_mismatch_rejection")]
@@ -583,25 +599,31 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     retry:               MismatchRetry,
-    /// Changed files of the issuing checkout that no active claim there covers.
+    /// The work in the issuing checkout that the refusal leaves unchecked.
     #[serde(skip)]
     #[schemars(skip)]
-    unclaimed_files:     Vec<ReservationScopePath>,
+    issuing_work:        IssuingWorktreeWork,
 }
 
 impl SessionWorktreeMismatchRejection {
-    /// Name the changed files, because the refusal stops the comparison that reports them.
-    pub(crate) fn with_unclaimed_files(
-        mut self,
-        unclaimed_files: Vec<ReservationScopePath>,
-    ) -> Self {
-        self.unclaimed_files = unclaimed_files;
+    /// Add the work of the issuing checkout, because the refusal stops the comparison that
+    /// reports it.
+    pub(crate) fn with_issuing_work(mut self, issuing_work: IssuingWorktreeWork) -> Self {
+        self.issuing_work = issuing_work;
         self
+    }
+
+    /// Whether the refused check had something to protect. Unknown work counts as work.
+    pub(crate) const fn leaves_work_unchecked(&self) -> bool {
+        !matches!(self.issuing_work, IssuingWorktreeWork::Nothing)
     }
 
     /// Write one line, so that the hook states it again only when the files change.
     fn fmt_unclaimed_files(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let noun = match self.unclaimed_files.as_slice() {
+        let IssuingWorktreeWork::Present { unclaimed_files } = &self.issuing_work else {
+            return Ok(());
+        };
+        let noun = match unclaimed_files.as_slice() {
             [] => return Ok(()),
             [_] => "this changed file",
             _ => "these changed files",
@@ -611,9 +633,16 @@ impl SessionWorktreeMismatchRejection {
             "\nNo active claim in {} covers {noun}",
             self.issuing_root
         )?;
-        for (index, path) in self.unclaimed_files.iter().enumerate() {
+        let named_files = unclaimed_files.iter().take(MAXIMUM_NAMED_UNCLAIMED_FILES);
+        for (index, path) in named_files.enumerate() {
             let separator = if index == 0 { ": " } else { ", " };
             write!(formatter, "{separator}{:?}", path.as_str())?;
+        }
+        let other_files = unclaimed_files
+            .len()
+            .saturating_sub(MAXIMUM_NAMED_UNCLAIMED_FILES);
+        if other_files > 0 {
+            write!(formatter, ", and {other_files} more")?;
         }
         formatter.write_char('.')
     }
@@ -646,6 +675,8 @@ enum MismatchRetry {
         reservation_id: ReservationId,
         path_arguments: String,
     },
+    /// The session index does not hold every claim yet, so a local claim can exist.
+    EarlierClaimsNotRead,
 }
 
 impl MismatchRetry {
@@ -663,14 +694,13 @@ impl MismatchRetry {
         let Ok(claims) = session::SessionClaims::read(&worktree.ledger_directory()) else {
             return self;
         };
-        let LocalSessionClaim::Unique(local) =
-            claims.local_session_claim(selected, issuing, reservations)
-        else {
-            return self;
-        };
-        Self::SelectLocal {
-            reservation_id: local.reservation_id(),
-            path_arguments: selection_path_arguments(commands),
+        match claims.local_session_claim(selected, issuing, reservations) {
+            LocalSessionClaim::Unique(local) => Self::SelectLocal {
+                reservation_id: local.reservation_id(),
+                path_arguments: selection_path_arguments(commands),
+            },
+            LocalSessionClaim::Unproved => self,
+            LocalSessionClaim::NotRead => Self::EarlierClaimsNotRead,
         }
     }
 }
@@ -707,6 +737,11 @@ impl CoordinationIdentityRejection {
             Self::WorktreeHeldByAnotherRun { .. } => "worktree_held_by_another_run",
             Self::SessionWorktreeMismatch(_) => "session_worktree_mismatch",
         }
+    }
+
+    /// Whether a claim that the session index does not hold yet can end this rejection.
+    pub(crate) fn awaits_earlier_claims(&self) -> bool {
+        matches!(self, Self::SessionWorktreeMismatch(rejection) if rejection.retry == MismatchRetry::EarlierClaimsNotRead)
     }
 
     /// Return reservation ids directly named by this rejection.
@@ -865,7 +900,10 @@ impl Display for SessionWorktreeMismatchRejection {
                 path_arguments,
             } => write!(
                 formatter,
-                "This session also owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+                "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+            ),
+            MismatchRetry::EarlierClaimsNotRead => formatter.write_str(
+                "cargo-berth does not have the earlier claims of this repository yet, so it does not know if this session has a claim in the issuing folder. For work in the issuing folder, run the same command again before you start a claim. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,
@@ -1104,7 +1142,7 @@ fn validate_session_mapping(
                     retained_reservation_set,
                     coordination_identity_recovery_commands,
                 ),
-                unclaimed_files: Vec::new(),
+                issuing_work: IssuingWorktreeWork::Unknown,
             },
         )),
     ))
@@ -1235,10 +1273,13 @@ mod tests {
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
     use super::CoordinationIdentityRejection;
+    use super::IssuingWorktreeWork;
+    use super::MAXIMUM_NAMED_UNCLAIMED_FILES;
     use super::MismatchRetry;
     use super::PresentedCoordinationRun;
     use super::RecoveryCommandLine;
     use super::RunnableRecoveryCommandLine;
+    use super::SessionWorktreeMismatchRecoveryAction;
     use super::SessionWorktreeMismatchRejection;
     use super::shell_quote;
     use super::user_command_mismatch_recovery_actions;
@@ -1558,40 +1599,89 @@ mod tests {
             OsString::from_vec(vec![b'f', 0x80]),
         ])
         .expect("non-empty recovery command should construct");
-        let cwd = std::env::current_dir()
-            .expect("current directory should resolve")
-            .to_str()
-            .expect("current directory should be UTF-8")
-            .parse()
-            .expect("current directory should be canonical");
+        let cwd = current_root();
 
         assert!(command.runnable_arguments().is_err());
         let recovery_actions = user_command_mismatch_recovery_actions(&command, &cwd);
         assert_eq!(
             recovery_actions,
-            [] as [super::SessionWorktreeMismatchRecoveryAction; 0]
+            [] as [SessionWorktreeMismatchRecoveryAction; 0]
         );
         let coordination_identity_rejection =
-            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
-                SessionWorktreeMismatchRejection {
-                    coordination_run_id: CoordinationRunId::new(),
-                    reservation_id: ReservationId::new(),
-                    holding_worktree_id: WorktreeId::new(),
-                    issuing_worktree_id: WorktreeId::new(),
-                    holding_root: cwd.clone(),
-                    issuing_root: cwd,
-                    recovery_actions,
-                    issuing_session: None,
-                    other_session: None,
-                    retry: MismatchRetry::HoldingFolder,
-                    unclaimed_files: Vec::new(),
-                },
-            ));
+            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(mismatch_rejection(
+                cwd,
+                recovery_actions,
+                IssuingWorktreeWork::Unknown,
+            )));
         let diagnostic = coordination_identity_rejection.to_string();
         assert!(diagnostic.contains("run the original command in the holding folder"));
         assert!(diagnostic.contains("phase_reservation.py claim"));
         assert!(!diagnostic.contains("clear-session"));
         assert!(!diagnostic.contains("CARGO_BERTH_SESSION_ID"));
         assert!(diagnostic.ends_with("No state changed."));
+    }
+
+    #[test]
+    fn a_mismatch_names_a_limited_number_of_changed_files() {
+        let paths = (0..MAXIMUM_NAMED_UNCLAIMED_FILES + 2)
+            .map(|index| format!("many/{index:02}.rs"))
+            .collect::<Vec<_>>();
+        let named = paths[..MAXIMUM_NAMED_UNCLAIMED_FILES]
+            .iter()
+            .map(|path| format!("{path:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for (count, ending) in [
+            (MAXIMUM_NAMED_UNCLAIMED_FILES, "."),
+            (MAXIMUM_NAMED_UNCLAIMED_FILES + 2, ", and 2 more."),
+        ] {
+            let unclaimed_files = paths[..count]
+                .iter()
+                .map(|path| path.parse().expect("parse the changed path"))
+                .collect();
+            let root = current_root();
+            let line =
+                format!("\nNo active claim in {root} covers these changed files: {named}{ending}");
+
+            let message = mismatch_rejection(
+                root,
+                Vec::new(),
+                IssuingWorktreeWork::Present { unclaimed_files },
+            )
+            .to_string();
+
+            assert!(message.ends_with(&line), "{message}");
+            // The literal value fixes the documented limit of 20 changed files on purpose.
+            assert_eq!(message.matches("\"many/").count(), 20, "{message}");
+        }
+    }
+
+    fn current_root() -> CanonicalWorktreeRoot {
+        std::env::current_dir()
+            .expect("current directory should resolve")
+            .to_str()
+            .expect("current directory should be UTF-8")
+            .parse()
+            .expect("current directory should be canonical")
+    }
+
+    fn mismatch_rejection(
+        root: CanonicalWorktreeRoot,
+        recovery_actions: Vec<SessionWorktreeMismatchRecoveryAction>,
+        issuing_work: IssuingWorktreeWork,
+    ) -> SessionWorktreeMismatchRejection {
+        SessionWorktreeMismatchRejection {
+            coordination_run_id: CoordinationRunId::new(),
+            reservation_id: ReservationId::new(),
+            holding_worktree_id: WorktreeId::new(),
+            issuing_worktree_id: WorktreeId::new(),
+            holding_root: root.clone(),
+            issuing_root: root,
+            recovery_actions,
+            issuing_session: None,
+            other_session: None,
+            retry: MismatchRetry::HoldingFolder,
+            issuing_work,
+        }
     }
 }

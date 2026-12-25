@@ -1,0 +1,36 @@
+[
+  {
+    "exit_code": 0,
+    "name": "release-branch-point",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "0f02901d3ee314259d42d2bfb9493e488d88cfd5",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "0f02901d3ee314259d42d2bfb9493e488d88cfd5",
+        "unit_tip": "0f02901d3ee314259d42d2bfb9493e488d88cfd5"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

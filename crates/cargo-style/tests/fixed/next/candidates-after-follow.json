@@ -1,0 +1,373 @@
+[
+  {
+    "after": {
+      "decision_commands": [
+        [
+          "refresh",
+          "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+          "--parent",
+          "fixture parent"
+        ],
+        [
+          "start",
+          "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md"
+        ]
+      ],
+      "decision_files": {
+        "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md": {
+          "shared": "decision-2"
+        }
+      },
+      "findings": {
+        "5439809667f674c8": {
+          "build_ticket": "2",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "5439809667f674c8",
+          "followed_at": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266",
+          "followed_from": "crates/alpha/src/lib.rs",
+          "followed_from_commit": "df18f37347368bfc6773303a3f11e710f12f4f09",
+          "followed_from_line": 2,
+          "line": 2,
+          "path": "crates/alpha/src/other.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 2,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "5439809667f674c8"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md": {
+          "shared": "decision-1"
+        }
+      },
+      "findings": {
+        "5439809667f674c8": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "5439809667f674c8",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/lib.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:53.274295+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {},
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "finding_ids": [
+          "5439809667f674c8"
+        ],
+        "kind": "follow_declarations",
+        "outcomes": [
+          {
+            "anchor": {
+              "commit": "df18f37347368bfc6773303a3f11e710f12f4f09",
+              "line": 2,
+              "path": "crates/alpha/src/lib.rs",
+              "status": "anchored"
+            },
+            "approvals": [],
+            "declaration": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "Parent",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "status": "declaration_moved"
+            },
+            "finding_id": "5439809667f674c8",
+            "site_evidence": {
+              "anchor": {
+                "commit": "df18f37347368bfc6773303a3f11e710f12f4f09",
+                "line": 2,
+                "path": "crates/alpha/src/lib.rs"
+              },
+              "site": {
+                "line": 2,
+                "path": "crates/alpha/src/other.rs"
+              },
+              "status": "unchanged"
+            }
+          }
+        ],
+        "tip": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266"
+      },
+      {
+        "issue": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+        "kind": "refresh",
+        "parent": "fixture parent"
+      },
+      {
+        "kind": "advance_ticket_counter",
+        "value": 2
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "5439809667f674c8"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+          "proposals": [
+            "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md"
+          ],
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "2"
+      },
+      {
+        "issue": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+        "kind": "start"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "candidate-uses-free-destination",
+    "notes": [
+      {
+        "finding_id": "5439809667f674c8",
+        "kind": "follow",
+        "line": 2,
+        "outcome": {
+          "approvals": [],
+          "declaration": {
+            "declaration": {
+              "keyword": "struct",
+              "name": "Parent",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "line": 2,
+            "path": "crates/alpha/src/other.rs",
+            "status": "declaration_moved"
+          },
+          "site_evidence": {
+            "anchor": {
+              "commit": "df18f37347368bfc6773303a3f11e710f12f4f09",
+              "line": 2,
+              "path": "crates/alpha/src/lib.rs"
+            },
+            "site": {
+              "line": 2,
+              "path": "crates/alpha/src/other.rs"
+            },
+            "status": "unchanged"
+          }
+        },
+        "outside_refusal": {
+          "status": "none"
+        },
+        "path": "crates/alpha/src/lib.rs",
+        "rule": "local:docs/style/names.md",
+        "tip": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266"
+      }
+    ],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266",
+      "unit_tip": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "4c7dc9485f0fbafa4aeb2196d5cbec3081807266",
+        "cells": [],
+        "crate": "crates/alpha",
+        "family": "names",
+        "files": [
+          "crates/alpha/src/other.rs"
+        ],
+        "finding_ids": [
+          "5439809667f674c8"
+        ],
+        "id": "2",
+        "kind": "proposal",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {
+            "5439809667f674c8": []
+          },
+          "held_findings": [
+            {
+              "after": "u64",
+              "before": "u32",
+              "finding_id": "5439809667f674c8",
+              "kind": "type",
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "proposal": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+              "rename_block": null,
+              "rule": "local:docs/style/names.md",
+              "text": "old: u32,"
+            }
+          ],
+          "proposal_cells": [
+            {
+              "path": "crates/alpha/src/other.rs",
+              "rule": "local:docs/style/names.md"
+            }
+          ],
+          "read_windows": {},
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+              "rule": "local:docs/style/names.md",
+              "text": "---\ntier: C\nfamily: names\ninput_scope: file\n---\n\nUse the fixture rule names.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "proposal": "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md",
+        "proposals": [
+          "@FIXTURE@/candidate-uses-free-destination/proposals/decision.md"
+        ],
+        "rule": "",
+        "rules": [
+          "local:docs/style/names.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

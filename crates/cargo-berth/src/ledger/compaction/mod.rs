@@ -10,12 +10,15 @@
 #[cfg(test)]
 mod fixtures;
 mod journal_compaction;
+mod kept_history;
 mod maintenance;
+mod operation_records;
 mod superseded_extents;
 
 #[cfg(test)]
 pub(crate) use fixtures::superseded_bytes;
 pub(crate) use journal_compaction::JournalCompaction;
 pub(crate) use journal_compaction::JournalCompactionError;
+pub(crate) use journal_compaction::JournalRecords;
 pub(super) use maintenance::remove_refusal;
 pub(super) use superseded_extents::SupersededExtents;

@@ -12,10 +12,14 @@ mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
 mod checkpoint;
+#[path = "../../coverage/completion.rs"]
+mod completion;
 mod coverage;
 #[path = "../create.rs"]
 mod create;
 mod decisions;
+#[path = "../../support/digest_encoding.rs"]
+mod digest_encoding;
 #[path = "../edits.rs"]
 mod edits;
 #[path = "../../facts/python_json.rs"]
@@ -23,6 +27,8 @@ mod facts;
 mod findings;
 #[path = "../fold.rs"]
 mod fold;
+#[path = "../../footprint/footprint_paths.rs"]
+mod footprint_paths;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
 mod handoff;
@@ -32,10 +38,10 @@ mod history;
 mod judgment;
 #[path = "../../footprint/ledger_plan.rs"]
 mod ledger_plan;
-#[path = "../listing.rs"]
-mod listing;
 #[path = "../../facts/lines.rs"]
 mod lines;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -55,6 +61,8 @@ mod publication_check;
 mod record;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
+#[path = "../../coverage/refill_rows.rs"]
+mod refill_rows;
 mod reservation;
 mod schema;
 mod staff;
@@ -67,6 +75,8 @@ mod unfold;
 #[path = "../../line_boundaries.rs"]
 mod unicode_tables;
 mod withdrawal;
+#[path = "../write_error.rs"]
+mod write_error;
 #[path = "../yield_path.rs"]
 mod yield_path;
 
@@ -74,18 +84,22 @@ use std::ffi::c_char;
 use std::ffi::c_int;
 
 use gix_hash as hash;
+use lines::line_count;
 use rusqlite::Connection;
 use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
-use lines::line_count;
-use store::WriteError;
+use write_error::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
 /// # Safety
 /// SQLite must supply a live connection, error slot, and its own API table.
+#[allow(
+    unsafe_code,
+    reason = "SQLite requires the exported C entry point and its raw arguments"
+)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_styleticket_init(
     database: *mut ffi::sqlite3,
@@ -93,10 +107,12 @@ pub unsafe extern "C" fn sqlite3_styleticket_init(
     api: *mut ffi::sqlite3_api_routines,
 ) -> c_int {
     // SAFETY: SQLite owns the three arguments. The initializer only registers functions.
-    unsafe { Connection::extension_init2(database, message, api, register) }
+    unsafe {
+        Connection::extension_init2(database, message, api, |connection| register(&connection))
+    }
 }
 
-fn register(connection: Connection) -> rusqlite::Result<bool> {
+fn register(connection: &Connection) -> rusqlite::Result<bool> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
     connection
         .create_scalar_function("style_ticket_protocol", 0, flags, |_| Ok(store::PROTOCOL))?;
@@ -107,6 +123,10 @@ fn register(connection: Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+#[allow(
+    unsafe_code,
+    reason = "SQLite owns the callback connection and transaction handle"
+)]
 fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let action: String = context.get(0)?;
     let request: String = context.get(1)?;

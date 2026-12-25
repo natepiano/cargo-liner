@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io;
+use std::io::ErrorKind;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -20,8 +21,10 @@ use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::decisions::Withdrawal;
-use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
+use crate::queue::proposals::ProposalSource;
+use crate::queue::request::QueueError;
+use crate::queue::state;
 
 pub(crate) const SUBCOMMAND: &str = "proposal-withdrawal";
 const SCHEMA: u32 = 1;
@@ -49,10 +52,16 @@ struct IssueClose {
 
 #[derive(Debug, thiserror::Error)]
 enum PlanFailure {
-    #[error("usage: cargo style proposal-withdrawal --ledger <ledger.sqlite>")]
+    #[error(
+        "usage: cargo style proposal-withdrawal --ledger <ledger.sqlite> [--proposals <proposals.json>]"
+    )]
     Usage,
     #[error(transparent)]
     Ledger(#[from] LedgerReadFailure),
+    #[error("cannot read the supplied proposals")]
+    Proposals(#[source] QueueError),
+    #[error("cannot read record {path}")]
+    Record { path: PathBuf, source: io::Error },
     #[error("cannot decode or encode the proposal withdrawal plan")]
     Json(#[from] serde_json::Error),
     #[error("cannot finish the proposal withdrawal plan")]
@@ -70,16 +79,24 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 fn answer(mut arguments: impl Iterator<Item = OsString>) -> Result<(), PlanFailure> {
-    let (Some(flag), Some(ledger), None) = (arguments.next(), arguments.next(), arguments.next())
-    else {
+    let (Some(flag), Some(ledger)) = (arguments.next(), arguments.next()) else {
         return Err(PlanFailure::Usage);
     };
     if flag != "--ledger" {
         return Err(PlanFailure::Usage);
     }
+    let proposals = match (arguments.next(), arguments.next(), arguments.next()) {
+        (None, None, None) => ProposalSource::Files,
+        (Some(flag), Some(path), None) if flag == "--proposals" => {
+            state::read_state(Path::new(&path))
+                .map(ProposalSource::Supplied)
+                .map_err(PlanFailure::Proposals)?
+        },
+        _ => return Err(PlanFailure::Usage),
+    };
     let pending = serde_json::from_reader(io::stdin().lock())?;
     let plan = LedgerSnapshot::read_projection(Path::new(&ledger), |connection| {
-        WithdrawalPlan::read(connection, &pending)
+        WithdrawalPlan::read(connection, &pending, &proposals)
     })?;
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &plan)?;
@@ -91,6 +108,7 @@ impl WithdrawalPlan {
     fn read(
         connection: &Connection,
         pending: &BTreeMap<String, PendingWithdrawal>,
+        proposals: &ProposalSource,
     ) -> Result<Self, PlanFailure> {
         let mut issues: BTreeSet<&Path> = pending.values().map(|row| row.issue.as_path()).collect();
         let pending_issues = serde_json::to_string(&issues)?;
@@ -115,7 +133,16 @@ impl WithdrawalPlan {
         }
         for issue in issues {
             let rows: &[&DecisionFinding] = by_issue.get(issue).map_or(&[], Vec::as_slice);
-            plan.add_issue(issue, rows, pending);
+            match proposals.read(issue) {
+                Ok(proposal) => plan.add_issue(issue, &proposal.header(), rows, pending),
+                Err(error) if error.kind() == ErrorKind::NotFound => {},
+                Err(source) => {
+                    return Err(PlanFailure::Record {
+                        path: issue.to_owned(),
+                        source,
+                    });
+                },
+            }
         }
         Ok(plan)
     }
@@ -123,19 +150,10 @@ impl WithdrawalPlan {
     fn add_issue(
         &mut self,
         issue: &Path,
+        header: &ProposalHeader<'_>,
         rows: &[&DecisionFinding],
         pending: &BTreeMap<String, PendingWithdrawal>,
     ) {
-        if !outside_reads::is_file(issue) {
-            return;
-        }
-        let Ok(contents) = outside_reads::read(issue) else {
-            return;
-        };
-        let Ok(text) = std::str::from_utf8(&contents) else {
-            return;
-        };
-        let header = ProposalHeader::from(text);
         if header.values("status") != ["open"] {
             return;
         }
@@ -145,7 +163,7 @@ impl WithdrawalPlan {
                 (Some(proof), _) => &proof.reason,
                 (None, DecisionFindingState::Withdrawn(reason)) => reason,
                 (None, _) => {
-                    if is_style_decision(&header) {
+                    if is_style_decision(header) {
                         self.refreshes.push(issue.to_owned());
                     }
                     return;
@@ -179,10 +197,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::error::Error;
     use std::fs;
+    use std::path::Path;
 
     use rusqlite::Connection;
     use serde_json::json;
 
+    use super::PlanFailure;
+    use super::ProposalSource;
     use super::WithdrawalPlan;
     use crate::test_process;
 
@@ -245,7 +266,11 @@ mod tests {
             "refreshes": [refresh],
         });
         assert_eq!(
-            serde_json::to_value(WithdrawalPlan::read(&connection, &pending)?)?,
+            serde_json::to_value(WithdrawalPlan::read(
+                &connection,
+                &pending,
+                &ProposalSource::Files
+            )?)?,
             expected
         );
 
@@ -258,9 +283,49 @@ mod tests {
             [],
         )?;
         assert_eq!(
-            serde_json::to_value(WithdrawalPlan::read(&connection, &BTreeMap::new())?)?,
+            serde_json::to_value(WithdrawalPlan::read(
+                &connection,
+                &BTreeMap::new(),
+                &ProposalSource::Files
+            )?)?,
             expected
         );
+
+        // The supplied state is live. The saved files keep their earlier state.
+        let decision = |status: &str| {
+            json!({"fields": {
+                "status": [status], "tags": ["issue", "proposal", "style"],
+                "style_rule": ["names"], "style_crate": ["demo"], "style_rule_blob": ["pin"],
+            }, "body": ""})
+        };
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let supplied = ProposalSource::Supplied(serde_json::from_value(json!({
+            text(&close): decision("closed"),
+            text(&refresh): decision("closed"),
+            text(&closed): decision("open"),
+        }))?);
+        let plan = serde_json::to_value(WithdrawalPlan::read(
+            &connection,
+            &BTreeMap::new(),
+            &supplied,
+        )?)?;
+        assert_eq!(plan["refreshes"], json!([]));
+        assert_eq!(
+            plan["closes"]
+                .as_array()
+                .ok_or("the closes are not a list")?
+                .iter()
+                .map(|close| &close["issue"])
+                .collect::<Vec<_>>(),
+            [&json!(closed)]
+        );
+
+        // An absent file is skipped above. A file without UTF-8 text stops the plan.
+        fs::write(&close, b"---\nstatus: \xff\n---\n")?;
+        assert!(matches!(
+            WithdrawalPlan::read(&connection, &BTreeMap::new(), &ProposalSource::Files),
+            Err(PlanFailure::Record { path, .. }) if path == close
+        ));
         Ok(())
     }
 }

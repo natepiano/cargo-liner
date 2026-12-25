@@ -1,0 +1,651 @@
+//! The schedule of a mailbox: its version, deadlines, reservations and counts.
+
+use std::num::NonZeroU64;
+use std::path::Path;
+use std::process;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::Mailbox;
+use super::MailboxError;
+use super::constants::INDEX_FILE;
+use super::constants::LAYOUT;
+use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_LIMITS;
+use super::damaged::ItemPlace;
+use super::durable;
+use super::durable::DurableError;
+use super::index::Index;
+use super::lock::MailboxLock;
+use super::receipts::PageNumber;
+use super::record;
+use super::record::RecordError;
+use crate::bounded::json_shape;
+use crate::bounded::json_shape::JsonError;
+use crate::budget::Budget;
+use crate::identity::Checksum;
+use crate::identity::DeliveryId;
+use crate::identity::MailboxId;
+use crate::identity::MessageId;
+use crate::identity::Priority;
+use crate::message::Timestamp;
+use crate::process::Liveness;
+use crate::process::Pid;
+use crate::process::ProcessError;
+use crate::process::ProcessStart;
+use crate::process::liveness;
+use crate::process::process_start;
+use crate::wake::timer::ArmedWake;
+use crate::wake::timer::WakeState;
+
+/// The part of the schedule that a program with an older layout can read.
+#[derive(Deserialize)]
+struct LayoutRecord {
+    layout: u64,
+}
+
+/// How far the cleanup inspected the files. The file form is `null` or the name of a file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<String>", into = "Option<String>")]
+pub(super) enum CleanupPosition {
+    /// It inspected each file.
+    Complete,
+    /// It inspected the files up to this one.
+    After(String),
+}
+
+impl From<Option<String>> for CleanupPosition {
+    fn from(file: Option<String>) -> Self { file.map_or(Self::Complete, Self::After) }
+}
+
+impl From<CleanupPosition> for Option<String> {
+    fn from(position: CleanupPosition) -> Self {
+        match position {
+            CleanupPosition::Complete => None,
+            CleanupPosition::After(file) => Some(file),
+        }
+    }
+}
+
+/// A prompt of a Codex conversation that can be input of this program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PromptHold {
+    thread: String,
+    turn:   String,
+    at:     Timestamp,
+    digest: Checksum,
+}
+
+/// The time of each kind of work. An absent time means no such work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Deadlines {
+    pub(super) delivery:      Option<Timestamp>,
+    /// Also the time when an attempt that did not submit yet must be over.
+    pub(super) receipt_check: Option<Timestamp>,
+    pub(super) retry:         Option<Timestamp>,
+    pub(super) notice:        Option<Timestamp>,
+    pub(super) cleanup:       Option<Timestamp>,
+}
+
+/// The room that a writer holds for a message before its publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Reservation {
+    pub(super) id:           MessageId,
+    pub(crate) priority:     Priority,
+    pub(super) bytes:        u64,
+    pub(super) receipt_page: PageNumber,
+    pub(super) expires:      Timestamp,
+    pub(super) writer:       Writer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Writer {
+    pub(super) pid:   Pid,
+    pub(super) start: ProcessStart,
+}
+
+impl Writer {
+    /// This process.
+    pub(super) fn current(budget: &mut Budget) -> Result<Self, ProcessError> {
+        let pid = Pid::from(process::id());
+        Ok(Self {
+            pid,
+            start: process_start(pid, budget)?,
+        })
+    }
+
+    pub(super) fn liveness(&self, budget: &mut Budget) -> Result<Liveness, ProcessError> {
+        liveness(self.pid, &self.start, budget)
+    }
+}
+
+/// What the mailbox holds. Each count of mail includes the reservations and the claimed mail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Counts {
+    pub(super) routine:         Usage,
+    pub(super) urgent:          Usage,
+    pub(super) receipts:        ReceiptUsage,
+    /// The disk blocks of the message files in `pending/`.
+    pub(super) allocated_bytes: u64,
+}
+
+/// The number of messages and the bytes of their files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Usage {
+    pub(crate) messages: u64,
+    pub(crate) bytes:    u64,
+}
+
+impl Usage {
+    pub(crate) const fn add(&mut self, bytes: u64) {
+        self.messages = self.messages.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    /// The sum of two groups.
+    pub(super) const fn plus(self, other: Self) -> Self {
+        Self {
+            messages: self.messages.saturating_add(other.messages),
+            bytes:    self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    pub(super) const fn remove(&mut self, bytes: u64) {
+        self.messages = self.messages.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReceiptUsage {
+    pub(super) entries: u64,
+}
+
+/// Whether a condition had its notice request before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticeRequest {
+    New,
+    Repeated,
+}
+
+/// A notice to a person about one condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Notice {
+    pub(super) condition: NoticeCondition,
+    pub(super) state:     NoticeState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum NoticeCondition {
+    /// A delivery ended with no confirmed receipt.
+    Failed { delivery: DeliveryId },
+    /// Nothing proves the result of a delivery.
+    Uncertain { delivery: DeliveryId },
+    /// The published file of a message gave no message.
+    Damaged {
+        message: MessageId,
+        place:   ItemPlace,
+    },
+    /// The routine mailbox has no room.
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NoticeState {
+    Open,
+    Sent,
+}
+
+/// Why the schedule was not read or not changed.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ScheduleError {
+    #[error("the schedule has layout {0}, which is newer than this program")]
+    NewerLayout(u64),
+    #[error("the schedule changed from version {read} to version {stored}")]
+    Stale { read: u64, stored: u64 },
+    #[error("the writer has generation {held}, and the mailbox has generation {stored}")]
+    Superseded { held: u64, stored: u64 },
+    #[error("the schedule cannot be read")]
+    Record(#[from] RecordError),
+    #[error("the new content of `{file}` passes its limits")]
+    Limit {
+        file:   &'static str,
+        source: JsonError,
+    },
+    #[error("the schedule has the last version, and no version comes after it")]
+    LastVersion,
+    #[error(transparent)]
+    Durable(#[from] DurableError),
+}
+
+/// What `schedule.json` of a mailbox gave.
+#[derive(Debug)]
+pub(crate) enum StoredSchedule {
+    /// The mailbox has no schedule, so it has no work.
+    Absent,
+    Present(Box<Schedule>),
+}
+
+/// Reads the schedule of the mailbox `id` in the folder `root`. It creates nothing and takes no
+/// lock.
+pub(crate) fn stored_schedule(
+    root: &Path,
+    id: &MailboxId,
+    budget: &mut Budget,
+) -> Result<StoredSchedule, MailboxError> {
+    match Schedule::read(&Mailbox::at(root, id).folder, budget) {
+        Err(ScheduleError::Record(RecordError::Missing)) => Ok(StoredSchedule::Absent),
+        schedule => Ok(StoredSchedule::Present(Box::new(schedule?))),
+    }
+}
+
+/// The one record that decides when a mailbox has work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Schedule {
+    layout:                       u64,
+    /// It grows by one on each commit.
+    pub(super) version:           u64,
+    /// The version of the index that belongs to this schedule. Another version in `index.json`
+    /// shows that a writer stopped between the two files.
+    pub(super) index_version:     u64,
+    /// The transfer of a recipient changes it. It has no link to the staff record.
+    pub(super) writer_generation: u64,
+    /// The number of receipt pages of each group. The page of a message comes from it, so it stays
+    /// the same for the life of the mailbox.
+    pub(super) receipt_pages:     NonZeroU64,
+    /// The start of the interval that collects routine mail. It is absent with no routine mail.
+    pub(super) batch_start:       Option<Timestamp>,
+    pub(super) last_user_prompt:  Option<Timestamp>,
+    pub(super) prompt_holds:      Vec<PromptHold>,
+    pub(super) deadlines:         Deadlines,
+    pub(crate) wake:              Option<ArmedWake>,
+    pub(super) reservations:      Vec<Reservation>,
+    pub(super) counts:            Counts,
+    pub(super) cleanup_position:  CleanupPosition,
+    pub(super) notices:           Vec<Notice>,
+}
+
+impl Schedule {
+    /// The schedule of a mailbox with no mail, an index of version `index_version` and
+    /// `receipt_pages` pages in each group of receipts.
+    pub(super) fn first(index_version: u64, receipt_pages: NonZeroU64) -> Self {
+        Self {
+            layout: LAYOUT,
+            version: index_version,
+            index_version,
+            writer_generation: 1,
+            receipt_pages,
+            batch_start: None,
+            last_user_prompt: None,
+            prompt_holds: Vec::new(),
+            deadlines: Deadlines::default(),
+            wake: None,
+            reservations: Vec::new(),
+            counts: Counts::default(),
+            cleanup_position: CleanupPosition::Complete,
+            notices: Vec::new(),
+        }
+    }
+
+    pub(super) fn read(folder: &Path, budget: &mut Budget) -> Result<Self, ScheduleError> {
+        let bytes = record::read_bytes(&folder.join(SCHEDULE_FILE), SCHEDULE_LIMITS, budget)?;
+        // A newer layout can have other fields and a larger shape, so its number comes first and
+        // has only the limit of the bytes.
+        let LayoutRecord { layout } = serde_json::from_slice(&bytes)
+            .map_err(JsonError::from)
+            .map_err(RecordError::from)?;
+        if layout > LAYOUT {
+            return Err(ScheduleError::NewerLayout(layout));
+        }
+        Ok(json_shape::parse(&bytes, SCHEDULE_LIMITS).map_err(RecordError::from)?)
+    }
+
+    /// Refuses a writer that read the generation `held` at its first lock and lost the mailbox to a
+    /// transfer after that.
+    pub(super) const fn require_generation(&self, held: u64) -> Result<(), ScheduleError> {
+        if self.writer_generation > held {
+            return Err(ScheduleError::Superseded {
+                held,
+                stored: self.writer_generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// The time of the first work of any kind.
+    pub(crate) fn earliest_deadline(&self) -> Option<Timestamp> {
+        let Deadlines {
+            delivery,
+            receipt_check,
+            retry,
+            notice,
+            cleanup,
+        } = self.deadlines;
+        [delivery, receipt_check, retry, notice, cleanup]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Keeps the later of the stored prompt time and `at`.
+    pub(super) fn record_prompt(&mut self, at: Timestamp) {
+        self.last_user_prompt = self.last_user_prompt.max(Some(at));
+    }
+
+    /// The end of the quiet period of the waiting routine mail.
+    pub(crate) fn delivery_due(&self, quiet: Duration) -> Option<Timestamp> {
+        self.batch_start
+            .map(|start| {
+                self.last_user_prompt
+                    .map_or(start, |prompt| prompt.max(start))
+            })
+            .map(|start| start.plus(quiet))
+    }
+
+    /// Adds the reservation with its room, and gives the time when its message is due.
+    pub(super) fn reserve(
+        &mut self,
+        reservation: Reservation,
+        quiet: Duration,
+        now: Timestamp,
+    ) -> Timestamp {
+        let due = match reservation.priority {
+            Priority::Urgent => now,
+            Priority::Routine => {
+                self.batch_start.get_or_insert(now);
+                self.delivery_due(quiet).map_or(now, |due| due.max(now))
+            },
+        };
+        keep_earliest(&mut self.deadlines.delivery, due);
+        self.usage(reservation.priority).add(reservation.bytes);
+        self.reservations.push(reservation);
+        due
+    }
+
+    /// The reservations that a repair can end. The others have a notice about an item that stays in
+    /// `pending/`, and they wait for the owner of the mailbox or for a new send of the message.
+    pub(crate) fn open_reservations(&self) -> impl Iterator<Item = &Reservation> {
+        self.reservations.iter().filter(|held| {
+            !self.has_notice(NoticeCondition::Damaged {
+                message: held.id,
+                place:   ItemPlace::Pending,
+            })
+        })
+    }
+
+    /// Removes the reservation of a message that the index has now. The message keeps the room.
+    pub(super) fn take_reservation(&mut self, id: MessageId) -> Option<Reservation> {
+        let position = self.reservations.iter().position(|held| held.id == id)?;
+        Some(self.reservations.remove(position))
+    }
+
+    /// Removes the reservation of a message that never entered. Its room and its part of the
+    /// delivery deadline go with it.
+    pub(super) fn release_reservation(&mut self, id: MessageId, index: &Index, quiet: Duration) {
+        if let Some(Reservation {
+            priority, bytes, ..
+        }) = self.take_reservation(id)
+        {
+            self.usage(priority).remove(bytes);
+            self.restore_delivery(index, quiet);
+        }
+    }
+
+    /// Sets the delivery deadline again after a reservation went away.
+    pub(crate) fn restore_delivery(&mut self, index: &Index, quiet: Duration) {
+        let waits = |priority| {
+            index.oldest_unclaimed(priority).is_some()
+                || self
+                    .open_reservations()
+                    .any(|held| held.priority == priority)
+        };
+        let (routine, urgent) = (waits(Priority::Routine), waits(Priority::Urgent));
+        if !routine {
+            self.batch_start = None;
+        }
+        if !urgent {
+            self.deadlines.delivery = self.delivery_due(quiet);
+        }
+    }
+
+    pub(super) const fn usage(&mut self, priority: Priority) -> &mut Usage {
+        match priority {
+            Priority::Routine => &mut self.counts.routine,
+            Priority::Urgent => &mut self.counts.urgent,
+        }
+    }
+
+    /// Whether a pass comes for work that is due at `due` and that version `version` added. The
+    /// writer of a later wake read that work. A wake whose time is over brings no pass, and a wake
+    /// that is not confirmed can fail to start.
+    pub(super) fn has_wake_for(&self, version: u64, due: Timestamp, now: Timestamp) -> bool {
+        self.wake.as_ref().is_some_and(|wake| {
+            wake.state == WakeState::Confirmed
+                && wake.armed_for >= now
+                && (wake.version >= version || wake.armed_for <= due)
+        })
+    }
+
+    /// Stores the confirmed wake `armed` when no later writer stored a wake, and gives the wake
+    /// that has no use now.
+    pub(super) fn keep_later_wake(&mut self, armed: ArmedWake) -> Option<ArmedWake> {
+        match &self.wake {
+            Some(stored) if stored.version > armed.version => self.unused(armed),
+            _ => self.wake.replace(armed),
+        }
+    }
+
+    /// Gives back the wake `armed`, which has no place in the schedule, when its timer has no use.
+    /// The timer of a stored wake that is not confirmed can fail to start, so `armed` then keeps
+    /// its timer.
+    pub(super) fn unused(&self, armed: ArmedWake) -> Option<ArmedWake> {
+        match &self.wake {
+            Some(ArmedWake {
+                state: WakeState::Starting,
+                ..
+            }) => None,
+            _ => Some(armed),
+        }
+    }
+
+    /// Asks the next pass for a notice about `condition`, one time while the condition continues.
+    pub(super) fn request_notice(
+        &mut self,
+        condition: NoticeCondition,
+        now: Timestamp,
+    ) -> NoticeRequest {
+        if self.has_notice(condition) {
+            return NoticeRequest::Repeated;
+        }
+        self.notices.push(Notice {
+            condition,
+            state: NoticeState::Open,
+        });
+        self.deadlines.notice = Some(now);
+        NoticeRequest::New
+    }
+
+    pub(super) fn has_notice(&self, condition: NoticeCondition) -> bool {
+        self.notices
+            .iter()
+            .any(|notice| notice.condition == condition)
+    }
+
+    /// Forgets the notice about a condition that ended.
+    pub(super) fn clear_notice(&mut self, condition: NoticeCondition) {
+        self.notices.retain(|notice| notice.condition != condition);
+        if self
+            .notices
+            .iter()
+            .all(|notice| notice.state == NoticeState::Sent)
+        {
+            self.deadlines.notice = None;
+        }
+    }
+
+    /// Stores a change that began from `read_version`.
+    pub(super) fn commit(
+        self,
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<Self, ScheduleError> {
+        Self::check(lock, read_version, budget)?;
+        self.store(lock, next_version(read_version)?)
+    }
+
+    /// Stores a change of the index and of the schedule that began from `read_version`.
+    pub(super) fn commit_with_index(
+        self,
+        mut index: Index,
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<(Self, Index), ScheduleError> {
+        Self::check(lock, read_version, budget)?;
+        let version = next_version(read_version)?;
+        index.version = version;
+        let schedule = Self {
+            version,
+            index_version: version,
+            ..self
+        };
+        // Both forms must pass their limits before the first file changes.
+        let index_json = index.to_bytes().map_err(|source| ScheduleError::Limit {
+            file: INDEX_FILE,
+            source,
+        })?;
+        let schedule_json = schedule.to_bytes()?;
+        durable::replace(lock, INDEX_FILE, &index_json)?;
+        durable::replace(lock, SCHEDULE_FILE, &schedule_json)?;
+        Ok((schedule, index))
+    }
+
+    /// Refuses a change that began from an old version.
+    fn check(
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<(), ScheduleError> {
+        let stored = Self::read(lock.folder(), budget)?;
+        if stored.version != read_version {
+            return Err(ScheduleError::Stale {
+                read:   read_version,
+                stored: stored.version,
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes the schedule with `version`.
+    pub(super) fn store(self, lock: &MailboxLock, version: u64) -> Result<Self, ScheduleError> {
+        let schedule = Self { version, ..self };
+        durable::replace(lock, SCHEDULE_FILE, &schedule.to_bytes()?)?;
+        Ok(schedule)
+    }
+
+    fn to_bytes(&self) -> Result<Vec<u8>, ScheduleError> {
+        record::to_bytes(self, SCHEDULE_LIMITS).map_err(|source| ScheduleError::Limit {
+            file: SCHEDULE_FILE,
+            source,
+        })
+    }
+}
+
+/// Keeps the earlier one of a deadline and `at`.
+pub(super) fn keep_earliest(deadline: &mut Option<Timestamp>, at: Timestamp) {
+    *deadline = Some(deadline.map_or(at, |stored| stored.min(at)));
+}
+
+/// The version of the commit after `version`.
+pub(super) fn next_version(version: u64) -> Result<u64, ScheduleError> {
+    version.checked_add(1).ok_or(ScheduleError::LastVersion)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use serde_json::json;
+
+    use super::CleanupPosition;
+    use super::Deadlines;
+    use super::NoticeCondition;
+    use super::Reservation;
+    use super::SCHEDULE_LIMITS;
+    use super::Schedule;
+    use super::Writer;
+    use super::json_shape;
+    use crate::identity::MessageId;
+    use crate::mailbox::constants::DAMAGED_ITEMS;
+    use crate::mailbox::constants::MAILBOX_MESSAGES;
+    use crate::mailbox::damaged::ItemPlace;
+    use crate::mailbox::fixture;
+    use crate::mailbox::fixture::Fixture;
+    use crate::process::Pid;
+
+    /// The longest form of a process start, which macOS gives.
+    const LONGEST_START: &str = "Wed Sep 30 23:59:59 2026";
+
+    #[test]
+    fn a_full_mailbox_has_room_for_each_notice_about_a_damaged_message() {
+        let fixture = Fixture::new();
+        let now = fixture::time("2026-02-28T10:00:00.123456Z");
+        // A message with a reservation has no claim, so it has no notice about a delivery.
+        let largest = Reservation {
+            receipt_page: serde_json::from_value(json!(u64::MAX)).unwrap(),
+            writer: Writer {
+                pid:   Pid::from(u32::MAX),
+                start: serde_json::from_value(json!(LONGEST_START)).unwrap(),
+            },
+            ..fixture::reservation(MessageId::new(), u64::MAX, &fixture.settings)
+        };
+        let mut schedule = Schedule {
+            batch_start: Some(now),
+            last_user_prompt: Some(now),
+            deadlines: Deadlines {
+                delivery:      Some(now),
+                receipt_check: Some(now),
+                retry:         Some(now),
+                notice:        Some(now),
+                cleanup:       Some(now),
+            },
+            cleanup_position: CleanupPosition::After(MessageId::new().to_string()),
+            ..fixture::first_schedule()
+        };
+        schedule.request_notice(NoticeCondition::Full, now);
+        for _ in 0..MAILBOX_MESSAGES {
+            let message = MessageId::new();
+            schedule.reservations.push(Reservation {
+                id: message,
+                ..largest.clone()
+            });
+            let place = ItemPlace::Pending;
+            schedule.request_notice(NoticeCondition::Damaged { message, place }, now);
+        }
+        for _ in 0..DAMAGED_ITEMS {
+            let message = MessageId::new();
+            let place = ItemPlace::Damaged;
+            schedule.request_notice(NoticeCondition::Damaged { message, place }, now);
+        }
+        // The limits of a read apply to the bytes and to the count of values.
+        let bytes = schedule.to_bytes().unwrap();
+        let read: Schedule = json_shape::parse(&bytes, SCHEDULE_LIMITS).unwrap();
+        assert_eq!(read, schedule);
+    }
+}

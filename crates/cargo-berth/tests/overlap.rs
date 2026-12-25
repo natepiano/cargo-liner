@@ -23,7 +23,6 @@ use overlap_fixtures::Output;
 use overlap_fixtures::Path;
 use overlap_fixtures::RUN_ENVIRONMENT;
 use overlap_fixtures::SECOND_RUN;
-use overlap_fixtures::SESSION_ENVIRONMENT;
 use overlap_fixtures::assert_success;
 use overlap_fixtures::berth_command;
 use overlap_fixtures::foreign_worktree;
@@ -52,6 +51,7 @@ pub use std::time::Instant;
 
 pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use cargo_berth_test_support::FixtureCommand as Command;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 pub use cargo_berth_test_support::board_reservation_ids;
 pub use cargo_berth_test_support::is_merge_extent_observation;
 pub use cargo_berth_test_support::reservation_row;

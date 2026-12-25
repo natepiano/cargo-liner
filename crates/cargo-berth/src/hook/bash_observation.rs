@@ -9,11 +9,13 @@ use std::io::Seek;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::constants::BASELINE_FILE;
 use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -25,6 +27,37 @@ use crate::scope::PathCase;
 struct Observation {
     hooked: HashMap<ReservationScopePath, CoordinationRunId>,
     files:  Files,
+}
+
+#[derive(Default)]
+enum BaselineRead {
+    #[default]
+    NotYet,
+    /// No usable baseline existed before the call.
+    Missing,
+    Saved(Observation),
+}
+
+/// The saved files from before a Bash call. Drift can observe one call more than once, and each
+/// observation must compare with these files.
+#[derive(Default)]
+pub(crate) struct PriorBaseline(BaselineRead);
+
+impl PriorBaseline {
+    /// Whether an observation of this call replaced the saved files.
+    pub(crate) const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+
+    /// Keep the files that the first observation read. An edit hook can add marks between two
+    /// observations, so keep the marks of each later read.
+    fn observe(&mut self, saved: Option<Observation>) {
+        match (&mut self.0, saved) {
+            (BaselineRead::NotYet, saved) => {
+                self.0 = saved.map_or(BaselineRead::Missing, BaselineRead::Saved);
+            },
+            (BaselineRead::Saved(before), Some(later)) => before.hooked.extend(later.hooked),
+            (BaselineRead::Saved(_), None) | (BaselineRead::Missing, _) => {},
+        }
+    }
 }
 
 type Files = HashMap<ReservationScopePath, Content>;
@@ -104,16 +137,14 @@ struct Storage(File);
 
 impl Storage {
     fn open(repository: &RepositorySnapshot, create: bool) -> Option<Self> {
-        let path = repository
-            .context()
-            .administrative_directory()
-            .join("cargo-berth-bash.json");
         let file = fs::File::options()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(path)
+            .open(baseline_path(
+                repository.context().administrative_directory(),
+            ))
             .ok()?;
         file.try_lock().ok()?;
         Some(Self(file))
@@ -129,12 +160,31 @@ impl Storage {
     }
 }
 
+fn baseline_path(administrative_directory: &Path) -> PathBuf {
+    administrative_directory.join(BASELINE_FILE)
+}
+
+/// Whether the worktree has a baseline, so that the next call compares only its own files.
+///
+/// A call that discarded its baseline compared nothing, and the next call must check each file.
+pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
+    fs::metadata(baseline_path(administrative_directory))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
 /// Let the next call retry a failed observation or claim.
+///
+/// The removal needs no lock, so it also succeeds while another hook holds the baseline. That hook
+/// then saves its marks or files in the removed file, and the next call finds no baseline.
+///
+/// If the removal fails, the function empties the file, and an empty file is no baseline. If that
+/// also fails, the old baseline stays, and the next call can miss the files of this call.
 pub(crate) fn discard_baseline(directory: &Path) {
-    if let Ok(repository) = RepositorySnapshot::discover(directory)
-        && let Some(storage) = Storage::open(&repository, false)
-    {
-        let _ = storage.0.set_len(0);
+    if let Ok(repository) = RepositorySnapshot::discover(directory) {
+        let path = baseline_path(repository.context().administrative_directory());
+        if fs::remove_file(&path).is_err() {
+            std::mem::drop(File::options().write(true).truncate(true).open(path));
+        }
     }
 }
 
@@ -161,16 +211,23 @@ pub(crate) fn mark_hooked(
 }
 
 /// Publish the new baseline before excluding any paths from drift.
+///
+/// `prior_baseline` keeps the baseline that the first observation of a Bash call read. Each later
+/// observation of the call also compares with it.
 pub(crate) fn unchanged_files(
     repository: &RepositorySnapshot,
     current: &WorkingTreeFingerprint,
+    prior_baseline: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
 ) -> Option<HashSet<ReservationScopePath>> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
+    prior_baseline.observe(saved);
     storage.save(&next)?;
-    let before = saved?;
+    let BaselineRead::Saved(before) = &prior_baseline.0 else {
+        return None;
+    };
     Some(
         next.files
             .into_iter()
@@ -209,11 +266,93 @@ fn snapshot(
     hooked: HashMap<ReservationScopePath, CoordinationRunId>,
 ) -> Observation {
     let mut files = Files::new();
-    for path in current.tracked_paths.iter().chain(&current.untracked_paths) {
+    for path in current.uncommitted_paths() {
         let previous = saved.and_then(|before| before.files.get(path));
         let content = Content::read(&repository.repository_root().join(path.as_str()), previous)
             .unwrap_or(Content::Unknown);
         files.insert(path.clone(), content);
     }
     Observation { hooked, files }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::collections::HashMap;
+    use std::fs;
+
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+
+    use super::BaselineRead;
+    use super::Content;
+    use super::Files;
+    use super::Observation;
+    use super::PriorBaseline;
+    use super::Storage;
+    use crate::git::RepositorySnapshot;
+    use crate::ids::CoordinationRunId;
+
+    #[test]
+    fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
+        let directory = tempfile::tempdir().expect("a scratch repository");
+        let git_init = cargo_berth_test_support::fixture_git_command()
+            .args(["init", "--quiet"])
+            .current_dir(directory.path())
+            .bounded_status()
+            .expect("git should initialize a scratch repository");
+        assert!(git_init.success());
+        let repository =
+            RepositorySnapshot::discover(directory.path()).expect("discover the repository");
+        let baseline = super::baseline_path(repository.context().administrative_directory());
+        fs::write(&baseline, "{}").expect("write the baseline");
+        let mut other_hook = Storage::open(&repository, false).expect("hold the baseline");
+
+        super::discard_baseline(directory.path());
+        other_hook
+            .save(&Observation {
+                hooked: HashMap::new(),
+                files:  Files::new(),
+            })
+            .expect("save the files of the other hook");
+
+        assert!(!baseline.exists());
+    }
+
+    /// An edit hook marks `edited.rs` between two observations of one Bash call. The second read
+    /// also holds the files that the first observation saved.
+    #[test]
+    fn a_later_observation_adds_marks_and_keeps_the_first_files() {
+        let edited = "edited.rs".parse().expect("parse the edited path");
+        let written = "written.rs".parse().expect("parse the written path");
+        let mut prior_baseline = PriorBaseline::default();
+        prior_baseline.observe(Some(Observation {
+            hooked: HashMap::new(),
+            files:  Files::new(),
+        }));
+        prior_baseline.observe(Some(Observation {
+            hooked: HashMap::from([(edited, CoordinationRunId::new())]),
+            files:  Files::from([(written, Content::Absent)]),
+        }));
+        let before = match &prior_baseline.0 {
+            BaselineRead::Saved(before) => Some((before.hooked.len(), before.files.len())),
+            BaselineRead::NotYet | BaselineRead::Missing => None,
+        };
+        assert_eq!(before, Some((1, 0)));
+    }
+
+    #[test]
+    fn a_later_observation_does_not_replace_a_missing_baseline() {
+        let mut prior_baseline = PriorBaseline::default();
+        assert!(!prior_baseline.was_replaced());
+        prior_baseline.observe(None);
+        prior_baseline.observe(Some(Observation {
+            hooked: HashMap::new(),
+            files:  Files::new(),
+        }));
+        assert!(prior_baseline.was_replaced());
+        assert!(matches!(prior_baseline.0, BaselineRead::Missing));
+    }
 }

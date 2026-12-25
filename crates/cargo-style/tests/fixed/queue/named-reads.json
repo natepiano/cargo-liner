@@ -1,0 +1,93 @@
+[
+  {
+    "exit_code": 0,
+    "name": "named-reads-none",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "bd81dc113f531ff9e9991c7d0c1963aa47497538",
+        "rule_pins": {
+          "local:docs/style/legacy.md": "710367532642148b270af00383defc7502842eb5",
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "bd81dc113f531ff9e9991c7d0c1963aa47497538",
+        "unit_tip": "bd81dc113f531ff9e9991c7d0c1963aa47497538"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "named-reads-unrelated",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "5342f39f905c841afad838a1c21ff67034342dca",
+        "rule_pins": {
+          "local:docs/style/legacy.md": "710367532642148b270af00383defc7502842eb5",
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "5342f39f905c841afad838a1c21ff67034342dca",
+        "unit_tip": "5342f39f905c841afad838a1c21ff67034342dca"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/legacy.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "named-reads-named",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "32a27703054acb475f9364580a873b88856a7512",
+        "rule_pins": {
+          "local:docs/style/legacy.md": "710367532642148b270af00383defc7502842eb5",
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "32a27703054acb475f9364580a873b88856a7512",
+        "unit_tip": "32a27703054acb475f9364580a873b88856a7512"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/legacy.md",
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

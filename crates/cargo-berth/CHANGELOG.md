@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An open `release` with the status `evidence_revalidated` and the evidence
+  `not_integrated` has `pending_paths`: the reserved or accepted files that the
+  integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).
 - Refused `check` and `claim` requests append an `overlap_refused` journal
   record naming the requester, the refused paths and each overlapping holder.
   Recording is best effort and leaves the blocked envelope unchanged if the
@@ -42,9 +45,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Record each reservation's local integration target from `claim --target`, the claimant branch's `branch.<name>.cargoBerthTarget` setting, or the repository trunk; `init` pins older claims and `retarget` replaces a live target.
 
+- A `PostToolUse` answer that stops the run names each cause in the new field `berth.stop_causes`, for example `incursion` or `scope_overlap`. A front end reads the field and does not search the text. An answer without a stop omits the field (List 6143).
+
+- A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
+
+- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each complete compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+- `journal-operations.json` has the new field `kept_history`: the kept records and bytes for each rule that keeps history, and the ids of the reservations that keep the most bytes. After the upgrade, a command that can compact makes one new plan if at least 16 MiB are due, also when an older program saved a result. The check for expired history runs at most once per minute, so this can be a later command. A refusal marker prevents this plan until the journal grows by 16 MiB, and a saved result that was not published delays it for at most 10 minutes. An automatic compaction now saves that result before its plan starts. If the command is killed during the plan, the next automatic plan waits 10 minutes, not only until the next check (List 3020).
+
 ### Changed
 
-- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt (List 6127).
+- A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
+
+- Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
+
+- A `git reset` to an earlier commit of the same work keeps the recorded start of that work, also when the reset undoes a merge. Before, the start moved to the kept commit, and a full drift check did not find an undeclared file in the commits before it (List 6206).
+
+- A drift check removes a file from an active reservation when an earlier drift check added it and the file holds no work: no change in the folder, nothing staged, and no commit since the claim or since the start of the work touches it. The removal needs `HEAD` on the branch that the claim recorded. A file that a claim or `cargo-berth check --path` names, a file with an order, delay or override answer, and the last file always stay. The journal gets one `narrow` record with the list of files for each reservation, and the drift answer has the effect `narrowed`. The Bash hook stays quiet about it. A program from before the record `narrow` cannot read a journal that contains it. So each program that uses the repository must know the record (List 6100).
+
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same commits. This includes the check of a merge commit after `git commit`. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
+
+- An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
+
+- The `SessionStart` hook gives the stop of an open incursion only to the worktree that entered the held paths. Before, each session that started or compacted in the repository got it. When no readable worktree holds the entering reservation, each opening session gets a notice without a stop (List 6192).
+
+- `cargo-berth release` returns exit code 0 only when the reservation ended. It returns exit code 8 when the reservation is still open, and exit code 9 when Berth cannot judge the open reservation. Each `release` response states `payload.reservation_state`, and exit code 9 has `payload.cause`. A plain `release` of a reservation that ended before returns exit code 0, or 2 when its target lost the integrated commit. The output contract version is 7.
+
+- `cargo-berth release <id>` ends a reservation with a checkpoint after its worktree is removed, when the target has the saved commit, also through a squash or a rebase. Before, it returned exit code 9. It returns exit code 8 when the target does not have the saved commit or later work of the holder on a reserved file, and it names that work. It returns exit code 9 when Git still lists the worktree or its recorded folder exists. Files without a commit at the last read are named and do not keep the reservation open (List 6218).
+
+- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
+
+- One check reads at most eight holder worktrees at the same time. Before, it started one thread for each holder, and each thread held the Git index of its worktree. In a test repository with 20 holders, the private memory of a Bash hook decreased from 120 MB to 57 MB, and its time increased from 0.26 s to 0.38 s (List 6127).
+
+- An ancestor set of a commit holds one bit for each commit of the loaded history, not a copy of each commit id. This reduces the memory of a command in a repository with many worktrees (List 6127).
+
+- A Bash hook that states an incursion also states each other open incident of its worktree that the reader did not receive. Before, an incident stayed unstated when the hook could not verify it and the agent then entered another file (List 6127).
+
+- A Bash hook states at most five earlier open incidents in one answer, and then the number of the others. It does not state an incident again when a later commit contains the same files. A check that compared no files, because a Git operation started, does not start the quiet state (List 6127).
+
+- A Bash hook discards its file baseline also while another hook holds it. Before, a busy lock kept the baseline, and the next Bash call did not check the same files again (List 6127).
+
+- Drift compares this worktree only with the holders that protect a changed file. Before, it compared the branch of each live holder, and each comparison could wait for a Git process. The answers stay the same, with one exception: when Git cannot compare an unrelated holder, the Bash hook now still gives the `foreign_held_files` list. Before, it left the list out. A `widen` record can also name a different authorization, `existing_answers_cover_every_overlap` and not `no_conflict`. This changes no permission. `drift` and the Bash hook are faster in a repository with many holders (List 6127).
+
+- The Bash hook and the cheap `drift` read the status of another worktree only for the files that they judge: the changed and dirty files of their own worktree and the files that active reservations hold. Before, they read the complete status of each holder worktree. This applies while the recorded merge extent of the holder is current: the same HEAD, the same target commit, the same reservations and the same share for each reservation. In all other cases they read the complete status as before. A changed file of another worktree that they do not judge is recorded later, by the next command with a complete read: the board, `claim`, `release`, the merge gate or `drift --full`. The complete read stays when another worktree reserves a folder, when it is cheaper than the read of the judged files and for a file system that ignores letter case (List 6127).
+
+- A Bash hook or a cheap `drift` judges the file of a claim that another process adds during the call. Before, it used the claims from the start of the call. When a worktree had changed the claimed file, the next edit of that file in the claiming worktree was then not refused. A file that many reservations hold now counts one time for the limits of the status read (List 6127).
+
+- Drift reads the path history of a branch only from the start of the oldest reservation that it judges. Before, it read the complete history of the repository, up to two times in one call. The answers stay the same. Drift still reads the complete history when the limit needs more than 500 commit names. After an amend or a rebase, the read that finds the files of a phase has no limit until the reservations with an old start are released. A commit subject that is not UTF-8 now stops drift only when the commit is in the part that drift reads. `drift` and the Bash hook are faster after a merge and when committed work enters a foreign reservation (List 6127).
+
+- Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
+
+- When a Bash hook compares dirty files with the committed work of other worktrees and a branch has a merge commit, the comparisons share one read of the complete history. Before, each such comparison read it again. The fast search before that read is not shared. It can still read a long linear history for each holder. The answers stay the same (List 6127).
+
+- If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
+
+- A Bash hook states the release and maintenance notices of its second reconciliation also when the first reconciliation had such a notice. Before, it lost them (List 6127).
+
+- When new records name finished work of another worktree, for example after a move of the main branch, each Bash hook loads the saved state two times. The next ordinary command, for example `board` or `claim`, now writes the saved state again if it has at least 256 new records or 256 KiB. Each later Bash hook then loads it one time. Before, this continued until the journal had grown by about a seventh of the saved state. No hook does this write (List 6127).
+
+- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. Only a first-touch claim still loads the complete ledger again. The drift call frees its replay before that claim (List 6127).
+
+- After a new incursion, a Bash hook checks the current incursions from the live state and the history of its own worktree. It does not build the board. A fault that only the board can find does not hide the incursion. Each board command still reports that fault (List 6127).
+
+- Reconciliation does not copy the replay when it has no record to append. Only the board and the merge gate calculate integration constraints. If a Git fact for these constraints is absent, only these two stop (List 6127).
+
+- A Bash hook first reads the live state and the history of its own worktree. It loads more history or the complete state when an answer needs it. This reduces its memory and time in a repository with a long history (List 6127).
+
+- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. A Bash hook that already changed the ledger waits at most 20 seconds. If it cannot finish, it states that. If cargo-berth cannot store its saved state, a Bash hook that ends without a check states that also. An edit waits at most 20 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
+
+- `drift` uses less memory, because copies of the coordination state share their reservations. The hooks and `drift` leave journal compaction to the next ordinary command (List 6127).
+
+- A commit in another worktree during a check does not end its reservation. Before, the check could combine the HEAD from before the commit with the clean files from after it, and then release a reservation with unmerged work. Now the check reads each HEAD again after the files. If a HEAD changed, the reservation, its orders and its last extent stay, and the next command reads the worktree again (List 6191).
+
+- A reservation with a removed worktree does not end while its claim branch has unmerged paths. Before, it ended when the last observation found no work, also if a later commit was on the branch. Now the branch keeps its paths protected, and the alert names the commands that end the reservation (List 6191). If the branch is removed, the last recorded head takes its place (List 5687).
+
+- `sequence` records no order if it did not observe both reservations. `release` refuses a reservation that the repository observation does not contain. Before, it skipped the check of the target branch (List 6127).
+
+- Automatic journal compaction starts only when it can free at least 16 MiB. The count includes superseded merge extent observations and the records of finished reservations older than 24 hours. It leaves out records with no single owner, for example overlap refusals. After a plan or a rewrite, the next plan waits until the count grows by 16 MiB. A rewrite waits at most 250 ms for the ledger lock. It includes records that other commands add during the rewrite, unless one of them names a removed reservation. A compaction that cannot publish its rewrite tries again after 10 minutes, not at the next command. Before, one expired reservation of a few kilobytes started a rewrite of the complete journal, up to once per minute, and the command that wrote the record waited for it. Finished history older than 24 hours now stays in the journal and on the board until 16 MiB can go. `init --compact-journal` still removes all that it can. The first command after an upgrade replays the complete journal once (List 6087).
+
+- Journal compaction uses less memory. It reads the journal one record at a time, keeps only small facts of each record, and frees the first replay before it writes the checkpoint. With a journal of 300 MB, `init --compact-journal` holds the ledger lock for about 0.01 s and not about 0.1 s. It releases the lock while it waits for a checkpoint writer, and it does not repeat a rewrite under the lock for a record that another command was writing. An automatic compaction holds the lock for longer than before, about 0.3 s and not about 0.17 s. The replay checkpoint is now synced to the disk before it replaces the old one, so a power loss cannot leave a damaged checkpoint (List 6127).
+
+- A session finds its reservation when its claim command was ended after the journal record and before the session index was written, for example at a time limit. cargo-berth reads the journal records that the session index does not hold yet. When these records reach 64 KiB, the reader saves the index, so the next commands and hooks do not read them again (List 6180).
+
+- Before `board`, `claim` or `release` ends a reservation as merged, it fetches the upstream of the target branch. All reads of one command share a limit of 5 seconds and never wait for a password. A failed fetch keeps the reservation open, and its `release` gives exit 8 with the reason in `target_unread`. A branch with no upstream keeps the local answer with a line that says so. A refused `check` or `claim` says when a merge is only in the local target branch. `CARGO_BERTH_NO_REMOTE_READ=1` stops all remote reads. A remote branch without a fetch refspec counts as an upstream. A reservation whose holder went to a different branch stays open until the target has the work of the claim branch, and other worktrees cannot edit those files before that. `release` then makes the checkpoint at the tip of the claim branch. If the new branch also has unmerged commits, the work of both branches stays protected, and the checkpoint is at the current commit or, when the claim branch has all the unmerged paths, at its tip. If the worktree is removed, `release` and `resolve --integrated-as` need the commits of both branches on the target. The `key` of the merge extent names the claim branch work in the new optional field `left_branch`. The first command after an upgrade replays the complete journal once (List 5687).
 
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 
@@ -120,11 +202,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
+
+- An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).
+
+- `release` no longer refuses the first checkpoint of a unit because of a file that the unit committed without a reservation. The commit must be on the unit's own line after the claim, and no other unit can own the file. When the release compares the files with the reservations of the unit, its text names each such file. It names no file for a unit that is alone in its worktree, or when it only excludes the work of an earlier reservation. The text also names each other open reservation that holds the file; that reservation does not change. The release still refuses the file when another unit has an open reservation in the same worktree that can hold later work. It also refuses the file when a reservation of another unit ended after the claim and its work is not on the target of this release. The release still refuses the commits that a merge commit brought from a branch that is not on the target. After a fast-forward or a reset to another branch, the commits of that branch count as commits of the unit, because Git does not show who made them. The refusal names each reservation that can own the work. `drift` now names the files that earlier commits changed and that no reservation holds; its exit code does not change. The text of `drift` for a check without a new result no longer says that no changed path is outside the reservation, because that was not always true. The text of `drift` no longer says that it found no new problem before it refuses a second run (List 6233).
+
+- `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
+
+- A command no longer waits without a limit for a process that Git started outside its process group and that holds an output pipe open. The read of the output ends at the time limit of the command, and the error names the command and the held pipe (List 5687).
+
+- Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
+
+- A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
+
+- `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
+
+- After a merge with a conflict, `drift` and the post-commit hook no longer count a file that Git merged by itself as an edit of the unit. A file that is equal to Git's own merge of the two parents adds no scope and enters no other reservation. A hand change in the merge still counts, also in a file without a conflict (List 5954).
+
+- A merge that brings in the finished work of another unit no longer enters the files that a third unit holds. The work is finished when its reservation has a checkpoint and the merge contains that checkpoint. Unfinished work that a unit merges directly, work after the checkpoint and only a part of the finished work still count. The order of the finished work still applies when the merged branch lands (List 5954).
+
+- `release` lets a unit release its work when an older session of the same unit reserved one of the files and both sessions have only plain session IDs. Two plain session IDs count as one unit only when the worktree and the run are both equal. Unit names compare by name, as before. A plain session ID matches a unit name only in the case of List 6268 below (List 5920).
+
+- `release` lets a unit release a phase when the same agent made later claims in the worktree under its plain session ID, not under the work name of the phase. Before, one commit with the work of all these claims stopped each release until the commit was on the target. A claim with only plain session IDs now counts as work of the same unit as a claim under a work name when the same Claude Code session made both claims in one run and one worktree. A claim of another session, another run or another worktree still stops the release (List 6268).
+
+- A session that selects a reservation in another worktree can now use its one active claim in the current worktree when another key of the same unit made the claim. Before, the drift check refused with `session_worktree_mismatch` and checked nothing. Two such claims, or a claim of another unit, still give the refusal. A command with `--reservation` also accepts such a claim. `check --reservation <id>` now selects an active claim of the current worktree in one step, also when the session selects a claim in another worktree. The other claim stays active (List 6158).
+- A claim that a session made under another name before an update of `cargo-berth` now counts too. Before, `session_worktree_mismatch` stayed until such a claim ended, and the drift check checked nothing in that worktree. The first command that needs the earlier claims reads the claim records of the journal and saves them in the session index. Only one process reads them, and a stopped read continues at its last saved position. Until the read is complete, a command makes no decision from an absent claim and gives `contention`. Only the trunk gate of Git still states the mismatch (List 6158).
+
+- A `claim` without an answer now accepts an overlap that a recorded answer already permits in the same worktree, as the edit check does. The answer must name the same path and the same holder, and it must still be valid. A path without such an answer is still refused, unless `default_answer` is set. Before, the refusal told a session to ask for an answer that another session of the worktree had already recorded. A widening no longer records an older overlap without an answer as answered, so the edit check refuses such a path until an answer is recorded. The record that a widening or such a claim keeps of earlier answers gives no permission of its own. So an old record without an answer permits nothing, and the permission of an answer in a reservation ends when that reservation is released. An answer for a path that the reservation already holds is recorded for the worktree, and it stays, as before (List 6158).
+
+- A worktree that Git moved keeps its reservation when another worktree now uses its old folder. Before, the board showed the holder with liveness `unknown`. Now cargo-berth finds the one worktree with the recorded identity, records its new folder and shows its state. If no worktree or more than one worktree has that identity, the state does not change. If the worktree in the old folder has no valid identity, cargo-berth does not search, because it can be the holder itself (List 6097).
+
 - When only older open claims of the same checkout protect the changed paths, the refusal of `release` names each older claim with its phase, each path and each commit one time. It gives the step that completes the release: run `cargo-berth release <id>` when the commits are on the target. The `command` of these findings is that release command. The text no longer asks for a `check` command for each path (List 6025).
 
 - A worktree that Git moved and then locked before the next cargo-berth command keeps its reservation. The board shows the new folder with liveness `unavailable` and no orphan alert. `check` and `claim` refuse a path that this worktree changed. For another reservation's first checkpoint, `release` checks for commits that the locked worktree shares and the target lacks. It refuses the checkpoint if such a commit changed a path the locked worktree claims. This rule excludes a linear checkpoint history that the locked worktree received only through merges. Both rules already applied to locked worktrees that stayed in their original folders (List 6072).
 
-- When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names each changed file that no active claim in that folder covers, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
+- The `PostToolUse` hook no longer reports `session_worktree_mismatch` when the worktree has no dirty file and no new commit, because the refused check has nothing to protect there. A commit is new when no integration branch and no checkpoint of an open reservation contains it. The first dirty file or new commit brings the report back. The edit hook, the gate and the `drift` command refuse as before (List 6158).
+
+- The `PostToolUse` hook also reports no `session_worktree_mismatch` when the only new commits are clean merges, for example of the target branch. A merge with a resolved conflict, another strategy or an added change still brings the report. The first call after such a merge starts one `git merge-tree`, and later calls use its saved answer (List 6158).
+
+- When `git merge-tree` fails or ends at its time limit in this check, the `PostToolUse` hook states `session_worktree_mismatch` and does not start the same merge again for one hour. Before, most later calls in a busy repository waited for it again (List 6158).
+
+- A session no longer gets `session_worktree_mismatch` in a worktree where it holds one active claim under a different name, for example the work name of a phase. Before, the check found such a claim only when the name had the same unit part as the session. A plain session ID and a name such as `<unit>.<date>.<time>` have no common part, so each new phase in a second worktree gave the report. Two such claims in one worktree still give it. A claim that the session index already holds at the update counts only after the next complete replay of the index (List 6158).
+
+- When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names at most 20 changed files that no active claim in that folder covers, then gives the number of the others, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
 
 - When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. A drift never replaces the reservation that the session selects, also with `drift --reservation`. If the session has exactly one active reservation in the current worktree, the `session_worktree_mismatch` refusal names the command that selects it. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).
 
@@ -258,9 +379,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Carried as two independent sets, an answered path stopped matching its own
   incident as soon as an unrelated path added a holder. The `incursion` record now
   writes `blocked_paths`; records in the two-array layout replay unchanged.
+- A checkpoint file that the reservation does not hold stays protected until it is on
+  the integration target. This is also true when another reservation holds the file.
+  Before, a squash or a cherry-pick without the file could end the reservation. The
+  `checkpoint` and `resnapshot` records now keep the names in `accepted_files`. An older
+  binary ignores this field.
+- When the later commits of the unit continue from the protected commit, a second
+  release protects them, also outside the scopes. If it cannot, its message names each
+  changed file that has no protection. The message also names the command that protects
+  the file. A rebase or an amend that drops a change of an accepted file keeps the old
+  checkpoint.
+- A rebase, an amend or a squash after the release can add a file that the reservation
+  does not hold. The `resnapshot` record now names this file in `accepted_files`, and the
+  reservation stays open until the target has the file. This is also true when a rebase
+  puts a later commit below the released commit. A commit that only other reservations of
+  the worktree protect does not add its files. Before, no record named the file, and
+  the reservation could end without it. If Git cannot read the new files, or a file name
+  is not valid, the old checkpoint stays. A `release` from the new commits then names the
+  cause. This version adds no file to a checkpoint that an older version already moved.
+  A second `release` on the same commit also does not add it (List 6281 part 2).
+- `release` ends a reservation when the files of one commit landed in several commits of
+  the target. Before, the reservation stayed open, although the target had each file. An
+  edit of a protected file between these commits still keeps it open. A negative result
+  of an older version stays in use until the target moves. To check again before that,
+  run `cargo-berth release <id>` (List 6281 part 2).
+- A second `release` names HEAD when HEAD has work that is not on the target, and
+  neither HEAD nor the protected commit contains the other. Before, the message did not
+  say that this work has no protection. The refusal for commits that do not continue
+  from the start commit now also names `release --keep-work` and `release --abandon`
+  (List 6281 part 2).
+- The setting `log.showSignature` no longer changes the commit and path lists that
+  cargo-berth reads from `git log` (List 6281 part 2).
+- After the installation of this version, the first command in each repository reads the
+  full journal one time, because the saved state has a new format. Other commands wait
+  for it (List 6281).
+- A hook compares an open incursion by its incident, its paths and its holders, and not
+  by its text. A changed text thus does not state the same incursion again. A new path or
+  a new holder is still stated. After the update, a hook can state an old incident one
+  more time (List 6281).
+- A release that stays open names the accepted files that the target does not have. It
+  also names the command that ends the reservation in each state.
+- A stale outstanding reservation no longer ends as `unchanged_scopes` while the
+  integration target does not have the work of its protected commit. Before, this
+  occurred when the holder worktree was at the target and the claim branch was deleted
+  or reset. Work that landed still ends the reservation, also when the target changed
+  the same file later. `board` and a request at the reservation limit now name each
+  such reservation, its protected commit, and the commands that end it.
+- A `release` can stay open because the target does not have the protected commit. It
+  then also names `resolve --integrated-as`, for work that landed in a different commit.
+  It names `release --abandon` for work that the owner dropped. This command is also for
+  work that later work replaced, when each file of the reservation is on the target with
+  its final content.
+- `release --keep-work` can keep the tip of a claim branch that the holder left with
+  work. It does so only if that tip or the integration target contains HEAD. In each
+  other case it keeps HEAD. The message names the claim branch if it can have work that
+  the ref does not protect.
 - The batched-attribution benchmark no longer sits in the test suite: it timed two
   hand-copied git command lines against each other with a 25ms margin and never
   ran cargo-berth at all.
+- The gate applies an integration order also to work that another branch received
+  before a second release or a rebase replaced the protected tip. Before, that
+  work could reach main ahead of its predecessor without a refusal or a warning.
+  The refusal and the warning name the replaced commit.
+- The `PostToolUse` hook names each reservation whose phase-start commit Git cannot
+  read. It does so also when the same drift check finds an incursion, a collision, a
+  widening or a first touch. Before, the hook left out that reservation, and nothing
+  told the session to restore the commit. Beside an incursion, the `presentation` of
+  `drift --json` now also has the collisions and these reservations.
+- `cargo-berth` never removes the last ref of a commit that has no proof on the
+  integration target. Before, the end of a reservation deleted the refs of its later
+  commits and of its commits from before the claim. A moved HEAD and the end of a plan
+  shrink hold also deleted refs without a proof, and a new checkpoint kept no ref to the
+  old one. Now the commits stay at
+  `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. A commit
+  with a file, or a part of a file, that a later commit removed also stays.
+  `release --keep-work` also keeps the protected commit. `--abandon` and
+  `--retire-orphan` keep no ref. A commit that an earlier version left only at
+  `refs/cargo-berth/reservations/<id>` also gets a ref before `cargo-berth` deletes that
+  one (List 6291).
+- The owner of an ended reservation gets one message when no local branch and no worktree
+  has a commit without a proof. The message names the commit and the commands that get it
+  back or drop it (List 6291).
+- A stale outstanding reservation ends when its protected commit has the content of the
+  start of the work. Before, it stayed open, because no target commit could prove work
+  that does not exist (List 6291).
+- A refusal can name a holder that did not reserve the file, but its saved commit changed
+  it. The refusal then names the `release` command that frees the file (List 6291).
 
 ### Notes
 

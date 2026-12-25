@@ -7,14 +7,12 @@ use std::fs::FileTimes;
 use std::fs::Metadata;
 use std::fs::OpenOptions;
 use std::io::ErrorKind;
-use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -22,6 +20,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::journal_compaction::CompactionPreparation;
+use super::journal_compaction::CompactionRefusal;
 use super::journal_compaction::JournalCompaction;
 use super::journal_compaction::JournalCompactionError;
 use super::journal_compaction::OriginalJournalLock;
@@ -29,14 +28,15 @@ use super::journal_compaction::OriginalJournalLockAttempt;
 use super::journal_compaction::replays_agree;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
+use crate::ledger::constants::COMPACTION_PLAN_VERSION;
+use crate::ledger::constants::COMPACTION_PUBLICATION_LOCK_WAIT;
+use crate::ledger::constants::COMPACTION_PUBLICATION_RETRY_INTERVAL;
 use crate::ledger::constants::HISTORY_COMPACTION_CHECK_FILE_NAME;
 use crate::ledger::constants::HISTORY_COMPACTION_CHECK_INTERVAL;
 use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_FILE_NAME;
 use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_GRACE;
 use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
 use crate::ledger::handle::Ledger;
-use crate::ledger::history::FinishedHistory;
-use crate::ledger::history::HistoryCompactionBasis;
 use crate::ledger::identity;
 use crate::ledger::journal::JournalReplay;
 use crate::ledger::lock::MutationLock;
@@ -57,82 +57,49 @@ struct CompactionRefusalMarker {
     cause:      String,
 }
 
-/// The journal and candidates that produced a history plan with no removable records.
+/// The last automatic compaction of a journal file, which the check file stores. A check file with
+/// other contents stores no attempt.
 #[derive(Debug, Deserialize, Serialize)]
-pub(super) struct HistoryCompactionNoProgress {
-    device:     u64,
-    inode:      u64,
-    end_offset: u64,
-    modified:   SystemTime,
-    basis:      HistoryCompactionBasis,
+struct LastCompactionAttempt {
+    /// The device of the journal file.
+    device:       u64,
+    /// The inode of the journal file.
+    inode:        u64,
+    /// The version of the plan. A saved plan of an older version does not hold back a new plan.
+    #[serde(default)]
+    plan_version: CompactionPlanVersion,
+    /// What the attempt did, which sets when the next attempt of this file can start.
+    result:       LastCompactionResult,
 }
 
-impl HistoryCompactionNoProgress {
-    /// Store a plan only for the complete file it inspected.
-    pub(super) fn for_source(
-        before: &Metadata,
-        after: &Metadata,
-        end_offset: u64,
-        basis: HistoryCompactionBasis,
-    ) -> Option<Self> {
-        let modified = before.modified().ok()?;
-        (before.len() == end_offset
-            && after.len() == end_offset
-            && after.modified().ok()? == modified)
-            .then_some(Self {
-                device: before.dev(),
-                inode: before.ino(),
-                end_offset,
-                modified,
-                basis,
-            })
-    }
+/// The [`COMPACTION_PLAN_VERSION`] of the program that made a plan, the oldest first.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+enum CompactionPlanVersion {
+    /// The program stored no version, because it is older than the first version.
+    #[default]
+    NotStored,
+    /// The program stored this version.
+    Stored(u32),
+}
 
-    /// The bytes appended after the plan, if the journal and candidates still match it.
-    fn covered_growth(
-        &self,
-        journal: &Metadata,
-        candidates: &BTreeSet<ReservationId>,
-        threshold: u64,
-    ) -> Option<u64> {
-        let growth = journal.len().checked_sub(self.end_offset)?;
-        (self.device == journal.dev()
-            && self.inode == journal.ino()
-            && candidates.is_subset(&self.basis.candidates)
-            && growth < threshold
-            && (growth != 0 || journal.modified().ok()? == self.modified))
-            .then_some(growth)
-    }
+impl CompactionPlanVersion {
+    const CURRENT: Self = Self::Stored(COMPACTION_PLAN_VERSION);
+}
 
-    /// Reuse the plan unless an append can remove a root or create a superseded record.
-    fn still_applies(
-        &self,
-        path: &Path,
-        replay: &JournalReplay,
-        candidates: &BTreeSet<ReservationId>,
-        threshold: u64,
-    ) -> Option<bool> {
-        if replay.superseded.droppable_bytes != 0 {
-            return Some(false);
-        }
-        let mut journal = File::open(path).ok()?;
-        let metadata = journal.metadata().ok()?;
-        if metadata.len() != u64::from(replay.end_offset) {
-            return Some(false);
-        }
-        let growth = self.covered_growth(&metadata, candidates, threshold)?;
-        if growth == 0 {
-            return Some(true);
-        }
-        journal.seek(SeekFrom::Start(self.end_offset)).ok()?;
-        let mut appended = Vec::new();
-        journal.take(growth).read_to_end(&mut appended).ok()?;
-        Some(
-            u64::try_from(appended.len()).ok()? == growth
-                && appended.ends_with(b"\n")
-                && self.basis.appends_keep_roots(&appended, replay, candidates),
-        )
-    }
+/// What the last automatic compaction of a journal file did.
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum LastCompactionResult {
+    /// The plan left these removable bytes in the file. Evidence or a dependency can keep history
+    /// that the replay counts. The next plan waits until the counted bytes grow by the compaction
+    /// threshold, also when the kept history becomes removable before that. A plan of an older
+    /// [`CompactionPlanVersion`] does not make it wait.
+    Planned { removable_bytes: u64 },
+    /// The attempt that started at `at` did not end, or it could not publish its rewrite. Each
+    /// attempt stores this result before its plan, so a killed command also leaves it. The next
+    /// attempt waits for [`COMPACTION_PUBLICATION_RETRY_INTERVAL`].
+    NotPublished { at: RecordedAt },
 }
 
 /// A temporary file that a compaction or a replay checkpoint write leaves in the ledger directory.
@@ -195,52 +162,75 @@ impl TryFrom<&str> for TemporaryFile {
     }
 }
 
+/// A compaction that the counts of one replay make due. It does not keep that replay, so the caller
+/// can free it before [`Ledger::compact_due`] replays the journal.
+pub(in crate::ledger) struct DueCompaction {
+    /// The removable bytes that the replay counts.
+    counted_bytes: u64,
+    /// The locked check file of a maintenance check. A compaction outside that check has none.
+    marker:        Option<File>,
+    now:           RecordedAt,
+}
+
 impl Ledger {
-    /// Check for abandoned files and compact the journal when the transaction found work.
-    pub(in crate::ledger) fn maintain_compaction(&self, replay: &JournalReplay) {
-        self.maintain_compaction_with_clock(replay, RecordedAt::now);
+    /// Check for abandoned files, and return the compaction that the transaction made due.
+    pub(in crate::ledger) fn due_compaction(
+        &self,
+        replay: &JournalReplay,
+    ) -> Option<DueCompaction> {
+        self.due_compaction_with_clock(replay, RecordedAt::now)
     }
 
-    fn maintain_compaction_with_clock(
+    fn due_compaction_with_clock(
         &self,
         replay: &JournalReplay,
         now: impl FnOnce() -> RecordedAt,
-    ) {
-        let mut check = self.begin_compaction_check();
+    ) -> Option<DueCompaction> {
+        let check = self.begin_compaction_check();
         if check.is_some() {
             std::mem::drop(self.remove_abandoned_compaction_files());
         }
 
-        let droppable_bytes = replay.superseded.droppable_bytes;
-        if check.is_none() && droppable_bytes < self.compaction_threshold_bytes {
-            return;
+        if check.is_none() && replay.superseded.droppable_bytes < self.compaction_threshold_bytes {
+            return None;
         }
         let now = now();
-        let mut candidates =
-            FinishedHistory::compaction_candidates(replay, &now, &self.paths.repository_root);
-        if droppable_bytes >= self.compaction_threshold_bytes {
-            if check.is_some() || candidates.next().is_none() {
-                std::mem::drop(self.attempt_due_compaction(
-                    droppable_bytes,
-                    replays_agree,
-                    None,
-                    &now,
-                ));
-            }
-        } else if let Some(check) = &mut check {
-            let candidates: BTreeSet<_> = candidates.collect();
-            if !candidates.is_empty() {
-                self.compact_expired_history(check, replay, &candidates, &now);
-            }
+        let expired = replay.finished_history.expired(&now);
+        // Only a maintenance check compacts expired history.
+        if check.is_none() && !expired.is_empty() {
+            return None;
         }
+        let counted_bytes = removable_bytes(replay, &expired);
+        self.compaction_is_due(counted_bytes, &now)
+            .then_some(DueCompaction {
+                counted_bytes,
+                marker: check,
+                now,
+            })
+    }
+
+    /// Do a due compaction. A failure leaves the journal whole, so it never fails the command.
+    pub(in crate::ledger) fn compact_due(&self, due_compaction: DueCompaction) {
+        std::mem::drop(self.attempt_compaction(due_compaction, replays_agree));
+    }
+
+    /// Whether the `counted_bytes` of a replay permit a compaction at `now`.
+    fn compaction_is_due(&self, counted_bytes: u64, now: &RecordedAt) -> bool {
+        counted_bytes >= self.compaction_threshold_bytes
+            && !self.compaction_held_back()
+            && !self.last_attempt_holds_back(counted_bytes, now)
+    }
+
+    /// The path of the check file, which stores the [`LastCompactionAttempt`].
+    fn compaction_check_path(&self) -> PathBuf {
+        self.paths
+            .directory
+            .join(HISTORY_COMPACTION_CHECK_FILE_NAME)
     }
 
     /// Lock the periodic maintenance marker without waiting. Stamp it before expensive work.
     fn begin_compaction_check(&self) -> Option<File> {
-        let checked = self
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        let checked = self.compaction_check_path();
         if fs::metadata(&checked).is_ok_and(|metadata| recently_checked(&metadata)) {
             return None;
         }
@@ -268,71 +258,75 @@ impl Ledger {
         Some(marker)
     }
 
-    /// Use the saved plan if the journal tail and candidates keep its retention roots.
-    fn compact_expired_history(
+    /// Try a due compaction. Store [`LastCompactionResult::NotPublished`] before
+    /// [`Self::prepare_due_compaction`], so that the next commands do not repeat a plan that was
+    /// killed or a rewrite that was not published. A complete plan replaces that result. A failure
+    /// also stores a [`CompactionRefusalMarker`], but not for
+    /// [`CompactionRefusal::IncompleteFinalRecord`]. Another command can be writing that record, so
+    /// it is no defect of the journal.
+    fn attempt_compaction(
         &self,
-        marker: &mut File,
-        replay: &JournalReplay,
-        candidates: &BTreeSet<ReservationId>,
-        now: &RecordedAt,
-    ) {
-        if serde_json::from_reader::<_, HistoryCompactionNoProgress>(&mut *marker).is_ok_and(
-            |plan| {
-                plan.still_applies(
-                    &self.paths.journal,
-                    replay,
-                    candidates,
-                    self.compaction_threshold_bytes,
-                ) == Some(true)
-            },
-        ) {
-            return;
-        }
-        std::mem::drop(self.attempt_due_compaction(
-            self.compaction_threshold_bytes,
-            replays_agree,
-            Some(marker),
-            now,
-        ));
-    }
-
-    /// Try a due compaction without waiting for the mutation lock.
-    fn attempt_due_compaction(
-        &self,
-        droppable_bytes: u64,
+        due_compaction: DueCompaction,
         agree: fn(&JournalReplay, &JournalReplay) -> bool,
-        marker: Option<&mut File>,
-        now: &RecordedAt,
     ) -> Result<Option<JournalCompaction>, JournalCompactionError> {
-        if droppable_bytes < self.compaction_threshold_bytes || self.compaction_held_back() {
-            return Ok(None);
+        let DueCompaction {
+            counted_bytes,
+            mut marker,
+            now,
+        } = due_compaction;
+        if let Ok(journal) = fs::metadata(&self.paths.journal) {
+            std::mem::drop(self.record_last_attempt(
+                marker.as_mut(),
+                &journal,
+                LastCompactionResult::NotPublished { at: now.clone() },
+            ));
         }
-        let compaction = self.prepare_due_compaction(agree, marker, now);
-        if let Err(error) = &compaction {
+        let compaction = self.prepare_due_compaction(counted_bytes, agree, marker.as_mut(), &now);
+        if let Err(error) = &compaction
+            && !matches!(
+                error,
+                JournalCompactionError::Refused(_, CompactionRefusal::IncompleteFinalRecord)
+            )
+        {
             std::mem::drop(self.record_refusal(error));
         }
         compaction
     }
 
-    /// Build and verify the rewrite, then publish it only when the mutation lock and the original
-    /// journal lock are free at once. A held lock gives up this attempt without an error.
+    /// Build and verify the rewrite, then publish it.
+    ///
+    /// The caller must not hold the mutation lock. The wait for that lock ends after
+    /// [`COMPACTION_PUBLICATION_LOCK_WAIT`], and the original journal lock must be free at once. A
+    /// held lock, or a new record that names a removed reservation, gives up this attempt with
+    /// `None`. A plan that frees too few bytes writes no journal. That plan and a published rewrite
+    /// store [`LastCompactionResult::Planned`].
     pub(super) fn prepare_due_compaction(
         &self,
+        counted_bytes: u64,
         agree: fn(&JournalReplay, &JournalReplay) -> bool,
         marker: Option<&mut File>,
         now: &RecordedAt,
     ) -> Result<Option<JournalCompaction>, JournalCompactionError> {
         let repo_instance_id = identity::read_repo_instance_id(&self.paths.repo_instance_id)?;
-        let mut prepared = match self.prepare_compaction(repo_instance_id, agree, now)? {
+        let mut prepared = match self.prepare_compaction(
+            repo_instance_id,
+            agree,
+            now,
+            self.compaction_threshold_bytes,
+        )? {
             CompactionPreparation::Ready(prepared) => prepared,
-            CompactionPreparation::Unchanged(plan) => {
-                if let (Some(marker), Some(plan)) = (marker, plan) {
-                    std::mem::drop(write_history_compaction_plan(marker, &plan));
-                }
+            CompactionPreparation::Unchanged(journal) => {
+                std::mem::drop(self.record_last_attempt(
+                    marker,
+                    &journal,
+                    LastCompactionResult::Planned {
+                        removable_bytes: counted_bytes,
+                    },
+                ));
                 return Ok(Some(JournalCompaction::NothingToCompact));
             },
         };
-        let lock = match MutationLock::acquire(&self.paths.lock, Duration::ZERO) {
+        let lock = match MutationLock::acquire(&self.paths.lock, COMPACTION_PUBLICATION_LOCK_WAIT) {
             Ok(lock) => lock,
             Err(MutationLockError::AcquisitionTimedOut(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
@@ -345,10 +339,47 @@ impl Ledger {
         else {
             return Ok(None);
         };
-        let result =
-            self.publish_compacted(&prepared, original_journal, repo_instance_id, &mut |_| {});
+        self.publish_compacted(&prepared, original_journal, repo_instance_id, &mut |_| {})?;
+        let journal = fs::metadata(&self.paths.journal);
         std::mem::drop(lock);
-        result.map(|()| Some(prepared.result))
+        if let Ok(journal) = journal {
+            let expired = prepared.replay.finished_history.expired(now);
+            std::mem::drop(self.record_last_attempt(
+                marker,
+                &journal,
+                LastCompactionResult::Planned {
+                    removable_bytes: removable_bytes(&prepared.replay, &expired),
+                },
+            ));
+        }
+        Ok(Some(prepared.result.clone()))
+    }
+
+    /// Store the `result` of the last attempt for `journal` in the check file. Without the
+    /// `marker` of a maintenance check, lock the check file here. If another check holds it, store
+    /// nothing.
+    fn record_last_attempt(
+        &self,
+        marker: Option<&mut File>,
+        journal: &Metadata,
+        result: LastCompactionResult,
+    ) -> std::io::Result<()> {
+        let attempt = LastCompactionAttempt {
+            device: journal.dev(),
+            inode: journal.ino(),
+            plan_version: CompactionPlanVersion::CURRENT,
+            result,
+        };
+        if let Some(marker) = marker {
+            return write_last_attempt(marker, &attempt);
+        }
+        let mut marker = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.compaction_check_path())?;
+        marker.try_lock().map_err(std::io::Error::other)?;
+        write_last_attempt(&mut marker, &attempt)
     }
 
     /// Whether a failed automatic compaction of the current journal file holds the next one back:
@@ -367,6 +398,31 @@ impl Ledger {
                     <= marker
                         .end_offset
                         .saturating_add(self.compaction_threshold_bytes)
+        })
+    }
+
+    /// Whether the last attempt for the current journal file holds the next one back at `now`, when
+    /// the replay counts `counted_bytes` as removable.
+    fn last_attempt_holds_back(&self, counted_bytes: u64, now: &RecordedAt) -> bool {
+        let (Ok(marker), Ok(journal)) = (
+            fs::read(self.compaction_check_path()),
+            fs::metadata(&self.paths.journal),
+        ) else {
+            return false;
+        };
+        serde_json::from_slice::<LastCompactionAttempt>(&marker).is_ok_and(|attempt| {
+            attempt.device == journal.dev()
+                && attempt.inode == journal.ino()
+                && match attempt.result {
+                    LastCompactionResult::Planned { removable_bytes } => {
+                        attempt.plan_version >= CompactionPlanVersion::CURRENT
+                            && counted_bytes
+                                < removable_bytes.saturating_add(self.compaction_threshold_bytes)
+                    },
+                    LastCompactionResult::NotPublished { at } => {
+                        at.elapsed_until(now) < COMPACTION_PUBLICATION_RETRY_INTERVAL
+                    },
+                }
         })
     }
 
@@ -417,6 +473,18 @@ impl Ledger {
     }
 }
 
+/// An estimate of the journal bytes that a compaction frees. No record counts two times. The count
+/// reads only the replay, so that a check below the threshold starts no Git process.
+///
+/// A compaction can free fewer bytes, because evidence or a dependency keeps some of the `expired`
+/// reservations. It can also free more bytes, because the count leaves out each record with no
+/// single owner, for example an overlap refusal or an answer without a reservation.
+pub(super) fn removable_bytes(replay: &JournalReplay, expired: &BTreeSet<ReservationId>) -> u64 {
+    replay.superseded.droppable_bytes
+        + replay.superseded.bytes_named_only_by(expired)
+        + replay.finished_history.record_bytes_of(expired)
+}
+
 /// Whether the last maintenance check still prevents a new check.
 fn recently_checked(metadata: &Metadata) -> bool {
     metadata.len() != 0
@@ -427,11 +495,8 @@ fn recently_checked(metadata: &Metadata) -> bool {
             .is_some_and(|elapsed| elapsed < HISTORY_COMPACTION_CHECK_INTERVAL)
 }
 
-fn write_history_compaction_plan(
-    marker: &mut File,
-    plan: &HistoryCompactionNoProgress,
-) -> std::io::Result<()> {
-    let contents = serde_json::to_vec(plan)?;
+fn write_last_attempt(marker: &mut File, attempt: &LastCompactionAttempt) -> std::io::Result<()> {
+    let contents = serde_json::to_vec(attempt)?;
     marker.seek(SeekFrom::Start(0))?;
     marker.write_all(&contents)?;
     marker.set_len(u64::try_from(contents.len()).map_err(std::io::Error::other)?)
@@ -462,87 +527,181 @@ pub(in crate::ledger) fn remove_refusal(path: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
     use std::fs::File;
     use std::fs::FileTimes;
+    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
+    use std::panic;
+    use std::panic::AssertUnwindSafe;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
     use std::time::Instant;
     use std::time::SystemTime;
 
+    use serde::Deserialize;
     use serde_json::Value;
     use uuid::Uuid;
 
     use super::CompactionRefusalMarker;
+    use super::DueCompaction;
+    use super::LastCompactionAttempt;
+    use super::LastCompactionResult;
+    use super::removable_bytes;
+    use super::remove_refusal;
     use super::replays_agree;
-    use crate::ids::ProjectionGeneration;
+    use crate::ids::EventId;
     use crate::ids::RecordedAt;
+    use crate::ids::ReservationId;
     use crate::ledger::ClaimHeadSnapshot;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;
     use crate::ledger::compaction::journal_compaction::CompactionRefusal;
     use crate::ledger::compaction::journal_compaction::JournalCompaction;
     use crate::ledger::compaction::journal_compaction::JournalCompactionError;
-    use crate::ledger::constants::HISTORY_COMPACTION_CHECK_FILE_NAME;
+    use crate::ledger::constants::COMPACTION_PLAN_VERSION;
+    use crate::ledger::constants::COMPACTION_PUBLICATION_RETRY_INTERVAL;
     use crate::ledger::constants::HISTORY_COMPACTION_CHECK_INTERVAL;
     use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_FILE_NAME;
     use crate::ledger::constants::JOURNAL_COMPACTION_TEMPORARY_GRACE;
     use crate::ledger::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::handle::Ledger;
-    use crate::ledger::history::FinishedHistory;
     use crate::ledger::journal::Journal;
+    use crate::ledger::journal::JournalEvent;
     use crate::ledger::journal::JournalOperation;
     use crate::ledger::journal::JournalReplay;
     use crate::ledger::lock::MutationLock;
+    use crate::test_work::WorkCounter;
 
     /// How long the test's original journal lock holder waits for its release. A compaction that
     /// waited for that lock would take this long.
     const JOURNAL_LOCK_HOLD_LIMIT: Duration = Duration::from_secs(5);
 
+    impl Ledger {
+        /// Compact the journal when `replay` makes it due, as a transaction does at its end.
+        fn maintain_compaction(&self, replay: &JournalReplay) {
+            self.maintain_compaction_with_clock(replay, RecordedAt::now);
+        }
+
+        fn maintain_compaction_with_clock(
+            &self,
+            replay: &JournalReplay,
+            now: impl FnOnce() -> RecordedAt,
+        ) {
+            if let Some(due_compaction) = self.due_compaction_with_clock(replay, now) {
+                self.compact_due(due_compaction);
+            }
+        }
+
+        /// Try a compaction outside a maintenance check when `counted_bytes` make it due.
+        fn attempt_due_compaction(
+            &self,
+            counted_bytes: u64,
+            agree: fn(&JournalReplay, &JournalReplay) -> bool,
+            marker: Option<File>,
+            now: &RecordedAt,
+        ) -> Result<Option<JournalCompaction>, JournalCompactionError> {
+            if !self.compaction_is_due(counted_bytes, now) {
+                return Ok(None);
+            }
+            self.attempt_compaction(
+                DueCompaction {
+                    counted_bytes,
+                    marker,
+                    now: now.clone(),
+                },
+                agree,
+            )
+        }
+    }
+
+    /// Another command can write a record while an automatic compaction reads the journal without a
+    /// lock. That is no defect, so the next try waits 10 minutes and not for 16 MiB of new records.
+    #[test]
+    fn a_record_in_progress_does_not_hold_compaction_back_like_a_defect()
+    -> Result<(), Box<dyn Error>> {
+        let mut fixture = CompactionFixture::round_trip()?;
+        let droppable = fixtures::superseded_bytes(&fixture.ledger)?;
+        fixture.ledger.compaction_threshold_bytes = droppable;
+        let complete = fixture.journal()?;
+        let journal = &fixture.ledger.paths.journal;
+        File::options()
+            .append(true)
+            .open(journal)?
+            .write_all(b"{\"schema_version\"")?;
+
+        let failed_at = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, &failed_at);
+        assert!(matches!(
+            compaction,
+            Err(JournalCompactionError::Refused(
+                _,
+                CompactionRefusal::IncompleteFinalRecord
+            ))
+        ));
+        assert!(!fixture.ledger.paths.compaction_refusal.exists());
+
+        File::options()
+            .write(true)
+            .open(journal)?
+            .set_len(u64::try_from(complete.len())?)?;
+        let retry_at = failed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, &retry_at)?;
+        assert!(matches!(
+            compaction,
+            Some(JournalCompaction::Compacted { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn history_compaction_throttles_an_unpublished_attempt() -> Result<(), Box<dyn Error>> {
         let (events, _, _) = fixtures::finished_history_events()?;
-        let fixture = CompactionFixture::holding(events)?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        fixture.ledger.compaction_threshold_bytes = 1;
         let ledger = &fixture.ledger;
         let original = fixture.journal()?;
         let replay = Journal::replay_read_only(&ledger.paths.journal)?;
         assert!(
-            FinishedHistory::compaction_candidates(
-                &replay,
-                &RecordedAt::now(),
-                &ledger.paths.repository_root
-            )
-            .next()
-            .is_some()
+            !replay
+                .finished_history
+                .expired(&RecordedAt::now())
+                .is_empty()
         );
         assert_eq!(replay.superseded.droppable_bytes, 0);
 
+        let failed_at = "2020-01-03T00:00:00.000Z".parse::<RecordedAt>()?;
+        let retry_at = failed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
         let holder = MutationLock::acquire(&ledger.paths.lock, Duration::ZERO)?;
-        ledger.maintain_compaction(&replay);
+        ledger.maintain_compaction_with_clock(&replay, || failed_at);
         drop(holder);
 
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        let marker = ledger.compaction_check_path();
         assert!(
             marker.is_file(),
             "a failed publication must start the cooldown"
         );
-        ledger.maintain_compaction(&replay);
+        ledger.maintain_compaction_with_clock(&replay, || retry_at.clone());
         assert_eq!(
             fixture.journal()?,
             original,
-            "a recent attempt must prevent a retry"
+            "a recent check must prevent a retry"
         );
 
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
-        ledger.maintain_compaction(&replay);
+        ledger.maintain_compaction_with_clock(&replay, || retry_at);
         assert!(
             fixture.journal()?.len() < original.len(),
             "history must compact after the cooldown"
@@ -556,32 +715,24 @@ mod tests {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
         history.truncate(2);
         history.extend_from_slice(&events[..rejected]);
-        for (generation, event) in (1_u64..).zip(&mut history) {
-            event.projection_generation = ProjectionGeneration::from(generation);
-        }
+        fixtures::number_generations(&mut history);
         let mut fixture = CompactionFixture::holding(history)?;
         fixture.ledger.compaction_threshold_bytes = 1;
         let ledger = &fixture.ledger;
         let original = fixture.journal()?;
         let replay = Journal::replay_read_only(&ledger.paths.journal)?;
         assert!(
-            FinishedHistory::compaction_candidates(
-                &replay,
-                &RecordedAt::now(),
-                &ledger.paths.repository_root
-            )
-            .next()
-            .is_some()
+            !replay
+                .finished_history
+                .expired(&RecordedAt::now())
+                .is_empty()
         );
         assert!(replay.superseded.droppable_bytes >= ledger.compaction_threshold_bytes);
 
         let holder = ledger
             .begin_compaction_check()
             .ok_or("the marker should be available")?;
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        let marker = ledger.compaction_check_path();
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
         ledger.maintain_compaction(&replay);
         assert_eq!(
@@ -612,98 +763,331 @@ mod tests {
     }
 
     #[test]
-    fn compaction_retries_only_when_history_conditions_change() -> Result<(), Box<dyn Error>> {
-        let (mut events, _, _) = fixtures::finished_history_events()?;
-        events.pop().ok_or("the fixture has a live claim")?;
-        let fixture = CompactionFixture::holding(events)?;
-        let ledger = &fixture.ledger;
+    fn history_below_the_threshold_leaves_the_journal_unread() -> Result<(), Box<dyn Error>> {
+        let (events, expired, live) = fixtures::finished_history_events()?;
+        let mut fixture = CompactionFixture::holding(events)?;
         let original = fixture.journal()?;
-        let replay = Journal::replay_read_only(&ledger.paths.journal)?;
-        ledger.maintain_compaction(&replay);
-        assert_eq!(fixture.journal()?, original);
+        let inode = fs::metadata(&fixture.ledger.paths.journal)?.ino();
+        let marker = fixture.ledger.compaction_check_path();
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let removable = removable_bytes(&replay, &BTreeSet::from([expired]));
 
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
-        let mut saved: Value = serde_json::from_slice(&fs::read(&marker)?)?;
-        assert!(saved.is_object());
-        if let Some(planned_at) = saved.get_mut("planned_at") {
-            *planned_at = serde_json::to_value(SystemTime::UNIX_EPOCH)?;
-        }
-        saved["test_sentinel"] = Value::Bool(true);
-        let saved = serde_json::to_vec(&saved)?;
-        fs::write(&marker, &saved)?;
+        fixture.ledger.compaction_threshold_bytes = removable + 1;
+        fixture.ledger.maintain_compaction(&replay);
+        assert_eq!(fixture.journal()?, original);
+        assert_eq!(fs::metadata(&fixture.ledger.paths.journal)?.ino(), inode);
+        assert_eq!(fs::read(&marker)?, b"null", "make no plan");
+
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
-        ledger.maintain_compaction(&replay);
-        assert_eq!(fs::read(&marker)?, saved, "skip the unchanged plan");
-
-        assert_eq!(fixture.journal()?, original);
+        fixture.ledger.compaction_threshold_bytes = removable;
+        fixture.ledger.maintain_compaction(&replay);
+        assert_eq!(freed_bytes(&fixture, &original)?, removable);
+        let retained = Journal::replay_read_only(&fixture.ledger.paths.journal)?
+            .reservations
+            .map_err(|error| error.to_string())?;
+        assert!(retained.reservation(expired).is_err());
+        assert!(retained.reservation(live).is_ok());
         Ok(())
     }
 
     #[test]
-    fn a_small_append_can_reuse_the_history_plan() -> Result<(), Box<dyn Error>> {
+    fn superseded_records_and_expired_history_share_one_threshold() -> Result<(), Box<dyn Error>> {
+        let (mut history, expired, _) = fixtures::finished_history_events()?;
+        let (events, rejected) = fixtures::recent_round_trip_events()?;
+        history.truncate(2);
+        let mut extent = history[0].clone();
+        extent.event_id = EventId::new();
+        extent.operation = fixtures::legacy_extent(expired)?;
+        history.insert(1, extent);
+        history.extend_from_slice(&events[..rejected]);
+        fixtures::number_generations(&mut history);
+        let mut fixture = CompactionFixture::holding(history)?;
+        let original = fixture.journal()?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let removable = removable_bytes(&replay, &BTreeSet::from([expired]));
+        let superseded = replay.superseded.droppable_bytes;
+        assert!(superseded > 0 && superseded < removable);
+
+        fixture.ledger.compaction_threshold_bytes = removable;
+        fixture.ledger.maintain_compaction(&replay);
+        assert_eq!(freed_bytes(&fixture, &original)?, removable);
+        Ok(())
+    }
+
+    #[test]
+    fn kept_history_waits_for_a_threshold_of_new_removable_bytes() -> Result<(), Box<dyn Error>> {
         let (mut events, expired, _) = fixtures::finished_history_events()?;
-        events.pop().ok_or("the fixture has a live claim")?;
-        let fixture = CompactionFixture::holding(events)?;
-        let ledger = &fixture.ledger;
-        let replay = Journal::replay_read_only(&ledger.paths.journal)?;
-        ledger.maintain_compaction(&replay);
-
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
-        let mut saved: Value = serde_json::from_slice(&fs::read(&marker)?)?;
-        assert!(saved.is_object());
-        saved["test_sentinel"] = Value::Bool(true);
-        let saved = serde_json::to_vec(&saved)?;
-        fs::write(&marker, &saved)?;
-        age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
-
-        let operation = JournalOperation::Renew {
-            reservation_id: expired,
-        };
-        fixtures::append(ledger, &operation)?;
-        assert_eq!(
-            fs::read(&marker)?,
-            saved,
-            "reuse the plan while the final record still keeps the same reservation"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn compaction_retries_when_the_final_record_releases_history() -> Result<(), Box<dyn Error>> {
-        let (mut events, _, _) = fixtures::finished_history_events()?;
         let mut live_claim = events.pop().ok_or("the fixture has a live claim")?;
-        let fixture = CompactionFixture::holding(events)?;
+        let mut fixture = CompactionFixture::holding(events)?;
         let JournalOperation::Claim { head_snapshot, .. } = &mut live_claim.operation else {
             return Err("expected a live claim".into());
         };
         let (ClaimHeadSnapshot::Branch { head, .. } | ClaimHeadSnapshot::Detached { head }) =
             head_snapshot;
         *head = crate::ledger::test_support::claim_base(fixture.repository.path()).into();
+        let candidates = BTreeSet::from([expired]);
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let threshold = removable_bytes(&replay, &candidates);
+        fixture.ledger.compaction_threshold_bytes = threshold;
         let ledger = &fixture.ledger;
         let inode = fs::metadata(&ledger.paths.journal)?.ino();
-        let replay = Journal::replay_read_only(&ledger.paths.journal)?;
+        let marker = ledger.compaction_check_path();
+
+        // The final record keeps the only candidate.
         ledger.maintain_compaction(&replay);
+        let saved = fs::read(&marker)?;
+        assert_eq!(
+            saved_result(ledger)?,
+            LastCompactionResult::Planned {
+                removable_bytes: threshold,
+            }
+        );
+
+        let renewal = JournalOperation::Renew {
+            reservation_id: expired,
+        };
+        age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
+        fixtures::append(ledger, &renewal)?;
+        assert_eq!(fs::read(&marker)?, saved, "keep the saved plan");
+        fixtures::append(ledger, &live_claim.operation)?;
+        age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
+        ledger.maintain_compaction(&Journal::replay_read_only(&ledger.paths.journal)?);
         assert_eq!(fs::metadata(&ledger.paths.journal)?.ino(), inode);
 
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        let grown = loop {
+            fixtures::append(ledger, &renewal)?;
+            let replay = Journal::replay_read_only(&ledger.paths.journal)?;
+            if removable_bytes(&replay, &candidates) >= 2 * threshold {
+                break replay;
+            }
+        };
         age_file(&marker, HISTORY_COMPACTION_CHECK_INTERVAL)?;
-        fixtures::append(ledger, &live_claim.operation)?;
-        assert_ne!(fs::metadata(&ledger.paths.journal)?.ino(), inode);
+        ledger.maintain_compaction(&grown);
+        assert_ne!(fs::read(&marker)?, saved, "make a new plan");
         Ok(())
     }
 
     #[test]
-    fn a_history_plan_needs_a_new_scan_when_another_reservation_expires()
+    fn kept_history_that_becomes_removable_waits_for_a_threshold_of_new_removable_bytes()
     -> Result<(), Box<dyn Error>> {
+        let (mut events, expired, _) = fixtures::finished_history_events()?;
+        let live_claim = events.pop().ok_or("the fixture has a live claim")?;
+        let mut fixture = CompactionFixture::holding(events.clone())?;
+        let candidates = BTreeSet::from([expired]);
+        let kept = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let threshold = removable_bytes(&kept, &candidates);
+        fixture.ledger.compaction_threshold_bytes = threshold;
+        let ledger = &fixture.ledger;
+        let inode = fs::metadata(&ledger.paths.journal)?.ino();
+        let now = RecordedAt::now();
+        let attempt = |counted| ledger.attempt_due_compaction(counted, replays_agree, None, &now);
+        // Write the same journal file again, with the live claim as its final record.
+        let write_with_live_claim =
+            |history: &[JournalEvent]| -> Result<JournalReplay, Box<dyn Error>> {
+                let mut events = history.to_vec();
+                events.push(live_claim.clone());
+                fixtures::number_generations(&mut events);
+                fixtures::name_repository(&mut events, fixture.repo_instance_id);
+                fs::write(&ledger.paths.journal, fixtures::journal_bytes(&events)?.0)?;
+                Ok(Journal::replay_read_only(&ledger.paths.journal)?)
+            };
+
+        // The final record keeps the only candidate.
+        assert_eq!(
+            attempt(threshold)?,
+            Some(JournalCompaction::NothingToCompact)
+        );
+        assert_eq!(attempt(threshold)?, None, "a plan without a check is saved");
+
+        let removable = write_with_live_claim(&events)?;
+        assert_eq!(removable_bytes(&removable, &candidates), threshold);
+        assert_eq!(attempt(threshold)?, None);
+        assert_eq!(fs::metadata(&ledger.paths.journal)?.ino(), inode);
+
+        let (grown, counted) = loop {
+            let mut renewal = events[0].clone();
+            renewal.event_id = EventId::new();
+            renewal.operation = JournalOperation::Renew {
+                reservation_id: expired,
+            };
+            events.push(renewal);
+            let replay = write_with_live_claim(&events)?;
+            let counted = removable_bytes(&replay, &candidates);
+            if counted >= 2 * threshold {
+                break (fixture.journal()?, counted);
+            }
+        };
+        assert!(matches!(
+            attempt(counted)?,
+            Some(JournalCompaction::Compacted { .. })
+        ));
+        assert_eq!(freed_bytes(&fixture, &grown)?, counted);
+        Ok(())
+    }
+
+    /// A journal whose only expired reservation stays, and its counted bytes. These bytes are also
+    /// the compaction threshold.
+    fn kept_candidate() -> Result<(CompactionFixture, u64), Box<dyn Error>> {
+        let (mut events, expired, _) = fixtures::finished_history_events()?;
+        // Without the live claim, the final record keeps the only candidate.
+        events.pop().ok_or("the fixture has a live claim")?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let counted = removable_bytes(&replay, &BTreeSet::from([expired]));
+        fixture.ledger.compaction_threshold_bytes = counted;
+        Ok((fixture, counted))
+    }
+
+    /// Write `attempt` to the check file for the current journal file, as another program stores
+    /// it. Returns the path of the check file.
+    fn save_attempt(ledger: &Ledger, mut attempt: Value) -> Result<PathBuf, Box<dyn Error>> {
+        let journal = fs::metadata(&ledger.paths.journal)?;
+        attempt["device"] = journal.dev().into();
+        attempt["inode"] = journal.ino().into();
+        let marker = ledger.compaction_check_path();
+        fs::write(&marker, serde_json::to_vec(&attempt)?)?;
+        Ok(marker)
+    }
+
+    /// The result that the check file stores.
+    fn saved_result(ledger: &Ledger) -> Result<LastCompactionResult, Box<dyn Error>> {
+        let saved = fs::read(ledger.compaction_check_path())?;
+        Ok(serde_json::from_slice::<LastCompactionAttempt>(&saved)?.result)
+    }
+
+    /// The last time at which an attempt at `at` that published nothing holds back the next one.
+    fn before_retry(at: &RecordedAt) -> RecordedAt {
+        at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL.saturating_sub(Duration::from_millis(1)))
+    }
+
+    #[test]
+    fn a_saved_plan_of_a_newer_program_holds_back_the_next_plan() -> Result<(), Box<dyn Error>> {
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let marker = save_attempt(
+            ledger,
+            serde_json::json!({
+                "plan_version": COMPACTION_PLAN_VERSION + 1,
+                "result": {"planned": {"removable_bytes": counted}},
+            }),
+        )?;
+        let saved = fs::read(&marker)?;
+        let now = RecordedAt::now();
+
+        assert_eq!(
+            ledger.attempt_due_compaction(counted, replays_agree, None, &now)?,
+            None
+        );
+        assert_eq!(fs::read(&marker)?, saved, "the newer result stays");
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_plan_of_an_older_program_does_not_hold_back_one_new_plan()
+    -> Result<(), Box<dyn Error>> {
+        /// The attempt that an older program reads.
+        #[derive(Deserialize)]
+        struct OlderAttempt {
+            inode:  u64,
+            result: LastCompactionResult,
+        }
+
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let journal = fs::metadata(&ledger.paths.journal)?;
+        let marker = save_attempt(
+            ledger,
+            serde_json::json!({"result": {"planned": {"removable_bytes": counted}}}),
+        )?;
+        let now = RecordedAt::now();
+        let attempt = || ledger.attempt_due_compaction(counted, replays_agree, None, &now);
+
+        assert_eq!(attempt()?, Some(JournalCompaction::NothingToCompact));
+        assert_eq!(attempt()?, None, "the new result holds back the next plan");
+        let older = serde_json::from_slice::<OlderAttempt>(&fs::read(&marker)?)?;
+        assert_eq!(older.inode, journal.ino());
+        assert_eq!(
+            older.result,
+            LastCompactionResult::Planned {
+                removable_bytes: counted,
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_unpublished_attempt_of_an_older_program_delays_the_plan_only_for_the_interval()
+    -> Result<(), Box<dyn Error>> {
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let failed_at = RecordedAt::now();
+        save_attempt(
+            ledger,
+            serde_json::json!({"result": {"not_published": {"at": failed_at}}}),
+        )?;
+        let attempt =
+            |now: RecordedAt| ledger.attempt_due_compaction(counted, replays_agree, None, &now);
+
+        assert_eq!(attempt(before_retry(&failed_at))?, None);
+        assert_eq!(
+            attempt(failed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL))?,
+            Some(JournalCompaction::NothingToCompact)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_marker_prevents_the_new_plan_after_a_plan_of_an_older_program()
+    -> Result<(), Box<dyn Error>> {
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let marker = save_attempt(
+            ledger,
+            serde_json::json!({"result": {"planned": {"removable_bytes": counted}}}),
+        )?;
+        let saved = fs::read(&marker)?;
+        ledger.record_refusal(&JournalCompactionError::Refused(
+            ledger.paths.journal.clone(),
+            CompactionRefusal::ReplayMismatch,
+        ))?;
+        let now = RecordedAt::now();
+        let attempt = || ledger.attempt_due_compaction(counted, replays_agree, None, &now);
+
+        assert_eq!(attempt()?, None);
+        assert_eq!(fs::read(&marker)?, saved, "make no plan");
+        remove_refusal(&ledger.paths.compaction_refusal)?;
+        assert_eq!(attempt()?, Some(JournalCompaction::NothingToCompact));
+        Ok(())
+    }
+
+    #[test]
+    fn a_check_after_a_rewrite_makes_no_plan_for_the_history_that_the_rewrite_kept()
+    -> Result<(), Box<dyn Error>> {
+        let (events, expires, _) = two_finished_histories()?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        let original = fixture.journal()?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let threshold = removable_bytes(&replay, &BTreeSet::from([expires]));
+        fixture.ledger.compaction_threshold_bytes = threshold;
+        let ledger = &fixture.ledger;
+        ledger.maintain_compaction(&replay);
+        assert_eq!(freed_bytes(&fixture, &original)?, threshold);
+
+        let compacted = Journal::replay_read_only(&ledger.paths.journal)?;
+        let now = RecordedAt::now();
+        let counted = removable_bytes(&compacted, &compacted.finished_history.expired(&now));
+        assert!(counted >= threshold, "the final record keeps counted bytes");
+        assert_eq!(
+            ledger.attempt_due_compaction(counted, replays_agree, None, &now)?,
+            None
+        );
+        Ok(())
+    }
+
+    /// Two finished histories of the same size. The final record keeps the second one. Returns the
+    /// first and the second reservation after the events.
+    fn two_finished_histories()
+    -> Result<(Vec<JournalEvent>, ReservationId, ReservationId), Box<dyn Error>> {
         let (mut older, anchored, _) = fixtures::finished_history_events()?;
         older.pop().ok_or("expected a live claim")?;
         let (mut events, expires, _) = fixtures::finished_history_events()?;
@@ -712,17 +1096,29 @@ mod tests {
             event.at = "2020-01-02T00:00:00.000Z".parse()?;
         }
         events.extend(older);
-        for (index, event) in events.iter_mut().enumerate() {
-            event.projection_generation = ProjectionGeneration::from(u64::try_from(index)? + 1);
-        }
+        fixtures::number_generations(&mut events);
+        Ok((events, expires, anchored))
+    }
 
-        let fixture = CompactionFixture::holding(events)?;
+    /// The bytes that the compaction of a journal with the `original` bytes removed.
+    fn freed_bytes(fixture: &CompactionFixture, original: &[u8]) -> Result<u64, Box<dyn Error>> {
+        let freed = original
+            .len()
+            .checked_sub(fixture.journal()?.len())
+            .ok_or("the journal grew")?;
+        Ok(u64::try_from(freed)?)
+    }
+
+    #[test]
+    fn a_history_plan_needs_a_new_scan_when_another_reservation_expires()
+    -> Result<(), Box<dyn Error>> {
+        let (events, expires, anchored) = two_finished_histories()?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        fixture.ledger.compaction_threshold_bytes =
+            removable_bytes(&replay, &BTreeSet::from([expires]));
         let ledger = &fixture.ledger;
-        let marker = ledger
-            .paths
-            .directory
-            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
-        let replay = Journal::replay_read_only(&ledger.paths.journal)?;
+        let marker = ledger.compaction_check_path();
         let original = fixture.journal()?;
         let before_expiry = "2020-01-03T00:00:00.000Z".parse()?;
         ledger.maintain_compaction_with_clock(&replay, || before_expiry);
@@ -858,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn a_due_compaction_skips_a_held_lock_without_waiting() -> Result<(), Box<dyn Error>> {
+    fn a_due_compaction_skips_a_held_lock_after_a_short_wait() -> Result<(), Box<dyn Error>> {
         let mut fixture = CompactionFixture::round_trip()?;
         let droppable = fixtures::superseded_bytes(&fixture.ledger)?;
         fixture.ledger.compaction_threshold_bytes = droppable;
@@ -868,6 +1264,7 @@ mod tests {
             MUTATING_VERB_CONTENTION_TOLERANCE,
         )?;
 
+        let work = WorkCounter::start();
         let started_at = Instant::now();
         let compaction = fixture.ledger.attempt_due_compaction(
             droppable,
@@ -875,8 +1272,9 @@ mod tests {
             None,
             &RecordedAt::now(),
         )?;
-        // A compaction that waited for the lock would spend the whole contention tolerance.
-        assert!(started_at.elapsed() < Duration::from_secs(1));
+        // The contention tolerance of a command is much longer than this limit.
+        assert!(started_at.elapsed() < MUTATING_VERB_CONTENTION_TOLERANCE / 2);
+        assert_eq!(work.finish().mutation_lock_waits, 1);
         assert_eq!(compaction, None);
         assert_eq!(fixture.journal()?, original);
         assert!(!fixture.ledger.paths.compaction_refusal.exists());
@@ -925,6 +1323,102 @@ mod tests {
         Ok(())
     }
 
+    /// A journal with due superseded records, their bytes, and an attempt that a held journal lock
+    /// stopped at `failed_at`. The lock is free again.
+    fn unpublished_attempt(
+        failed_at: &RecordedAt,
+    ) -> Result<(CompactionFixture, u64), Box<dyn Error>> {
+        let mut fixture = CompactionFixture::round_trip()?;
+        let droppable = fixtures::superseded_bytes(&fixture.ledger)?;
+        fixture.ledger.compaction_threshold_bytes = droppable;
+        let holder = File::open(&fixture.ledger.paths.journal)?;
+        holder.lock()?;
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, failed_at)?;
+        assert_eq!(compaction, None);
+        Ok((fixture, droppable))
+    }
+
+    #[test]
+    fn an_unpublished_attempt_holds_back_the_next_one() -> Result<(), Box<dyn Error>> {
+        let failed_at = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let (fixture, droppable) = unpublished_attempt(&failed_at)?;
+        let original = fixture.journal()?;
+
+        let compaction = fixture.ledger.attempt_due_compaction(
+            droppable,
+            replays_agree,
+            None,
+            &before_retry(&failed_at),
+        )?;
+        assert_eq!(compaction, None);
+        assert_eq!(fixture.journal()?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unpublished_attempt_permits_the_next_one_after_the_interval() -> Result<(), Box<dyn Error>>
+    {
+        let failed_at = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let (fixture, droppable) = unpublished_attempt(&failed_at)?;
+
+        let retry_at = failed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, &retry_at)?;
+        assert!(matches!(
+            compaction,
+            Some(JournalCompaction::Compacted { .. })
+        ));
+        assert!(
+            matches!(
+                saved_result(&fixture.ledger)?,
+                LastCompactionResult::Planned { .. }
+            ),
+            "the rewrite replaces the unpublished attempt"
+        );
+        Ok(())
+    }
+
+    /// A killed command runs no code after its plan. The panic of `kill` leaves
+    /// `attempt_compaction` at the same place.
+    #[test]
+    fn a_killed_plan_holds_back_the_next_one_for_the_interval() -> Result<(), Box<dyn Error>> {
+        let mut fixture = CompactionFixture::round_trip()?;
+        let droppable = fixtures::superseded_bytes(&fixture.ledger)?;
+        fixture.ledger.compaction_threshold_bytes = droppable;
+        let ledger = &fixture.ledger;
+        let original = fixture.journal()?;
+        let killed_at = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let kill = |_: &JournalReplay, _: &JournalReplay| -> bool {
+            panic::resume_unwind(Box::new("kill the plan"))
+        };
+
+        let killed = panic::catch_unwind(AssertUnwindSafe(|| {
+            ledger.attempt_due_compaction(droppable, kill, None, &killed_at)
+        }));
+        assert!(killed.is_err(), "the plan must stop before its end");
+        assert_eq!(
+            saved_result(ledger)?,
+            LastCompactionResult::NotPublished {
+                at: killed_at.clone(),
+            }
+        );
+
+        let attempt =
+            |now: RecordedAt| ledger.attempt_due_compaction(droppable, replays_agree, None, &now);
+        assert_eq!(attempt(before_retry(&killed_at))?, None);
+        assert_eq!(fixture.journal()?, original);
+        assert!(matches!(
+            attempt(killed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL))?,
+            Some(JournalCompaction::Compacted { .. })
+        ));
+        Ok(())
+    }
+
     #[test]
     fn a_refused_compaction_waits_for_a_threshold_of_growth() -> Result<(), Box<dyn Error>> {
         let (events, rejected) = fixtures::recent_round_trip_events()?;
@@ -937,7 +1431,13 @@ mod tests {
         let original = fixture.journal()?;
         let disagree = |_: &JournalReplay, _: &JournalReplay| false;
 
-        let refusal = ledger.attempt_due_compaction(droppable, disagree, None, &RecordedAt::now());
+        // Each attempt starts `COMPACTION_PUBLICATION_RETRY_INTERVAL` after the earlier one, so
+        // only a `CompactionRefusalMarker` holds it back.
+        let first = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let second = first.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
+        let third = second.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
+
+        let refusal = ledger.attempt_due_compaction(droppable, disagree, None, &first);
         assert!(
             matches!(
                 refusal,
@@ -953,7 +1453,7 @@ mod tests {
         assert!(!ledger.paths.compaction_refusal.exists());
 
         ledger
-            .attempt_due_compaction(droppable, disagree, None, &RecordedAt::now())
+            .attempt_due_compaction(droppable, disagree, None, &second)
             .err()
             .ok_or("the disagreeing compaction completed")?;
         let refused = fs::metadata(&ledger.paths.journal)?;
@@ -965,7 +1465,7 @@ mod tests {
             (refused.dev(), refused.ino(), refused.len())
         );
         assert_eq!(
-            ledger.attempt_due_compaction(droppable, replays_agree, None, &RecordedAt::now())?,
+            ledger.attempt_due_compaction(droppable, replays_agree, None, &third)?,
             None
         );
         assert_eq!(fixture.journal()?, original);

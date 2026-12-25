@@ -9,17 +9,19 @@ use std::io::Write;
 use serde::Serialize;
 
 use crate::drift::ForeignHeldFiles;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::StopCauses;
 use crate::ids::ReservationScopePath;
-use crate::output::FeedbackEffect;
 use crate::presentation::RenderedOutputBlock;
 
 /// Whether one hook event's response object states that the harness continues.
 pub(super) enum HarnessContinuationStatement<'notice> {
     /// The event can stop the harness, so its response says outright that it does not.
     ///
-    /// The response also states in `berth.stop` whether its feedback tells the run to stop,
-    /// so a front end that can stop a run reads a field instead of matching the prose.
-    Stated(FeedbackEffect, &'notice ForeignHeldFiles),
+    /// The response also states in `berth.stop` whether its feedback tells the run to stop, and
+    /// in `berth.stop_causes` why, so a front end that can stop a run reads fields instead of
+    /// matching the prose.
+    Stated(&'notice FeedbackEffect, &'notice ForeignHeldFiles),
     /// The event can stop nothing, so its response omits a field whose only value is
     /// the default the harness already applies.
     Omitted,
@@ -57,19 +59,19 @@ struct HookContextNoticeDetail<'notice> {
 #[derive(Serialize)]
 struct BerthVerdict<'notice> {
     stop:               bool,
+    /// Every cause of the stop. A notice has none, so its answer omits the field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stop_causes:        Option<&'notice StopCauses>,
     #[serde(skip_serializing_if = "Option::is_none")]
     foreign_held_files: Option<&'notice [ReservationScopePath]>,
 }
 
 impl<'notice> BerthVerdict<'notice> {
-    fn new(effect: FeedbackEffect, foreign_held_files: &'notice ForeignHeldFiles) -> Self {
+    fn new(effect: &'notice FeedbackEffect, foreign_held_files: &'notice ForeignHeldFiles) -> Self {
         Self {
-            stop:               matches!(effect, FeedbackEffect::Stop),
-            foreign_held_files: match foreign_held_files {
-                ForeignHeldFiles::Unavailable => None,
-                ForeignHeldFiles::Unclaimed => Some(&[]),
-                ForeignHeldFiles::Checked(paths) => Some(paths),
-            },
+            stop:               matches!(effect, FeedbackEffect::Stop(_)),
+            stop_causes:        effect.stop_causes(),
+            foreign_held_files: foreign_held_files.checked_files(),
         }
     }
 }
@@ -87,7 +89,7 @@ pub(super) fn write_context_notice(
 ) {
     let berth = match continuation {
         HarnessContinuationStatement::Stated(effect, foreign_held_files) => {
-            Some(BerthVerdict::new(*effect, foreign_held_files))
+            Some(BerthVerdict::new(effect, foreign_held_files))
         },
         HarnessContinuationStatement::Omitted => None,
     };
@@ -114,7 +116,7 @@ pub(super) fn write_quiet_answer(
             hook_event_name,
             additional_context: None,
             berth: Some(BerthVerdict::new(
-                FeedbackEffect::Notice,
+                &FeedbackEffect::Notice,
                 foreign_held_files,
             )),
         },

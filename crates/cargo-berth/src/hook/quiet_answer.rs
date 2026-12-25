@@ -1,50 +1,40 @@
 //! The remembered quiet answer of one hook reader.
 //!
-//! A `PostToolUse` check loads the complete saved reservation state. In a large repository that
-//! costs seconds and hundreds of megabytes after each Bash call, although most calls change
-//! nothing. After a quiet answer this module writes a note with a digest of everything the
-//! answer was made from. When the next call of the same reader finds the same digest, the hook
-//! gives the same quiet answer and loads nothing.
+//! A `PostToolUse` check loads the live reservation state and the history of its worktree, and more
+//! when an answer needs it. In a large repository that costs time and memory after each Bash call,
+//! although most calls change nothing. After a completed check that tells the reader nothing new,
+//! this module writes a note with a digest of the state of this worktree and the list of the
+//! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
+//! the quiet answer with that list again and loads nothing. A `session_worktree_mismatch` that is
+//! repeated, or that has no work to protect, is the one failed check that writes a note, because
+//! the complete check fails in the same way.
+//!
+//! An answer that only repeats what the reader was told also writes a note, also when an incursion
+//! is still open. A new claim, a resolved incursion and a new incident each add a journal record,
+//! and the digest contains the length of the journal, so each of them ends the note.
 //!
 //! The note can only shorten a check. A part that cannot be read, a note that cannot be read
 //! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
-//! what the digest does not contain: the time, and the files of other worktrees.
+//! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
+//! complete check could report a write there at once. The list of the foreign-held files also
+//! depends on the files in the worktree of the holder. With a note, this reader can learn of a
+//! change there up to [`NOTE_LIFETIME`] later, and then the time of the next check is added.
 
 use std::fs;
-use std::fs::Metadata;
-use std::io::ErrorKind;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::Path;
 use std::path::PathBuf;
-use std::time::Duration;
 use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest as _;
-use sha2::Sha256;
 
-use super::told_record;
+use super::bash_observation;
+use super::constants::NOTE_LIFETIME;
+use super::state_digest::StateDigest;
 use super::told_record::HookReader;
-use crate::config::BerthConfig;
-use crate::config::Enrollment;
-use crate::drift;
-use crate::git::RepositorySnapshot;
-use crate::git::WorktreeOperation;
-use crate::git::WorktreeSettlement;
-use crate::ledger;
+use crate::ids::ReservationScopePath;
 use crate::ledger::WorktreeContext;
+use crate::ledger::publication;
 use crate::session;
-
-/// The longest time one quiet answer stands without a complete check.
-const NOTE_LIFETIME: Duration = Duration::from_mins(5);
-/// The directories under the common Git directory that hold branches and remote branches.
-const BRANCH_DIRECTORIES: [&str; 2] = ["refs/heads", "refs/remotes"];
-/// The other common Git files that hold references, in both reference formats.
-const REFERENCE_FILES: [&str; 2] = ["packed-refs", "reftable/tables.list"];
-/// The common Git directory that has one entry for each linked worktree.
-const WORKTREES_DIRECTORY: &str = "worktrees";
 
 /// The state one Bash call is checked against, read before the check starts.
 pub(super) struct ObservedState<'reader> {
@@ -53,15 +43,13 @@ pub(super) struct ObservedState<'reader> {
     digest:           StateDigest,
 }
 
-/// A digest of every input of a quiet answer.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct StateDigest([u8; 32]);
-
 /// The file form of one remembered quiet answer.
 #[derive(Debug, Deserialize, Serialize)]
 struct QuietNote {
-    state:      StateDigest,
-    written_at: SystemTime,
+    digest:             StateDigest,
+    written_at:         SystemTime,
+    /// The dirty files that other units protected at the time of the check.
+    foreign_held_files: Vec<ReservationScopePath>,
 }
 
 impl<'reader> ObservedState<'reader> {
@@ -71,7 +59,8 @@ impl<'reader> ObservedState<'reader> {
     pub(super) fn read(reader: &'reader HookReader) -> Option<Self> {
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
-        let digest = StateDigest::read(reader, &worktree_context)?;
+        let program = std::env::current_exe().ok()?;
+        let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {
             reader,
             worktree_context,
@@ -79,32 +68,38 @@ impl<'reader> ObservedState<'reader> {
         })
     }
 
-    /// Whether this reader got a quiet answer for exactly this state within [`NOTE_LIFETIME`].
-    pub(super) fn has_quiet_answer(&self) -> bool {
+    /// The foreign-held files of the quiet answer that this reader got for exactly this state
+    /// within [`NOTE_LIFETIME`].
+    pub(super) fn quiet_answer(&self) -> Option<Vec<ReservationScopePath>> {
         fs::read(self.note_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
-            .is_some_and(|quiet_note| {
-                quiet_note.state == self.digest
-                    && SystemTime::now()
-                        .duration_since(quiet_note.written_at)
-                        .is_ok_and(|age| age <= NOTE_LIFETIME)
+            .filter(|quiet_note| {
+                quiet_note.digest == self.digest && quiet_note.is_current(SystemTime::now())
             })
+            .map(|quiet_note| quiet_note.foreign_held_files)
     }
 
-    /// Remember a quiet answer when the state did not change while the check ran.
+    /// Remember a quiet answer and its foreign-held files for the state from before the check.
     ///
-    /// A change during the check is not certain to be in the answer, so it gets no note.
-    pub(super) fn remember_quiet_answer(&self) {
-        if StateDigest::read(self.reader, &self.worktree_context) == Some(self.digest) {
-            told_record::publish_record(
-                &self.note_path(),
-                &QuietNote {
-                    state:      self.digest,
-                    written_at: SystemTime::now(),
-                },
-            );
-        }
+    /// A change during the check is not certain to be in the answer. A change that the digest
+    /// covers gives the next call another digest, so this note does not apply to that call. The
+    /// module text names what the digest leaves out. A check that discarded its baseline compared
+    /// no files, so it writes no note, unless it failed with a repeated mismatch.
+    pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
+        publication::publish_record(
+            &self.note_path(),
+            &QuietNote {
+                digest:             self.digest,
+                written_at:         SystemTime::now(),
+                foreign_held_files: foreign_held_files.to_vec(),
+            },
+        );
+    }
+
+    /// Whether the check left a baseline for the next Bash call.
+    pub(super) fn has_baseline(&self) -> bool {
+        bash_observation::has_baseline(self.worktree_context.administrative_directory())
     }
 
     fn note_path(&self) -> PathBuf {
@@ -113,209 +108,40 @@ impl<'reader> ObservedState<'reader> {
     }
 }
 
-impl StateDigest {
-    fn read(reader: &HookReader, worktree_context: &WorktreeContext) -> Option<Self> {
-        let administrative_directory = worktree_context.administrative_directory();
-        if matches!(
-            WorktreeSettlement::observe(administrative_directory),
-            WorktreeSettlement::GitOperationInProgress
-        ) {
-            return None;
-        }
-        let mut state = StateHasher(Sha256::new());
-        state.program()?;
-        state.part(&reader.identity());
-        state.caller(reader, worktree_context)?;
-        state.journal(&worktree_context.journal_path())?;
-        state.part(&fs::read(administrative_directory.join("HEAD")).ok()?);
-        state
-            .part(format!("{:?}", WorktreeOperation::observe(administrative_directory)).as_bytes());
-        state.references(worktree_context.common_git_directory())?;
-        state.changed_files(worktree_context)?;
-        Some(Self(state.0.finalize().into()))
-    }
-}
-
-/// Collects the parts of one [`StateDigest`].
-struct StateHasher(Sha256);
-
-impl StateHasher {
-    /// The length keeps two adjacent parts from reading as one other pair.
-    fn part(&mut self, bytes: &[u8]) {
-        self.0.update(bytes.len().to_le_bytes());
-        self.0.update(bytes);
-    }
-
-    /// A new program can answer the same state in another way.
-    fn program(&mut self) -> Option<()> {
-        let program = std::env::current_exe().and_then(fs::metadata).ok()?;
-        self.identity(&program);
-        Some(())
-    }
-
-    /// The policy, the coordination identity and the lines this reader was already told.
-    fn caller(&mut self, reader: &HookReader, worktree_context: &WorktreeContext) -> Option<()> {
-        let Ok(Enrollment::Enrolled(berth_config)) =
-            BerthConfig::read(&worktree_context.configuration_lookup())
-        else {
-            return None;
-        };
-        self.part(format!("{berth_config:?}").as_bytes());
-        let resolved = ledger::resolve_identity(worktree_context).ok()?;
-        self.part(resolved.worktree_id.to_string().as_bytes());
-        self.part(format!("{:?}", resolved.edit_authorization()).as_bytes());
-        let ledger_directory = worktree_context.ledger_directory();
-        self.path(&reader.told_record_path(&ledger_directory))?;
-        // A refused claim removes the drift fingerprint, so that the next call checks again.
-        let fingerprint = drift::fingerprint_cache_path(
-            worktree_context.common_git_directory(),
-            resolved.worktree_id,
-        );
-        self.part(&[u8::from(fingerprint.try_exists().ok()?)]);
-        Some(())
-    }
-
-    /// The journal only grows, or a rewrite replaces it with a new file.
-    fn journal(&mut self, journal_path: &Path) -> Option<()> {
-        let journal = fs::metadata(journal_path).ok()?;
-        for value in [journal.dev(), journal.ino(), journal.len()] {
-            self.0.update(value.to_le_bytes());
-        }
-        Some(())
-    }
-
-    /// Every branch, remote branch and linked worktree of the repository.
-    fn references(&mut self, common_git_directory: &Path) -> Option<()> {
-        for file in REFERENCE_FILES {
-            self.path(&common_git_directory.join(file))?;
-        }
-        self.path(&common_git_directory.join(WORKTREES_DIRECTORY))?;
-        for directory in BRANCH_DIRECTORIES {
-            self.directory(&common_git_directory.join(directory))?;
-        }
-        Some(())
-    }
-
-    fn directory(&mut self, directory: &Path) -> Option<()> {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
-            Err(_) => return None,
-        };
-        let mut paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        paths.sort();
-        for path in paths {
-            if fs::symlink_metadata(&path).ok()?.is_dir() {
-                self.directory(&path)?;
-            } else {
-                self.part(path.as_os_str().as_bytes());
-                self.path(&path)?;
-            }
-        }
-        Some(())
-    }
-
-    /// Git's status, and the identity of each file it names.
-    ///
-    /// The status alone stays the same when a file that is already dirty changes again.
-    fn changed_files(&mut self, worktree_context: &WorktreeContext) -> Option<()> {
-        let repository = RepositorySnapshot::new(worktree_context.clone());
-        let status = repository.working_tree_status().ok()?;
-        self.part(&status.porcelain);
-        for path in drift::working_tree_changed_paths(status).ok()? {
-            let file = worktree_context.repository_root().join(path.as_str());
-            // A directory here is another repository, and its own time does not show its changes.
-            if fs::symlink_metadata(&file).is_ok_and(|metadata| metadata.is_dir()) {
-                return None;
-            }
-            self.path(&file)?;
-        }
-        Some(())
-    }
-
-    /// The identity of one path, or the fact that nothing has this name.
-    fn path(&mut self, path: &Path) -> Option<()> {
-        match fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                self.0.update([1]);
-                self.identity(&metadata);
-                Some(())
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.0.update([0]);
-                Some(())
-            },
-            Err(_) => None,
-        }
-    }
-
-    /// The status change time moves on each write, also when a tool restores the modified time.
-    fn identity(&mut self, metadata: &Metadata) {
-        self.0.update(metadata.mode().to_le_bytes());
-        for value in [metadata.dev(), metadata.ino(), metadata.len()] {
-            self.0.update(value.to_le_bytes());
-        }
-        for value in [
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ] {
-            self.0.update(value.to_le_bytes());
-        }
+impl QuietNote {
+    /// Whether `now` is within [`NOTE_LIFETIME`] after the check.
+    fn is_current(&self, now: SystemTime) -> bool {
+        now.duration_since(self.written_at)
+            .is_ok_and(|age| age <= NOTE_LIFETIME)
     }
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::expect_used,
-    reason = "tests should panic on unexpected values"
-)]
 mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
-    use sha2::Digest as _;
-    use sha2::Sha256;
-
+    use super::NOTE_LIFETIME;
+    use super::QuietNote;
     use super::StateDigest;
-    use super::StateHasher;
-
-    fn digest(parts: &[&[u8]]) -> StateDigest {
-        let mut state = StateHasher(Sha256::new());
-        for part in parts {
-            state.part(part);
-        }
-        StateDigest(state.0.finalize().into())
-    }
 
     #[test]
-    fn adjacent_parts_do_not_merge() {
-        assert_ne!(digest(&[b"ab", b"c"]), digest(&[b"a", b"bc"]));
-    }
-
-    #[test]
-    fn a_restored_modified_time_still_changes_the_file_identity() {
-        let directory = tempfile::tempdir().expect("a scratch directory");
-        let path = directory.path().join("dirty.rs");
-        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let write = |content: &str| {
-            std::fs::write(&path, content).expect("write the dirty file");
-            std::fs::File::options()
-                .write(true)
-                .open(&path)
-                .and_then(|file| file.set_modified(modified))
-                .expect("set the modified time");
-            let mut state = StateHasher(Sha256::new());
-            state.path(&path).expect("read the file identity");
-            StateDigest(state.0.finalize().into())
+    fn a_quiet_note_is_current_until_the_end_of_its_lifetime() {
+        let written_at = SystemTime::UNIX_EPOCH + NOTE_LIFETIME;
+        let quiet_note = QuietNote {
+            digest: StateDigest::default(),
+            written_at,
+            foreign_held_files: Vec::new(),
         };
-        let before = write("first");
-        std::thread::sleep(Duration::from_millis(20));
 
-        assert_ne!(before, write("other"));
+        assert!(quiet_note.is_current(written_at));
+        assert!(quiet_note.is_current(written_at + NOTE_LIFETIME));
+        assert!(!quiet_note.is_current(written_at + NOTE_LIFETIME + Duration::from_nanos(1)));
+        assert!(!quiet_note.is_current(written_at - Duration::from_nanos(1)));
+
+        // The literal value fixes the documented limit of 5 minutes on purpose.
+        let documented_end = written_at + Duration::from_mins(5);
+        assert!(quiet_note.is_current(documented_end));
+        assert!(!quiet_note.is_current(documented_end + Duration::from_nanos(1)));
     }
 }

@@ -10,6 +10,7 @@ use crate::ids::ReservationId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
+use crate::scope::ScopeContainmentIndex;
 
 /// Every repository fact whose movement can change the branch's merge surface.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -28,6 +29,20 @@ pub(crate) struct MergeExtentKey {
         skip_serializing_if = "HolderMergeExtentCoverage::is_full_holder"
     )]
     pub(crate) reservation_group: HolderMergeExtentCoverage,
+    /// The work of this reservation on a claim branch that the holder left. A holder that returns
+    /// to the branch has a key without this work, so no pass can use the older answer again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) left_branch:       Option<LeftClaimBranch>,
+}
+
+/// The unmerged paths of one reservation on its claim branch while the holder is at another commit.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+pub(crate) struct LeftClaimBranch {
+    /// The tip of the claim branch.
+    #[schemars(with = "String")]
+    pub(crate) tip:    GitObjectId,
+    /// The paths of the reservation that the branch changes and the holder's commit does not have.
+    pub(crate) scopes: ReservationScopeSet,
 }
 
 /// Whether a cached extent covers the holder or depends on sibling shares.
@@ -149,6 +164,13 @@ impl MergeExtent {
         format!("cannot derive merge extent: holder worktree {root} is unavailable")
     }
 
+    /// Name the holder worktree whose HEAD changed while a pass read its files.
+    pub(crate) fn holder_moved(root: &CanonicalWorktreeRoot) -> String {
+        format!(
+            "the HEAD of holder worktree {root} changed while cargo-berth read it; the next command reads it again"
+        )
+    }
+
     /// Return `MergeExtentKey.reservation_group` from the last successful `MergeExtent`
     /// observation.
     pub(crate) const fn holder_coverage(&self) -> &HolderMergeExtentCoverage {
@@ -174,6 +196,29 @@ impl MergeExtent {
                 ..
             } => None,
         }
+    }
+
+    /// The commit that a checkpoint of this work names.
+    ///
+    /// It is the tip of a claim branch that the holder left when all the committed paths are there.
+    /// Otherwise it is the holder's own commit.
+    pub(crate) fn work_tip(&self) -> Option<&GitObjectId> {
+        let key = self.last_observed_key()?;
+        let (Some(left), ReservationProtection::Protected(scopes)) =
+            (&key.left_branch, self.protection())
+        else {
+            return Some(&key.head);
+        };
+        let all_on_left_branch = scopes.as_slice().iter().all(|scope| {
+            left.scopes.as_slice().contains(scope)
+                || key.working_tree.tracked_paths.contains(&scope.path)
+                || key.working_tree.untracked_paths.contains(&scope.path)
+        });
+        Some(if all_on_left_branch {
+            &left.tip
+        } else {
+            &key.head
+        })
     }
 
     /// Normalize a successfully derived surface, admitting an ordinary empty answer.
@@ -246,6 +291,18 @@ impl MergeExtent {
                 ..
             } => ReservationProtection::Protected(scopes),
         }
+    }
+
+    /// Whether this ground protects a path of the given scopes.
+    pub(crate) fn protects_any(&self, scopes: &ReservationScopeSet) -> bool {
+        let ReservationProtection::Protected(protected) = self.protection() else {
+            return false;
+        };
+        let scopes = ScopeContainmentIndex::new(scopes.as_slice().iter());
+        protected
+            .as_slice()
+            .iter()
+            .any(|path| scopes.contains(path))
     }
 
     /// The key of a completed observation that proved emptiness, including through a later failure.

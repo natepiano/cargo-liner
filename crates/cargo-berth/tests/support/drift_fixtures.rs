@@ -1,10 +1,12 @@
 // Shared starting histories and fixture operations.
 
+use cargo_berth_test_support::CONFIGURATION_PATH;
 pub(super) use cargo_berth_test_support::FIRST_RUN;
 pub(super) use cargo_berth_test_support::GitDriver;
 pub(super) use cargo_berth_test_support::OptionalLocks;
 pub(super) use cargo_berth_test_support::RepositoryTemplate;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 pub(super) use cargo_berth_test_support::berth_command;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
@@ -35,7 +37,9 @@ pub(super) use std::process::Output;
 
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::claim_id;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
@@ -45,13 +49,9 @@ pub(super) const BYPASS_ENVIRONMENT: &str = "CARGO_BERTH_BYPASS";
 
 pub(super) const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 
-pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
-
 pub(super) const POST_COMMIT_ENVIRONMENT: &str = "CARGO_BERTH_POST_COMMIT";
 
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 /// Where the holder standing over a widening subject's scopes is, and in what state.
 ///
@@ -133,35 +133,27 @@ pub(super) fn claim(repository_root: &Path, scope: &str, run: &str) -> String {
         .to_owned()
 }
 
-pub(super) fn claim_with_override(
+/// Claim `scope` over another reservation with `overlap_answer`, the `--override` or `--after`
+/// arguments and their `--overlap-why`.
+pub(super) fn claim_with_overlap_answer(
     repository_root: &Path,
     scope: &str,
     run: &str,
-    holder_id: &str,
+    overlap_answer: &[&str],
 ) -> String {
-    let arguments = [
+    let mut arguments = vec![
         "claim",
         scope,
         "--run",
         run,
         "--why",
         "test overlapping work",
-        "--override",
-        holder_id,
-        "--overlap-why",
-        "the shared edit was reviewed",
-        "--json",
     ];
-    let applied = run_berth(repository_root, &arguments);
-    assert!(
-        applied.status.success(),
-        "the override claim failed: {}",
-        String::from_utf8_lossy(&applied.stdout)
-    );
-    json_output(&applied)["payload"]["data"]["reservation_id"]
-        .as_str()
-        .expect("authorized claim should return a reservation id")
-        .to_owned()
+    arguments.extend_from_slice(overlap_answer);
+    arguments.push("--json");
+    let claimed = run_berth(repository_root, &arguments);
+    assert_success(&claimed);
+    claim_id(&claimed)
 }
 
 pub(super) fn post_commit_drift(repository_root: &Path, arguments: &[&str]) -> Output {
@@ -265,7 +257,7 @@ fn build_history_widening_over_an_overlapped_holder(
             );
             let holder_id = claim(repository.path(), "file:shared/held.txt", FIRST_RUN);
             let checkpointed = run_berth(repository.path(), &["release", &holder_id, "--json"]);
-            assert!(checkpointed.status.success());
+            assert_reservation_open(&checkpointed);
             assert_eq!(
                 json_output(&checkpointed)["payload"]["data"]["status"],
                 "checkpointed"
@@ -295,8 +287,17 @@ fn build_history_widening_over_an_overlapped_holder(
         OverlappedHolderStanding::InAnotherWorktreeUnderAPresentedRun => {
             dirty_source(&holder_root, "shared/held.txt");
             let holder_id = claim(&holder_root, "file:shared/held.txt", FIRST_RUN);
-            let subject_id =
-                claim_with_override(repository.path(), "tree:shared", SECOND_RUN, &holder_id);
+            let subject_id = claim_with_overlap_answer(
+                repository.path(),
+                "tree:shared",
+                SECOND_RUN,
+                &[
+                    "--override",
+                    &holder_id,
+                    "--overlap-why",
+                    "the shared edit was reviewed",
+                ],
+            );
             (holder_id, subject_id)
         },
     };
@@ -374,7 +375,7 @@ fn build_released_sibling(destination: &Path) {
     let released_commit =
         commit_entering_path(repository.path(), "shared/held.txt", "released work\n");
     let checkpointed = run_berth(repository.path(), &["release", &released_id, "--json"]);
-    assert!(checkpointed.status.success(), "{checkpointed:?}");
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"

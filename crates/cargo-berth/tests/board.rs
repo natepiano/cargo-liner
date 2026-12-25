@@ -15,6 +15,8 @@ mod integration_parent_reservations;
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 #[path = "support/proof_subject_templates.rs"]
 mod proof_subject_templates;
 use cargo_berth_test_support::DirectorySnapshot;
@@ -23,6 +25,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::deferring_run_scope;
@@ -54,6 +57,7 @@ pub use edges_templates::legacy_negative_state;
 pub use edges_templates::legacy_negative_template;
 pub use edges_templates::retain_release;
 pub use edges_templates::successor_history_state;
+use pause_pipe::PausePipe;
 pub use prepared_lock_tests::ANCESTOR_CHECKPOINT;
 pub use prepared_lock_tests::AncestorProofCommits;
 pub use prepared_lock_tests::CONTENT_CHECKPOINT;
@@ -93,7 +97,6 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use cargo_berth_test_support::FixtureCommand as Command;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -101,6 +104,8 @@ const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 const BOARD_LOCKED_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_BINARY: &str = "git";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+/// The age of a release that finished long before the history audit window.
+const BEFORE_THE_AUDIT_WINDOW: &str = "2020-01-01T00:00:00.000Z";
 /// The rendered report's key for a live merge extent.
 const MERGE_EXTENT_LABEL: &str = "Merge extent";
 /// The rendered report's key for a released reservation's last observed merge extent.
@@ -290,7 +295,7 @@ const BLOCKING_GIT_WRAPPER: &str = r#"#!/bin/sh
 
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "worktree" ] && [ "$3" = "list" ] && [ ! -e "$CARGO_BERTH_TEST_BOARD_SIGNAL" ]; then
     : > "$CARGO_BERTH_TEST_BOARD_SIGNAL"
-    IFS= read -r release < "$CARGO_BERTH_TEST_BOARD_RELEASE"
+    IFS= read -r release < "$CARGO_BERTH_TEST_BOARD_RELEASE" || exit 1
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
@@ -568,7 +573,7 @@ fn assert_board_retains_pending_phase(work: PendingPhaseWork) {
     let second = &claim_phase("file:b.rs", second_name);
     for id in [first, second] {
         let checkpoint = run_berth(&holder, &["release", id, "--json"]);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         assert_eq!(
             json(&checkpoint)["payload"]["data"]["status"],
             "checkpointed"
@@ -652,7 +657,7 @@ fn waiting_successor_lifecycle_and_extents_are_queryable_and_listed_with_its_hol
         &["release", &fixture.successor_id, "--json"],
         SECOND_RUN,
     );
-    assert!(released.status.success());
+    assert_reservation_open(&released);
 
     let complete_board = board_data(fixture.repository.path());
     let waiting = &complete_board["waiting"]["entries"][0];
@@ -896,15 +901,11 @@ fn both_unresolved_overlap_endpoints_are_queryable_and_listed_as_waiting() {
     git(&blocker_root, &["add", "src/lib.rs"]);
     git(&blocker_root, &["commit", "--quiet", "-m", "blocker work"]);
     let blocker_tip = git_stdout(&blocker_root, &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth_with_run(
-            &blocker_root,
-            &["release", &blocker_id, "--json"],
-            FIRST_RUN,
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth_with_run(
+        &blocker_root,
+        &["release", &blocker_id, "--json"],
+        FIRST_RUN,
+    ));
 
     fs::write(deferred_root.join("src/lib.rs"), "pub fn deferred() {}\n")
         .expect("deferred source should write");
@@ -914,15 +915,11 @@ fn both_unresolved_overlap_endpoints_are_queryable_and_listed_as_waiting() {
         &["commit", "--quiet", "-m", "deferred work"],
     );
     let deferred_tip = git_stdout(&deferred_root, &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth_with_run(
-            &deferred_root,
-            &["release", &deferred_id, "--json"],
-            SECOND_RUN,
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth_with_run(
+        &deferred_root,
+        &["release", &deferred_id, "--json"],
+        SECOND_RUN,
+    ));
 
     let complete_board = board_data(repository.path());
     let overlap = &complete_board["unresolved_overlaps"]["entries"][0];
@@ -1020,7 +1017,7 @@ fn outstanding_reservation_report_retains_empty_evidence_when_trunk_is_unreadabl
     git(&holder_root, &["commit", "--quiet", "-m", "holder work"]);
     let protected_tip = git_stdout(&holder_root, &["rev-parse", "HEAD"]);
     let released = run_berth_with_run(&holder_root, &["release", &id, "--json"], FIRST_RUN);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(json_output(&released)["status"], "outstanding");
 
     // Empty the branch without integrating or releasing its outstanding checkpoint.
@@ -1071,7 +1068,7 @@ fn outstanding_reservation_report_retains_protected_evidence_when_trunk_is_unrea
     git(&holder_root, &["commit", "--quiet", "-m", "holder work"]);
     let protected_tip = git_stdout(&holder_root, &["rev-parse", "HEAD"]);
     let released = run_berth_with_run(&holder_root, &["release", &id, "--json"], FIRST_RUN);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(json_output(&released)["status"], "outstanding");
 
     let observed = reservation_report(&reader_root, &id);
@@ -1330,15 +1327,11 @@ fn reservation_lifecycle_query_distinguishes_all_four_states() {
         &["commit", "--quiet", "-m", "checkpointed work"],
     );
     let protected_tip = git_stdout(&checkpoint_root, &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth_with_run(
-            &checkpoint_root,
-            &["release", &checkpointed_id, "--json"],
-            FIRST_RUN,
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth_with_run(
+        &checkpoint_root,
+        &["release", &checkpointed_id, "--json"],
+        FIRST_RUN,
+    ));
     assert_eq!(
         reservation_lifecycle(repository.path(), &checkpointed_id),
         serde_json::json!({
@@ -1628,12 +1621,8 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
     let wrapper_directory = tempdir().expect("git wrapper directory should exist");
     let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
     let signal_path = wrapper_directory.path().join("board-preparation-paused");
-    let release_path = wrapper_directory.path().join("release-board");
-    let fifo = Command::new("mkfifo")
-        .arg(&release_path)
-        .output()
+    let mut pause_pipe = PausePipe::create(wrapper_directory.path().join("release-board"))
         .expect("board release FIFO should create");
-    assert_success(&fifo);
     fs::write(&wrapper_path, BLOCKING_GIT_WRAPPER).expect("blocking wrapper should write");
     let mut permissions = fs::metadata(&wrapper_path)
         .expect("blocking wrapper metadata should read")
@@ -1657,7 +1646,7 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
         .env(REAL_GIT_ENVIRONMENT, git_binary())
         // Exercise preparation races through the explicit command-configuration route.
         .env("CARGO_BERTH_TEST_BOARD_SIGNAL", &signal_path)
-        .env("CARGO_BERTH_TEST_BOARD_RELEASE", &release_path)
+        .env("CARGO_BERTH_TEST_BOARD_RELEASE", pause_pipe.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped()),
@@ -1691,7 +1680,9 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
         .wait_with_output()
         .expect("claim should complete while board preparation is paused");
     assert_success(&claim_output);
-    fs::write(&release_path, b"release\n").expect("board release signal should write");
+    pause_pipe
+        .resume()
+        .expect("board release signal should write");
     let board_output = board
         .wait_with_output()
         .expect("board should complete after release");
@@ -2537,7 +2528,7 @@ fn assert_preserved_board_envelope_fields(
             "verb",
         ]
     );
-    assert_eq!(envelope["output_contract_version"], 6);
+    assert_eq!(envelope["output_contract_version"], 7);
     assert_eq!(envelope["verb"], "board");
     assert_eq!(envelope["status"], "board_ready");
     assert_eq!(envelope["exit_code"], 0);
@@ -3415,11 +3406,10 @@ fn board_git_cost_separates_each_scaling_dimension() {
         &predecessor_root,
         &["commit", "--quiet", "-m", "predecessor work"],
     );
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
 
     let traced = run_board_with_git_trace(repository.path());
     assert!(traced.output.status.success());
@@ -3553,7 +3543,7 @@ fn explicit_release_retains_reserved_dirt_despite_a_discovered_historical_witnes
         &["release", &reservation.reservation_id, "--json"],
         FIRST_RUN,
     );
-    assert!(release.status.success(), "{}", json_output(&release));
+    assert_reservation_open(&release);
     assert_eq!(json_output(&release)["status"], "outstanding");
     assert_eq!(
         json_output(&release)["payload"]["data"]["pending_paths"],
@@ -4889,6 +4879,102 @@ fn the_lost_evidence_alert_waits_for_a_second_pass_to_agree() {
     );
 }
 
+/// A trunk rewrite after the audit window records no loss, because the history is ready for
+/// removal.
+#[test]
+fn work_that_finished_before_the_audit_window_gives_no_lost_evidence_alert() {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    let root = fixture.repository.path();
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    let evidence_before = journal_operation_count_for_reservation(
+        root,
+        "evidence_revalidated",
+        &fixture.reservation_id,
+    );
+
+    // Two passes, because the alert speaks only when a second pass agrees with the first one.
+    for _ in 0..2 {
+        let data = board_data(root);
+        assert_eq!(
+            board_reservation_snapshot(&data, &fixture.reservation_id)["integration_evidence"]["status"]
+                ["status"],
+            "integrated",
+            "the last recorded proof stays: {data:#}"
+        );
+        assert!(
+            lost_integration_evidence_alert(&data, &fixture.reservation_id).is_none(),
+            "old finished work must not be reported lost: {data:#}"
+        );
+    }
+    assert_eq!(
+        journal_operation_count_for_reservation(
+            root,
+            "evidence_revalidated",
+            &fixture.reservation_id
+        ),
+        evidence_before,
+        "a recorded loss would keep the old reservation in the journal"
+    );
+}
+
+/// A loss that the ledger recorded inside the audit window stays visible after the window.
+#[test]
+fn a_loss_recorded_inside_the_audit_window_keeps_its_alert() {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    let root = fixture.repository.path();
+    let deriving = board_data(root);
+    assert!(lost_integration_evidence_alert(&deriving, &fixture.reservation_id).is_none());
+
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    let confirming = board_data(root);
+    assert!(
+        lost_integration_evidence_alert(&confirming, &fixture.reservation_id).is_some(),
+        "the recorded loss must stay reported: {confirming:#}"
+    );
+}
+
+/// An unfinished successor needs the proof of its predecessor, whatever the age of that proof.
+#[test]
+fn old_finished_work_that_an_unfinished_successor_needs_keeps_its_alert() {
+    let fixture = ordered_fixture();
+    let root = fixture.repository.path();
+    checkpoint_predecessor(&fixture);
+    fs::write(root.join("src/lib.rs"), "pub fn predecessor() {}\n")
+        .expect("equivalent trunk source should write");
+    git(root, &["add", "src/lib.rs"]);
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "equivalent trunk witness",
+        ],
+    );
+    board_data(root);
+    assert_eq!(
+        journal_operation_count_for_reservation(root, "release", &fixture.predecessor_id),
+        1
+    );
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    git(
+        root,
+        &["-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD^"],
+    );
+
+    let deriving = board_data(root);
+    assert!(lost_integration_evidence_alert(&deriving, &fixture.predecessor_id).is_none());
+    let confirming = board_data(root);
+    assert!(
+        lost_integration_evidence_alert(&confirming, &fixture.predecessor_id).is_some(),
+        "the successor needs this proof, so its loss must be reported: {confirming:#}"
+    );
+}
+
 /// Work that reached trunk through a merge's second parent stays integrated after the trunk commit
 /// its proof names is amended away. The phase commit fast-forwards into trunk and a push amends it
 /// with an edit outside the reservation; a branch that forked before the phase merges that trunk,
@@ -5101,7 +5187,7 @@ fn release_preserves_checkpoint_when_trunk_rewrites_and_paths_are_unavailable() 
         &["release", &fixture.reservation_id, "--json"],
         &wrapper,
     );
-    assert_success(&released.output);
+    assert_reservation_open(&released.output);
     let answer = json(&released.output);
     assert_eq!(answer["status"], "trunk_rewritten", "{answer}");
     let payload = &answer["payload"]["data"];
@@ -5124,7 +5210,7 @@ fn release_names_pending_paths_when_trunk_was_rewritten() {
         fixture.repository.path(),
         &["release", &fixture.reservation_id, "--json"],
     );
-    assert_success(&output);
+    assert_reservation_open(&output);
     let answer = json(&output);
     assert_eq!(answer["status"], "outstanding", "{answer}");
     assert_eq!(
@@ -5157,7 +5243,7 @@ fn release_names_pending_paths_when_integration_objects_are_unknown() {
     );
     fs::write(root.join("src/lib.rs"), "// pending own work\n").expect("pending work should write");
     let output = run_berth(root, &["release", &fixture.reservation_id, "--json"]);
-    assert_success(&output);
+    assert_reservation_open(&output);
     let answer = json(&output);
     assert_eq!(answer["status"], "outstanding", "{answer}");
     assert_eq!(
@@ -6079,7 +6165,7 @@ fn orphan_alert_fixture() -> OrphanAlertFixture {
     GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "orphan work"]);
     let protected_tip = git_stdout(&holder, &["rev-parse", "HEAD"]);
     let checkpoint = run_berth_with_run(&holder, &["release", &id, "--json"], FIRST_RUN);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -6139,7 +6225,7 @@ fn orphan_recoverability_and_each_observed_git_query_are_explicit() {
         &["release", &reservation_id, "--json"],
         FIRST_RUN,
     );
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     let protected_tip = json_output(&released)["payload"]["data"]["protected_tip"]
         .as_str()
         .expect("checkpoint should report its protected tip")
@@ -7651,7 +7737,7 @@ fn checkpoint_predecessor(fixture: &OrderedFixture) {
         &["release", &fixture.predecessor_id, "--json"],
         FIRST_RUN,
     );
-    assert!(released.status.success());
+    assert_reservation_open(&released);
 }
 
 fn run_board_with_git_trace(repository_root: &Path) -> TracedBoard {

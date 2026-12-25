@@ -28,11 +28,13 @@ mod coordination_identity;
 mod drift;
 mod edge;
 mod exit;
+mod feedback_effect;
 mod gate;
 mod gate_timing;
 mod git;
 mod hook;
 mod ids;
+mod kept_work;
 mod ledger;
 mod output;
 #[cfg(test)]
@@ -43,8 +45,11 @@ mod recovery;
 mod reservation;
 mod scope;
 mod session;
+mod target_upstreams;
 #[cfg(test)]
 mod test_work;
+mod told_incursion;
+mod unconfirmed_merge;
 mod verb;
 mod worktree;
 

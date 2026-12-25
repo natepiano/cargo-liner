@@ -1,5 +1,10 @@
 //! Durable harness-session identity mappings beside the shared journal.
 
+mod compaction_fold;
+mod earlier_claim_reader;
+mod rebind;
+mod reservation_command;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -15,18 +20,16 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use schemars::JsonSchema;
-use serde::Deserialize;
-use serde::Serialize;
-use uuid::Uuid;
-
-mod rebind;
-mod reservation_command;
-
+pub(crate) use compaction_fold::SessionCompactionFold;
+use earlier_claim_reader::EarlierClaimReader;
 pub(crate) use rebind::PhaseDelegation;
 pub(crate) use rebind::RebindReceipt;
 pub(crate) use reservation_command::command_directory;
 pub(crate) use reservation_command::select_owned_reservation;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde::Serialize;
+use uuid::Uuid;
 
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
@@ -43,6 +46,7 @@ use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
+use crate::ledger::SessionJournalTailRead;
 use crate::ledger::WidenCause;
 use crate::ledger::publication;
 use crate::output::EngineAnswerOccasion;
@@ -79,8 +83,12 @@ pub(crate) fn unit_part(name: &str) -> &str {
     }
 }
 
+/// Whether a unit part is a plain session ID, which names no unit.
+pub(crate) fn is_plain_session_id(unit: &str) -> bool { Uuid::parse_str(unit).is_ok() }
+
 #[cfg(test)]
 mod name_tests {
+    use super::is_plain_session_id;
     use super::unit_part;
 
     #[test]
@@ -102,6 +110,18 @@ mod name_tests {
             ("équipe.2026-12-14.12:13:7", "équipe.2026-12-14.12:13:7"),
         ] {
             assert_eq!(unit_part(name), unit, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_plain_session_id_names_no_unit() {
+        for (name, plain) in [
+            ("9ee6e5e4-3643-40d6-a006-ad72b92068ab", true),
+            ("9ee6e5e4-3643-40d6-a006-ad72b92068ab.phase-1", true),
+            ("director", false),
+            ("director.2026-12-14.12:13:07", false),
+        ] {
+            assert_eq!(is_plain_session_id(unit_part(name)), plain, "{name}");
         }
     }
 }
@@ -185,6 +205,11 @@ impl HarnessSessionId {
                 })
                 .unwrap_or(HarnessSessionIdentity::Unavailable),
         }
+    }
+
+    /// The Claude Code session that runs this process, also when the command has another name.
+    fn from_claude_code_environment() -> Option<Self> {
+        std::env::var_os(CLAUDE_CODE_SESSION_ENVIRONMENT).and_then(Self::from_environment_value)
     }
 
     /// Parse one environment variable's value, which must be UTF-8 and a usable id.
@@ -366,7 +391,8 @@ pub(crate) enum SessionMappingVersion {
     Published { device: u64, inode: u64 },
 }
 
-fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
+/// The file that maps each harness session to the reservations it selected and claimed.
+pub(crate) fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
     ledger_directory.join(SessionIdentityStore::FILE_NAME)
 }
 
@@ -478,8 +504,30 @@ struct SessionIdentityStore {
     /// Active reservations claimed by each resolved session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owned_reservations: BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    /// Active reservations that each Claude Code session claimed under another session name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    renamed_claims:     BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    /// Whether `renamed_claims` also holds the claims of an older index.
+    #[serde(default)]
+    earlier_claims:     EarlierClaims,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_position:   Option<SessionJournalPosition>,
+}
+
+/// How much of the journal gave its claim records to the renamed claims of the index.
+///
+/// A program that did not know `SessionIdentityStore::renamed_claims` read the first records of
+/// an older index.
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EarlierClaims {
+    /// The claims of the older program can be missing.
+    #[default]
+    Unread,
+    /// A reader stopped here, and the next reader continues.
+    ReadTo(SessionJournalPosition),
+    /// Every claim record of the journal was read.
+    Read,
 }
 
 #[derive(Serialize)]
@@ -488,6 +536,10 @@ struct SessionEntries<'entries> {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     owned_reservations:
         &'entries BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    renamed_claims:
+        &'entries BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    earlier_claims:     EarlierClaims,
 }
 
 enum SessionReplay {
@@ -496,7 +548,41 @@ enum SessionReplay {
     ExplicitSelections,
 }
 
+/// The claims of a session or its unit under another session name.
+enum OtherNameClaims {
+    /// The index does not hold the claims from before the update yet.
+    NotRead,
+    Read(BTreeMap<ReservationId, CoordinationRunId>),
+}
+
 impl SessionIdentityStore {
+    /// The reservations that other keys of the same unit claimed, for example the key of one
+    /// phase, and those that this session claimed under any other name.
+    fn owned_under_other_names(&self, session: &HarnessSessionId) -> OtherNameClaims {
+        if !self.holds_earlier_claims() {
+            return OtherNameClaims::NotRead;
+        }
+        let unit = unit_part(session.as_str());
+        let claims = self
+            .owned_reservations
+            .iter()
+            .filter(|(key, _)| *key != session)
+            .chain(&self.renamed_claims)
+            .filter(|(key, _)| unit_part(key.as_str()) == unit)
+            .flat_map(|(_, owned)| owned)
+            .map(|(id, run)| (*id, *run))
+            .collect();
+        OtherNameClaims::Read(claims)
+    }
+
+    /// Whether an absent claim proves that the session has none.
+    ///
+    /// An index without a journal position cannot save the progress of a read. It keeps its old
+    /// answers until the next publication gives it a position.
+    const fn holds_earlier_claims(&self) -> bool {
+        matches!(self.earlier_claims, EarlierClaims::Read) || self.journal_position.is_none()
+    }
+
     /// Direct commands retain their selection rules. Replay cannot assume a direct command.
     fn apply_command(&mut self, mut change: SessionMappingChange) {
         if let SessionMappingChange::Select {
@@ -539,14 +625,16 @@ impl SessionIdentityStore {
                 {
                     return;
                 }
-                self.record_ownership(&session, identity, origin);
+                self.record_ownership(&session, identity, &origin);
                 self.identities.insert(session, identity);
             },
             SessionMappingChange::Retire(retired) => {
-                self.owned_reservations.retain(|_, owned| {
-                    owned.retain(|id, _| !retired.contains(id));
-                    !owned.is_empty()
-                });
+                for claims in [&mut self.owned_reservations, &mut self.renamed_claims] {
+                    claims.retain(|_, owned| {
+                        owned.retain(|id, _| !retired.contains(id));
+                        !owned.is_empty()
+                    });
+                }
                 self.identities
                     .retain(|_, identity| !retired.contains(&identity.reservation_id));
             },
@@ -560,11 +648,23 @@ impl SessionIdentityStore {
         &mut self,
         session: &HarnessSessionId,
         identity: SessionReservationIdentity,
-        origin: SelectionOrigin,
+        origin: &SelectionOrigin,
     ) {
-        if matches!(origin, SelectionOrigin::Claim) {
-            self.owned_reservations
-                .entry(session.clone())
+        let SelectionOrigin::Claim {
+            claude_code_session,
+        } = origin
+        else {
+            return;
+        };
+        self.owned_reservations
+            .entry(session.clone())
+            .or_default()
+            .insert(identity.reservation_id, identity.coordination_run_id);
+        if let Some(claimant) = claude_code_session
+            && claimant != session
+        {
+            self.renamed_claims
+                .entry(claimant.clone())
                 .or_default()
                 .insert(identity.reservation_id, identity.coordination_run_id);
         }
@@ -592,10 +692,7 @@ pub(crate) fn other_session_selecting(
     reservation_id: ReservationId,
     issuing_session: &HarnessSessionId,
 ) -> Option<HarnessSessionId> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )
-    .ok()?;
+    let store = SessionIdentityStore::read_current(ledger_directory).ok()?;
     store.identities.into_iter().find_map(|(key, identity)| {
         (&key != issuing_session && identity.reservation_id == reservation_id).then_some(key)
     })
@@ -607,9 +704,7 @@ pub(crate) fn phase_reservation_sessions(
     ledger_directory: &Path,
     coordination_run_id: CoordinationRunId,
 ) -> Result<BTreeMap<ReservationId, Vec<HarnessSessionId>>, SessionIdentityStoreError> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )?;
+    let store = SessionIdentityStore::read_current(ledger_directory)?;
     let mut sessions: BTreeMap<ReservationId, Vec<HarnessSessionId>> = BTreeMap::new();
     for (session, identity) in store.identities {
         if identity.coordination_run_id() == coordination_run_id {
@@ -640,9 +735,7 @@ pub(crate) fn claim_handoff(
     from: ReservationId,
     to: ReservationId,
 ) -> Result<ClaimHandoff, SessionIdentityStoreError> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )?;
+    let store = SessionIdentityStore::read_current(ledger_directory)?;
     let selects = |session: &HarnessSessionId, reservation_id: ReservationId| {
         store
             .identities
@@ -668,12 +761,15 @@ pub(crate) fn claim_handoff(
 pub(crate) enum LocalSessionClaim {
     Unique(SessionReservationIdentity),
     Unproved,
+    /// The index does not hold every claim yet, so an absent claim proves nothing.
+    NotRead,
 }
 
 /// The session index entries for selection across worktrees.
 pub(crate) struct SessionClaims {
-    selected: SessionIdentityLookup,
-    owned:    BTreeMap<ReservationId, CoordinationRunId>,
+    selected:          SessionIdentityLookup,
+    owned:             BTreeMap<ReservationId, CoordinationRunId>,
+    other_name_claims: OtherNameClaims,
 }
 
 impl SessionClaims {
@@ -683,24 +779,32 @@ impl SessionClaims {
         } = HarnessSessionId::from_current_process()
         else {
             return Ok(Self {
-                selected: SessionIdentityLookup::Unavailable,
-                owned:    BTreeMap::new(),
+                selected:          SessionIdentityLookup::Unavailable,
+                owned:             BTreeMap::new(),
+                other_name_claims: OtherNameClaims::Read(BTreeMap::new()),
             });
         };
-        let mut store =
-            SessionIdentityStore::read_for_removal(&identity_mapping_path(ledger_directory))?;
+        let mut store = SessionIdentityStore::read_with_earlier_claims(ledger_directory)?;
         Ok(Self {
-            selected: store.identities.remove(&harness_session_id).map_or(
+            other_name_claims: store.owned_under_other_names(&harness_session_id),
+            selected:          store.identities.remove(&harness_session_id).map_or(
                 SessionIdentityLookup::Unavailable,
                 SessionIdentityLookup::Mapped,
             ),
-            owned:    store
+            owned:             store
                 .owned_reservations
                 .remove(&harness_session_id)
                 .unwrap_or_default(),
         })
     }
 
+    /// Find the one active claim of this session in `worktree_id`.
+    ///
+    /// A claim of the exact session key comes first. Without one, a claim of another key of the
+    /// same unit counts, and so does a claim that this session made under any other name. Two
+    /// claims in `owned`, or two in `other_name_claims`, give [`LocalSessionClaim::Unproved`].
+    /// While another process reads the earlier claims, only a claim of the exact session key gives
+    /// an answer.
     pub(crate) fn local_session_claim(
         &self,
         selected: SessionReservationIdentity,
@@ -710,18 +814,26 @@ impl SessionClaims {
         if !matches!(self.selected, SessionIdentityLookup::Mapped(current) if current == selected) {
             return LocalSessionClaim::Unproved;
         }
-        let mut local = reservations.iter().filter(|reservation| {
-            self.owned.get(&reservation.id()).is_some_and(|run| {
-                reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
-            })
-        });
-        match (local.next(), local.next()) {
-            (Some(claim), None) => LocalSessionClaim::Unique(SessionReservationIdentity::new(
-                claim.actor().run,
-                claim.id(),
-            )),
-            _ => LocalSessionClaim::Unproved,
-        }
+        let local_claim = |owned: &BTreeMap<ReservationId, CoordinationRunId>| {
+            let mut local = reservations.iter().filter(|reservation| {
+                owned.get(&reservation.id()).is_some_and(|run| {
+                    reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
+                })
+            });
+            match (local.next(), local.next()) {
+                (Some(claim), None) => Some(LocalSessionClaim::Unique(
+                    SessionReservationIdentity::new(claim.actor().run, claim.id()),
+                )),
+                (Some(_), Some(_)) => Some(LocalSessionClaim::Unproved),
+                (None, _) => None,
+            }
+        };
+        local_claim(&self.owned).unwrap_or_else(|| match &self.other_name_claims {
+            OtherNameClaims::NotRead => LocalSessionClaim::NotRead,
+            OtherNameClaims::Read(claims) => {
+                local_claim(claims).unwrap_or(LocalSessionClaim::Unproved)
+            },
+        })
     }
 }
 
@@ -760,7 +872,7 @@ pub(crate) fn command_selection_needs_publication(ledger_directory: &Path) -> bo
         return true;
     };
     let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-    !SessionIdentityStore::read_for_removal(&mapping_path).is_ok_and(|store| {
+    !SessionIdentityStore::read_saved(&mapping_path).is_ok_and(|store| {
         store.identities.get(&harness_session_id) == Some(&selected)
             && store
                 .journal_position
@@ -775,8 +887,7 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
     else {
         return FirstTouchSessionReservationMapping::HarnessSessionUnavailable;
     };
-    let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-    SessionIdentityStore::read_for_removal(&mapping_path)
+    SessionIdentityStore::read_current(ledger_directory)
         .ok()
         .and_then(|store| store.identities.get(&harness_session_id).copied())
         .map_or(
@@ -785,7 +896,10 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
         )
 }
 
-/// Republish the existing selection without changing the shared session index.
+/// Republish the existing selection.
+///
+/// The index keeps its bytes when it holds the selection, because a quiet note of a Bash hook
+/// compares them. Else the index also gets the journal records that it does not hold yet.
 pub(crate) fn republish_current_selection(
     ledger_directory: &Path,
     identity: SessionReservationIdentity,
@@ -801,14 +915,20 @@ pub(crate) fn republish_current_selection(
         let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
         let bytes = fs::read(&mapping_path)
             .map_err(|error| SessionIdentityStoreError::read(&mapping_path, error))?;
-        let store: SessionIdentityStore = serde_json::from_slice(&bytes)
+        let saved: SessionIdentityStore = serde_json::from_slice(&bytes)
             .map_err(|error| SessionIdentityStoreError::decode(&mapping_path, error))?;
-        if store.identities.get(&harness_session_id) != Some(&identity) {
+        if saved.identities.get(&harness_session_id) == Some(&identity) {
+            return publication.replace(&mapping_path, &bytes);
+        }
+        let current = SessionIdentityStore::read_current(ledger_directory)?;
+        if current.identities.get(&harness_session_id) != Some(&identity) {
             return Err(SessionIdentityStoreError::SelectionChanged {
                 mapping:     mapping_path,
                 reservation: identity.reservation_id,
             });
         }
+        let bytes = serde_json::to_vec(&current)
+            .map_err(|error| SessionIdentityStoreError::encode(ledger_directory, error))?;
         publication.replace(&mapping_path, &bytes)
     })();
     publication.into()
@@ -841,10 +961,12 @@ enum SessionMappingChange {
 }
 
 /// The journal operation that selected a reservation for a session.
-#[derive(Clone, Copy)]
 enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
-    Claim,
+    Claim {
+        /// The Claude Code session that ran the claim, also when the claim has another name.
+        claude_code_session: Option<HarnessSessionId>,
+    },
     Widen,
     Drift,
     /// The session selected a reservation. Its owner stays the same.
@@ -866,13 +988,19 @@ impl SessionMappingChange {
     }
 
     fn for_event(event: &JournalEvent) -> Self {
-        Self::for_operation(&event.operation, event.actor.run, event.harness_session())
+        Self::for_operation(
+            &event.operation,
+            event.actor.run,
+            event.harness_session(),
+            || event.claude_code_session(),
+        )
     }
 
     fn for_operation(
         operation: &JournalOperation,
         run: CoordinationRunId,
         session: Option<&HarnessSessionId>,
+        claude_code_session: impl FnOnce() -> Option<HarnessSessionId>,
     ) -> Self {
         match operation {
             JournalOperation::SelectSessionReservation {
@@ -912,9 +1040,14 @@ impl SessionMappingChange {
                 Some(_) => Self::LeaveUnmapped,
                 None => Self::Unchanged,
             },
-            JournalOperation::Claim { reservation_id, .. } => {
-                Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
-            },
+            JournalOperation::Claim { reservation_id, .. } => Self::select(
+                session,
+                run,
+                *reservation_id,
+                SelectionOrigin::Claim {
+                    claude_code_session: claude_code_session(),
+                },
+            ),
             JournalOperation::Widen {
                 reservation_id,
                 cause: WidenCause::Drift,
@@ -959,49 +1092,6 @@ impl SessionMappingChange {
     }
 }
 
-/// The journal records that prevent a compacted replay from restoring an older selection.
-#[derive(Default)]
-pub(crate) struct SessionCompactionRoots {
-    pub(crate) reservations: BTreeSet<ReservationId>,
-    pub(crate) retirements:  BTreeSet<usize>,
-}
-
-pub(crate) fn compaction_roots(events: &[JournalEvent]) -> SessionCompactionRoots {
-    let mut selections = BTreeMap::new();
-    let mut store = SessionIdentityStore::default();
-    let mut retirements = BTreeMap::new();
-    for (ordinal, event) in events.iter().enumerate() {
-        store.apply(SessionMappingChange::for_event(event));
-        match SessionMappingChange::for_event(event) {
-            SessionMappingChange::Select {
-                session, identity, ..
-            } => {
-                if store.identities.get(&session) == Some(&identity) {
-                    selections.insert(session, (identity.reservation_id(), ordinal));
-                }
-            },
-            SessionMappingChange::Retire(reservations) => {
-                retirements.extend(reservations.into_iter().map(|id| (id, ordinal)));
-            },
-            SessionMappingChange::Clear(session) => {
-                selections.remove(&session);
-            },
-            SessionMappingChange::Unchanged | SessionMappingChange::LeaveUnmapped => {},
-        }
-    }
-    let mut roots = SessionCompactionRoots::default();
-    for (id, selected_at) in selections.into_values() {
-        roots.reservations.insert(id);
-        if let Some(&retired_at) = retirements
-            .get(&id)
-            .filter(|&&ordinal| ordinal > selected_at)
-        {
-            roots.retirements.insert(retired_at);
-        }
-    }
-    roots
-}
-
 impl PreparedSessionMappingPublication {
     fn recover_index(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
         Self::read_store(ledger_directory).map(|store| Self::encode(ledger_directory, &store))
@@ -1044,6 +1134,8 @@ impl PreparedSessionMappingPublication {
         let entries = SessionEntries {
             identities:         &store.identities,
             owned_reservations: &store.owned_reservations,
+            renamed_claims:     &store.renamed_claims,
+            earlier_claims:     store.earlier_claims,
         };
         serde_json::to_vec(&entries).map_or_else(
             |error| Self::Unavailable {
@@ -1163,7 +1255,12 @@ impl PreparedSessionMappingPublication {
         operations
             .iter()
             .map(|operation| {
-                let change = SessionMappingChange::for_operation(operation, run, session);
+                let change = SessionMappingChange::for_operation(
+                    operation,
+                    run,
+                    session,
+                    HarnessSessionId::from_claude_code_environment,
+                );
                 if let Some(publication) = change.publication_without_write() {
                     return publication;
                 }
@@ -1234,6 +1331,9 @@ impl PreparedSessionSelection {
 
 impl SessionIdentityStore {
     const FILE_NAME: &'static str = "session-identities.json";
+    /// A reader saves the index when it had to read this many journal bytes after the saved
+    /// position. Each save ends the quiet notes of the Bash hook, so a small tail stays unsaved.
+    const UNSAVED_TAIL_LIMIT_BYTES: u64 = 64 * 1_024;
 
     fn read_for_update(directory: &Path, path: &Path) -> Result<Self, SessionIdentityStoreError> {
         let (mut store, replay) = match fs::read(path) {
@@ -1262,6 +1362,10 @@ impl SessionIdentityStore {
         directory: &Path,
         mut replay: SessionReplay,
     ) -> Result<(), SessionIdentityStoreError> {
+        // `ExplicitSelections` applies no claim record.
+        if self.journal_position.is_none() && !matches!(replay, SessionReplay::ExplicitSelections) {
+            self.earlier_claims = EarlierClaims::Read;
+        }
         self.journal_position = Some(
             ledger::read_session_journal(directory, self.journal_position, |event| {
                 let change = SessionMappingChange::for_event(&event);
@@ -1295,7 +1399,7 @@ impl SessionIdentityStore {
                                 identity,
                                 origin,
                             } if sessions.contains(&session) => {
-                                self.record_ownership(&session, identity, origin);
+                                self.record_ownership(&session, identity, &origin);
                             },
                             change => self.apply(change),
                         }
@@ -1377,11 +1481,109 @@ impl SessionIdentityStore {
         Self {
             identities,
             owned_reservations,
+            renamed_claims: BTreeMap::new(),
+            earlier_claims: EarlierClaims::Unread,
             journal_position,
         }
     }
 
-    fn read_for_removal(path: &Path) -> Result<Self, SessionIdentityStoreError> {
+    /// Read the saved index, then apply the journal records that it does not hold yet.
+    ///
+    /// A command that ends after its append and before its publication leaves the index behind.
+    /// An index that names no prefix of the journal stays as it is: a read never replays the
+    /// complete journal, and the next publication rebuilds the index.
+    fn read_current(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
+        let mut store = Self::read_saved(&identity_mapping_path(ledger_directory))?;
+        if store.catch_up(ledger_directory) >= Self::UNSAVED_TAIL_LIMIT_BYTES {
+            Self::save_caught_up(ledger_directory);
+        }
+        Ok(store)
+    }
+
+    /// Read the index, and first read the claims from before an update when it does not hold them.
+    ///
+    /// Only one process reads them. Another process does not wait, and it gets the index without
+    /// them. See `Self::holds_earlier_claims`.
+    fn read_with_earlier_claims(
+        ledger_directory: &Path,
+    ) -> Result<Self, SessionIdentityStoreError> {
+        let store = Self::read_current(ledger_directory)?;
+        if store.holds_earlier_claims() {
+            return Ok(store);
+        }
+        let Ok(reader) = SessionIndexPublication::open_lock(
+            &ledger_directory.join(EarlierClaimReader::LOCK_FILE_NAME),
+        ) else {
+            return Ok(store);
+        };
+        if reader.try_lock().is_err() {
+            return Ok(store);
+        }
+        // Another process can have saved the claims before this lock.
+        let mut store = Self::read_current(ledger_directory)?;
+        EarlierClaimReader::new(&store).read(&mut store, ledger_directory);
+        Ok(store)
+    }
+
+    /// Record the claimant of each claim whose session still owns the reservation.
+    fn add_earlier_claims(&mut self, claims: &[SessionMappingChange], progress: EarlierClaims) {
+        for claim in claims {
+            if let SessionMappingChange::Select {
+                session,
+                identity,
+                origin,
+            } = claim
+                && self
+                    .owned_reservations
+                    .get(session)
+                    .is_some_and(|owned| owned.contains_key(&identity.reservation_id))
+            {
+                self.record_ownership(session, *identity, origin);
+            }
+        }
+        self.earlier_claims = progress;
+    }
+
+    /// Apply the journal records after the saved position, and return their size in bytes.
+    fn catch_up(&mut self, ledger_directory: &Path) -> u64 {
+        let Some(saved) = self.journal_position else {
+            return 0;
+        };
+        let mut changes = Vec::new();
+        let read = ledger::read_session_journal_after(ledger_directory, saved, |event| {
+            changes.push(SessionMappingChange::for_event(&event));
+        });
+        // The ledger read of the same command reports a damaged journal.
+        let Ok(SessionJournalTailRead::ReadTo(current)) = read else {
+            return 0;
+        };
+        for change in changes {
+            self.apply(change);
+        }
+        self.journal_position = Some(current);
+        current.bytes_after(saved)
+    }
+
+    /// Move the saved index to the end of the journal, so later readers have less to read.
+    ///
+    /// This does not wait for another writer. After a failure, the next reader tries again.
+    fn save_caught_up(ledger_directory: &Path) {
+        let Some(publication) = SessionIndexPublication::try_lock(ledger_directory) else {
+            return;
+        };
+        let mapping_path = identity_mapping_path(ledger_directory);
+        // Another process can have replaced the index before this lock.
+        let Ok(mut store) = Self::read_saved(&mapping_path) else {
+            return;
+        };
+        if store.catch_up(ledger_directory) >= Self::UNSAVED_TAIL_LIMIT_BYTES
+            && let Ok(bytes) = serde_json::to_vec(&store)
+        {
+            let _ = publication.replace(&mapping_path, &bytes);
+        }
+    }
+
+    fn read_saved(path: &Path) -> Result<Self, SessionIdentityStoreError> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| SessionIdentityStoreError::decode(path, error)),
@@ -1410,15 +1612,10 @@ impl<'directory> SessionIndexPublication<'directory> {
 
     fn lock(directory: &'directory Path) -> Result<Self, SessionIdentityStoreError> {
         let lock_path = directory.join(Self::LOCK_FILE_NAME);
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(SessionIdentityStoreError::at(
-                "open the session identity mapping lock",
-                &lock_path,
-            ))?;
+        let lock = Self::open_lock(&lock_path).map_err(SessionIdentityStoreError::at(
+            "open the session identity mapping lock",
+            &lock_path,
+        ))?;
         lock.lock().map_err(SessionIdentityStoreError::at(
             "lock the session identity mapping",
             &lock_path,
@@ -1427,6 +1624,24 @@ impl<'directory> SessionIndexPublication<'directory> {
             directory,
             _lock: lock,
         })
+    }
+
+    /// Take the lock only if no other writer holds it.
+    fn try_lock(directory: &'directory Path) -> Option<Self> {
+        let lock = Self::open_lock(&directory.join(Self::LOCK_FILE_NAME)).ok()?;
+        lock.try_lock().ok()?;
+        Some(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    fn open_lock(lock_path: &Path) -> std::io::Result<File> {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
     }
 
     fn replace(self, mapping_path: &Path, bytes: &[u8]) -> Result<(), SessionIdentityStoreError> {
@@ -1534,6 +1749,18 @@ mod mapping_error_tests {
         );
     }
 
+    /// A second open file of the same process does not share the lock of the first.
+    #[test]
+    fn a_held_session_index_lock_is_busy_for_the_same_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let held = super::SessionIndexPublication::lock(directory.path())?;
+        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_none());
+        drop(held);
+        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_some());
+        Ok(())
+    }
+
     #[test]
     fn lock_and_journal_failures_name_the_file() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
@@ -1589,7 +1816,7 @@ mod mapping_error_tests {
         let cause = serde_json::from_slice::<SessionIdentityStore>(malformed)
             .err()
             .ok_or("expected malformed mapping")?;
-        let decode = SessionIdentityStore::read_for_removal(&path)
+        let decode = SessionIdentityStore::read_saved(&path)
             .err()
             .ok_or("expected malformed mapping")?;
         assert_eq!(
@@ -1604,6 +1831,43 @@ mod mapping_error_tests {
             encode.to_string(),
             format!("Cannot encode the session identity mapping at {file}: full")
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unsaved_tail_tests {
+    use std::error::Error;
+    use std::fs;
+
+    use super::SessionIdentityStore;
+    use super::earlier_claim_reader::CLAIM_RECORD;
+    use super::identity_mapping_path;
+    use crate::ledger;
+
+    #[test]
+    fn a_reader_saves_the_index_from_the_unsaved_tail_limit() -> Result<(), Box<dyn Error>> {
+        let limit_bytes = SessionIdentityStore::UNSAVED_TAIL_LIMIT_BYTES;
+
+        for tail_bytes in [limit_bytes - 1, limit_bytes] {
+            let directory = tempfile::tempdir()?;
+            let directory = directory.path();
+            let journal = directory.join(ledger::JOURNAL_FILE_NAME);
+            fs::write(&journal, "")?;
+            let position = ledger::read_session_journal(directory, None, |_| {})?;
+            let behind =
+                serde_json::json!({"identities": {}, "journal_position": position}).to_string();
+            let index = identity_mapping_path(directory);
+            fs::write(&index, &behind)?;
+            // Spaces between the record and its newline give the tail its exact size.
+            let width = usize::try_from(tail_bytes - 1)?;
+            fs::write(&journal, format!("{CLAIM_RECORD:<width$}\n"))?;
+
+            SessionIdentityStore::read_current(directory)?;
+
+            let is_unchanged = fs::read_to_string(&index)? == behind;
+            assert_eq!(is_unchanged, tail_bytes < limit_bytes, "{tail_bytes}");
+        }
         Ok(())
     }
 }

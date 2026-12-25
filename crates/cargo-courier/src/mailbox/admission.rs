@@ -1,0 +1,523 @@
+//! The way of a message into a mailbox.
+//!
+//! The message has its room and a confirmed wake before its file has the final name. A writer that
+//! stops leaves a reservation. It can also leave a temporary file, or the final file.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::Mailbox;
+use super::MailboxError;
+use super::arming;
+use super::arming::PreparedWake;
+use super::capacity;
+use super::capacity::Admission;
+use super::damaged::ItemPlace;
+use super::index::Index;
+use super::index::IndexEntry;
+use super::pending;
+use super::receipts;
+use super::receipts::Room;
+use super::repeat;
+use super::repeat::RepeatDecision;
+use super::result;
+use super::result::MessageFacts;
+use super::result::Sameness;
+use super::result::StoredResult;
+use super::schedule;
+use super::schedule::NoticeCondition;
+use super::schedule::NoticeRequest;
+use super::schedule::Reservation;
+use super::schedule::Schedule;
+use super::schedule::ScheduleError;
+use super::schedule::Writer;
+use super::settlement;
+use super::settlement::Books;
+use super::settlement::PublishedFile;
+use super::settlement::Terms;
+use crate::budget::Budget;
+use crate::config::Settings;
+use crate::identity::MessageId;
+use crate::identity::Priority;
+use crate::message::Hold;
+use crate::message::Protection;
+use crate::message::QuietPeriod;
+use crate::message::StoredMessage;
+use crate::message::Timestamp;
+use crate::outcome::HandoffWait;
+use crate::process::Liveness;
+use crate::wake::timer::ArmedWake;
+use crate::wake::timer::TimerError;
+use crate::wake::timer::Timers;
+use crate::wake::timer::WakeRequest;
+
+/// A message with the facts about its recipient that decide when it is due.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AdmitRequest {
+    pub(crate) message:    StoredMessage,
+    pub(crate) quiet:      QuietPeriod,
+    pub(crate) hold:       Hold,
+    pub(crate) protection: Protection,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Admitted {
+    Stored {
+        due:  Timestamp,
+        /// What the message waits for.
+        wait: HandoffWait,
+    },
+    /// The mailbox has this message from an earlier call.
+    AlreadyStored(StoredResult),
+}
+
+/// Why the message did not enter.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum AdmitRefusal {
+    #[error("the mailbox has no room for routine mail")]
+    RoutineFull,
+    #[error("the mailbox has no room for urgent mail")]
+    UrgentReserveFull,
+    #[error("the receipt page of the message has no room")]
+    ReceiptPageFull,
+    #[error("another message has this ID")]
+    IdReused,
+    /// Another writer stores this message now. Its result is not known.
+    #[error("another writer stores this message")]
+    InProgress,
+    #[error("repeat guard: copy {copy} held")]
+    RepeatHeld { copy: u64 },
+    #[error("the message is older than its receipt can be")]
+    Expired,
+    #[error("the message has a time in the future")]
+    ClockSkew,
+    #[error("the mailbox moved to another writer")]
+    StaleGeneration,
+    /// The message is in the mailbox. A new send gives two copies, so this is not a failure.
+    #[error("the message has its final file, and the mailbox completes it")]
+    Unsettled,
+    #[error("a writer stopped before the end of its change")]
+    Inconsistent,
+    #[error("no wake is confirmed")]
+    WakeFailed(#[source] TimerError),
+    #[error(transparent)]
+    Storage(MailboxError),
+}
+
+impl<E: Into<MailboxError>> From<E> for AdmitRefusal {
+    fn from(error: E) -> Self {
+        match error.into() {
+            MailboxError::Inconsistent { .. } => Self::Inconsistent,
+            MailboxError::Schedule(ScheduleError::Superseded { .. }) => Self::StaleGeneration,
+            error => Self::Storage(error),
+        }
+    }
+}
+
+/// What the first lock gives: a place, or the result of an earlier call.
+pub(super) enum Reserved {
+    Place(Box<Place>),
+    AlreadyStored(StoredResult),
+}
+
+/// The room that this writer holds for one message.
+pub(super) struct Place {
+    entry:    IndexEntry,
+    /// The content of the message file.
+    bytes:    Vec<u8>,
+    due:      Timestamp,
+    /// The schedule with the reservation.
+    schedule: Schedule,
+}
+
+/// What `store` did before its end.
+#[derive(Debug, Default)]
+pub(super) struct StoreProgress {
+    /// The wake that this writer started.
+    armed:       Option<ArmedWake>,
+    publication: Publication,
+}
+
+/// Whether the message can have its final file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Publication {
+    #[default]
+    NotStarted,
+    Started,
+}
+
+/// Stores one message, or refuses it and leaves the mailbox without it. After
+/// `AdmitRefusal::Unsettled` the mailbox has the message.
+///
+/// A refusal can come up to `SETTLEMENT_TIME` after the deadline of `budget`, because the message
+/// must leave the records first.
+pub(super) fn admit(
+    mailbox: &Mailbox,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let place = match reserve(mailbox, request, now, timers, settings, budget)? {
+        Reserved::Place(place) => place,
+        Reserved::AlreadyStored(result) => return Ok(Admitted::AlreadyStored(result)),
+    };
+    let mut progress = StoreProgress::default();
+    match store(
+        mailbox,
+        &place,
+        &mut progress,
+        now,
+        timers,
+        settings,
+        budget,
+    ) {
+        Ok(unused) => {
+            arming::retire(unused, timers, budget);
+            Ok(Admitted::Stored {
+                due:  place.due,
+                wait: wait(request, place.due, now),
+            })
+        },
+        Err(refusal) => {
+            let withdrawn = withdraw(mailbox, &place, request, settings);
+            match (withdrawn, progress.publication) {
+                (Ok(Withdrawn::Removed), _) => {
+                    arming::retire(progress.armed, timers, budget);
+                    Err(refusal)
+                },
+                // The state is the state of a writer that stopped. The wake stays, because its pass
+                // repairs that state.
+                (Ok(Withdrawn::Published), _) | (Err(_), Publication::Started) => {
+                    Err(AdmitRefusal::Unsettled)
+                },
+                (Err(_), Publication::NotStarted) => Err(refusal),
+            }
+        },
+    }
+}
+
+/// Checks the message and adds its reservation, all with one lock.
+pub(super) fn reserve(
+    mailbox: &Mailbox,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Reserved, AdmitRefusal> {
+    let AdmitRequest {
+        message,
+        quiet,
+        protection,
+        ..
+    } = request;
+    let bytes = pending::to_bytes(message)?;
+    let entry = IndexEntry::pending(message, bytes.len() as u64);
+
+    let lock = mailbox.lock(budget)?;
+    let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
+    let version = schedule.version;
+    if now.since(message.sent_at) > settings.receipts.keep {
+        return Err(AdmitRefusal::Expired);
+    }
+    if message.sent_at.since(now) > settings.clock_skew {
+        return Err(AdmitRefusal::ClockSkew);
+    }
+    if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
+        return Ok(Reserved::AlreadyStored(result));
+    }
+    match earlier_writer(mailbox, &schedule, message.id, budget)? {
+        EarlierWriter::Absent => {},
+        EarlierWriter::Stopped => {
+            // The owner of the mailbox can have removed the damaged file of the message.
+            schedule.clear_notice(NoticeCondition::Damaged {
+                message: message.id,
+                place:   ItemPlace::Pending,
+            });
+            schedule.release_reservation(message.id, &index, (*quiet).into());
+        },
+        EarlierWriter::Published => {
+            let terms = Terms {
+                settings,
+                now,
+                quiet: (*quiet).into(),
+            };
+            let books = Books::new(mailbox, &lock, terms, (schedule, index));
+            match complete_publication(books, message, budget)? {
+                Completed::Stored(result) => return Ok(Reserved::AlreadyStored(result)),
+                Completed::Lost(records) => (schedule, index) = *records,
+            }
+        },
+    }
+    match capacity::admission(&schedule, entry.priority, entry.bytes, settings) {
+        Admission::Fits => {},
+        Admission::UrgentReserveFull => return Err(AdmitRefusal::UrgentReserveFull),
+        Admission::RoutineFull => {
+            if schedule.request_notice(NoticeCondition::Full, now) == NoticeRequest::New {
+                let covered = schedule.has_wake_for(schedule::next_version(version)?, now, now);
+                let wake = (!covered)
+                    .then(|| PreparedWake::store_in(&mut schedule, mailbox, now))
+                    .transpose()?;
+                schedule.commit(&lock, version, budget)?;
+                // The commit also stores the end of an earlier reservation, so no later repair
+                // takes the copy back.
+                repeat::take_back(&lock, message.id, settings);
+                drop(lock);
+                if let Some(wake) = wake {
+                    // The refusal is the result. A later pass sends the notice after an error here.
+                    let _ = wake.start(mailbox, timers, settings, budget);
+                }
+            }
+            return Err(AdmitRefusal::RoutineFull);
+        },
+    }
+    let books = (&schedule, &index);
+    if receipts::has_room(&lock, books, entry.id, entry.priority, settings, budget)? == Room::Full {
+        return Err(AdmitRefusal::ReceiptPageFull);
+    }
+
+    let reservation = Reservation {
+        id:           entry.id,
+        priority:     entry.priority,
+        bytes:        entry.bytes,
+        receipt_page: receipts::page_of(entry.id, schedule.receipt_pages),
+        expires:      now.plus(settings.temporary_expiry),
+        writer:       Writer::current(budget)?,
+    };
+    // The count is the last check, so a message that another check refuses is no copy.
+    if let RepeatDecision::Hold { copy } =
+        repeat::count(&lock, message, *protection, now, settings, budget)
+            .map_err(MailboxError::Repeat)?
+    {
+        return Err(AdmitRefusal::RepeatHeld { copy });
+    }
+    let due = schedule.reserve(reservation, (*quiet).into(), now);
+    let schedule = schedule
+        .commit(&lock, version, budget)
+        .inspect_err(|_| repeat::take_back(&lock, message.id, settings))?;
+    Ok(Reserved::Place(Box::new(Place {
+        entry,
+        bytes,
+        due,
+        schedule,
+    })))
+}
+
+/// The result of the message from an earlier call. A delivery stores the receipt before it removes
+/// the index entry, so the receipt comes first.
+fn stored_result(
+    mailbox: &Mailbox,
+    (schedule, index): (&Schedule, &Index),
+    message: &StoredMessage,
+    budget: &mut Budget,
+) -> Result<Option<StoredResult>, AdmitRefusal> {
+    let pages = schedule.receipt_pages;
+    let receipt = receipts::find(&mailbox.folder, message.id, pages, budget)?;
+    let (stored, facts) = if let Some(receipt) = receipt {
+        (StoredResult::from(&receipt), MessageFacts::from(receipt))
+    } else if let Some(entry) = index.find(message.id) {
+        (
+            StoredResult::from(entry.state),
+            MessageFacts::from_index(entry.clone(), mailbox.id.clone()),
+        )
+    } else {
+        return Ok(None);
+    };
+    match result::same_message(&facts, message) {
+        Sameness::Same => Ok(Some(stored)),
+        Sameness::Different => Err(AdmitRefusal::IdReused),
+    }
+}
+
+/// What an earlier writer of the same message left.
+enum EarlierWriter {
+    Absent,
+    /// It stopped before the message had its final file.
+    Stopped,
+    /// It stopped after the message had its final file.
+    Published,
+}
+
+fn earlier_writer(
+    mailbox: &Mailbox,
+    schedule: &Schedule,
+    id: MessageId,
+    budget: &mut Budget,
+) -> Result<EarlierWriter, AdmitRefusal> {
+    let Some(held) = schedule.reservations.iter().find(|held| held.id == id) else {
+        return Ok(EarlierWriter::Absent);
+    };
+    if held.writer.liveness(budget)? == Liveness::Alive {
+        return Err(AdmitRefusal::InProgress);
+    }
+    if pending::is_published(&mailbox.folder, id)? {
+        Ok(EarlierWriter::Published)
+    } else {
+        Ok(EarlierWriter::Stopped)
+    }
+}
+
+/// What the repair of a published message gave.
+enum Completed {
+    Stored(StoredResult),
+    /// Its file gave no message, so this call stores the message again. The records have no
+    /// reservation for it.
+    Lost(Box<(Schedule, Index)>),
+}
+
+/// Completes the message that a stopped writer published, and gives its result.
+fn complete_publication(
+    mut books: Books<'_>,
+    message: &StoredMessage,
+    budget: &mut Budget,
+) -> Result<Completed, AdmitRefusal> {
+    let id = message.id;
+    // The message gets its index entry or a new file, so the notice about its damaged file ends.
+    let notice = NoticeCondition::Damaged {
+        message: id,
+        place:   ItemPlace::Pending,
+    };
+    let was_counted = books.schedule.has_notice(notice);
+    books.schedule.clear_notice(notice);
+    match books.complete_publication(id, budget) {
+        Ok(PublishedFile::Complete) => {},
+        Ok(PublishedFile::Lost(_)) => {
+            // The new file replaces this one. The repair that left the notice also counted the disk
+            // blocks of this file.
+            let freed = pending::remove(books.lock, &[id]).map_err(|_| AdmitRefusal::Unsettled)?;
+            if was_counted {
+                let allocated = &mut books.schedule.counts.allocated_bytes;
+                *allocated = allocated.saturating_sub(freed);
+            }
+            books
+                .schedule
+                .release_reservation(id, &books.index, books.terms.quiet);
+            return Ok(Completed::Lost(Box::new((books.schedule, books.index))));
+        },
+        Err(_) => return Err(AdmitRefusal::Unsettled),
+    }
+    let complete = move || {
+        let records = (&books.schedule, &books.index);
+        let result = stored_result(books.mailbox, records, message, budget);
+        books.commit(budget)?;
+        result
+    };
+    match complete() {
+        Ok(Some(result)) => Ok(Completed::Stored(result)),
+        Err(AdmitRefusal::IdReused) => Err(AdmitRefusal::IdReused),
+        Ok(None) | Err(_) => Err(AdmitRefusal::Unsettled),
+    }
+}
+
+/// Confirms a wake and gives the message its final name, its index entry and its room. It gives the
+/// wake that has no use after that.
+pub(super) fn store(
+    mailbox: &Mailbox,
+    place: &Place,
+    progress: &mut StoreProgress,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Option<ArmedWake>, AdmitRefusal> {
+    let id = place.entry.id;
+    let reserved = place.schedule.version;
+    let StoreProgress { armed, publication } = progress;
+    if !place.schedule.has_wake_for(reserved, place.due, now) {
+        *armed = Some(arm(
+            mailbox,
+            &place.schedule,
+            now,
+            timers,
+            settings,
+            budget,
+        )?);
+    }
+    let temporary = pending::write_temporary(&mailbox.folder, id, &place.bytes)?;
+    loop {
+        let lock = mailbox.lock(budget)?;
+        let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
+        let version = schedule.version;
+        schedule.require_generation(place.schedule.writer_generation)?;
+        if armed.is_none() && !schedule.has_wake_for(reserved, place.due, now) {
+            // A pass used the wake. The commit gives a version, and a timer name, to this writer.
+            let schedule = schedule.commit(&lock, version, budget)?;
+            drop(lock);
+            *armed = Some(arm(mailbox, &schedule, now, timers, settings, budget)?);
+            continue;
+        }
+        schedule
+            .take_reservation(id)
+            .ok_or(MailboxError::ReservationLost(id))?;
+        let unused = armed
+            .clone()
+            .and_then(|armed| schedule.keep_later_wake(armed));
+        let allocated = &mut schedule.counts.allocated_bytes;
+        *allocated = allocated.saturating_add(temporary.allocated_bytes()?);
+        *publication = Publication::Started;
+        temporary.publish(&lock)?;
+        index.entries.push(place.entry.clone());
+        schedule.commit_with_index(index, &lock, version, budget)?;
+        return Ok(unused);
+    }
+}
+
+/// Starts a timer for the first work of `schedule`. The caller holds no lock.
+fn arm(
+    mailbox: &Mailbox,
+    schedule: &Schedule,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<ArmedWake, AdmitRefusal> {
+    let request = WakeRequest {
+        mailbox: mailbox.id.clone(),
+        version: schedule.version,
+        at:      schedule.earliest_deadline().map_or(now, |at| at.max(now)),
+    };
+    timers
+        .arm(&request, settings, budget)
+        .map_err(AdmitRefusal::WakeFailed)
+}
+
+/// Whether a message that did not enter left its reservation.
+enum Withdrawn {
+    Removed,
+    /// The message has its final file, so its reservation stays for the repair.
+    Published,
+}
+
+/// Removes a message that did not enter from the copies of its text, and then its reservation. The
+/// records of another writer keep the reservation, and the message is no copy there too.
+fn withdraw(
+    mailbox: &Mailbox,
+    place: &Place,
+    request: &AdmitRequest,
+    settings: &Settings,
+) -> Result<Withdrawn, MailboxError> {
+    let id = place.entry.id;
+    let budget = &mut settlement::budget(settings);
+    let lock = mailbox.lock(budget)?;
+    if pending::is_published(&mailbox.folder, id)? {
+        return Ok(Withdrawn::Published);
+    }
+    // The steps after this one can fail, and the count needs none of them.
+    repeat::take_back(&lock, id, settings);
+    let (mut schedule, index) = Mailbox::read(&lock, budget)?;
+    schedule.require_generation(place.schedule.writer_generation)?;
+    let version = schedule.version;
+    schedule.release_reservation(id, &index, request.quiet.into());
+    schedule.commit(&lock, version, budget)?;
+    Ok(Withdrawn::Removed)
+}
+
+fn wait(request: &AdmitRequest, due: Timestamp, now: Timestamp) -> HandoffWait {
+    match (request.message.priority, request.hold) {
+        (Priority::Routine, Hold::Paused | Hold::Exited) => HandoffWait::Resume,
+        (Priority::Routine, Hold::Active) if due > now => HandoffWait::Batch,
+        (Priority::Urgent, _) | (Priority::Routine, Hold::Active) => HandoffWait::Nothing,
+    }
+}

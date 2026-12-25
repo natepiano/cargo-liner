@@ -1,5 +1,6 @@
 //! Replace ledger keys after the caller publishes the corresponding file references.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -11,8 +12,7 @@ use serde_json::json;
 
 use super::publication;
 use super::store::Reply;
-use super::store::WriteError;
-use std::cmp::Reverse;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,7 +218,7 @@ fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
             let matches = names
                 .get(&(key, "unit"))
                 .or_else(|| names.get(&(key, "test_unit")));
-            match matches.map(Vec::as_slice).unwrap_or_default() {
+            match matches.map_or(&[][..], Vec::as_slice) {
                 [row] => *row,
                 [] if bulk => {
                     owners.push(json!([key, "bulk", key]));

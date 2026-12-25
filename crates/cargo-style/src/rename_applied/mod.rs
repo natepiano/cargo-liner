@@ -19,6 +19,7 @@ use crate::ledger_read::FindingEdit;
 use crate::rename_admission::MissingPolicyFlag;
 use crate::rename_admission::OuterBinding;
 use crate::rename_admission::RenameRefusal;
+use crate::rename_classifiers::QualifiedRename;
 use crate::rename_classifiers::RenameIntent;
 
 #[derive(Clone, Serialize)]
@@ -76,6 +77,20 @@ pub(crate) fn checkpoint_edit(
         return None;
     };
     Some(qualified::check(&rename, path, &TreeFile::Bytes(bytes)))
+}
+
+/// Check a qualified rename in a file that the same proposal renames.
+///
+/// The approval names the module by the old path. The source is at `destination`.
+pub(crate) fn applied_in_renamed_file(
+    rename: &QualifiedRename<'_>,
+    path: &str,
+    destination: &str,
+    target: &str,
+    source: &mut FindingSource<'_>,
+) -> Result<RenameApplied, AppliedError> {
+    let file = read_source(source, target, destination)?;
+    Ok(qualified::check(rename, path, &file))
 }
 
 fn read_source<'a>(

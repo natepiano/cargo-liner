@@ -7,8 +7,12 @@
 
 #[path = "support/answers_fixtures.rs"]
 mod answers_fixtures;
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
 
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
@@ -24,6 +28,9 @@ use answers_fixtures::json_output;
 use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::assert_success;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
@@ -52,6 +59,7 @@ use cargo_berth_test_support::observes_merge_extent_of;
 use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::spawn_hook_verb;
 use overlap_refusal::assert_one_refusal_appended;
+use pause_pipe::PausePipe;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -67,8 +75,8 @@ const MIXED_ANSWER_REASON: &str = "the first holder landed and the second builds
 const PAUSED_GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const RERULED_ORDER_REASON: &str = "the holder must land first after all";
 
-const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
+const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";
 const SHELL_COMMAND_ARG: &str = "-c";
 const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -85,7 +93,7 @@ impl<'text> AnswerReasons<'text> {
 
 struct PausedBerthProcess {
     child:             cargo_berth_test_support::TestProcessGroup,
-    continue_path:     PathBuf,
+    pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
 }
@@ -101,15 +109,8 @@ impl PausedBerthProcess {
         permissions.set_mode(0o755);
         fs::set_permissions(&wrapper_path, permissions).expect("git wrapper should be executable");
         let ready_path = wrapper_directory.path().join("ready");
-        let continue_path = wrapper_directory.path().join("continue");
-        let fifo = Command::new("mkfifo")
-            .arg(&continue_path)
-            .output()
-            .expect("continuation FIFO command should run");
-        assert!(
-            fifo.status.success(),
-            "continuation FIFO should be created: {fifo:?}"
-        );
+        let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
+            .expect("continuation FIFO should be created");
         let original_path = std::env::var_os("PATH").expect("test PATH should exist");
         let wrapped_path = std::env::join_paths(
             std::iter::once(wrapper_directory.path().to_path_buf())
@@ -124,7 +125,7 @@ impl PausedBerthProcess {
             .current_dir(repository_root)
             .env("PATH", wrapped_path)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
             .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
             .env_remove(RUN_ENVIRONMENT)
             .stdin(Stdio::null())
@@ -134,7 +135,7 @@ impl PausedBerthProcess {
         .expect("cargo-berth should start with paused git");
         Self {
             child,
-            continue_path,
+            pause_pipe,
             ready_path,
             wrapper_directory,
         }
@@ -145,14 +146,15 @@ impl PausedBerthProcess {
     fn continue_and_wait(self) -> Output {
         let Self {
             child,
-            continue_path,
+            mut pause_pipe,
             ready_path: _,
             wrapper_directory,
         } = self;
-        fs::write(continue_path, b"continue\n").expect("paused git should continue");
+        pause_pipe.resume().expect("paused git should continue");
         let output = child
             .wait_with_output()
             .expect("cargo-berth should finish after git continues");
+        std::mem::drop(pause_pipe);
         std::mem::drop(wrapper_directory);
         output
     }
@@ -323,14 +325,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
             .success()
     );
     let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &checkpointed_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &checkpointed_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
@@ -345,14 +343,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         .as_str()
         .expect("replacement reservation identifier should be a string")
         .to_owned();
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &replacement_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &replacement_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/other.rs"], SECOND_RUN)
@@ -517,7 +511,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let checkpoint = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json_output(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -529,7 +523,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let revalidated = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(revalidated.status.success());
+    assert_reservation_open(&revalidated);
     assert_eq!(
         json_output(&revalidated)["payload"]["data"]["status"],
         "outstanding"
@@ -1527,6 +1521,216 @@ fn drift_widens_the_sessions_own_claim_in_each_worktree() {
     assert!(check.status.success(), "{check:?}");
     assert_session_maps_to_owner(root, session, &first);
     assert_edit_authorized(root, path, session);
+}
+
+/// Claim `second.rs` in the worktree `second` with `session`, and one file in the root worktree
+/// with each key of `root_keys`. A repeated key makes a separate claim. Return the root claims.
+fn claim_with_other_keys(
+    repository: &TempDir,
+    other: &Path,
+    session: &str,
+    root_keys: &[(&str, &str)],
+) -> Vec<String> {
+    let root_claims = root_keys
+        .iter()
+        .map(|(key, path)| {
+            let claim = reservation_id(&run_berth_with_session(
+                repository.path(),
+                &["claim", path, "--json"],
+                key,
+            ));
+            let clear = run_berth_with_session(
+                repository.path(),
+                &["identity", "clear-session", "--json"],
+                key,
+            );
+            assert!(clear.status.success(), "{clear:?}");
+            claim
+        })
+        .collect();
+    let selected = run_berth_with_session(
+        other,
+        &["claim", "second.rs", "--run", SECOND_RUN, "--json"],
+        session,
+    );
+    assert!(selected.status.success(), "{selected:?}");
+    root_claims
+}
+
+/// Run drift in the root worktree after a write of a free path.
+fn drift_after_a_free_write(root: &Path, session: &str) -> Output {
+    fs::write(root.join("added.rs"), "new work").expect("write a free path");
+    run_berth_with_session(root, &["drift", "--full", "--json"], session)
+}
+
+#[test]
+fn drift_uses_the_one_claim_of_another_key_of_the_unit() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[("director.2026-12-14.12:13:07", "first.rs")],
+    );
+    let output = drift_after_a_free_write(root, "director");
+    let envelope = json_output(&output);
+    assert!(output.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "widened", "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+#[test]
+fn drift_prefers_the_sessions_own_key_to_a_phase_key() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[("director", "first.rs"), ("director.phase-one", "third.rs")],
+    );
+    let output = drift_after_a_free_write(root, "director");
+    let envelope = json_output(&output);
+    assert!(output.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+#[test]
+fn drift_refuses_two_claims_of_the_unit_and_a_claim_of_another_unit() {
+    for root_keys in [
+        &[
+            ("director.phase-one", "first.rs"),
+            ("director.phase-two", "third.rs"),
+        ][..],
+        &[
+            ("director.2026-12-14.12:13:07", "first.rs"),
+            ("director.2026-12-15.08:00:00", "third.rs"),
+        ],
+        &[
+            ("director", "first.rs"),
+            ("director", "third.rs"),
+            ("director.phase-one", "fourth.rs"),
+        ],
+        &[("designer.phase-one", "first.rs")],
+    ] {
+        let repository = initialized_repository();
+        let (_directory, other) = foreign_worktree(&repository, "second");
+        let claims = claim_with_other_keys(&repository, &other, "director", root_keys);
+        let separate = claims.iter().collect::<HashSet<_>>();
+        assert_eq!(separate.len(), root_keys.len(), "{claims:?}");
+        let output = drift_after_a_free_write(repository.path(), "director");
+        let envelope = json_output(&output);
+        assert_eq!(output.status.code(), Some(5), "{envelope}");
+        assert_eq!(
+            envelope["payload"]["data"]["kind"], "session_worktree_mismatch",
+            "{envelope}"
+        );
+    }
+}
+
+/// The session selects its reservation in the worktree `second`. It can still name the reservation
+/// that its phase key made in the root worktree.
+#[test]
+fn a_named_claim_accepts_a_phase_key_reservation_in_another_worktree() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[
+            ("director.phase-one", "first.rs"),
+            ("designer.phase-one", "third.rs"),
+        ],
+    );
+    let named = |id: &str| {
+        run_berth_with_session(
+            root,
+            &["claim", "added.rs", "--reservation", id, "--json"],
+            "director",
+        )
+    };
+    let foreign = named(&claims[1]);
+    assert_eq!(foreign.status.code(), Some(5), "{foreign:?}");
+    let own = named(&claims[0]);
+    let envelope = json_output(&own);
+    assert!(own.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "widened", "{envelope}");
+
+    let drift = run_berth_with_session(
+        root,
+        &["drift", "--reservation", &claims[0], "--full", "--json"],
+        "director",
+    );
+    let envelope = json_output(&drift);
+    assert!(drift.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+/// A named check moves the selection of a session between its worktrees, also for a claim that
+/// another key made. The other claims stay active.
+#[test]
+fn a_named_check_selects_a_claim_in_its_own_worktree() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_second_directory, second) = foreign_worktree(&repository, "second");
+    let (_third_directory, third) = foreign_worktree(&repository, "third");
+    let claim = |worktree: &Path, path: &str, session: &str| {
+        reservation_id(&run_berth_with_session(
+            worktree,
+            &["claim", path, "--json"],
+            session,
+        ))
+    };
+    let local = claim(root, "first.rs", "designer");
+    let foreign = claim(&third, "third.rs", "engineer");
+    let selected = claim(&second, "second.rs", "director");
+    let check = |worktree: &Path, id: &str, path: &str| {
+        run_berth_with_session(
+            worktree,
+            &["check", "--reservation", id, path, "--json"],
+            "director",
+        )
+    };
+
+    let refused = check(root, &foreign, "third.rs");
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    assert_session_maps_to_owner(root, "director", &selected);
+
+    let moved = check(root, &local, "first.rs");
+    assert!(moved.status.success(), "{moved:?}");
+    assert_session_maps_to_owner(root, "director", &local);
+    let widened = run_berth_with_session(
+        root,
+        &["claim", "added.rs", "--reservation", &local, "--json"],
+        "director",
+    );
+    assert_eq!(json_output(&widened)["status"], "widened", "{widened:?}");
+
+    let returned = check(&second, &selected, "second.rs");
+    assert!(returned.status.success(), "{returned:?}");
+    assert_session_maps_to_owner(root, "director", &selected);
+    for id in [&local, &foreign, &selected] {
+        let board = run_berth(root, ["board", "--reservation", id, "--json"]);
+        assert_eq!(
+            json_output(&board)["payload"]["data"]["lifecycle"]["status"],
+            "active",
+            "{board:?}"
+        );
+    }
 }
 
 fn assert_edit_authorized(root: &Path, path: &str, session: &str) {
@@ -2917,16 +3121,14 @@ fn an_answer_is_invalid_input_once_its_sole_holder_is_released() {
     );
     let holder_id = reservation_id(&holder);
     fs::remove_file(repository.path().join("src/lib.rs")).expect("holder restores its work");
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
+    assert_success(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
     reconcile_fixture(repository.path());
     let journal_before_apply = journal_bytes(repository.path());
 
@@ -2989,11 +3191,10 @@ fn an_answer_claim_reports_reconciliation_alerts_on_its_own_envelope() {
         "protect orphan work",
     );
     let orphan_id = reservation_id(&orphan_claim);
-    assert!(
-        run_berth(&orphan_worktree, ["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &orphan_worktree,
+        ["release", &orphan_id, "--json"],
+    ));
     fs::remove_dir_all(&orphan_worktree).expect("orphan worktree should be removed");
     git(repository.path(), ["worktree", "prune", "--expire", "now"]);
 
@@ -3063,11 +3264,10 @@ fn assert_answer_marker_revalidation(repository: &TempDir, second_root: &Path) {
     ];
     let mut applying_claim = PausedBerthProcess::spawn(second_root, &arguments);
     applying_claim.wait_until_paused();
-    assert!(
-        run_berth(second_root, ["release", &marker_seed_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &marker_seed_id, "--json"],
+    ));
 
     let rejected = applying_claim.continue_and_wait();
     let rejected_envelope = json_output(&rejected);
@@ -3106,13 +3306,14 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(second_root, ["release", &mapped_reservation_id, "--json"],)
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &mapped_reservation_id, "--json"],
+    ));
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
     let arguments = [
@@ -3360,6 +3561,105 @@ fn session_index_recovery_preserves_unrelated_selections_and_ownership() {
         recovered["owned_reservations"],
         original["owned_reservations"]
     );
+}
+
+#[test]
+fn a_session_finds_its_claim_when_the_command_ended_before_the_index_was_written() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let earlier = "earlier-session";
+    let interrupted = "interrupted-session";
+    let first = run_berth_with_session(
+        root,
+        &["claim", "file:first.txt", "--run", FIRST_RUN, "--json"],
+        earlier,
+    );
+    assert!(first.status.success(), "{first:?}");
+    let index = root.join(SESSION_MAPPING_PATH);
+    let behind = fs::read(&index).expect("index before the interrupted claim");
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "file:second.txt", "--run", FIRST_RUN, "--json"],
+        interrupted,
+    );
+    assert!(claim.status.success(), "{claim:?}");
+    let reservation = json_output(&claim)["reservations"][0].clone();
+    fs::write(&index, &behind).expect("restore the index that misses the claim");
+    fs::remove_file(root.join(RUN_MARKER_PATH)).expect("remove the run marker");
+
+    let drift = run_berth_with_session(root, &["drift", "--json"], interrupted);
+    assert!(drift.status.success(), "{drift:?}");
+    assert_eq!(
+        json_output(&drift)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let check = run_berth_with_session(root, &["check", "second.txt", "--json"], interrupted);
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        json_output(&check)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let repaired: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("repaired index")).expect("index JSON");
+    assert_eq!(
+        repaired["identities"][interrupted]["reservation_id"],
+        reservation
+    );
+    assert!(repaired["identities"].get(earlier).is_some());
+    let journal = fs::metadata(root.join(JOURNAL_PATH)).expect("journal metadata");
+    assert_eq!(repaired["journal_position"]["end"], journal.len());
+}
+
+/// Hooks can append many records that no command publishes. A reader then saves the index, so the
+/// next readers do not read those records again.
+#[test]
+fn a_reader_saves_the_index_only_after_a_long_unsaved_journal_tail() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let reader = "reader-session";
+    let writer = "writer-session";
+    let claim = |session, first: u32, count: u32| {
+        let scopes = (first..first + count)
+            .map(|file| format!("file:a-directory-with-a-long-name/source-file-{file}.txt"))
+            .collect::<Vec<_>>();
+        let mut arguments = vec!["claim", "--json"];
+        arguments.extend(scopes.iter().map(String::as_str));
+        let output = run_berth_with_session(root, &arguments, session);
+        assert!(output.status.success(), "{output:?}");
+    };
+    let journal_length = || {
+        fs::metadata(root.join(JOURNAL_PATH))
+            .expect("journal metadata")
+            .len()
+    };
+    let index = root.join(SESSION_MAPPING_PATH);
+    let drift = || {
+        let output = run_berth_with_session(root, &["drift", "--json"], reader);
+        assert!(output.status.success(), "{output:?}");
+    };
+    claim(reader, 0, 1);
+    let behind = fs::read(&index).expect("index before the later records");
+
+    claim(writer, 1, 1);
+    fs::write(&index, &behind).expect("restore the index with a short tail");
+    drift();
+    assert_eq!(fs::read(&index).expect("index after a short tail"), behind);
+
+    for batch in 1..=6 {
+        claim(writer, batch * 200, 200);
+    }
+    let long_length = journal_length();
+    fs::write(&index, &behind).expect("restore the index with a long tail");
+    drift();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("saved index")).expect("index JSON");
+    assert!(
+        saved["journal_position"]["end"]
+            .as_u64()
+            .is_some_and(|end| end >= long_length),
+        "{saved}"
+    );
+    assert!(saved["identities"].get(writer).is_some());
 }
 
 #[test]
@@ -4195,7 +4495,7 @@ if [ "$1" = "{GIT_NO_OPTIONAL_LOCKS_ARG}" ] && [ "$2" = "{GIT_CAT_FILE_COMMAND}"
     while IFS= read -r expression; do
         if [ "$expression" = "HEAD" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
             : > "$CARGO_BERTH_TEST_GIT_READY"
-            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
         fi
         printf '%s\n' "$expression"
     done | "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -4280,11 +4580,7 @@ fn integrated_holder_of_the_library(repository: &Path) -> String {
         "protect the holder file",
     ));
     let checkpointed = run_berth(repository, ["release", &holder_id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&checkpointed.stdout)
-    );
+    assert_reservation_open(&checkpointed);
     let released = run_berth(repository, ["release", &holder_id, "--json"]);
     let envelope = json_output(&released);
     assert!(released.status.success(), "{envelope:#}");

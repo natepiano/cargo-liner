@@ -28,10 +28,12 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
+use crate::target_upstreams::TargetUpstreams;
 
 const FOREIGN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1a";
 const HOLDER: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b";
 const SIBLING: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c";
+const OTHER_UNIT: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
 const CHECKPOINT_EVENT: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 const FOREIGN_SESSION: &str = "foreign.2026-12-14.12:00:00";
 
@@ -92,42 +94,18 @@ fn check_release_refusal(
     let checkout = tempfile::tempdir()?;
     let [base, target_tip, shared_commit, tip, _, _, unowned_commit] =
         import_history(checkout.path(), branch)?;
-    let events = [
-        claim(
+    let mut events = refusal_events(checkout.path(), foreign_session, [&base, &target_tip, &tip])?;
+    if expected_path.is_some() {
+        // The open claim of another unit can own the path, so the release refuses it.
+        events.push(claim(
             checkout.path(),
-            FOREIGN,
-            foreign_session,
-            "foreign.rs",
-            &base,
-            1,
-        )?,
-        event(
-            CHECKPOINT_EVENT,
-            2,
-            json!({
-                "op": "checkpoint",
-                "reservation_id": FOREIGN,
-                "protected_tip": tip,
-                "trunk_snapshot": base,
-            }),
-        )?,
-        claim(
-            checkout.path(),
-            HOLDER,
-            Some("holder.2026-12-14.12:00:00"),
-            "holder.rs",
-            &target_tip,
-            3,
-        )?,
-        claim(
-            checkout.path(),
-            SIBLING,
-            Some("holder.2026-12-14.12:00:01"),
-            "foreign.rs",
-            &target_tip,
-            4,
-        )?,
-    ];
+            OTHER_UNIT,
+            Some("other.2026-12-14.12:00:00"),
+            "other.rs",
+            &tip,
+            5,
+        )?);
+    }
     let reservations = RetainedReservationSet::replay(&events)?;
     let holder_id: ReservationId = HOLDER.parse()?;
     let holder = reservations.reservation(holder_id)?;
@@ -144,6 +122,8 @@ fn check_release_refusal(
             invoking_worktree_id: holder.actor().worktree,
             lifecycle_admission:  ReleaseLifecycleAdmission::ActiveCheckpointOnly,
             selection:            &ReleaseSelection::IntegrationCheckpoint,
+            target_upstreams:     &TargetUpstreams::default(),
+            observed_integration: None,
         },
     )
     .err()
@@ -168,7 +148,9 @@ fn check_release_refusal(
         format!(" For {path:?}, review ownership before you run `cargo-berth check --reservation {HOLDER} --path {path}`.")
     });
     let path_message = expected_path.map_or_else(String::new, |path| {
-        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
+        format!(
+            " Cannot prove ownership of path {path:?} in commit {unowned_commit}. Reservation {OTHER_UNIT} of another unit is open in this worktree and can own this work."
+        )
     });
     assert_eq!(
         response["message"],
@@ -181,6 +163,42 @@ fn check_release_refusal(
         )
     );
     Ok(())
+}
+
+fn refusal_events(
+    checkout: &Path,
+    foreign_session: Option<&str>,
+    [base, target_tip, tip]: [&GitObjectId; 3],
+) -> Result<Vec<JournalEvent>, serde_json::Error> {
+    Ok(vec![
+        claim(checkout, FOREIGN, foreign_session, "foreign.rs", base, 1)?,
+        event(
+            CHECKPOINT_EVENT,
+            2,
+            json!({
+                "op": "checkpoint",
+                "reservation_id": FOREIGN,
+                "protected_tip": tip,
+                "trunk_snapshot": base,
+            }),
+        )?,
+        claim(
+            checkout,
+            HOLDER,
+            Some("holder.2026-12-14.12:00:00"),
+            "holder.rs",
+            target_tip,
+            3,
+        )?,
+        claim(
+            checkout,
+            SIBLING,
+            Some("holder.2026-12-14.12:00:01"),
+            "foreign.rs",
+            target_tip,
+            4,
+        )?,
+    ])
 }
 
 fn assert_ownership_findings(

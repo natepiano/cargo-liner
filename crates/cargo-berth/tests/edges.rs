@@ -30,7 +30,6 @@ use edges_fixtures::Path;
 use edges_fixtures::PathBuf;
 use edges_fixtures::ReleasedPredecessorRefRetiresOnlyAfterEverySuccessorIsTerminalState;
 use edges_fixtures::SECOND_RUN;
-use edges_fixtures::SESSION_ENVIRONMENT;
 use edges_fixtures::SameTargetEdgeWaitsForPredecessorToReachIntegrationState;
 use edges_fixtures::SequenceRejectsEachInvalidIdentityAndCarriesAlertsState;
 use edges_fixtures::SuccessorHeadAndCurrentTrunkBothControlReadinessState;
@@ -65,6 +64,8 @@ mod edges_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::deferring_run_path;
 use cargo_berth_test_support::json;
 pub use cargo_berth_test_support::reservation_row;
@@ -562,27 +563,17 @@ fn assert_witness_loss_is_reported_then_recovered(
     let deriving = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &deriving,
-        &fixture.predecessor_id,
+        fixture,
         "trunk_rewritten",
         LostEvidenceAlert::Absent,
     );
     let lost = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &lost,
-        &fixture.predecessor_id,
-        "trunk_rewritten",
-        LostEvidenceAlert::Raised,
-    );
+    assert_witness_evidence(&lost, fixture, "trunk_rewritten", LostEvidenceAlert::Raised);
     assert_explicit_witness_evidence(root, &fixture.predecessor_id, "trunk_rewritten", witness);
 
     git(root, &["reset", "--hard", witness]);
     let recovered = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &recovered,
-        &fixture.predecessor_id,
-        "integrated",
-        LostEvidenceAlert::Absent,
-    );
+    assert_witness_evidence(&recovered, fixture, "integrated", LostEvidenceAlert::Absent);
     assert_successor_round_robin_progress(&recovered.output, 1, 1);
 }
 
@@ -784,9 +775,12 @@ enum LostEvidenceAlert {
 }
 
 /// Revalidation remains ancestry-only even when the original protected object is absent.
+///
+/// A successor that leaves `successor_head` starts the proof of that commit, which is not a
+/// revalidation.
 fn assert_witness_evidence(
     traced: &TracedBerth,
-    reservation_id: &str,
+    fixture: &RewrittenSuccessorFixture,
     status: &str,
     lost_evidence_alert: LostEvidenceAlert,
 ) {
@@ -796,11 +790,16 @@ fn assert_witness_evidence(
         String::from_utf8_lossy(&traced.output.stdout),
         String::from_utf8_lossy(&traced.output.stderr)
     );
+    let revalidations = scoped_patch_comparisons(traced)
+        .into_iter()
+        .filter(|line| line.split_whitespace().last() != Some(fixture.successor_head.as_str()))
+        .collect::<Vec<_>>();
     assert_eq!(
-        scoped_patch_comparison_count(traced),
-        0,
+        revalidations,
+        Vec::<String>::new(),
         "witness revalidation must never replay patches"
     );
+    let reservation_id = fixture.predecessor_id.as_str();
     let board = json_output(&traced.output);
     let snapshot = witness_reservation_snapshot(&board, reservation_id);
     assert_eq!(snapshot["lifecycle"]["stage"], "released");
@@ -1179,10 +1178,14 @@ fn git_trace(traced: &TracedBerth) -> Vec<String> {
 }
 
 fn scoped_patch_comparison_count(traced: &TracedBerth) -> usize {
+    scoped_patch_comparisons(traced).len()
+}
+
+fn scoped_patch_comparisons(traced: &TracedBerth) -> Vec<String> {
     git_trace(traced)
-        .iter()
+        .into_iter()
         .filter(|line| line.starts_with("merge-tree ") && !is_branch_path_query(line))
-        .count()
+        .collect()
 }
 
 /// The merge-tree and result-tree diff behind one holder's committed merge-extent paths.
@@ -1558,7 +1561,7 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
     assert_success(&deferred);
     let successor_id = claim_id(&deferred);
     repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_success(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
     repo.git(&successor, &["merge", "--no-edit", "early-a"]);
     let ordered = sequence(repo.root(), &predecessor_id, &successor_id, "X contains A");
     assert_success(&ordered);
@@ -1570,6 +1573,47 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
         repo.git_stdout(repo.root(), &["rev-parse", "main"]),
         repo.git_stdout(&repo.integration, &["merge-base", "main", "integration"])
     );
+}
+
+/// The merge extent of the predecessor comes from its current branch, so a later commit keeps the
+/// reservation open when only the protected tip is in the target.
+#[test]
+fn a_release_from_another_worktree_keeps_a_predecessor_with_unlanded_work() {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    let predecessor = repo.lane("early-a", "integration");
+    let successor = repo.lane("early-x", "integration");
+    let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
+    assert_success(&claimed);
+    let predecessor_id = claim_id(&claimed);
+    repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
+    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    let protected_tip = repo.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
+    let assert_kept = || {
+        let release = repo.run(&successor, &["release", &predecessor_id, "--json"]);
+        assert_reservation_open(&release);
+        assert_eq!(
+            json_output(&release)["payload"]["data"]["pending_paths"],
+            serde_json::json!(["shared.txt"])
+        );
+        let board = repo.board();
+        assert_eq!(
+            reservation_row(&board, &predecessor_id)["lifecycle"],
+            serde_json::json!({"stage": "outstanding", "protected_tip": &protected_tip})
+        );
+    };
+    assert_kept();
+
+    repo.commit_file(&predecessor, "shared.txt", "later\n", "later A work");
+    assert_kept();
+
+    repo.git_without_hooks(
+        &repo.integration,
+        &["merge", "--no-ff", "--no-edit", &protected_tip],
+    );
+    assert_kept();
+
+    repo.merge_by_commit("early-a");
+    assert_success(&repo.run(&successor, &["release", &predecessor_id, "--json"]));
 }
 
 #[test]
@@ -1785,11 +1829,10 @@ fn sequence_rejects_each_invalid_identity_and_carries_alerts() {
     assert_eq!(resolve_defer_count(repository.path()), 0);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(&third_root, &["release", &mapped_reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &third_root,
+        &["release", &mapped_reservation_id, "--json"],
+    ));
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(
         run_berth(repository.path(), &["board", "--json"])
@@ -2215,7 +2258,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let revalidated = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &revalidated,
-        &fixture.predecessor_id,
+        &fixture,
         "integrated",
         LostEvidenceAlert::Absent,
     );
@@ -2234,12 +2277,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let evaluated_trunk = git_stdout(root, &["rev-parse", "HEAD"]);
     assert_ne!(evaluated_trunk, witness);
     let advanced = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &advanced,
-        &fixture.predecessor_id,
-        "integrated",
-        LostEvidenceAlert::Absent,
-    );
+    assert_witness_evidence(&advanced, &fixture, "integrated", LostEvidenceAlert::Absent);
     let advanced_board = json_output(&advanced.output);
     let predecessor = witness_reservation_snapshot(&advanced_board, &fixture.predecessor_id);
     assert_eq!(
@@ -2274,7 +2312,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let fulfilled = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &fulfilled,
-        &fixture.predecessor_id,
+        &fixture,
         "integrated",
         LostEvidenceAlert::Absent,
     );
@@ -2478,14 +2516,10 @@ fn released_predecessor_ref_retires_only_after_every_successor_is_terminal() {
     let repair_subject = claim(repository.path(), "tree:tests", THIRD_RUN);
     let repair_subject_id = reservation_id(&repair_subject);
     dirty_source(repository.path(), "tests/repair.rs");
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &repair_subject_id, "--json"]
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &repair_subject_id, "--json"],
+    ));
     let repair_ref = reservation_ref(&repair_subject_id);
     git(repository.path(), &["update-ref", "-d", &repair_ref]);
     assert!(!reference_exists(repository.path(), &repair_ref));
