@@ -375,6 +375,8 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
             LOWER_FIRST_SPLIT,
             gate_templates::MAIN_PREDECESSOR_INTEGRATION_SUCCESSOR,
             gate_templates::DEFAULT_ANSWERED_GATE,
+            gate_templates::SQUASHED_PREDECESSOR,
+            gate_templates::REWRITTEN_PREDECESSOR,
             gate_templates::ENROLLED_BEFORE_EDITS,
             gate_templates::ENROLLED_AFTER_FIRST_EDIT,
             drift_templates::TWO_PHASE_REBASE,
@@ -425,7 +427,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 81] {
+const fn round_two_histories() -> [LedgerTemplate; 82] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -446,6 +448,7 @@ const fn round_two_histories() -> [LedgerTemplate; 81] {
         integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH,
         integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT,
         integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING,
+        integration_templates::SECOND_UNIT_ABANDONED,
         integration_templates::SAVED_ON_CLAIM_BRANCH,
         integration_templates::SAVED_ON_DETACHED_HEAD,
         integration_templates::UNDONE_LINE_BEFORE_CLAIM,

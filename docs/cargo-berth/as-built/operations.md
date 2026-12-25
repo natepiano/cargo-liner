@@ -70,7 +70,9 @@ work reaches the repository trunk, unless the successor has already
 incorporated it. After trunk receives the predecessor, the successor must
 still incorporate that work. In enforce mode, a proposed update to any live
 integration target that brings in a held successor is rejected by the
-reference-transaction gate. One move is exempt: when the repository trunk moves
+reference-transaction gate. An order across targets holds the successor when the
+proposed tip contains its released work without the predecessor, also when the
+`HEAD` of its worktree already contains the predecessor. One move is exempt: when the repository trunk moves
 to a commit that its upstream already contains, the gate clears the move,
 reports the entering holds as observed, and needs no permit
 ([worktree-coordination.md](worktree-coordination.md) owns the gate).

@@ -500,7 +500,7 @@ impl ProtectedTips {
 
     /// Make `protected_tip` the current tip and retain the tip that it replaces.
     ///
-    /// A tip equal to `phase_start_head` holds no work of the reservation, so it is not retained.
+    /// A tip that holds no work after `phase_start_head` is not retained.
     pub(super) fn record(
         &mut self,
         protected_tip: &ProtectedReservationTip,
@@ -518,7 +518,7 @@ impl ProtectedTips {
                     return;
                 }
                 let earlier = std::mem::replace(current, protected_tip.clone());
-                if earlier.as_ref() != phase_start_head && !replaced.contains(&earlier) {
+                if earlier.holds_work_after(phase_start_head) && !replaced.contains(&earlier) {
                     replaced.push(earlier);
                 }
             },

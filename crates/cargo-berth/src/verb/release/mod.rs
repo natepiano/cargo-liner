@@ -42,6 +42,8 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ReservationCheckpointCommits;
 use crate::git::UnlandedAcceptedFiles;
+use crate::git::UnownedCheckpointPath;
+use crate::git::UnprovedEndedWork;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -507,41 +509,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             })
             .to_string();
             let action = match &refusal {
-                CheckpointRefusal::UnavailableEvidence(evidence) => match evidence.step {
-                    Some(
-                        CheckpointEvidenceStep::MissingHolderCommit { .. }
-                        | CheckpointEvidenceStep::LaterClaimBoundary,
-                    ) => None,
-                    Some(CheckpointEvidenceStep::UnknownHolderPaths) => {
-                        let _ = write!(
-                            message,
-                            " After that, run `cargo-berth release {reservation_id}`."
-                        );
-                        None
-                    },
-                    Some(CheckpointEvidenceStep::ClaimBoundary) => {
-                        Some("Verify the claim boundaries and separate the commits by owner.")
-                    },
-                    Some(CheckpointEvidenceStep::TargetBranch) => Some(
-                        "Restore the target branch and verify that it contains the claim branch.",
-                    ),
-                    Some(CheckpointEvidenceStep::WorktreeRegistry) => {
-                        Some("Verify the holder path and its Git registration.")
-                    },
-                    Some(CheckpointEvidenceStep::PathEncoding) => Some(
-                        "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
-                    ),
-                    Some(CheckpointEvidenceStep::PathScope) => Some(
-                        "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
-                    ),
-                    Some(CheckpointEvidenceStep::PhaseLine) => {
-                        let _ = write!(
-                            message,
-                            " Put your own commits directly on the start commit, for example with `git rebase --onto`. Then run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
-                        );
-                        None
-                    },
-                    _ => Some("Restore the checkpoint evidence."),
+                CheckpointRefusal::UnavailableEvidence(evidence) => {
+                    evidence_step_action(&mut message, reservation_id, evidence.step)
                 },
                 CheckpointRefusal::UnsupportedGit { .. } => {
                     Some("Install Git with merge replay support.")
@@ -569,6 +538,63 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             OutputEnvelope::replay_failure(CommandVerb::Release, &path, &error)
         },
         error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error),
+    }
+}
+
+/// The action that supplies the missing checkpoint evidence.
+///
+/// A step whose action needs the reservation id adds its text to `message` and gives no action.
+fn evidence_step_action(
+    message: &mut String,
+    reservation_id: ReservationId,
+    step: Option<CheckpointEvidenceStep>,
+) -> Option<&'static str> {
+    match step {
+        Some(
+            CheckpointEvidenceStep::MissingHolderCommit { .. }
+            | CheckpointEvidenceStep::LaterClaimBoundary,
+        ) => None,
+        Some(CheckpointEvidenceStep::UnknownHolderPaths) => {
+            let _ = write!(
+                message,
+                " After that, run `cargo-berth release {reservation_id}`."
+            );
+            None
+        },
+        Some(CheckpointEvidenceStep::MissingTargetBranch) => {
+            let _ = write!(
+                message,
+                " {} Run `cargo-berth release {reservation_id}`.",
+                missing_target_step(reservation_id)
+            );
+            None
+        },
+        Some(CheckpointEvidenceStep::ClaimBoundary) => {
+            Some("Verify the claim boundaries and separate the commits by owner.")
+        },
+        Some(CheckpointEvidenceStep::MergeWithoutFiles) => {
+            Some("Remove the merge from your branch, for example with `git rebase --onto`.")
+        },
+        Some(CheckpointEvidenceStep::TargetBranch) => {
+            Some("Restore the target branch and verify that it contains the claim branch.")
+        },
+        Some(CheckpointEvidenceStep::WorktreeRegistry) => {
+            Some("Verify the holder path and its Git registration.")
+        },
+        Some(CheckpointEvidenceStep::PathEncoding) => Some(
+            "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
+        ),
+        Some(CheckpointEvidenceStep::PathScope) => Some(
+            "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
+        ),
+        Some(CheckpointEvidenceStep::PhaseLine) => {
+            let _ = write!(
+                message,
+                " Put your own commits directly on the start commit, for example with `git rebase --onto`. Then run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
+            );
+            None
+        },
+        _ => Some("Restore the checkpoint evidence."),
     }
 }
 
@@ -1274,9 +1300,6 @@ fn checkpoint_operation(
     .map_err(ReleaseRejection::Git)?;
     let repository = release_repository_context.repository;
     let reservations = release_repository_context.reservations;
-    let target = reservation
-        .target()
-        .or_trunk(release_repository_context.repository_trunk);
     let reject_checkpoint = |refusal| ReleaseRejection::Checkpoint {
         recovery: checkpoint_recovery(
             release_repository_context,
@@ -1307,19 +1330,8 @@ fn checkpoint_operation(
     let accepted_files = first_checkpoint.accepted_files();
     let widen = first_checkpoint.widen_for_unheld_files(reservations, reservation);
     let tip = first_checkpoint.tip;
-    if tip != head
-        && matches!(
-            release_repository_context.judging_branch,
-            ReservationJudgingBranch::MissingTargetFallback(_)
-        )
-    {
-        return Err(reject_checkpoint(
-            CheckpointEvidenceStep::TargetBranch.refusal(
-                target.reference(),
-                format_args!("the branch is missing and the checkpoint ends at {tip} before HEAD"),
-            ),
-        ));
-    }
+    require_target_of_split(release_repository_context, reservation, &tip, &head)
+        .map_err(reject_checkpoint)?;
     let reservation_id = reservation.id();
     let protected_tip = ProtectedReservationTip::from(tip);
     let trunk_oid = checkpoint_commits.trunk;
@@ -1346,6 +1358,39 @@ fn checkpoint_operation(
     );
     append.prerequisites.extend(widen);
     Ok(append)
+}
+
+/// Refuse a checkpoint before `head` when the target branch is missing.
+///
+/// The split of the commits needs the target, because a commit on the target is work of no claim.
+fn require_target_of_split(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    tip: &GitObjectId,
+    head: &GitObjectId,
+) -> Result<(), CheckpointRefusal> {
+    if tip != head
+        && matches!(
+            release_repository_context.judging_branch,
+            ReservationJudgingBranch::MissingTargetFallback(_)
+        )
+    {
+        let target = reservation
+            .target()
+            .or_trunk(release_repository_context.repository_trunk);
+        return Err(CheckpointEvidenceStep::MissingTargetBranch.refusal(
+            target.reference(),
+            format_args!("the branch is missing and the checkpoint ends at {tip} before HEAD"),
+        ));
+    }
+    Ok(())
+}
+
+/// The step that gives a reservation a target branch again.
+fn missing_target_step(reservation_id: ReservationId) -> String {
+    format!(
+        "Restore the branch, or set a different target with `cargo-berth retarget {reservation_id} --target <branch>`."
+    )
 }
 
 fn require_absent_holder(
@@ -1472,15 +1517,10 @@ fn git_diagnostic(
     required: &[&GitObjectId],
     error: String,
 ) -> ReleaseDiagnostic {
-    for oid in required {
-        if matches!(
-            objects.commit(&oid.to_string()),
-            Err(GitError::MissingCommitExpression { .. })
-        ) {
-            return ReleaseDiagnostic::MissingObject((*oid).clone());
-        }
-    }
-    ReleaseDiagnostic::GitFailure(error)
+    objects.first_missing_commit(required).map_or_else(
+        || ReleaseDiagnostic::GitFailure(error),
+        |commit| ReleaseDiagnostic::MissingObject(commit.clone()),
+    )
 }
 
 type ReleaseEvidence = Result<IntegrationEvidenceStatus, ReleaseDiagnostic>;
@@ -1795,6 +1835,26 @@ impl SecondCheckpoint {
     };
 }
 
+/// Whether the evidence for `protected_tip` permits a later checkpoint.
+///
+/// A protected tip at the start of the claim has no work, so its place on the target proves
+/// nothing about the later commits.
+fn later_work_can_be_unprotected(
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    evidence: &IntegrationEvidenceStatus,
+) -> bool {
+    match evidence {
+        IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten => {
+            true
+        },
+        IntegrationEvidenceStatus::Integrated { .. } => {
+            protected_tip.as_ref() == reservation.checkpoint_start()
+        },
+        IntegrationEvidenceStatus::ObjectUnknown => false,
+    }
+}
+
 fn resnapshot_operation(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -1804,10 +1864,7 @@ fn resnapshot_operation(
     materialized_status: &IntegrationEvidenceStatus,
 ) -> SecondCheckpoint {
     if release_repository_context.holder_worktree == HolderWorktree::Different
-        || !matches!(
-            evidence,
-            IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten
-        )
+        || !later_work_can_be_unprotected(reservation, protected_tip, evidence)
         || matches!(
             materialized_status,
             IntegrationEvidenceStatus::Integrated { .. }
@@ -1845,7 +1902,18 @@ fn resnapshot_operation(
         head,
         current_trunk,
         release_repository_context.repository_trunk,
-    );
+    )
+    .and_then(|later| {
+        if let LaterCheckpoint::Moves(checkpoint) = &later {
+            require_target_of_split(
+                release_repository_context,
+                reservation,
+                &checkpoint.tip,
+                head,
+            )?;
+        }
+        Ok(later)
+    });
     let checkpoint = match later {
         Ok(LaterCheckpoint::Moves(checkpoint)) => checkpoint,
         Ok(LaterCheckpoint::Stays { unprotected_files }) => {
@@ -2780,35 +2848,8 @@ fn fmt_checkpoint_refusal(
             if let CheckpointRecovery::OlderClaims(older) = recovery {
                 return older.fmt_refusal(formatter, *reservation_id, target);
             }
-            for finding in unowned_paths {
-                write!(
-                    formatter,
-                    " Cannot prove ownership of path {:?} in commit {}.",
-                    finding.path.as_str(),
-                    finding.commit,
-                )?;
-                if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
-                    finding.check()
-                {
-                    write!(
-                        formatter,
-                        " Reservation {reservation_id} protects this path."
-                    )?;
-                }
-            }
-            for claim in blocking_claims {
-                match claim {
-                    BlockingCheckpointClaim::Open(id) => write!(
-                        formatter,
-                        " Reservation {id} of another unit is open in this worktree and can own this work."
-                    )?,
-                    BlockingCheckpointClaim::Ended(id) => write!(
-                        formatter,
-                        " Reservation {id} of another unit ended, but its work is not on `{}`. It can own this work.",
-                        target.short_name()
-                    )?,
-                }
-            }
+            fmt_unowned_paths(formatter, unowned_paths)?;
+            fmt_blocking_claims(formatter, *reservation_id, target, blocking_claims)?;
             let mut has_open_owner = false;
             for finding in foreign_work {
                 let Some(owner) = &finding.open_owner else {
@@ -2851,6 +2892,88 @@ fn fmt_checkpoint_refusal(
             "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
         ),
     }
+}
+
+/// Name each path one time in each commit, then each reservation that protects it.
+fn fmt_unowned_paths(
+    formatter: &mut Formatter<'_>,
+    unowned_paths: &[UnownedCheckpointPath],
+) -> fmt::Result {
+    let protecting_reservation =
+        |finding: &UnownedCheckpointPath| finding.check().protecting_reservation();
+    let same_protected_path = |first: &UnownedCheckpointPath, second: &UnownedCheckpointPath| {
+        first.commit == second.commit
+            && first.path == second.path
+            && protecting_reservation(first).is_some()
+            && protecting_reservation(second).is_some()
+    };
+    for findings in unowned_paths.chunk_by(same_protected_path) {
+        if let Some(finding) = findings.first() {
+            write!(
+                formatter,
+                " Cannot prove ownership of path {:?} in commit {}.",
+                finding.path.as_str(),
+                finding.commit,
+            )?;
+        }
+        for reservation_id in findings.iter().filter_map(protecting_reservation) {
+            write!(
+                formatter,
+                " Reservation {reservation_id} protects this path."
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Name each claim that can own the refused work, why it blocks, and the next command.
+fn fmt_blocking_claims(
+    formatter: &mut Formatter<'_>,
+    reservation_id: ReservationId,
+    target: &IntegrationTarget,
+    blocking_claims: &[BlockingCheckpointClaim],
+) -> fmt::Result {
+    let target = target.short_name();
+    for claim in blocking_claims {
+        let (id, unproved) = match claim {
+            BlockingCheckpointClaim::Open(id) => {
+                write!(
+                    formatter,
+                    " Reservation {id} of another unit is open in this worktree and can own this work."
+                )?;
+                continue;
+            },
+            BlockingCheckpointClaim::Ended(id, unproved) => (id, unproved),
+        };
+        write!(formatter, " Reservation {id} of another unit ended, but ")?;
+        match unproved {
+            UnprovedEndedWork::NotOnTarget => write!(
+                formatter,
+                "its work is not on `{target}`. It can own this work. When that work is on `{target}`, run `cargo-berth release {reservation_id}`."
+            )?,
+            UnprovedEndedWork::NoRecordedCommit => {
+                formatter.write_str("berth recorded no commit of it. It can own this work.")?;
+            },
+            UnprovedEndedWork::MissingCommit(commit) => write!(
+                formatter,
+                "Git does not have its commit {commit}. It can own this work. To get the commit from a remote, run `git fetch --all`. Then run `cargo-berth release {reservation_id}`."
+            )?,
+            UnprovedEndedWork::GitFailed(diagnostic) => write!(
+                formatter,
+                "Git could not compare its work with `{target}`: {diagnostic}. It can own this work. Repair this error, then run `cargo-berth release {reservation_id}`."
+            )?,
+        }
+    }
+    if blocking_claims
+        .iter()
+        .any(|claim| matches!(claim, BlockingCheckpointClaim::Ended(..)))
+    {
+        write!(
+            formatter,
+            " If your unit made this work, run the `cargo-berth check` command of each path. Then run `cargo-berth release {reservation_id}`."
+        )?;
+    }
+    Ok(())
 }
 
 fn fmt_unavailable_evidence(
@@ -2924,9 +3047,11 @@ mod tests {
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
     use crate::edge::CrossTargetPredecessorEvidence;
+    use crate::git::BlockingCheckpointClaim;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
+    use crate::git::UnprovedEndedWork;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
@@ -3226,6 +3351,32 @@ mod tests {
     }
 
     #[test]
+    fn a_blocking_claim_names_the_git_failure() -> Result<(), Box<dyn Error>> {
+        let id = ReservationId::new();
+        let ended = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
+            reservation_id: id,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal:        CheckpointRefusal::Ownership {
+                unowned_paths:   Vec::new(),
+                foreign_work:    Vec::new(),
+                blocking_claims: vec![BlockingCheckpointClaim::Ended(
+                    ended,
+                    UnprovedEndedWork::GitFailed("bad object".to_owned()),
+                )],
+            },
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Reservation {ended} of another unit ended, but Git could not compare its work with `main`: bad object. It can own this work. Repair this error, then run `cargo-berth release {id}`. If your unit made this work, run the `cargo-berth check` command of each path. Then run `cargo-berth release {id}`."
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
     fn refusal_recovery_release_id() -> Result<(), Box<dyn Error>> {
         let id = ReservationId::new();
         let output = super::release_error_output(ReleaseError::UnknownReservation(id));
@@ -3498,8 +3649,8 @@ mod tests {
         "Cannot render the recovery command for path file.rs"
     );
     checkpoint_evidence_message!(
-        checkpoint_target_branch_message,
-        TargetBranch,
+        checkpoint_missing_target_branch_message,
+        MissingTargetBranch,
         "refs/heads/integration",
         "the branch is missing and the checkpoint ends at tip before HEAD",
         "Cannot verify the checkpoint against target branch refs/heads/integration"

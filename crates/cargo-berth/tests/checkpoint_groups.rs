@@ -17,6 +17,7 @@ use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
 use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
 use checkpoint_group_templates::BUILDER_SESSION;
@@ -60,6 +61,11 @@ const OVERLAPPING_CLAIMS: [(&str, &[&str]); 2] = [
     SEPARATE_CLAIMS[0],
     (BUILDER_SESSION, &[FIRST_FILE, SECOND_FILE]),
 ];
+/// The earlier claim holds the file of the later claim and one more file.
+const LAST_CLAIM_INSIDE_FIRST: [(&str, &[&str]); 2] = [
+    (CLAIM_SESSION, &[FIRST_FILE, SECOND_FILE]),
+    (BUILDER_SESSION, &[SECOND_FILE]),
+];
 /// The commit of `FIRST_FILE` and `SECOND_FILE` fits the second claim and changes a file of each
 /// one.
 const THREE_CLAIMS: [(&str, &[&str]); 3] = [
@@ -79,6 +85,8 @@ enum PhaseMerge {
     TargetWithHandEdit,
     /// The merged branch is not on the target.
     OtherBranch,
+    /// The merged branch is not on the target, and the merge keeps none of its files.
+    OtherBranchWithoutFiles,
 }
 
 /// The work of the first claim when the second claim starts.
@@ -139,19 +147,62 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
         (&first, &second, SECOND_FILE),
         (&second, &first, FIRST_FILE),
     ] {
-        assert_eq!(
-            refused_release_message(root, id, CLAIM_SESSION),
-            format!(
-                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path. The target is `main`. Separate the changes in {commit} in claim order. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the checkpoint is saved, and the reservation stays open. Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={commit} --staged --worktree -- ':(top,literal){FIRST_FILE}'`\n3. `git commit -C {commit}`\n4. `git restore --source={commit} --staged --worktree -- :/`\n5. `git commit -C {commit}`\n6. `cargo-berth release {id}`",
-                base = GIT.stdout(root, ["rev-parse", "HEAD^"]),
-            )
-        );
+        assert_split_refusal(root, id, path, &commit, &[owner]);
     }
     assert!(
         events(root)
             .iter()
             .all(|event| { !matches!(event["op"].as_str(), Some("checkpoint" | "release")) })
     );
+}
+
+/// Two later claims hold the file that stops the release, so the refusal names both.
+#[test]
+fn a_refused_release_names_each_sibling_that_holds_the_file() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, second, third] = claim_and_commit(
+        root,
+        [SEPARATE_CLAIMS[0], SEPARATE_CLAIMS[1], THREE_CLAIMS[2]],
+    );
+
+    assert_split_refusal(
+        root,
+        &first,
+        SECOND_FILE,
+        &head_commit(root),
+        &[&second, &third],
+    );
+    assert!(!has_ended(root, &first));
+}
+
+/// One split into two commits cannot separate the work of three claims.
+#[test]
+fn a_commit_with_a_file_of_each_of_three_claims_has_no_split_steps() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, second, third] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    commit_files(
+        root,
+        &[
+            (FIRST_FILE, "// First file.\n"),
+            (SECOND_FILE, "// Second file.\n"),
+            (THIRD_FILE, "// Third file.\n"),
+        ],
+        "Commit the work of all the claims",
+    );
+
+    let message = refused_release_message(root, &first, CLAIM_SESSION);
+    for owner in [&second, &third] {
+        let named = format!("Reservation {owner} protects this path.");
+        assert!(message.contains(&named), "{message}");
+    }
+    assert!(
+        message.contains("cargo-berth cannot isolate your work in this range."),
+        "{message}"
+    );
+    assert!(!message.contains("git restore"), "{message}");
+    assert!(!has_ended(root, &first));
 }
 
 #[test]
@@ -325,17 +376,138 @@ fn three_claims_with_separate_files_each_protect_their_own_commit() {
     }
 }
 
-/// Only the last commit is not on the target, so only its claim stays reserved.
+/// The last claim has no commit, so it does not wait for the commit of the first claim.
+#[test]
+fn the_last_claim_without_a_commit_does_not_wait_for_a_sibling() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, _, third] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    let pending = commit_file(root, FIRST_FILE);
+
+    assert_integrated(root, &[&third], CLAIM_SESSION);
+    assert_protected_tip(root, &first, CLAIM_SESSION, &pending);
+}
+
+/// The tip of the last claim is its own last commit, not the later commit of the first claim. The
+/// last claim waits for its own commit, and for no other one.
+#[test]
+fn the_last_claim_waits_only_for_its_own_commit() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [_, second] = claim_and_commit(root, LAST_CLAIM_INSIDE_FIRST);
+    let shared_commit = head_commit(root);
+    commit_file(root, FIRST_FILE);
+
+    assert_claims_end_when_the_commit_lands(root, &[&second], &shared_commit);
+}
+
+/// A commit of only the first claim follows the commit of both claims. Without the target branch,
+/// berth cannot tell which commits are phase work, so it cannot end the range before HEAD.
+#[test]
+fn the_last_claim_names_the_missing_target_before_a_later_commit_of_a_sibling() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [_, last] = claim_and_commit(root, LAST_CLAIM_INSIDE_FIRST);
+    let own_commit = head_commit(root);
+    commit_file(root, FIRST_FILE);
+    GIT.run_without_hooks(root, ["branch", "integration", "main"]);
+    retarget(root, &last, "integration");
+    GIT.run_without_hooks(root, ["branch", "--quiet", "-D", "integration"]);
+
+    assert_eq!(
+        refused_release_message(root, &last, CLAIM_SESSION),
+        format!(
+            "Cannot verify the checkpoint against target branch refs/heads/integration for reservation {last}: the branch is missing and the checkpoint ends at {own_commit} before HEAD. The reservation remains active. Restore the branch, or set a different target with `cargo-berth retarget {last} --target <branch>`. Run `cargo-berth release {last}`."
+        )
+    );
+    retarget(root, &last, "main");
+    assert_protected_tip(root, &last, CLAIM_SESSION, &own_commit);
+}
+
+/// The last claim holds a file of the first claim and one more file. A commit of only the first
+/// claim comes between the two releases of the last claim.
+#[test]
+fn a_second_release_protects_new_work_after_a_commit_of_a_sibling() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [_, last] = claim_and_commit(
+        root,
+        [
+            (CLAIM_SESSION, &[FIRST_FILE, SECOND_FILE]),
+            (BUILDER_SESSION, &[SECOND_FILE, THIRD_FILE]),
+        ],
+    );
+    let shared_commit = head_commit(root);
+    commit_file(root, FIRST_FILE);
+    assert_protected_tip(root, &last, CLAIM_SESSION, &shared_commit);
+
+    let new_work = commit_file(root, THIRD_FILE);
+    assert_protected_tip(root, &last, CLAIM_SESSION, &new_work);
+
+    commit_files(root, &[(FIRST_FILE, "// More work.\n")], "Sibling work");
+    let data = open_release_data(root, &last, CLAIM_SESSION);
+    assert_eq!(data["status"], "outstanding");
+    let retention_ref = format!("refs/cargo-berth/reservations/{last}");
+    assert_eq!(GIT.stdout(root, ["rev-parse", &retention_ref]), new_work);
+}
+
+/// The first release has only an uncommitted file, so its tip is the start of the claim. The start
+/// is on the target.
+#[test]
+fn a_second_release_protects_the_first_commit_of_a_claim() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let start = head_commit(root);
+    let [_, last, _] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    commit_file(root, FIRST_FILE);
+
+    assert_first_commit_moves_the_tip(root, &last, &start);
+}
+
+/// The start of the claim is not on the target, but the target has equal content in the claimed
+/// file. The first release has only an uncommitted file, so its tip is the start of the claim.
+#[test]
+fn a_second_release_protects_the_first_commit_of_a_lone_claim() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let start = commit_file(root, FIRST_FILE);
+    let only = claim(root, (CLAIM_SESSION, &[SECOND_FILE]));
+
+    assert_first_commit_moves_the_tip(root, &only, &start);
+}
+
+/// The target already has the first commit of a sibling. The first release has only an uncommitted
+/// file, so its tip is the start of the claim and not the commit on the target.
+#[test]
+fn a_second_release_protects_the_first_commit_after_landed_work_of_a_sibling() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let start = head_commit(root);
+    let [_, last, _] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    let landed = commit_file(root, FIRST_FILE);
+    GIT.run_without_hooks(root, ["branch", "--force", "main", &landed]);
+    commit_files(root, &[(FIRST_FILE, "// More work.\n")], "Sibling work");
+
+    assert_first_commit_moves_the_tip(root, &last, &start);
+}
+
+/// Only the last commit is not on the target, so only its claim stays reserved. The tip of the
+/// first claim is its own commit, not the later commit on the target.
 #[test]
 fn three_claims_keep_only_the_claim_of_the_commit_that_has_not_landed() {
     let repository = phase_repository();
     let root = repository.path();
     let [first, second, third] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
-    let [_, landed, pending] =
+    let [first_commit, landed, pending] =
         [FIRST_FILE, SECOND_FILE, THIRD_FILE].map(|file| commit_file(root, file));
     GIT.run_without_hooks(root, ["branch", "--force", "main", &landed]);
 
     assert_integrated(root, &[&first, &second], CLAIM_SESSION);
+    let first_checkpoint = journal_events(root, "checkpoint")
+        .into_iter()
+        .find(|event| event["reservation_id"] == first)
+        .expect("the first claim should have a checkpoint");
+    assert_eq!(first_checkpoint["protected_tip"], first_commit);
     assert_protected_tip(root, &third, CLAIM_SESSION, &pending);
 }
 
@@ -487,6 +659,62 @@ fn a_rebase_reserves_each_file_of_a_commit_that_a_sibling_holds_only_in_part() {
     assert_integrated(root, &[&first], CLAIM_SESSION);
 }
 
+/// The merge brings commits that are not on the target, but it changes no file.
+#[test]
+fn a_merge_without_files_of_work_that_is_not_on_the_target_stops_the_release() {
+    let (repository, [first, _]) = merged_shared_start(PhaseMerge::OtherBranchWithoutFiles);
+
+    assert_merge_without_files_stops_the_release(repository.path(), &first);
+}
+
+/// The target must reach each merged commit of a merge with more than two parents.
+#[test]
+fn a_merge_of_two_branches_without_files_waits_for_each_branch() {
+    let (repository, [first, _]) = shared_start_with_files(OVERLAPPING_CLAIMS);
+    let root = repository.path();
+    for branch in ["left", "right"] {
+        GIT.run_without_hooks(root, ["switch", "--quiet", "-c", branch, "main"]);
+        commit_without_files(root, branch);
+    }
+    GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", "left", "right"]);
+    GIT.run_without_hooks(root, ["branch", "--force", "main", "left"]);
+    assert_merge_without_files_stops_the_release(root, &first);
+
+    GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", "right"]);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
+    assert_protected_tip(root, &first, CLAIM_SESSION, &head_commit(root));
+}
+
+/// The configuration hides a submodule change from `git log`, but the commit is not empty.
+#[test]
+fn a_hidden_submodule_change_needs_an_owner() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, _] = OVERLAPPING_CLAIMS.map(|selected| claim(root, selected));
+    let submodule = format!("160000,{},module", head_commit(root));
+    GIT.run(root, ["update-index", "--add", "--cacheinfo", &submodule]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "Submodule"]);
+    GIT.run(root, ["config", "diff.ignoreSubmodules", "all"]);
+
+    let message = refused_release_message(root, &first, CLAIM_SESSION);
+    assert!(message.contains(r#"path "module""#), "{message}");
+}
+
+/// A commit without a file is work of no claim.
+#[test]
+fn commits_without_files_do_not_stop_a_release() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let ids = OVERLAPPING_CLAIMS.map(|selected| claim(root, selected));
+    commit_without_files(root, "First");
+    commit_both_files(root);
+    let last_commit = commit_without_files(root, "Last");
+
+    assert_claims_end_when_the_commit_lands(root, &[&ids[0], &ids[1]], &last_commit);
+}
+
 #[test]
 fn one_claim_protects_a_commit_with_other_files() {
     let repository = phase_repository();
@@ -536,7 +764,7 @@ fn merged_shared_start(merge: PhaseMerge) -> (TempDir, [String; 2]) {
     let (repository, ids) = shared_start_with_files(OVERLAPPING_CLAIMS);
     let root = repository.path();
     let merged = match merge {
-        PhaseMerge::OtherBranch => "other",
+        PhaseMerge::OtherBranch | PhaseMerge::OtherBranchWithoutFiles => "other",
         PhaseMerge::TargetWithoutConflict
         | PhaseMerge::TargetWithConflict
         | PhaseMerge::TargetWithHandEdit => "main",
@@ -545,7 +773,8 @@ fn merged_shared_start(merge: PhaseMerge) -> (TempDir, [String; 2]) {
         PhaseMerge::TargetWithConflict => &[FIRST_FILE, THIRD_FILE, FOURTH_FILE],
         PhaseMerge::TargetWithoutConflict
         | PhaseMerge::TargetWithHandEdit
-        | PhaseMerge::OtherBranch => &[THIRD_FILE, FOURTH_FILE],
+        | PhaseMerge::OtherBranch
+        | PhaseMerge::OtherBranchWithoutFiles => &[THIRD_FILE, FOURTH_FILE],
     };
     GIT.run_without_hooks(
         root,
@@ -557,11 +786,15 @@ fn merged_shared_start(merge: PhaseMerge) -> (TempDir, [String; 2]) {
         .collect::<Vec<_>>();
     commit_files(root, &branch_work, "Branch work");
     GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
-    // The merge keeps the target side of a conflict, so the claimed file changes.
-    GIT.run_without_hooks(
-        root,
-        ["merge", "--quiet", "--no-edit", "-X", "theirs", merged],
-    );
+    let strategy = match merge {
+        PhaseMerge::OtherBranchWithoutFiles => "--strategy=ours",
+        // The merge keeps the target side of a conflict, so the claimed file changes.
+        PhaseMerge::TargetWithoutConflict
+        | PhaseMerge::TargetWithConflict
+        | PhaseMerge::TargetWithHandEdit
+        | PhaseMerge::OtherBranch => "--strategy-option=theirs",
+    };
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", strategy, merged]);
     if matches!(merge, PhaseMerge::TargetWithHandEdit) {
         fs::write(root.join(THIRD_FILE), "// Hand edit in the merge.\n").expect("write the file");
         GIT.run_without_hooks(root, ["commit", "--quiet", "--all", "--amend", "--no-edit"]);
@@ -641,6 +874,18 @@ fn assert_checkpointed(root: &Path, ids: &[&str], commit: &str) {
     }
 }
 
+/// Release a claim of `SECOND_FILE` with only an uncommitted file, then with its first commit. The
+/// protected tip moves from the start of the claim to that commit.
+#[track_caller]
+fn assert_first_commit_moves_the_tip(root: &Path, id: &str, start: &str) {
+    fs::write(root.join(SECOND_FILE), "// Uncommitted work.\n").expect("write the file");
+    GIT.run(root, ["add", SECOND_FILE]);
+    assert_protected_tip(root, id, CLAIM_SESSION, start);
+
+    let first_commit = commit_file(root, SECOND_FILE);
+    assert_protected_tip(root, id, CLAIM_SESSION, &first_commit);
+}
+
 /// Check in the journal that the first move of the checkpoint was to the rewritten tip of `phase`.
 #[track_caller]
 fn assert_checkpoint_moved(root: &Path, id: &str) {
@@ -680,6 +925,43 @@ fn refused_release_message(root: &Path, id: &str, session: &str) -> String {
         .to_owned()
 }
 
+/// Release `id`, and check the refusal for the merge at HEAD, which changes no file.
+#[track_caller]
+fn assert_merge_without_files_stops_the_release(root: &Path, id: &str) {
+    assert_eq!(
+        refused_release_message(root, id, CLAIM_SESSION),
+        format!(
+            "Cannot select a claim boundary from {merge} for reservation {id}: the merge changes no file, so its files do not show its owner. The reservation remains active. Remove the merge from your branch, for example with `git rebase --onto`. Run `cargo-berth release {id}`.",
+            merge = head_commit(root),
+        )
+    );
+    assert!(!has_ended(root, id));
+}
+
+/// Set the branch that judges the reservation `id`.
+fn retarget(root: &Path, id: &str, branch: &str) {
+    let arguments = ["retarget", id, "--target", branch, "--json"];
+    assert_success(&berth(root, &arguments, CLAIM_SESSION));
+}
+
+/// Release `id`, and check the refusal for `path` of `commit`. The refusal names each of `owners`
+/// and gives the steps that split the commit after `FIRST_FILE`.
+#[track_caller]
+fn assert_split_refusal(root: &Path, id: &str, path: &str, commit: &str, owners: &[&str]) {
+    let protecting = owners
+        .iter()
+        .map(|owner| format!(" Reservation {owner} protects this path."))
+        .collect::<Vec<_>>()
+        .concat();
+    assert_eq!(
+        refused_release_message(root, id, CLAIM_SESSION),
+        format!(
+            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}.{protecting} The target is `main`. Separate the changes in {commit} in claim order. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the checkpoint is saved, and the reservation stays open. Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={commit} --staged --worktree -- ':(top,literal){FIRST_FILE}'`\n3. `git commit -C {commit}`\n4. `git restore --source={commit} --staged --worktree -- :/`\n5. `git commit -C {commit}`\n6. `cargo-berth release {id}`",
+            base = GIT.stdout(root, ["rev-parse", "HEAD^"]),
+        )
+    );
+}
+
 /// Claim the files from one Claude Code session and return the reservation ID.
 fn claim_from_claude_code(
     root: &Path,
@@ -690,6 +972,12 @@ fn claim_from_claude_code(
         claim_command(root, files, session)
             .env(CLAUDE_CODE_SESSION_ENVIRONMENT, claude_code_session),
     )
+}
+
+/// Commit no file and return the commit ID.
+fn commit_without_files(root: &Path, message: &str) -> String {
+    GIT.run_without_hooks(root, ["commit", "--quiet", "--allow-empty", "-m", message]);
+    head_commit(root)
 }
 
 /// Commit `FIRST_FILE` and `SECOND_FILE` together and return the commit ID.

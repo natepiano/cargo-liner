@@ -6859,6 +6859,98 @@ fn integration_blocked_message(
     message
 }
 
+/// State the action that ends the hold of one ordering edge.
+fn ordering_edge_recovery(
+    subject: ReservationId,
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+    readiness: EdgeReadiness,
+) -> String {
+    let hold = match readiness {
+        EdgeReadiness::Holding { hold } => hold,
+        EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
+            return "rerun the gate because this edge is no longer holding".to_owned();
+        },
+    };
+    match hold {
+        EdgeHold::AwaitingPredecessorCheckpoint => {
+            format!("run cargo-berth release {predecessor} after checkpointing it")
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget { evidence } => {
+            unintegrated_predecessor_recovery(subject, predecessor, ordering_target, evidence)
+        },
+        EdgeHold::AwaitingSuccessorIncorporation => format!(
+            "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
+            ordering_target.branch_name()
+        ),
+    }
+}
+
+fn unintegrated_predecessor_recovery(
+    subject: ReservationId,
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+    evidence: UnintegratedPredecessorEvidence,
+) -> String {
+    let landing = predecessor_landing_step(predecessor, ordering_target);
+    let branch = ordering_target.branch_name();
+    match evidence {
+        UnintegratedPredecessorEvidence::NotIntegrated => match ordering_target {
+            EdgeOrderingTarget::CrossTarget { .. } => format!(
+                "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`"
+            ),
+            EdgeOrderingTarget::RepositoryTrunk(_)
+            | EdgeOrderingTarget::SharedTarget(_)
+            | EdgeOrderingTarget::Unreadable(_)
+            | EdgeOrderingTarget::Unavailable => landing,
+        },
+        UnintegratedPredecessorEvidence::TrunkRewritten => format!(
+            "re-record verified evidence with cargo-berth resolve {predecessor} --integrated-as <target-oid>"
+        ),
+        UnintegratedPredecessorEvidence::PredecessorUnknown => format!(
+            "Berth cannot verify reservation {predecessor} against {branch}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorUnknown => format!(
+            "Berth cannot compare reservation {predecessor} with the `HEAD` of the worktree that holds reservation {subject}. Make sure that `git log -1` works in that worktree. Then run `cargo-berth integrate {subject}`"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorWorktreeMissing => format!(
+            "Berth finds no worktree that holds reservation {subject}. First, {landing}. Then make a worktree for the branch of reservation {subject}, and run `cargo-berth resolve {subject} --recovered` in it. Then run `cargo-berth integrate {subject}` there"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified => format!(
+            "Git lists a worktree at the recorded folder of reservation {subject}, but Berth cannot verify that it holds the reservation. First, restore access to that folder. Then run `cargo-berth integrate {subject}` in it. If a different worktree uses that folder, {landing}. Then run `cargo-berth resolve {subject} --recovered` in a worktree for the branch of reservation {subject}"
+        ),
+        UnintegratedPredecessorEvidence::ComparisonFailed => format!(
+            "Git could not compare reservation {predecessor} with the work of reservation {subject}. Run `cargo-berth integrate {subject}` again. If the comparison fails again, {landing}"
+        ),
+        UnintegratedPredecessorEvidence::TargetUnknown => format!(
+            "Berth cannot read branch {branch}, which orders these reservations. Run `git log -1 refs/heads/{branch}` to read the cause. Repair that branch, then run `cargo-berth integrate {subject}`"
+        ),
+    }
+}
+
+/// State how the predecessor reaches the branch that orders its edge.
+fn predecessor_landing_step(
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+) -> String {
+    match ordering_target {
+        EdgeOrderingTarget::CrossTarget {
+            predecessor: branch,
+            trunk,
+        } => format!("land {} on {}", branch.short_name(), trunk.short_name()),
+        EdgeOrderingTarget::RepositoryTrunk(_) => {
+            format!("run cargo-berth integrate {predecessor}")
+        },
+        EdgeOrderingTarget::SharedTarget(target) => format!(
+            "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
+            target.short_name()
+        ),
+        EdgeOrderingTarget::Unreadable(_) | EdgeOrderingTarget::Unavailable => format!(
+            "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
+        ),
+    }
+}
+
 fn integration_hold_message(
     subject: ReservationId,
     hold: &IntegrationHold,
@@ -6874,59 +6966,8 @@ fn integration_hold_message(
             readiness,
             ..
         } => {
-            let recovery = match readiness {
-                EdgeReadiness::Holding {
-                    hold: EdgeHold::AwaitingPredecessorCheckpoint,
-                } => format!("run cargo-berth release {predecessor} after checkpointing it"),
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::NotIntegrated,
-                        },
-                } => match ordering_target {
-                    EdgeOrderingTarget::CrossTarget { predecessor, trunk } => format!(
-                        "land {} on {} before integrating this reservation. Run `cargo-berth integrate {subject}`",
-                        predecessor.short_name(),
-                        trunk.short_name()
-                    ),
-                    EdgeOrderingTarget::RepositoryTrunk(_) => {
-                        format!("run cargo-berth integrate {predecessor}")
-                    },
-                    EdgeOrderingTarget::SharedTarget(target) => format!(
-                        "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
-                        target.short_name()
-                    ),
-                    EdgeOrderingTarget::Unavailable => format!(
-                        "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
-                    ),
-                },
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::TrunkRewritten,
-                        },
-                } => format!(
-                    "re-record verified evidence with cargo-berth resolve {predecessor} --integrated-as <target-oid>"
-                ),
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
-                        },
-                } => format!(
-                    "Berth cannot verify reservation {predecessor} against {}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`",
-                    ordering_target.branch_name()
-                ),
-                EdgeReadiness::Holding {
-                    hold: EdgeHold::AwaitingSuccessorIncorporation,
-                } => format!(
-                    "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
-                    ordering_target.branch_name()
-                ),
-                EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
-                    "rerun the gate because this edge is no longer holding".to_owned()
-                },
-            };
+            let recovery =
+                ordering_edge_recovery(subject, *predecessor, ordering_target, *readiness);
             format!(
                 "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: {}; recorded reason: {reason}; recovery: {recovery}.",
                 path_listing.render(scopes),
@@ -7948,7 +7989,7 @@ mod tests {
             reason: "predecessor first".parse::<OrderingReason>()?,
             readiness: EdgeReadiness::Holding {
                 hold: EdgeHold::PredecessorNotOnOrderingTarget {
-                    evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
+                    evidence: UnintegratedPredecessorEvidence::PredecessorUnknown,
                 },
             },
         };
@@ -7965,6 +8006,69 @@ mod tests {
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         assert!(!rendered.contains("missing Git objects"));
+        Ok(())
+    }
+
+    /// `cargo-berth release` reads only the predecessor, so it cannot state these causes.
+    #[test]
+    fn ordering_edge_recovery_names_the_failed_check() -> Result<(), Box<dyn std::error::Error>> {
+        let predecessor = ReservationId::new();
+        let successor = ReservationId::new();
+        let trunk = IntegrationTarget::from_branch_argument("main")?;
+        let cross_target = EdgeOrderingTarget::CrossTarget {
+            predecessor: IntegrationTarget::from_branch_argument("integration")?,
+            trunk:       trunk.clone(),
+        };
+        let unreadable = EdgeOrderingTarget::Unreadable(trunk);
+        for (evidence, ordering_target, expected) in [
+            (
+                UnintegratedPredecessorEvidence::SuccessorUnknown,
+                &cross_target,
+                format!(
+                    "Berth cannot compare reservation {predecessor} with the `HEAD` of the worktree that holds reservation {successor}. Make sure that `git log -1` works in that worktree. Then run `cargo-berth integrate {successor}`"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+                &cross_target,
+                format!(
+                    "Berth finds no worktree that holds reservation {successor}. First, land integration on main. Then make a worktree for the branch of reservation {successor}, and run `cargo-berth resolve {successor} --recovered` in it. Then run `cargo-berth integrate {successor}` there"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+                &cross_target,
+                format!(
+                    "Git lists a worktree at the recorded folder of reservation {successor}, but Berth cannot verify that it holds the reservation. First, restore access to that folder. Then run `cargo-berth integrate {successor}` in it. If a different worktree uses that folder, land integration on main. Then run `cargo-berth resolve {successor} --recovered` in a worktree for the branch of reservation {successor}"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::ComparisonFailed,
+                &cross_target,
+                format!(
+                    "Git could not compare reservation {predecessor} with the work of reservation {successor}. Run `cargo-berth integrate {successor}` again. If the comparison fails again, land integration on main"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::TargetUnknown,
+                &unreadable,
+                format!(
+                    "Berth cannot read branch main, which orders these reservations. Run `git log -1 refs/heads/main` to read the cause. Repair that branch, then run `cargo-berth integrate {successor}`"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                super::ordering_edge_recovery(
+                    successor,
+                    predecessor,
+                    ordering_target,
+                    EdgeReadiness::Holding {
+                        hold: EdgeHold::PredecessorNotOnOrderingTarget { evidence },
+                    },
+                ),
+                expected
+            );
+        }
         Ok(())
     }
 

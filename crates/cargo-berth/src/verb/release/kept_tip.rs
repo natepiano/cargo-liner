@@ -1,6 +1,7 @@
 //! The notices of a second release that keeps its protected tip.
 
 use crate::coordination_identity;
+use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointRefusal;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -73,7 +74,7 @@ pub(super) fn refusal_notice(
 ) -> String {
     format!(
         "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {} Then run `cargo-berth release {reservation_id}`.",
-        refusal_cause(refusal, protected_tip)
+        refusal_cause(refusal, reservation_id, protected_tip)
     )
 }
 
@@ -85,12 +86,24 @@ pub(super) fn waiting_rewrite_notice(
 ) -> String {
     format!(
         "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {}",
-        refusal_cause(refusal, protected_tip)
+        refusal_cause(refusal, reservation_id, protected_tip)
     )
 }
 
-fn refusal_cause(refusal: &CheckpointRefusal, protected_tip: &ProtectedReservationTip) -> String {
+fn refusal_cause(
+    refusal: &CheckpointRefusal,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+) -> String {
     match refusal {
+        CheckpointRefusal::UnavailableEvidence(evidence)
+            if matches!(
+                evidence.step,
+                Some(CheckpointEvidenceStep::MissingTargetBranch)
+            ) =>
+        {
+            format!("{evidence}. {}", super::missing_target_step(reservation_id))
+        },
         CheckpointRefusal::UnavailableEvidence(evidence) => {
             format!("{evidence}. Correct the cause.")
         },
@@ -209,6 +222,13 @@ mod tests {
                     blocking_claims: Vec::new(),
                 },
                 foreign_work.as_str(),
+            ),
+            (
+                CheckpointEvidenceStep::MissingTargetBranch.refusal(
+                    "refs/heads/integration",
+                    "the branch is missing and the checkpoint ends at tip before HEAD",
+                ),
+                "Cannot verify the checkpoint against target branch refs/heads/integration: the branch is missing and the checkpoint ends at tip before HEAD. Restore the branch, or set a different target with `cargo-berth retarget 01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f --target <branch>`.",
             ),
         ] {
             assert_eq!(

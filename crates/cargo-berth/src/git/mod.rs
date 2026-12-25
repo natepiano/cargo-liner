@@ -95,6 +95,7 @@ pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;
 pub(crate) use paths::OpenCheckpointOwner;
 pub(crate) use paths::UnownedCheckpointPath;
+pub(crate) use paths::UnprovedEndedWork;
 pub(crate) use paths::checkout_imported_linear_candidate;
 pub(crate) use paths::checkpoint_ancestry;
 pub(crate) use paths::checkpoint_range_intersection;

@@ -9,6 +9,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::io::Write;
+use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -34,11 +35,13 @@ use crate::edge::IntegrationConstraintProjection;
 use crate::edge::JudgedTargetTip;
 use crate::edge::OrderingGraph;
 use crate::edge::PredecessorSuccessorIncorporation;
+use crate::edge::ProposedLanding;
 use crate::edge::ReadinessError;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::RepositoryReservationSnapshot;
 use crate::edge::RepositorySnapshot;
 use crate::edge::SuccessorIncorporationEvidence;
+use crate::edge::SuccessorLanding;
 use crate::edge::TargetObservation;
 use crate::gate;
 use crate::gate::ProposedTargetMove;
@@ -686,22 +689,24 @@ struct TargetIntegrationReachability {
     target_histories:    PhaseStartTargetFirstParentHistories,
 }
 
-/// Edge ancestors added only when the batch judges the repository trunk.
+/// Edge ancestors added only when the batch orders edges: it judges the repository trunk, or
+/// `cross_target_successor_tips` can be in the proposed tip.
 #[derive(Clone, Copy)]
-enum TrunkEdgeCandidates<'candidates> {
+enum EdgeCandidates<'candidates> {
     Excluded,
     Included {
-        scope:       RepositoryObservationScope,
-        target_tips: &'candidates [GitObjectId],
+        scope: RepositoryObservationScope,
+        /// Commits that the retained predecessors do not name.
+        tips:  &'candidates [GitObjectId],
     },
 }
 
-impl<'candidates> TrunkEdgeCandidates<'candidates> {
+impl<'candidates> EdgeCandidates<'candidates> {
     const fn including(
         scope: RepositoryObservationScope,
-        target_tips: &'candidates [GitObjectId],
+        tips: &'candidates [GitObjectId],
     ) -> Self {
-        Self::Included { scope, target_tips }
+        Self::Included { scope, tips }
     }
 }
 
@@ -796,7 +801,7 @@ impl TargetIntegrationReachability {
         ordering_graph: &OrderingGraph,
         trunk_branch: &str,
         selected_reservations: &HashSet<ReservationId>,
-        edge_candidates: TrunkEdgeCandidates<'_>,
+        edge_candidates: EdgeCandidates<'_>,
         evidence_read: &ReservationEvidenceRead,
     ) -> Result<(TargetObservation, Self), ReservationReplayError> {
         let candidate_ancestors = Self::candidate_ancestors(
@@ -876,7 +881,7 @@ impl TargetIntegrationReachability {
         ordering_graph: &OrderingGraph,
         repository_trunk: &JudgedTargetTip,
         selected_reservations: &HashSet<ReservationId>,
-        edge_candidates: TrunkEdgeCandidates<'_>,
+        edge_candidates: EdgeCandidates<'_>,
         evidence_read: &ReservationEvidenceRead,
     ) -> Result<Self, ReservationReplayError> {
         let JudgedTargetTip::Resolved(target) = repository_trunk else {
@@ -906,7 +911,7 @@ impl TargetIntegrationReachability {
         reservations: &RetainedReservationSet,
         ordering_graph: &OrderingGraph,
         selected_reservations: &HashSet<ReservationId>,
-        edge_candidates: TrunkEdgeCandidates<'_>,
+        edge_candidates: EdgeCandidates<'_>,
         evidence_read: &ReservationEvidenceRead,
     ) -> Result<Vec<GitObjectId>, ReservationReplayError> {
         let mut candidate_ancestors = HashSet::new();
@@ -983,10 +988,10 @@ impl TargetIntegrationReachability {
         candidate_ancestors: &mut HashSet<GitObjectId>,
         reservations: &RetainedReservationSet,
         ordering_graph: &OrderingGraph,
-        edge_candidates: TrunkEdgeCandidates<'_>,
+        edge_candidates: EdgeCandidates<'_>,
     ) -> Result<(), ReservationReplayError> {
-        if let TrunkEdgeCandidates::Included { scope, target_tips } = edge_candidates {
-            candidate_ancestors.extend(target_tips.iter().cloned());
+        if let EdgeCandidates::Included { scope, tips } = edge_candidates {
+            candidate_ancestors.extend(tips.iter().cloned());
             for predecessor_id in observed_predecessors(ordering_graph, scope) {
                 // `OrderingGraph` requests each predecessor that a nonterminal successor needs.
                 if reservations.is_unloaded_settled(predecessor_id) {
@@ -999,23 +1004,33 @@ impl TargetIntegrationReachability {
                         protected_tip,
                         integration_status,
                         ..
-                    }
-                    | ReservationEvidenceState::Released {
+                    } => candidate_ancestors.extend(
+                        PredecessorLanding::new(protected_tip.as_ref(), &integration_status)
+                            .commits()
+                            .cloned(),
+                    ),
+                    ReservationEvidenceState::Released {
                         protected_tip,
+                        disposition,
                         integration_status,
                         ..
-                    } => {
-                        candidate_ancestors.insert(protected_tip.as_ref().clone());
-                        candidate_ancestors.extend(proving_trunk(&integration_status).cloned());
-                    },
+                    } => candidate_ancestors.extend(
+                        PredecessorLanding::released(
+                            protected_tip.as_ref(),
+                            &disposition,
+                            &integration_status,
+                        )
+                        .commits()
+                        .cloned(),
+                    ),
                     ReservationEvidenceState::IntegrationVerifiedWithoutCheckpoint {
                         integration,
                         integration_status,
-                        ..
-                    } => {
-                        candidate_ancestors.insert(integration.work_head);
-                        candidate_ancestors.extend(proving_trunk(&integration_status).cloned());
-                    },
+                    } => candidate_ancestors.extend(
+                        PredecessorLanding::new(&integration.work_head, &integration_status)
+                            .commits()
+                            .cloned(),
+                    ),
                     ReservationEvidenceState::Active { .. }
                     | ReservationEvidenceState::ReleasedWithoutCheckpoint { .. } => {},
                 }
@@ -1029,6 +1044,41 @@ impl TargetIntegrationReachability {
             .get(ancestor)
             .copied()
             .unwrap_or(Reachability::ObjectUnknown)
+    }
+
+    /// Whether `target_tip` contains a commit that holds the work of the predecessor.
+    fn of_predecessor(
+        &self,
+        landing: PredecessorLanding<'_>,
+        target_proof_commits: &[GitObjectId],
+        target_tip: &GitObjectId,
+    ) -> CrossTargetPredecessorReachability {
+        // A proof that this pass made at `target_tip` is not in the batch.
+        let at_target = |commit: &GitObjectId| {
+            if commit == target_tip {
+                Reachability::Ancestor
+            } else {
+                self.for_ancestor(commit)
+            }
+        };
+        // A witness that this pass found is also not in the batch. The next pass reads it from the
+        // journal, so it does not start a Git process here and is not an unknown object.
+        let rewritten_witness = landing
+            .rewritten_witness
+            .filter(|witness| *witness == target_tip || self.by_ancestor.contains_key(*witness));
+        let reachability = iter::once(landing.work_tip)
+            .chain(target_proof_commits)
+            .chain(landing.proving_trunk)
+            .chain(rewritten_witness)
+            .map(at_target)
+            .collect::<Vec<_>>();
+        if reachability.contains(&Reachability::Ancestor) {
+            CrossTargetPredecessorReachability::Reached(target_tip.clone())
+        } else if reachability.contains(&Reachability::ObjectUnknown) {
+            CrossTargetPredecessorReachability::ObjectUnknown
+        } else {
+            CrossTargetPredecessorReachability::NotReached
+        }
     }
 
     /// Classify commits introduced by this reconciliation after the first trunk batch.
@@ -1049,19 +1099,10 @@ impl TargetIntegrationReachability {
             else {
                 continue;
             };
-            let protected_tip = match &snapshot.evidence {
-                RepositoryReservationEvidence::Outstanding { protected_tip, .. }
-                | RepositoryReservationEvidence::Released { protected_tip, .. } => {
-                    protected_tip.as_ref()
-                },
-                RepositoryReservationEvidence::IntegrationVerifiedWithoutCheckpoint {
-                    integration,
-                    ..
-                } => &integration.work_head,
-                RepositoryReservationEvidence::Active
-                | RepositoryReservationEvidence::ReleasedWithoutCheckpoint { .. } => continue,
+            let Some(landing) = PredecessorLanding::of(&snapshot.evidence) else {
+                continue;
             };
-            additional.push(protected_tip.clone());
+            additional.push(landing.work_tip.clone());
             additional.extend(
                 reservations
                     .reservation(predecessor_id)?
@@ -1096,13 +1137,99 @@ impl TargetIntegrationReachability {
     }
 }
 
-/// Classify graph predecessors at the repository trunk using the trunk's existing batch.
+/// The commits that hold the work of an ordering predecessor.
+#[derive(Clone, Copy)]
+struct PredecessorLanding<'evidence> {
+    /// The protected tip, or the work head of a reservation without a checkpoint.
+    work_tip:          &'evidence GitObjectId,
+    /// The target tip that the current proof names.
+    proving_trunk:     Option<&'evidence GitObjectId>,
+    /// The commit that brought the work in a rewritten form, for example a squash. It can be
+    /// older than `proving_trunk`.
+    rewritten_witness: Option<&'evidence GitObjectId>,
+}
+
+impl<'evidence> PredecessorLanding<'evidence> {
+    fn new(
+        work_tip: &'evidence GitObjectId,
+        integration_status: &'evidence IntegrationEvidenceStatus,
+    ) -> Self {
+        let rewritten_witness = match integration_status {
+            IntegrationEvidenceStatus::Integrated {
+                witness: IntegrationWitness::Historical(witness),
+                ..
+            } => Some(witness.as_ref()),
+            IntegrationEvidenceStatus::Integrated {
+                witness: IntegrationWitness::EvaluatedTrunk,
+                ..
+            }
+            | IntegrationEvidenceStatus::NotIntegrated
+            | IntegrationEvidenceStatus::TrunkRewritten
+            | IntegrationEvidenceStatus::ObjectUnknown => None,
+        };
+        Self {
+            work_tip,
+            proving_trunk: proving_trunk(integration_status),
+            rewritten_witness,
+        }
+    }
+
+    fn released(
+        protected_tip: &'evidence GitObjectId,
+        disposition: &'evidence ReleaseDisposition,
+        integration_status: &'evidence IntegrationEvidenceStatus,
+    ) -> Self {
+        let landing = Self::new(protected_tip, integration_status);
+        match disposition.revalidation_subject() {
+            ReleaseRevalidationSubject::RewrittenIntegration(witness) => Self {
+                rewritten_witness: Some(witness.as_ref()),
+                ..landing
+            },
+            ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => landing,
+        }
+    }
+
+    /// A reservation without a protected tip or a verified work head has no landing.
+    fn of(evidence: &'evidence RepositoryReservationEvidence) -> Option<Self> {
+        match evidence {
+            RepositoryReservationEvidence::Outstanding {
+                protected_tip,
+                integration_status,
+            } => Some(Self::new(protected_tip.as_ref(), integration_status)),
+            RepositoryReservationEvidence::Released {
+                protected_tip,
+                disposition,
+                integration_status,
+            } => Some(Self::released(
+                protected_tip.as_ref(),
+                disposition,
+                integration_status,
+            )),
+            RepositoryReservationEvidence::IntegrationVerifiedWithoutCheckpoint {
+                integration,
+                integration_status,
+            } => Some(Self::new(&integration.work_head, integration_status)),
+            RepositoryReservationEvidence::Active
+            | RepositoryReservationEvidence::ReleasedWithoutCheckpoint { .. } => None,
+        }
+    }
+
+    fn commits(self) -> impl Iterator<Item = &'evidence GitObjectId> {
+        iter::once(self.work_tip)
+            .chain(self.proving_trunk)
+            .chain(self.rewritten_witness)
+    }
+}
+
+/// Classify graph predecessors at `target_tip` with its existing batch.
+///
+/// `target_tip` is the repository trunk, or the proposed tip of a `ProposedLanding`.
 fn cross_target_predecessor_evidence(
     ordering_graph: &OrderingGraph,
     repository_observation_scope: RepositoryObservationScope,
     reservations: &RetainedReservationSet,
     snapshots: &[RepositoryReservationSnapshot],
-    trunk: &JudgedTargetTip,
+    target_tip: &JudgedTargetTip,
     reachability: &TargetIntegrationReachability,
 ) -> CrossTargetPredecessorEvidence {
     let by_reservation = snapshots
@@ -1113,50 +1240,15 @@ fn cross_target_predecessor_evidence(
         .into_iter()
         .filter_map(|predecessor_id| {
             let evidence = by_reservation.get(&predecessor_id)?;
-            let (protected_tip, integration_status) = match evidence {
-                RepositoryReservationEvidence::Outstanding {
-                    protected_tip,
-                    integration_status,
-                }
-                | RepositoryReservationEvidence::Released {
-                    protected_tip,
-                    integration_status,
-                    ..
-                } => (protected_tip.as_ref(), integration_status),
-                RepositoryReservationEvidence::IntegrationVerifiedWithoutCheckpoint {
-                    integration,
-                    integration_status,
-                    ..
-                } => (&integration.work_head, integration_status),
-                RepositoryReservationEvidence::Active
-                | RepositoryReservationEvidence::ReleasedWithoutCheckpoint { .. } => return None,
-            };
-            let outcome = match trunk {
-                JudgedTargetTip::Resolved(trunk_oid) => {
-                    let tip = reachability.for_ancestor(protected_tip);
-                    let proof_commits = reservations
+            let landing = PredecessorLanding::of(evidence)?;
+            let outcome = match target_tip {
+                JudgedTargetTip::Resolved(target_oid) => reachability.of_predecessor(
+                    landing,
+                    reservations
                         .reservation(predecessor_id)
-                        .map_or_default(crate::reservation::Reservation::target_proof_commits);
-                    let proofs = proof_commits
-                        .iter()
-                        .map(|commit| reachability.for_ancestor(commit))
-                        .chain(
-                            proving_trunk(integration_status)
-                                .map(|commit| reachability.for_ancestor(commit)),
-                        );
-                    let proof_reachability = proofs.collect::<Vec<_>>();
-                    if tip == Reachability::Ancestor
-                        || proof_reachability.contains(&Reachability::Ancestor)
-                    {
-                        CrossTargetPredecessorReachability::OnTrunk(trunk_oid.clone())
-                    } else if tip == Reachability::ObjectUnknown
-                        || proof_reachability.contains(&Reachability::ObjectUnknown)
-                    {
-                        CrossTargetPredecessorReachability::ObjectUnknown
-                    } else {
-                        CrossTargetPredecessorReachability::NotOnTrunk
-                    }
-                },
+                        .map_or_default(Reservation::target_proof_commits),
+                    target_oid,
+                ),
                 JudgedTargetTip::ObjectUnknown => CrossTargetPredecessorReachability::ObjectUnknown,
             };
             Some((predecessor_id, outcome))
@@ -4979,7 +5071,7 @@ fn observe_repository_facts(
                         ordering_graph,
                         &branch,
                         &selected,
-                        TrunkEdgeCandidates::Excluded,
+                        EdgeCandidates::Excluded,
                         evidence_read,
                     )
                 }),
@@ -5012,7 +5104,7 @@ fn observe_repository_facts(
                 ordering_graph,
                 repository_trunk.short_name(),
                 &trunk_reservations,
-                TrunkEdgeCandidates::including(repository_observation_scope, &target_tips),
+                EdgeCandidates::including(repository_observation_scope, &target_tips),
                 evidence_read,
             )?;
         resolved_candidates.extend(trunk_reachability.resolved_candidates.clone());
@@ -5328,7 +5420,7 @@ pub(crate) fn prepare_gate_reconciliation(
     let proposed_observation = observe_proposed_target(
         &reservations,
         ordering_graph,
-        RepositoryObservationScope::CurrentOrderingGraph,
+        &rewrite_preflight.deferred_subjects,
         &reconciliation.action.repository_snapshot,
         worktree_context,
         proposed_move,
@@ -5383,7 +5475,7 @@ fn reservations_judged_at_proposed_target(
 fn observe_proposed_target(
     reservations: &RetainedReservationSet,
     ordering_graph: &OrderingGraph,
-    repository_observation_scope: RepositoryObservationScope,
+    deferred_rewrite_subjects: &[DeferredRewriteIntegrationSubject],
     actual_snapshot: &RepositorySnapshot,
     worktree_context: &WorktreeContext,
     proposed_move: &ProposedTargetMove,
@@ -5394,14 +5486,22 @@ fn observe_proposed_target(
     let selected =
         reservations_judged_at_proposed_target(reservations, actual_snapshot, proposed_target);
     let (trunk_target, mut targets, reservation_targets) = actual_snapshot.target_facts();
+    let successor_tips = cross_target_successor_tips(
+        reservations,
+        ordering_graph,
+        deferred_rewrite_subjects,
+        actual_snapshot,
+        proposed_target,
+        &selected,
+    );
     let integration_reachability = proposed_target_reachability(
         reservations,
         ordering_graph,
-        repository_observation_scope,
         actual_snapshot,
         reconciliation_evidence_context,
         proposed_move,
         &selected,
+        &successor_tips,
     )?;
     let mut target_evidence_context = TargetIntegrationEvidenceContext {
         repository_root:                worktree_context.repository_root(),
@@ -5419,7 +5519,70 @@ fn observe_proposed_target(
     )
     .map_err(GateReconciliationError::Reservation)?;
     let mut operations = Vec::new();
-    let root = worktree_context.repository_root();
+    let reservation_snapshots = proposed_reservation_snapshots(
+        worktree_context.repository_root(),
+        reservations,
+        &selected,
+        actual_snapshot,
+        evidence,
+        &mut operations,
+    )?;
+    let successor_incorporation = successor_incorporation_evidence(
+        worktree_context.repository_root(),
+        reservations,
+        ordering_graph,
+        RepositoryObservationScope::CurrentOrderingGraph,
+        &reservation_snapshots,
+        reconciliation_evidence_context.successor_scoped_patch_evaluation_budget,
+    )
+    .map_err(GateReconciliationError::Reservation)?;
+    operations.extend(successor_incorporation.operations);
+    targets.insert(
+        proposed_target.clone(),
+        TargetObservation::Resolved(proposed_move.proposed.clone()),
+    );
+    let proposed_predecessors = cross_target_predecessor_evidence(
+        ordering_graph,
+        RepositoryObservationScope::CurrentOrderingGraph,
+        reservations,
+        &reservation_snapshots,
+        &target_tip,
+        &integration_reachability,
+    );
+    let cross_target_predecessors = if proposed_target == &trunk_target {
+        proposed_predecessors.clone()
+    } else {
+        actual_snapshot.cross_target_predecessor_evidence().clone()
+    };
+    let proposed_landing = proposed_landing(
+        &successor_tips,
+        &integration_reachability,
+        proposed_predecessors,
+    );
+    Ok(ProposedTargetObservation {
+        snapshot: RepositorySnapshot::new(
+            trunk_target,
+            targets,
+            reservation_targets,
+            reservation_snapshots,
+            successor_incorporation.by_predecessor,
+            cross_target_predecessors,
+        )
+        .with_proposed_landing(proposed_landing),
+        operations,
+        judged_reservations: selected,
+    })
+}
+
+/// Give each selected reservation its evidence at the proposed tip, and keep the other snapshots.
+fn proposed_reservation_snapshots(
+    root: &Path,
+    reservations: &RetainedReservationSet,
+    selected: &HashSet<ReservationId>,
+    actual_snapshot: &RepositorySnapshot,
+    evidence: Vec<(&Reservation, RepositoryEvidenceObservation)>,
+    operations: &mut Vec<JournalOperation>,
+) -> Result<Vec<RepositoryReservationSnapshot>, GateReconciliationError> {
     let missing =
         |fact| GateReconciliationError::MissingReadinessFact(ReadinessError::at(root, fact));
     let observed = |id| actual_snapshot.reservation(id).map_err(missing);
@@ -5430,7 +5593,7 @@ fn observe_proposed_target(
             append_scoped_patch_journal_update(
                 reservation,
                 &repository_evidence_observation.scoped_patch_comparison,
-                &mut operations,
+                operations,
             );
             Ok(RepositoryReservationSnapshot {
                 reservation_id:    reservation.id(),
@@ -5446,44 +5609,93 @@ fn observe_proposed_target(
     {
         reservation_snapshots.push(observed(reservation.id())?.clone());
     }
-    let successor_incorporation = successor_incorporation_evidence(
-        worktree_context.repository_root(),
-        reservations,
-        ordering_graph,
-        repository_observation_scope,
-        &reservation_snapshots,
-        reconciliation_evidence_context.successor_scoped_patch_evaluation_budget,
-    )
-    .map_err(GateReconciliationError::Reservation)?;
-    operations.extend(successor_incorporation.operations);
-    targets.insert(
-        proposed_target.clone(),
-        TargetObservation::Resolved(proposed_move.proposed.clone()),
-    );
-    let cross_target_predecessors = if proposed_target == &trunk_target {
-        cross_target_predecessor_evidence(
-            ordering_graph,
-            repository_observation_scope,
-            reservations,
-            &reservation_snapshots,
-            &target_tip,
-            &integration_reachability,
-        )
-    } else {
-        actual_snapshot.cross_target_predecessor_evidence().clone()
-    };
-    Ok(ProposedTargetObservation {
-        snapshot: RepositorySnapshot::new(
-            trunk_target,
-            targets,
-            reservation_targets,
-            reservation_snapshots,
-            successor_incorporation.by_predecessor,
-            cross_target_predecessors,
-        ),
-        operations,
-        judged_reservations: selected,
-    })
+    Ok(reservation_snapshots)
+}
+
+/// Collect the recorded tips of each open cross-target successor that this update can bring.
+///
+/// These are the tips that `gate::decision::entering_reservations` accepts, with two exceptions.
+/// A worktree `HEAD` that lands brings each predecessor that it contains. A protected tip at the
+/// start of the claim brings no work of the successor.
+fn cross_target_successor_tips(
+    reservations: &RetainedReservationSet,
+    ordering_graph: &OrderingGraph,
+    deferred_rewrite_subjects: &[DeferredRewriteIntegrationSubject],
+    actual_snapshot: &RepositorySnapshot,
+    proposed_target: &IntegrationTarget,
+    selected: &HashSet<ReservationId>,
+) -> HashMap<ReservationId, Vec<GitObjectId>> {
+    let proposes_trunk = proposed_target == actual_snapshot.repository_trunk_target();
+    let successors = ordering_graph
+        .predecessors()
+        .flat_map(|predecessor| {
+            predecessor
+                .successors
+                .iter()
+                .copied()
+                .filter(move |successor| {
+                    !actual_snapshot.shares_judging_target(predecessor.reservation_id, *successor)
+                })
+        })
+        .filter(|successor| proposes_trunk || selected.contains(successor))
+        .collect::<HashSet<_>>();
+    reservations
+        .iter()
+        .filter(|reservation| !reservation.is_terminal() && successors.contains(&reservation.id()))
+        .map(|reservation| {
+            let tips = reservation
+                .recorded_protected_tips()
+                .map(AsRef::as_ref)
+                .chain(deferred_rewrite_tips(
+                    deferred_rewrite_subjects,
+                    reservation.id(),
+                ))
+                .cloned()
+                .collect::<Vec<_>>();
+            (reservation.id(), tips)
+        })
+        .filter(|(_, tips)| !tips.is_empty())
+        .collect()
+}
+
+/// The commits that a deferred rewrite of the reservation made.
+fn deferred_rewrite_tips(
+    deferred_rewrite_subjects: &[DeferredRewriteIntegrationSubject],
+    reservation_id: ReservationId,
+) -> impl Iterator<Item = &GitObjectId> {
+    deferred_rewrite_subjects
+        .iter()
+        .filter(move |subject| subject.validation.reservation_id == reservation_id)
+        .flat_map(|subject| &subject.rewritten_tips)
+}
+
+/// Name the successors that the proposed tip lands or can land, with the predecessors that the same
+/// tip contains.
+fn proposed_landing(
+    successor_tips: &HashMap<ReservationId, Vec<GitObjectId>>,
+    integration_reachability: &TargetIntegrationReachability,
+    predecessors: CrossTargetPredecessorEvidence,
+) -> ProposedLanding {
+    let successors = successor_tips
+        .iter()
+        .filter_map(|(successor, tips)| {
+            let reachability = tips
+                .iter()
+                .map(|tip| integration_reachability.for_ancestor(tip))
+                .collect::<Vec<_>>();
+            if reachability.contains(&Reachability::Ancestor) {
+                Some((*successor, SuccessorLanding::Proved))
+            } else if reachability.contains(&Reachability::ObjectUnknown) {
+                Some((*successor, SuccessorLanding::Unknown))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ProposedLanding {
+        successors,
+        predecessors,
+    }
 }
 
 /// Observe the evidence of each selected reservation at the proposed tip, in retained order.
@@ -5514,28 +5726,42 @@ fn proposed_target_evidence<'reservation>(
 fn proposed_target_reachability(
     reservations: &RetainedReservationSet,
     ordering_graph: &OrderingGraph,
-    scope: RepositoryObservationScope,
     actual_snapshot: &RepositorySnapshot,
     context: &ReconciliationEvidenceContext<'_>,
     proposed_move: &ProposedTargetMove,
     selected: &HashSet<ReservationId>,
+    successor_tips: &HashMap<ReservationId, Vec<GitObjectId>>,
 ) -> Result<TargetIntegrationReachability, GateReconciliationError> {
+    let scope = RepositoryObservationScope::CurrentOrderingGraph;
     let (trunk_target, targets, reservation_targets) = actual_snapshot.target_facts();
-    let target_tips = if proposed_move.target == trunk_target {
-        observed_predecessor_target_tips(
+    let orders_edges = proposed_move.target == trunk_target || !successor_tips.is_empty();
+    let mut tips = successor_tips
+        .values()
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    if orders_edges {
+        tips.extend(observed_predecessor_target_tips(
             ordering_graph,
             scope,
             &trunk_target,
             &reservation_targets,
             &targets,
-        )
+        ));
+        // `reservations` does not name a landing that this pass found.
+        tips.extend(
+            observed_predecessors(ordering_graph, scope)
+                .into_iter()
+                .filter_map(|predecessor| actual_snapshot.reservation(predecessor).ok())
+                .filter_map(|snapshot| PredecessorLanding::of(&snapshot.evidence))
+                .flat_map(PredecessorLanding::commits)
+                .cloned(),
+        );
+    }
+    let edge_candidates = if orders_edges {
+        EdgeCandidates::including(scope, &tips)
     } else {
-        Vec::new()
-    };
-    let edge_candidates = if proposed_move.target == trunk_target {
-        TrunkEdgeCandidates::including(scope, &target_tips)
-    } else {
-        TrunkEdgeCandidates::Excluded
+        EdgeCandidates::Excluded
     };
     TargetIntegrationReachability::observe(
         context.repository,
@@ -5566,13 +5792,8 @@ impl GateReconciliation {
         reservation_id: ReservationId,
         newly_reachable: &[GitObjectId],
     ) -> bool {
-        self.deferred_rewrite_subjects.iter().any(|subject| {
-            subject.validation.reservation_id == reservation_id
-                && subject
-                    .rewritten_tips
-                    .iter()
-                    .any(|tip| newly_reachable.contains(tip))
-        })
+        deferred_rewrite_tips(&self.deferred_rewrite_subjects, reservation_id)
+            .any(|tip| newly_reachable.contains(tip))
     }
 
     /// The newest replaced protected tip of the reservation that the update brings.
@@ -7526,7 +7747,7 @@ fn predecessor_successor_incorporation(
                 (head, SuccessorIncorporationEvidence::ProtectedTipAncestor)
             },
             CandidateHeadReachability::ObjectUnknown(head) => {
-                (head, SuccessorIncorporationEvidence::ObjectUnknown)
+                (head, SuccessorIncorporationEvidence::SuccessorUnknown)
             },
             CandidateHeadReachability::NotDescendant(head) => (
                 head,
@@ -7677,7 +7898,7 @@ fn record_successor_scoped_patch_verdict(
         ScopedPatchComparison::Unavailable => {
             evidence_by_head.insert(
                 candidate.successor_head.clone(),
-                SuccessorIncorporationEvidence::ObjectUnknown,
+                SuccessorIncorporationEvidence::ComparisonFailed,
             );
             operations.push(JournalOperation::SuccessorScopedPatchComparisonAttempted {
                 predecessor_reservation_id: candidate.predecessor_reservation_id,
@@ -8116,6 +8337,7 @@ mod tests {
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::RepositoryReservationSnapshot;
     use crate::edge::RepositorySnapshot;
+    use crate::edge::SuccessorLanding;
     use crate::edge::TargetObservation;
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
@@ -8475,7 +8697,7 @@ mod tests {
             &reservations,
             &ordering,
             &selected,
-            super::TrunkEdgeCandidates::Excluded,
+            super::EdgeCandidates::Excluded,
             &evidence_read(super::ReservationEvidenceScope::LiveConstraints {
                 invoking_worktree: crate::ids::WorktreeId::new(),
             }),
@@ -8497,7 +8719,7 @@ mod tests {
                 &reservations,
                 &ordering,
                 &selected,
-                super::TrunkEdgeCandidates::Excluded,
+                super::EdgeCandidates::Excluded,
                 &evidence_read(super::ReservationEvidenceScope::AllRetained),
             )?
             .is_empty(),
@@ -9917,6 +10139,41 @@ mod tests {
         Ok(())
     }
 
+    /// A failed query gives `Reachability::ObjectUnknown` for each commit, so it is not a proof
+    /// that the successor stays out.
+    #[test]
+    fn a_proposed_landing_keeps_an_unknown_successor() -> Result<(), Box<dyn std::error::Error>> {
+        let successor = SUCCESSOR_ID.parse::<ReservationId>()?;
+        let tips = [TRUNK.parse::<GitObjectId>()?, TIP.parse::<GitObjectId>()?];
+        let successor_tips = HashMap::from([(successor, tips.to_vec())]);
+        for (reachability, expected) in [
+            (
+                [Reachability::ObjectUnknown, Reachability::ObjectUnknown],
+                Some(SuccessorLanding::Unknown),
+            ),
+            (
+                [Reachability::NotAncestor, Reachability::ObjectUnknown],
+                Some(SuccessorLanding::Unknown),
+            ),
+            (
+                [Reachability::ObjectUnknown, Reachability::Ancestor],
+                Some(SuccessorLanding::Proved),
+            ),
+            ([Reachability::NotAncestor, Reachability::NotAncestor], None),
+        ] {
+            let landing = super::proposed_landing(
+                &successor_tips,
+                &super::TargetIntegrationReachability {
+                    by_ancestor: tips.iter().cloned().zip(reachability).collect(),
+                    ..Default::default()
+                },
+                CrossTargetPredecessorEvidence::default(),
+            );
+            assert_eq!(landing.successors.get(&successor).copied(), expected);
+        }
+        Ok(())
+    }
+
     /// Answer `cross_target_predecessor_evidence` for one released predecessor at `trunk_oid`.
     /// The predecessor comes from a sequence request, and `TargetIntegrationReachability::observe`
     /// gathers the candidate commits that the request needs.
@@ -9957,10 +10214,7 @@ mod tests {
             &ordering_graph,
             &trunk,
             &HashSet::new(),
-            super::TrunkEdgeCandidates::Included {
-                scope,
-                target_tips: &[],
-            },
+            super::EdgeCandidates::Included { scope, tips: &[] },
             &super::ReservationEvidenceRead::for_repository(repository),
         )?;
         Ok(super::cross_target_predecessor_evidence(
@@ -10034,19 +10288,19 @@ mod tests {
             let trunks = [
                 (
                     unrelated_main,
-                    CrossTargetPredecessorReachability::NotOnTrunk,
+                    CrossTargetPredecessorReachability::NotReached,
                 ),
                 (
                     merged_main.clone(),
-                    CrossTargetPredecessorReachability::OnTrunk(merged_main),
+                    CrossTargetPredecessorReachability::Reached(merged_main),
                 ),
                 (
                     forced_onto_first_lane_tip.clone(),
-                    CrossTargetPredecessorReachability::OnTrunk(forced_onto_first_lane_tip),
+                    CrossTargetPredecessorReachability::Reached(forced_onto_first_lane_tip),
                 ),
                 (
                     forced_onto_unrelated_root,
-                    CrossTargetPredecessorReachability::NotOnTrunk,
+                    CrossTargetPredecessorReachability::NotReached,
                 ),
             ];
             Ok(Self {

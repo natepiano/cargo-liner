@@ -206,6 +206,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).
 
+- When reservations of one worktree have the same start, `release` of the last one no longer waits for later commits of the others. Its protected tip is now its own last commit, also when the target already has that commit. A reservation without a commit does not wait for the others. A commit of the reservation that is not on the target still keeps it open. When the target branch is missing and another reservation has a later commit, `release` now refuses. The text names the missing branch and the `cargo-berth retarget` command (List 6282).
+
+- A second `release` now protects new commits of a reservation when reservations of one worktree have the same start. Before, the old protected tip could stay when another reservation held a file of the later commits. It also protects the first commit of a reservation whose first `release` had only uncommitted files (List 6282).
+
+- An empty commit (`git commit --allow-empty`) no longer stops `release` when reservations of one worktree have the same start. Before, the refusal said that the changed paths do not identify one owner. A merge without a file change still stops `release` when one merged commit is not on the target, and the text now names this cause. This is also true for a merge of more than two parents. A submodule change counts as a file change, also when the Git configuration hides it. This is also true for the comparison of released work with the target (List 6282).
+
+- When `release` refuses a commit that also changes a file of other reservations with the same start, it now names each reservation that holds the file. Before, it named only one (List 6282).
+
+- When a reservation that ended stops `release`, the text now gives the true cause and a next command. The causes are: the work is not on the target, berth recorded no commit, Git does not have the commit, or Git failed. Before, the text always said that the work is not on the target (List 6282).
+
 - `release` no longer refuses the first checkpoint of a unit because of a file that the unit committed without a reservation. The commit must be on the unit's own line after the claim, and no other unit can own the file. When the release compares the files with the reservations of the unit, its text names each such file. It names no file for a unit that is alone in its worktree, or when it only excludes the work of an earlier reservation. The text also names each other open reservation that holds the file; that reservation does not change. The release still refuses the file when another unit has an open reservation in the same worktree that can hold later work. It also refuses the file when a reservation of another unit ended after the claim and its work is not on the target of this release. The release still refuses the commits that a merge commit brought from a branch that is not on the target. After a fast-forward or a reset to another branch, the commits of that branch count as commits of the unit, because Git does not show who made them. The refusal names each reservation that can own the work. `drift` now names the files that earlier commits changed and that no reservation holds; its exit code does not change. The text of `drift` for a check without a new result no longer says that no changed path is outside the reservation, because that was not always true. The text of `drift` no longer says that it found no new problem before it refuses a second run (List 6233).
 
 - `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
@@ -215,6 +225,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
+
+- Each read of a journal that a different command replaces stops after 32 attempts. Before, two limits were nested, so some commands could try 1024 times (List 6282).
+
+- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor counts as the predecessor (List 6282).
+
+- A refusal for an order between two targets names the check that failed: the predecessor, the `HEAD` of the successor's worktree, a worktree that is missing or that Berth cannot verify, or a branch. It gives `cargo-berth release <predecessor>` only for the predecessor. The board instruction names the same check. The JSON value stays `object_unknown` (List 6282).
+
+- A `session_worktree_mismatch` refusal says when Berth could not check the changed files or the commits of the worktree (List 6282).
+
+- An incursion notice for a reservation in a locked worktree says that the worktree is locked. Before, it said that no readable worktree holds the reservation (List 6282).
 
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
 

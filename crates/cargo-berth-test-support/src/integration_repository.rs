@@ -731,6 +731,19 @@ impl IntegrationRepository {
         berth_output(self.executable, checkout, arguments)
     }
 
+    /// Order reservation `before` ahead of reservation `after`, from the main worktree.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `cargo-berth` cannot be started.
+    #[must_use]
+    pub fn sequence(&self, before: &str, after: &str, why: &str) -> Output {
+        self.run(
+            self.root(),
+            &["sequence", before, after, "--why", why, "--json"],
+        )
+    }
+
     /// The `board --json` envelope, read from the main worktree.
     ///
     /// # Panics

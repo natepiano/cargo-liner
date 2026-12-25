@@ -217,7 +217,8 @@ pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Continue a revision walk when one supplied object cannot be resolved.
 pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
-/// Delimit incursion-log commit fields with NUL and start each record with NUL.
+/// Show each submodule change, also when the configuration hides it.
+pub(super) const GIT_IGNORE_NO_SUBMODULES_ARG: &str = "--ignore-submodules=none";
 /// Ask `merge-base` to test commit ancestry.
 pub(super) const GIT_IS_ANCESTOR_ARG: &str = "--is-ancestor";
 /// Prefix symmetric-difference commits by their left or right side.

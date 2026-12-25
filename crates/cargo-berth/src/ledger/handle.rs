@@ -1108,16 +1108,22 @@ impl Ledger {
         self.require_existing()?;
         let repo_instance_id = self.repository_identity()?;
         let policy = CheckpointPolicy::BestEffort;
-        let mut preparation = self.take_or_prepare_journal(repo_instance_id, policy)?;
-        retry_concurrent_projection_publication(|| {
+        let preparation = retry_concurrent_projection_publication(|| {
+            let mut preparation = self.take_or_prepare_journal(repo_instance_id, policy)?;
             self.refresh_preparation(repo_instance_id, &mut preparation, policy)?;
             self.load_requested_history(repo_instance_id, &mut preparation, policy)?;
-            projection::read_validated(
+            match projection::read_validated(
                 &self.paths.projection,
                 repo_instance_id,
                 &preparation.replay,
-            )?;
-            Ok(())
+            ) {
+                Ok(_) => Ok(preparation),
+                Err(error) => {
+                    // The next read then loads only the records after this replay.
+                    self.retain_preparation(RetainedPreparation::Complete(preparation));
+                    Err(error.into())
+                },
+            }
         })?;
         let output = observe(
             preparation
@@ -1166,6 +1172,7 @@ impl Ledger {
         })
     }
 
+    /// Make one read. The caller retries `LedgerError::JournalReplaced`.
     fn prepare_reservation_read(
         &self,
         repo_instance_id: RepoInstanceId,
@@ -1260,6 +1267,8 @@ impl Ledger {
         source: &JournalReplaySource,
         end_offset: JournalByteOffset,
     ) -> Result<(), LedgerError> {
+        #[cfg(test)]
+        tests::replace_journal_in_counted_read(&self.paths.journal);
         if source.status(
             &fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
                 "inspect the journal",
@@ -2069,17 +2078,25 @@ impl Ledger {
         let repo_instance_id = self.repository_identity()?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         let _validation = GateStep::Validation.enter();
-        let journal_preparation = self.take_or_prepare_journal(repo_instance_id, policy)?;
+        let journal_preparation = retry_concurrent_projection_publication(|| {
+            self.take_or_prepare_journal(repo_instance_id, policy)
+        })?;
         let journal = Journal::open_existing(&self.paths.journal)?;
         let (lock, journal_preparation, (_, decision)) = preparation::prepare_with_lock(
             &self.paths.lock,
             contention_tolerance,
             journal_preparation,
             |preparation| {
-                self.refresh_preparation(repo_instance_id, preparation, policy)?;
+                retry_concurrent_projection_publication(|| {
+                    self.refresh_preparation(repo_instance_id, preparation, policy)
+                })?;
                 loop {
-                    self.load_requested_history(repo_instance_id, preparation, policy)?;
+                    retry_concurrent_projection_publication(|| {
+                        self.load_requested_history(repo_instance_id, preparation, policy)
+                    })?;
                     let mappings = SessionMappingVersion::read(&self.paths.directory)?;
+                    // `validate` can run Git, so no retry repeats it. It runs again only when it
+                    // asked for history that the replay did not hold.
                     let decision = validate(&preparation.replay, repo_instance_id);
                     if preparation.replay.history_request() == HistoryRequest::Satisfied {
                         return Ok::<_, LedgerError>((mappings, decision));
@@ -2127,6 +2144,8 @@ impl Ledger {
         ))
     }
 
+    /// Make one read, or take the replay that this handle keeps. The caller retries
+    /// `LedgerError::JournalReplaced`.
     fn take_or_prepare_journal(
         &self,
         repo_instance_id: RepoInstanceId,
@@ -2230,7 +2249,8 @@ impl Ledger {
     }
 
     /// Read the live state and the settled history of `worktrees`. Without a usable checkpoint,
-    /// read the complete state.
+    /// read the complete state. This is one read. The caller retries
+    /// `LedgerError::JournalReplaced`.
     fn prepare_drift_journal(
         &self,
         repo_instance_id: RepoInstanceId,
@@ -2238,23 +2258,19 @@ impl Ledger {
         policy: CheckpointPolicy,
     ) -> Result<JournalPreparation, LedgerError> {
         let step = GateStep::JournalReplay.enter();
-        let drift = retry_concurrent_projection_publication(|| {
-            let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
-            let Some((replay, source)) =
-                checkpoint.replay_for_drift(&self.paths.journal, worktrees)?
-            else {
-                return Ok(None);
-            };
-            self.validate_replay_source(&source, replay.end_offset)?;
-            identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
-            Ok(Some(JournalPreparation {
-                replay,
-                source,
-                repo_instance_id,
-            }))
-        })?;
-        drop(step);
-        drift.map_or_else(|| self.prepare_journal(repo_instance_id, policy), Ok)
+        let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+        let Some((replay, source)) = checkpoint.replay_for_drift(&self.paths.journal, worktrees)?
+        else {
+            drop(step);
+            return self.prepare_journal(repo_instance_id, policy);
+        };
+        self.validate_replay_source(&source, replay.end_offset)?;
+        identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
+        Ok(JournalPreparation {
+            replay,
+            source,
+            repo_instance_id,
+        })
     }
 
     /// Store a checkpoint that this program can use, unless one is there already.
@@ -2262,7 +2278,10 @@ impl Ledger {
     /// A repository that never records its engine version calls this for each command and hook.
     pub(super) fn prepare_engine_checkpoint(&self) -> Result<(), LedgerError> {
         if !self.has_usable_checkpoint()? {
-            self.prepare_journal(self.repository_identity()?, CheckpointPolicy::Required)?;
+            let repo_instance_id = self.repository_identity()?;
+            retry_concurrent_projection_publication(|| {
+                self.prepare_journal(repo_instance_id, CheckpointPolicy::Required)
+            })?;
         }
         Ok(())
     }
@@ -2274,26 +2293,25 @@ impl Ledger {
         Ok(checkpoint.describes_journal(&self.paths.journal)?)
     }
 
+    /// Make one read of the complete state. The caller retries `LedgerError::JournalReplaced`.
     fn prepare_journal(
         &self,
         repo_instance_id: RepoInstanceId,
         policy: CheckpointPolicy,
     ) -> Result<JournalPreparation, LedgerError> {
         let _step = GateStep::JournalReplay.enter();
-        retry_concurrent_projection_publication(|| {
-            let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
-            let checkpoint = match self.automatic_compaction {
-                AutomaticCompaction::AfterTransaction => checkpoint.for_ordinary_command(),
-                AutomaticCompaction::Deferred => checkpoint,
-            };
-            let (replay, source) = checkpoint.replay_with_policy(&self.paths.journal, policy)?;
-            self.validate_replay_source(&source, replay.end_offset)?;
-            identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
-            Ok(JournalPreparation {
-                replay,
-                source,
-                repo_instance_id,
-            })
+        let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+        let checkpoint = match self.automatic_compaction {
+            AutomaticCompaction::AfterTransaction => checkpoint.for_ordinary_command(),
+            AutomaticCompaction::Deferred => checkpoint,
+        };
+        let (replay, source) = checkpoint.replay_with_policy(&self.paths.journal, policy)?;
+        self.validate_replay_source(&source, replay.end_offset)?;
+        identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
+        Ok(JournalPreparation {
+            replay,
+            source,
+            repo_instance_id,
         })
     }
 
@@ -2785,6 +2803,9 @@ fn saved_state_hook_wait() -> Duration {
 /// projection that stays ahead is a fault of the cache. `REPLACED_JOURNAL_READ_ATTEMPTS` limits the
 /// reads for `LedgerError::JournalReplaced`, which shows only that another command completed its
 /// work.
+///
+/// Only the entry points of `Ledger` retry. The functions that they call make one read each, so the
+/// limits do not multiply.
 fn retry_concurrent_projection_publication<Read>(
     mut read: impl FnMut() -> Result<Read, LedgerError>,
 ) -> Result<Read, LedgerError> {
@@ -2931,6 +2952,7 @@ mod tests {
     use super::LedgerTransactionError;
     use super::LedgerTransactionOutcome;
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
+    use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::PROJECTION_READ_ATTEMPTS;
     use super::PreparedOperationSessionChange;
     use super::REPLACED_JOURNAL_READ_ATTEMPTS;
@@ -2988,6 +3010,23 @@ mod tests {
             const { std::cell::RefCell::new(Vec::new()) };
         static EXPECTED_HEADS: std::cell::RefCell<Vec<(String, GitObjectId)>> =
             const { std::cell::RefCell::new(Vec::new()) };
+        static JOURNAL_REPLACEMENT: std::cell::Cell<JournalReplacement> =
+            const { std::cell::Cell::new(JournalReplacement::Off) };
+    }
+
+    /// Whether each source check of this thread finds a replaced journal.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum JournalReplacement {
+        Off,
+        InEachRead { reads: u32 },
+    }
+
+    /// Replace the journal before its source check, as a compaction during each read does.
+    pub(super) fn replace_journal_in_counted_read(journal: &Path) {
+        if let JournalReplacement::InEachRead { reads } = JOURNAL_REPLACEMENT.get() {
+            test_support::replace_journal(journal);
+            JOURNAL_REPLACEMENT.set(JournalReplacement::InEachRead { reads: reads + 1 });
+        }
     }
 
     pub(super) fn inject_replay_failure(
@@ -4322,6 +4361,75 @@ mod tests {
         });
         assert_eq!(attempts, REPLACED_JOURNAL_READ_ATTEMPTS);
         assert!(matches!(result, Err(LedgerError::JournalReplaced(_))));
+    }
+
+    #[test]
+    fn each_entry_point_reads_a_replaced_journal_up_to_the_limit_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        type EntryPoint = fn(&Ledger) -> Result<(), LedgerError>;
+
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let ledger = Ledger::open(repository.path())?;
+        let entry_points: [(&str, EntryPoint); 4] = [
+            ("read_validated_journal", |ledger| {
+                ledger.read_validated_journal().map(drop)
+            }),
+            ("with_validated_reservation_facts", |ledger| {
+                ledger.with_validated_reservation_facts(|_, _| ())
+            }),
+            ("read_drift_reservations", |ledger| {
+                ledger.read_drift_reservations(|_, _| ())
+            }),
+            ("prepare_mutation", |ledger| {
+                ledger
+                    .prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| ())
+                    .map(drop)
+            }),
+        ];
+        for (name, read) in entry_points {
+            assert_reads_up_to_the_limit_once(name, || read(&ledger));
+        }
+        Ok(())
+    }
+
+    /// The kept replay makes the first read of the mutation a refresh in `prepare_with_lock`.
+    #[test]
+    fn a_mutation_with_a_kept_replay_reads_a_replaced_journal_up_to_the_limit_once()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let ledger = Ledger::open_for_drift(&WorktreeContext::discover(repository.path())?)?;
+        ledger.read_drift_reservations(|_, _| ())?;
+        test_support::replace_journal(&ledger.paths.journal);
+        let mut validations = 0;
+        assert_reads_up_to_the_limit_once("prepare_mutation", || {
+            ledger
+                .prepare_mutation(MUTATING_VERB_CONTENTION_TOLERANCE, |_| validations += 1)
+                .map(drop)
+        });
+        assert_eq!(validations, 0);
+        Ok(())
+    }
+
+    fn assert_reads_up_to_the_limit_once(
+        name: &str,
+        read: impl FnOnce() -> Result<(), LedgerError>,
+    ) {
+        JOURNAL_REPLACEMENT.set(JournalReplacement::InEachRead { reads: 0 });
+        let result = read();
+        let replacement = JOURNAL_REPLACEMENT.replace(JournalReplacement::Off);
+        assert!(
+            matches!(result, Err(LedgerError::JournalReplaced(_))),
+            "{name}"
+        );
+        assert_eq!(
+            replacement,
+            JournalReplacement::InEachRead {
+                reads: REPLACED_JOURNAL_READ_ATTEMPTS,
+            },
+            "{name}"
+        );
     }
 
     #[test]

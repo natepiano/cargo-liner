@@ -2611,6 +2611,7 @@ mod merge_extent {
     use super::integration_templates::SAVED_HOLDER;
     use super::integration_templates::SAVED_ON_CLAIM_BRANCH;
     use super::integration_templates::SAVED_ON_DETACHED_HEAD;
+    use super::integration_templates::SECOND_UNIT_ABANDONED;
     use super::integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING;
     use super::integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT;
     use super::integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH;
@@ -6850,9 +6851,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
-                    let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+                    let (ended, commit) = second_unit_work(&repo, &holder);
                     let end = [command, &ended, ending, "--why", "ended", "--json"];
                     succeed(&berth(&holder, &end, FIRST_RUN));
                     assert_first_release_refuses_ended_work(&repo, &id, &ended, &commit);
@@ -6888,9 +6887,7 @@ mod merge_extent {
     fn keep_work_records_the_tip_of_the_left_claim_branch() {
         let (repo, _, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
-        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let (kept, tip) = second_unit_work(&repo, &holder);
         repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
@@ -6930,8 +6927,7 @@ mod merge_extent {
     fn first_release_accepts_its_own_commit_in_the_last_head_of_a_finished_reservation() {
         let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let finished = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (finished, _) = second_unit_work(&repo, &holder);
         assert_reservation_open(&berth(
             &holder,
             &["release", &finished, "--json"],
@@ -7189,8 +7185,7 @@ mod merge_extent {
             &holder,
             &["switch", "--quiet", "--create", "kept-branch", "main"],
         );
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (kept, _) = second_unit_work(&repo, &holder);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
         repo.git(&holder, &["switch", "--quiet", CHECKPOINT_LANE]);
@@ -7461,8 +7456,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
+                    let (ended, _) = second_unit_work(&repo, &holder);
                     repo.git(
                         repo.root(),
                         &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
@@ -7494,11 +7488,77 @@ mod merge_extent {
         );
 
         let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
-            + &ended_claim_text(&ended);
+            + &ended_claim_text(&id, &ended);
         assert_ambiguous_first_release(&repo, &id, &expected);
         repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
         commit(&holder, "late.rs", "work without a reservation\n");
         assert_first_release_names_unreserved_files(&holder, &id, &["late.rs"]);
+    }
+
+    /// The journal of this claim has no commit, so no landing can prove its work.
+    #[test]
+    fn first_release_names_an_ended_claim_without_a_recorded_commit() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        drop_merge_extent_observations(&repo, &ended);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                "berth recorded no commit of it. It can own this work.",
+            );
+        let response = first_release_ownership_response(&repo, &id, &expected);
+        let command = response["payload"]["checkpoint_ownership"][0]["command"]
+            .as_str()
+            .expect("the command of the path");
+        let arguments = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        succeed(&berth(&holder, &arguments, FIRST_RUN));
+        let _ = open_release(&holder, &id);
+    }
+
+    #[test]
+    fn first_release_names_the_missing_commit_of_an_ended_claim() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let missing = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        GIT.run_without_hooks(&holder, ["reset", "--quiet", "--hard", "HEAD~1"]);
+        commit(&holder, "other.rs", "second version of the work\n");
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let _ = repo.board();
+        prune_commit(repo.root(), &missing);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                &format!(
+                    "Git does not have its commit {missing}. It can own this work. To get the commit from a remote, run `git fetch --all`. Then run `cargo-berth release {id}`."
+                ),
+            );
+        let _ = first_release_ownership_response(&repo, &id, &expected);
+    }
+
+    /// Commit `other.rs` under a claim of a second unit. Return the claim and the commit.
+    fn second_unit_work(repo: &IntegrationRepository, holder: &Path) -> (String, String) {
+        let id = session_claim(holder, "file:other.rs", SECOND_UNIT_SESSION);
+        commit(holder, "other.rs", "work of the second unit\n");
+        (id, repo.git_stdout(holder, &["rev-parse", "HEAD"]))
+    }
+
+    /// Delete each ref and reflog entry of `commit`, then remove its object.
+    fn prune_commit(root: &Path, commit: &str) {
+        let refs = GIT.stdout(
+            root,
+            ["for-each-ref", "--format=%(refname)", "--points-at", commit],
+        );
+        for name in refs.lines() {
+            GIT.run_without_hooks(root, ["update-ref", "-d", name]);
+        }
+        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
+        GIT.run(root, ["prune", "--expire=now"]);
+        assert!(!GIT.succeeds(root, &["cat-file", "-e", commit]));
     }
 
     /// The other branch is the first parent of the merge, so its commits are on the first-parent
@@ -7529,9 +7589,21 @@ mod merge_extent {
         )
     }
 
-    fn ended_claim_text(ended: &str) -> String {
+    /// The refusal of `id` for a claim whose work is not on `main`.
+    fn ended_claim_text(id: &str, ended: &str) -> String {
+        ended_claim_refusal(
+            id,
+            ended,
+            &format!(
+                "its work is not on `main`. It can own this work. When that work is on `main`, run `cargo-berth release {id}`."
+            ),
+        )
+    }
+
+    /// The refusal of `id` for an ended claim. `cause` tells why the claim blocks.
+    fn ended_claim_refusal(id: &str, ended: &str, cause: &str) -> String {
         format!(
-            " Reservation {ended} of another unit ended, but its work is not on `main`. It can own this work."
+            " Reservation {ended} of another unit ended, but {cause} If your unit made this work, run the `cargo-berth check` command of each path. Then run `cargo-berth release {id}`."
         )
     }
 
@@ -7561,7 +7633,7 @@ mod merge_extent {
             "{response}"
         );
         let message = response["message"].as_str().expect("release message");
-        assert!(message.contains(&ended_claim_text(ended)), "{message}");
+        assert!(message.contains(&ended_claim_text(id, ended)), "{message}");
         assert_stage(repo, id, "active");
     }
 
@@ -8948,29 +9020,7 @@ mod merge_extent {
             ],
         );
         GIT.run(root, ["branch", "-D", "holder"]);
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("{RETENTION_REF_PREFIX}{holder}"),
-            ],
-        );
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("refs/cargo-berth/heads/{holder}/{missing}"),
-            ],
-        );
-        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
-        GIT.run(root, ["prune", "--expire=now"]);
-        assert!(
-            !GIT.output(root, ["cat-file", "-e", &missing])
-                .status
-                .success()
-        );
+        prune_commit(root, &missing);
         // Advance the target so the board evaluates the missing checkpoint again.
         commit(root, "trunk.rs", "independent trunk work\n");
         assert_eq!(
@@ -9111,19 +9161,37 @@ mod merge_extent {
 
     /// Rewrite the journal as a release written before kept releases recorded their tip.
     fn drop_kept_work_records(repo: &IntegrationRepository) {
-        let legacy_journal = events(repo.root())
+        rewrite_journal(repo, |mut event| {
+            event
+                .as_object_mut()
+                .expect("journal event should be an object")
+                .remove("kept_work");
+            Some(event)
+        });
+    }
+
+    /// Remove each merge extent observation of `id`, which records the commits of its holder.
+    fn drop_merge_extent_observations(repo: &IntegrationRepository, id: &str) {
+        rewrite_journal(repo, |mut event| {
+            if !observes_merge_extent_of(&event, id) {
+                return Some(event);
+            }
+            let observed = event["reservations"].as_array_mut()?;
+            observed.retain(|reservation| reservation["reservation_id"] != id);
+            (!observed.is_empty()).then_some(event)
+        });
+    }
+
+    /// Replace each journal event with the result of `rewrite`, and remove the derived projection.
+    fn rewrite_journal(repo: &IntegrationRepository, rewrite: impl FnMut(Value) -> Option<Value>) {
+        let journal = events(repo.root())
             .into_iter()
-            .map(|mut event| {
-                event
-                    .as_object_mut()
-                    .expect("journal event should be an object")
-                    .remove("kept_work");
-                serde_json::to_string(&event).expect("event should serialize")
-            })
+            .filter_map(rewrite)
+            .map(|event| serde_json::to_string(&event).expect("event should serialize"))
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(repo.root().join(JOURNAL), format!("{legacy_journal}\n"))
-            .expect("legacy journal should write");
+        fs::write(repo.root().join(JOURNAL), format!("{journal}\n"))
+            .expect("the journal should write");
         let projection = repo.root().join(PROJECTION);
         if projection.exists() {
             fs::remove_file(projection).expect("discard derived projection");

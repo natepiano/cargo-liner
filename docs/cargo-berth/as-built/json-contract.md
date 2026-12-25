@@ -399,7 +399,11 @@ The sections mean:
   `predecessor_object_unknown`, or `successor_must_incorporate_predecessor`.
   The actions respectively tell the user to wait for a checkpoint, wait for the
   checkpoint to reach the edge's ordering branch, record rewritten evidence with the supplied
-  `resolve_flag`, restore the missing Git object, or incorporate the predecessor.
+  `resolve_flag`, make a failed check possible, or incorporate the predecessor.
+  `predecessor_object_unknown` covers each failed check. Its `instruction` names
+  the failed one: the predecessor object, the `HEAD` of the successor's worktree,
+  a successor worktree that is missing or that Berth cannot verify, a comparison
+  that Git did not complete, or the branch that Git cannot read (List 6282).
   Edge readiness keeps the wire reason `predecessor_not_on_trunk` with
   `evidence = not_integrated | trunk_rewritten | object_unknown`. It means the
   predecessor has not reached the edge's ordering target: the shared branch
@@ -611,7 +615,8 @@ blocks, those alerts and also alerts no live worktree holds (every holder is `un
 by the reservation that entered the paths (`AlertRouting::delivery`): the worktree that
 holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
 that worktree is live, and when no live worktree holds it each opening session gets a notice without
-`STOP`. After its notice blocks it states an
+`STOP`. The notice says that the worktree that holds the reservation is locked when that is its
+state, and otherwise that no live worktree holds the reservation. After its notice blocks it states an
 overview of the integration-order sections. A `board --json` response read by hand
 states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
@@ -1086,6 +1091,8 @@ Exactly one such claim lets drift use that reservation without changing the sess
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
 The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
+When Berth cannot read or compare the changed files, the line is `Berth could not check the changed files in <folder>. They can be files that no active claim covers.`
+When no file is dirty and Berth cannot find where the commits of `HEAD` are recorded, the line is `Berth could not check the commits in <folder>. They can be work that no checkpoint records.`
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
 When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
 A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.

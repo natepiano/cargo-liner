@@ -6,6 +6,7 @@ use super::command;
 use super::constants::GIT_COMBINED_MERGE_DIFF_ARG;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FULL_HISTORY_ARG;
+use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
@@ -78,6 +79,7 @@ impl PathPatches {
                 GIT_PATCH_ARG,
                 GIT_NO_ABBREV_ARG,
                 GIT_NO_RENAMES_ARG,
+                GIT_IGNORE_NO_SUBMODULES_ARG,
                 GIT_NO_COLOR_ARG,
                 GIT_NO_EXTERNAL_DIFF_ARG,
                 GIT_NO_TEXT_CONVERSION_ARG,

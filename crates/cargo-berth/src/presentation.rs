@@ -283,8 +283,11 @@ pub(crate) fn outstanding_board_incursion_block(
         IncursionStatement::Stop => format!(
             "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. {commands} before making more changes."
         ),
+        IncursionStatement::LockedOwnerNotice => format!(
+            "{incident} The worktree that holds reservation {reservation_id} is locked. The reservation has {outstanding_incursions}. {commands} after reviewing the work."
+        ),
         IncursionStatement::OwnerlessNotice => format!(
-            "{incident} No readable worktree holds reservation {reservation_id}, which has {outstanding_incursions}. {commands} after reviewing the work."
+            "{incident} No live worktree holds reservation {reservation_id}, which has {outstanding_incursions}. {commands} after reviewing the work."
         ),
     }
 }

@@ -52,11 +52,11 @@ use edges_fixtures::reservation_id;
 use edges_fixtures::reservation_ref;
 use edges_fixtures::run_berth;
 use edges_fixtures::run_berth_with_session;
-use edges_fixtures::sequence;
 use edges_fixtures::tempdir;
 use edges_fixtures::waiting_action_for;
 use edges_fixtures::write_file;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
+use edges_templates::sequence;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
