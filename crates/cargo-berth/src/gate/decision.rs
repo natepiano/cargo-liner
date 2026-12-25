@@ -342,7 +342,6 @@ pub(super) fn evaluate_updates<StandAside>(
                     ReconciliationValidation::Apply {
                         operations,
                         cover_actors,
-                        unrecorded_commits: Vec::new(),
                         recoverable_operations: Vec::new(),
                         action,
                     }
@@ -597,6 +596,7 @@ fn entering_for_purpose(
                 .holds_for(*reservation_id)
                 .next()
                 .is_some()
+            && !reconciliation.only_a_refused_ref_keeps_open(*reservation_id)
             && !contains_reservation(&entering, *reservation_id)
         {
             entering.push(EnteringReservation {

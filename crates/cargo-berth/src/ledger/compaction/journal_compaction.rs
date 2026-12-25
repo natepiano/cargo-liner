@@ -2445,7 +2445,6 @@ mod tests {
             |_| ReconciliationValidation::<(), ()>::Apply {
                 operations:             vec![observation.clone()],
                 cover_actors:           std::collections::HashMap::new(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: Vec::new(),
                 action:                 (),
             },

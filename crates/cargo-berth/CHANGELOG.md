@@ -487,11 +487,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A commit with a file name that is not valid, for example with a backslash, now also gets
   a ref. Before, no record and no ref named it. The board and the message to the owner name
   the file and the ref. A squash gives no proof for such a commit, so its ref can stay until
-  a person deletes it. If Git refuses the ref, the command stops with an error and records
-  nothing. The refused ref does not stop a trunk update, but the reservation stays open until
-  a later command writes the ref. If only the ref keeps it open, its orders and overlaps do
-  not refuse the update. Before, the reservation could end, and then only a branch held the commit
-  (List 6407).
+  a person deletes it. If Git refuses the ref, only that reservation stays open until a later
+  command writes the ref. The commands of the other reservations and a trunk update continue.
+  The message names the reservation, the lock file and the step that removes the lock. If only
+  the ref keeps the reservation open, its orders and overlaps do not refuse the update. Before,
+  the reservation could end, and then only a branch held the commit (List 6407).
+- The new commit of a rewrite also gets a ref while the rewrite waits, while Git cannot read its
+  history, and while a rebase is in progress. Before, the reservation could end first. Then
+  no ref of `cargo-berth` held the commit (List 6407).
+- The message about a Git lock file now gives a check before the removal of the file. Make sure
+  that no Git process runs in the repository (List 6407).
 - After an update of a target in `enforce` mode, the journal records the force permit of
   each reservation that landed. Before, one other reservation with a hold and no permit
   stopped all these records, and each permit stayed available. This occurred if the update

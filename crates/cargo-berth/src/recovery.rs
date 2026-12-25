@@ -163,6 +163,17 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
             },
             Err(error) => return error.into_output(CommandVerb::Resolve),
         };
+    // An incursion answer does not end the reservation, so it continues.
+    if matches!(resolve_request.decision, ResolveDecision::Reservation(_))
+        && reconciliation_report.commit_ref_is_refused(resolved_reservation_id)
+    {
+        return OutputEnvelope::ledger_error(
+            CommandVerb::Resolve,
+            &LedgerError::CommitRefRefused(resolved_reservation_id),
+        )
+        .with_retention_maintenance(&reconciliation_report.retention_maintenance)
+        .with_alerts(reconciliation_report.alerts);
+    }
     let resolution = execute_resolution(
         resolve_request,
         &reconciliation_report.retention_maintenance,
@@ -309,7 +320,6 @@ fn execute_every_incursion_resolution(
                         incident_id: *incident_id,
                     })
                     .collect(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: Vec::new(),
                 action:                 incident_ids,
             }

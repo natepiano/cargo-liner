@@ -273,6 +273,13 @@ fn release_reconciled_request(
             .with_alerts(reconciliation_report.alerts);
         }
     }
+    if reconciliation_report.commit_ref_is_refused(release_request.reservation_id) {
+        return OutputEnvelope::ledger_error(
+            CommandVerb::Release,
+            &LedgerError::CommitRefRefused(release_request.reservation_id),
+        )
+        .with_alerts(reconciliation_report.alerts);
+    }
     if !matches!(
         release_request.selection,
         ReleaseSelection::IntegrationCheckpoint

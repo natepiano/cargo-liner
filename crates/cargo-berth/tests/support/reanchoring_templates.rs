@@ -1049,11 +1049,11 @@ fn run_berth(root: &Path, arguments: &[&str]) -> Output {
         .expect("cargo-berth should run")
 }
 
-fn claim(root: &Path, scope: &str, run: &str) -> Output {
+pub(super) fn claim(root: &Path, scope: &str, run: &str) -> Output {
     run_berth(root, &["claim", scope, "--run", run, "--json"])
 }
 
-fn reservation_id(output: &Output) -> String {
+pub(super) fn reservation_id(output: &Output) -> String {
     json_output(output)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("claim should name its reservation")

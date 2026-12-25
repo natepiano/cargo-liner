@@ -110,7 +110,6 @@ pub(super) fn commit_forced_permit_audits(
                     ReconciliationValidation::Apply {
                         operations,
                         cover_actors,
-                        unrecorded_commits: Vec::new(),
                         recoverable_operations: Vec::new(),
                         action,
                     }

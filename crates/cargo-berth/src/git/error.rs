@@ -485,14 +485,15 @@ impl GitLockRefusal {
     fn fmt_blocked_update(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str("Git refused the update because ")?;
         self.fmt_lock(formatter)?;
-        if matches!(self.holders.get(), Some(GitLockHolders::NoProcessHoldsIt)) {
+        if matches!(self.holders.get(), Some(GitLockHolders::OpenByProcesses(_))) {
+            formatter.write_str(" exists. Run the command again after these processes end.")
+        } else {
+            // A Git process can hold the lock without an open file.
             write!(
                 formatter,
-                " exists. Remove {} and retry the command.",
+                " exists. Make sure that no Git process runs in this repository. Then remove {} and run the command again.",
                 redact_git_stderr(&self.path.to_string_lossy())
             )
-        } else {
-            formatter.write_str(" exists. Retry the command when the lock is clear.")
         }
     }
 
@@ -768,16 +769,23 @@ mod tests {
     fn blocked_update_names_the_processes_that_hold_the_lock() {
         assert_eq!(
             blocked_update(GitLockHolders::OpenByProcesses(vec![42, 73])).to_string(),
-            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; held open by processes [42, 73]) exists. Retry the command when the lock is clear."
+            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; held open by processes [42, 73]) exists. Run the command again after these processes end."
         );
     }
 
     #[test]
-    fn blocked_update_names_the_unused_lock_to_remove() {
-        assert_eq!(
-            blocked_update(GitLockHolders::NoProcessHoldsIt).to_string(),
-            "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; no process holds it) exists. Remove /repo/HEAD.lock and retry the command."
-        );
+    fn blocked_update_names_the_lock_to_remove_and_the_check_before_it() {
+        for (holders, state) in [
+            (GitLockHolders::NoProcessHoldsIt, "no process holds it"),
+            (GitLockHolders::Unavailable, "process holders unavailable"),
+        ] {
+            assert_eq!(
+                blocked_update(holders).to_string(),
+                format!(
+                    "Git refused the update because /repo/HEAD.lock (age: 1.250 seconds; {state}) exists. Make sure that no Git process runs in this repository. Then remove /repo/HEAD.lock and run the command again."
+                )
+            );
+        }
     }
 
     #[test]

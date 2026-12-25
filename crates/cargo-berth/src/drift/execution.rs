@@ -1526,7 +1526,6 @@ fn transact_classification(
                     ReconciliationValidation::Apply {
                         operations:             decision.operations,
                         cover_actors:           std::collections::HashMap::default(),
-                        unrecorded_commits:     Vec::new(),
                         recoverable_operations: Vec::new(),
                         action:                 report,
                     }

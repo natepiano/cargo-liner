@@ -12,6 +12,7 @@ use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::PENDING_PREFIX;
+use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::pending_markers;
@@ -116,6 +117,37 @@ impl RewriteFixture {
     /// Keep the real committed hook's marker by making journal writes fail during amend.
     fn deferred_amend(&self, first: &str, later: &str) -> PathBuf {
         let old_tip = self.head();
+        self.amend_without_journal(first, later);
+        let markers = pending_markers(self.root());
+        assert_eq!(
+            markers.len(),
+            1,
+            "the committed hook must durably capture the rewrite: {markers:?}"
+        );
+        let marker: Value =
+            serde_json::from_slice(&fs::read(&markers[0]).expect("captured marker should read"))
+                .expect("captured marker should decode");
+        assert_eq!(marker["kind"], "branch_rewrite");
+        assert_eq!(
+            marker["worktree_administrative_directory"],
+            GIT.stdout(&self.holder, ["rev-parse", "--absolute-git-dir"])
+        );
+        assert_eq!(
+            marker["pairs"],
+            serde_json::json!([{"old": old_tip, "new": self.head()}])
+        );
+        markers[0].clone()
+    }
+
+    /// Add a worktree of `main` that has no reservation.
+    fn add_third_worktree(&self) -> PathBuf {
+        let third = self.worktrees.path().join("third");
+        GIT.add_worktree_without_hooks(self.root(), &third, "third", "main");
+        third
+    }
+
+    /// Amend the checkpoint while the hooks cannot write to the journal.
+    fn amend_without_journal(&self, first: &str, later: &str) {
         fs::write(
             self.holder.join("phase.txt"),
             reanchoring_templates::contents(first, later),
@@ -142,25 +174,6 @@ impl RewriteFixture {
             "committed hook must not undo the amend: {}",
             String::from_utf8_lossy(&amended.stderr)
         );
-        let markers = pending_markers(self.root());
-        assert_eq!(
-            markers.len(),
-            1,
-            "the committed hook must durably capture the rewrite: {markers:?}"
-        );
-        let marker: Value =
-            serde_json::from_slice(&fs::read(&markers[0]).expect("captured marker should read"))
-                .expect("captured marker should decode");
-        assert_eq!(marker["kind"], "branch_rewrite");
-        assert_eq!(
-            marker["worktree_administrative_directory"],
-            GIT.stdout(&self.holder, ["rev-parse", "--absolute-git-dir"])
-        );
-        assert_eq!(
-            marker["pairs"],
-            serde_json::json!([{"old": old_tip, "new": self.head()}])
-        );
-        markers[0].clone()
     }
 }
 
@@ -459,6 +472,27 @@ fn has_ended(root: &Path, id: &str) -> bool {
         .any(|event| event["op"] == "release" && event["reservation_id"] == id)
 }
 
+fn commit_reference(id: &str, commit: &str) -> String {
+    format!("refs/cargo-berth/heads/{id}/{commit}")
+}
+
+/// Remove the ref of this commit. An earlier hook or command can already give it.
+fn remove_commit_ref(root: &Path, id: &str, commit: &str) {
+    GIT.run_without_hooks(root, ["update-ref", "-d", &commit_reference(id, commit)]);
+}
+
+/// Claim `third.txt` in this worktree, and return the reservation.
+#[track_caller]
+fn claim_third_file(worktree: &Path) -> String { claim(worktree, "file:third.txt", THIRD_RUN) }
+
+/// Make this claim, and return the reservation.
+#[track_caller]
+fn claim(worktree: &Path, scope: &str, run: &str) -> String {
+    let claimed = reanchoring_templates::claim(worktree, scope, run);
+    assert!(claimed.status.success(), "{}", json_output(&claimed));
+    reanchoring_templates::reservation_id(&claimed)
+}
+
 /// An amend that cannot move. No `cargo-berth` ref holds the new commit.
 struct UnprotectedAmend {
     fixture: RewriteFixture,
@@ -480,9 +514,7 @@ impl UnprotectedAmend {
             id,
             amended,
         };
-        // An earlier hook or command can already give the ref.
-        let given = amend.reference();
-        GIT.run_without_hooks(amend.fixture.root(), ["update-ref", "-d", &given]);
+        remove_commit_ref(amend.fixture.root(), &amend.id, &amend.amended);
         amend
     }
 
@@ -496,7 +528,7 @@ impl UnprotectedAmend {
         amend
     }
 
-    fn reference(&self) -> String { format!("refs/cargo-berth/heads/{}/{}", self.id, self.amended) }
+    fn reference(&self) -> String { commit_reference(&self.id, &self.amended) }
 
     /// Make Git refuse the ref of the new commit until the test removes the returned lock.
     fn lock_reference(&self) -> PathBuf {
@@ -513,10 +545,12 @@ impl UnprotectedAmend {
     /// Add a commit to `main` with the hooks. The commit also has the parents `merged`.
     fn propose(&self, merged: &[&str]) -> (String, Output) {
         let root = self.fixture.root();
+        let previous = GIT.stdout(root, ["rev-parse", "main"]);
         let mut arguments = vec!["commit-tree", "main^{tree}", "-m", "later", "-p", "main"];
         arguments.extend(merged.iter().flat_map(|parent| ["-p", *parent]));
         let later = GIT.stdout(root, arguments);
-        let updated = GIT.output(root, ["update-ref", "refs/heads/main", &later]);
+        // Without the previous commit, the hook gets no old value, and all history is new.
+        let updated = GIT.output(root, ["update-ref", "refs/heads/main", &later, &previous]);
         (later, updated)
     }
 
@@ -536,37 +570,234 @@ impl UnprotectedAmend {
     fn has_ended(&self) -> bool { has_ended(self.fixture.root(), &self.id) }
 
     #[track_caller]
+    fn assert_names_the_lock(&self, response: &Value) {
+        let message = response["message"].as_str().expect("response message");
+        self.assert_text_names_the_lock(message);
+    }
+
+    /// The text has the reservation, the lock of its ref and the steps that remove the lock.
+    #[track_caller]
+    fn assert_text_names_the_lock(&self, text: &str) {
+        for fact in [
+            "Make sure that no Git process runs in this repository. Then remove ",
+            &format!("Reservation {} stays open", self.id),
+            &format!("{}.lock", self.reference()),
+        ] {
+            assert!(text.contains(fact), "{fact} is not in: {text}");
+        }
+    }
+
+    #[track_caller]
     fn assert_ended_with_a_kept_commit(&self) {
         assert!(self.has_ended());
         assert_kept_commit(self.fixture.root(), &self.id, &self.amended);
     }
 }
 
-/// A lock stops the ref of the new commit. A board and a release then fail, and the reservation
-/// stays open. After the lock goes, the next board ends it and keeps the commit.
+/// A lock stops the ref of the new commit. A board names the lock and succeeds, and no command ends
+/// the reservation. After the lock goes, the next board ends it and keeps the commit.
 pub(super) fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
     let amend = UnprotectedAmend::with_landed_old_commits();
     let root = amend.fixture.root();
-    let reference = amend.reference();
+    let holder = &amend.fixture.holder;
     let lock = amend.lock_reference();
+    amend.assert_names_the_lock(&json_output(&run_berth(root, &["board", "--json"])));
+    assert!(!amend.has_ended());
     for arguments in [
-        ["board", "--json"].as_slice(),
-        &["release", &amend.id, "--json"],
+        ["release", &amend.id, "--json"].as_slice(),
+        &[
+            "release",
+            &amend.id,
+            "--abandon",
+            "--why",
+            "the work is not necessary",
+            "--json",
+        ],
     ] {
-        let stopped = run_berth(&amend.fixture.holder, arguments);
+        let stopped = run_berth(holder, arguments);
         let response = json_output(&stopped);
         assert!(!stopped.status.success(), "{response}");
-        assert!(
-            response["message"]
-                .as_str()
-                .is_some_and(|message| message.contains(&reference)),
-            "{response}"
-        );
+        amend.assert_names_the_lock(&response);
         assert!(!amend.has_ended());
     }
 
     fs::remove_file(lock).expect("fixture removes its own lock");
     reanchoring_templates::board(root);
+    amend.assert_ended_with_a_kept_commit();
+}
+
+/// A lock stops the ref of one reservation. The commands of the other reservations continue.
+pub(super) fn a_refused_ref_stops_no_command_of_another_reservation() {
+    let fixture =
+        RewriteFixture::from_repository(UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT.instantiate());
+    let reanchoring_templates::OtherReservationState {
+        id,
+        other_id,
+        other_tip,
+        old_tip,
+        ..
+    } = reanchoring_templates::read_state(fixture.root());
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    let root = amend.fixture.root();
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", &other_tip]);
+    let third = amend.fixture.add_third_worktree();
+    amend.lock_reference();
+
+    let other = reanchoring_templates::other_reservation_worktree(root);
+    let released = run_berth(&other, &["release", &other_id, "--json"]);
+    assert!(released.status.success(), "{}", json_output(&released));
+    assert!(has_ended(root, &other_id));
+    let later_id = claim(&other, "file:later.txt", SECOND_RUN);
+    let third_id = claim_third_file(&third);
+    let checked =
+        super::run_berth_with_run(&third, &["check", "file:third.txt", "--json"], THIRD_RUN);
+    assert!(checked.status.success(), "{}", json_output(&checked));
+    order(root, &later_id, &third_id);
+    amend.assert_names_the_lock(&reanchoring_templates::board(root));
+    assert!(!amend.has_ended());
+}
+
+/// The journal has no end and no move of the reservation that a refused ref keeps open. A second
+/// board adds nothing to the journal.
+pub(super) fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
+    let amend = UnprotectedAmend::with_landed_old_commits();
+    let root = amend.fixture.root();
+    amend.lock_reference();
+    let earlier = journal_events(root).len();
+    reanchoring_templates::board(root);
+    let added = journal_events(root).split_off(earlier);
+    assert!(
+        !added.iter().any(|event| {
+            event["reservation_id"] == amend.id
+                && (event["op"] == "release" || event["op"] == "resnapshot")
+        }),
+        "{added:?}"
+    );
+
+    let journal = fs::read(root.join(JOURNAL_PATH)).expect("journal should read");
+    reanchoring_templates::board(root);
+    assert_eq!(
+        fs::read(root.join(JOURNAL_PATH)).expect("repeated journal should read"),
+        journal
+    );
+}
+
+/// The amend drops the released change, so the rewrite needs no later read. A refused ref keeps its
+/// marker, because the marker names the new commit for the next board.
+pub(super) fn a_refused_ref_keeps_the_marker_of_a_refused_rewrite() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(ONE_HUNK_CHECKPOINT);
+    let marker = fixture.deferred_amend("base", "later");
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    let lock = amend.lock_reference();
+    reanchoring_templates::board(amend.fixture.root());
+    assert!(marker.exists());
+    assert!(!amend.has_ended());
+
+    fs::remove_file(lock).expect("fixture removes its own lock");
+    reanchoring_templates::board(amend.fixture.root());
+    assert!(!marker.exists());
+    amend.assert_ended_with_a_kept_commit();
+}
+
+/// One pass compares the commits of one reservation only. The target has the old commits of both
+/// reservations, so the pass ends the reservation that waits. Its new commit has a ref first.
+pub(super) fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
+    let fixture =
+        RewriteFixture::from_repository(TWO_CHECKPOINTS_WITH_PENDING_AMENDS.instantiate());
+    let root = fixture.root();
+    let reanchoring_templates::OtherReservationState {
+        id,
+        other_id,
+        other_tip,
+        old_tip,
+        ..
+    } = reanchoring_templates::read_state(root);
+    let other = reanchoring_templates::other_reservation_worktree(root);
+    let rewrites = [(id, &fixture.holder), (other_id, &other)].map(|(id, worktree)| {
+        let amended = GIT.stdout(worktree, ["rev-parse", "HEAD"]);
+        remove_commit_ref(root, &id, &amended);
+        (id, amended)
+    });
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", &old_tip]);
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", &other_tip]);
+    for worktree in [&fixture.holder, &other] {
+        GIT.run_without_hooks(worktree, ["switch", "--quiet", "--detach", "main"]);
+    }
+    GIT.run_without_hooks(
+        root,
+        ["branch", "--quiet", "-D", "holder", "other-reservation"],
+    );
+
+    reanchoring_templates::board(root);
+    let (ended, open): (Vec<_>, Vec<_>) = rewrites.iter().partition(|(id, _)| has_ended(root, id));
+    let [(ended_id, ended_commit)] =
+        <[&(String, String); 1]>::try_from(ended).expect("one reservation should end");
+    let [(open_id, open_commit)] =
+        <[&(String, String); 1]>::try_from(open).expect("one reservation should stay open");
+    assert_kept_commit(root, ended_id, ended_commit);
+    assert_eq!(&retained_tip(&fixture, open_id), open_commit);
+}
+
+/// The holder has a rebase in progress, so the pass does not read the rewrite. The target has the
+/// old commits, so the pass ends the reservation. Its new commit has a ref first.
+pub(super) fn a_rebase_in_progress_does_not_lose_an_amended_commit() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(ONE_HUNK_CHECKPOINT);
+    fixture.deferred_amend("one", "later");
+    let amend = UnprotectedAmend::new(fixture, id);
+    let root = amend.fixture.root();
+    let holder = &amend.fixture.holder;
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", &old_tip]);
+    GIT.run_without_hooks(
+        holder,
+        [
+            "-c",
+            "sequence.editor=echo break >",
+            "rebase",
+            "--quiet",
+            "-i",
+            "main",
+        ],
+    );
+    let rebase = GIT.stdout(
+        holder,
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "rebase-merge",
+        ],
+    );
+    assert!(Path::new(&rebase).is_dir());
+    GIT.run_without_hooks(root, ["update-ref", "-d", "refs/heads/holder"]);
+
+    reanchoring_templates::board(root);
+    amend.assert_ended_with_a_kept_commit();
+}
+
+/// Git cannot read the old commits, so the pass cannot compare the rewrite. The target has the old
+/// commits, so the pass ends the reservation. Its new commit has a ref first.
+pub(super) fn an_unreadable_history_does_not_lose_an_amended_commit() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(ONE_HUNK_CHECKPOINT);
+    fixture.deferred_amend("one", "later");
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    board_with_failed_rewrite_read(&amend.fixture, &old_tip, RewriteReadFailure::OldPhaseRange);
+    amend.assert_ended_with_a_kept_commit();
+}
+
+/// The holder amends the protected commit, goes back to it, and amends it again. Git cannot read
+/// the old commits. The newest commit still has a ref before the reservation ends.
+pub(super) fn a_second_amend_of_the_protected_commit_does_not_lose_its_commit() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(ONE_HUNK_CHECKPOINT);
+    fixture.deferred_amend("one", "later");
+    GIT.run_without_hooks(&fixture.holder, ["reset", "--quiet", "--hard", &old_tip]);
+    fixture.amend_without_journal("one", "last");
+    assert_eq!(pending_markers(fixture.root()).len(), 2);
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    board_with_failed_rewrite_read(&amend.fixture, &old_tip, RewriteReadFailure::OldPhaseRange);
     amend.assert_ended_with_a_kept_commit();
 }
 
@@ -659,6 +890,89 @@ pub(super) fn an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_kee
     assert!(!amend.has_ended());
 }
 
+/// The new commit is not in the update of `integrate`, and only the refused ref keeps the
+/// reservation open. The command does not name the order as the cause.
+pub(super) fn an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref() {
+    let (fixture, reanchoring_templates::OtherReservationState { id, old_tip, .. }) =
+        amend_after_other_checkpoint();
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    let holder = &amend.fixture.holder;
+    GIT.run_without_hooks(
+        holder,
+        ["commit", "--quiet", "--allow-empty", "-m", "later work"],
+    );
+    amend.lock_reference();
+
+    let integrated = run_berth(holder, &["integrate", &amend.id, "--json"]);
+    let response = json_output(&integrated);
+    assert!(!integrated.status.success(), "{response}");
+    let message = response["message"].as_str().expect("integrate message");
+    assert!(
+        message.contains("is not newly reachable in the proposed target update"),
+        "{message}"
+    );
+    assert!(!message.contains("Ordering edge"), "{message}");
+    assert!(!amend.has_ended());
+}
+
+/// A later answer for the same file has no order yet, so the gate refuses the amended work. When
+/// the target has the old commits, only the refused ref keeps the reservation open. The overlap
+/// then does not refuse the update that brings the new commit.
+pub(super) fn an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE);
+    gate_mode::set_gate_mode(fixture.root(), "enforce");
+    let third = fixture.add_third_worktree();
+    // An answer makes a hold only when its run has an active reservation.
+    claim_third_file(&third);
+    let claimed = run_berth(
+        &third,
+        &[
+            "claim",
+            "file:phase.txt",
+            "--run",
+            THIRD_RUN,
+            "--defer",
+            &id,
+            "--overlap-why",
+            "the order is not known yet",
+            "--why",
+            "change the same file",
+            "--json",
+        ],
+    );
+    assert!(claimed.status.success(), "{}", json_output(&claimed));
+    let unlanded = UnprotectedAmend::new(fixture, id);
+    let lock = unlanded.lock_reference();
+    let (_, refused) = unlanded.propose(&[&unlanded.amended]);
+    let denial = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{denial}");
+    assert!(denial.contains("Unresolved deferral"), "{denial}");
+    fs::remove_file(lock).expect("fixture removes its own lock");
+
+    let UnprotectedAmend { fixture, id, .. } = unlanded;
+    let amend = UnprotectedAmend::land(fixture, id, &old_tip);
+    amend.lock_reference();
+    amend.update_main(&[&amend.amended]);
+    assert!(!amend.has_ended());
+}
+
+/// The gate and the audit of the completed update each name the refused ref.
+pub(super) fn the_audit_of_a_committed_update_names_a_refused_ref() {
+    let amend = UnprotectedAmend::with_landed_old_commits();
+    amend.lock_reference();
+    let printed = amend.update_main(&[]);
+    let notices: Vec<_> = printed
+        .lines()
+        .filter(|line| line.contains(&format!("Reservation {} stays open", amend.id)))
+        .collect();
+    assert_eq!(notices.len(), 2, "{printed}");
+    for notice in notices {
+        amend.assert_text_names_the_lock(notice);
+    }
+    assert!(!amend.has_ended());
+}
+
 /// A third reservation is before both others. One update brings the other work with a force permit,
 /// and the new commit of the amend. The journal records that the update used the permit.
 pub(super) fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
@@ -671,17 +985,9 @@ pub(super) fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
             ..
         },
     ) = amend_after_other_checkpoint();
-    let third = fixture.worktrees.path().join("third");
-    GIT.add_worktree_without_hooks(fixture.root(), &third, "third", "main");
-    let claimed = json_output(&run_berth(
-        &third,
-        &["claim", "file:third.txt", "--run", THIRD_RUN, "--json"],
-    ));
-    let third_id = claimed["payload"]["data"]["reservation_id"]
-        .as_str()
-        .expect("claim should name its reservation");
-    order(fixture.root(), third_id, &id);
-    order(fixture.root(), third_id, &other_id);
+    let third_id = claim_third_file(&fixture.add_third_worktree());
+    order(fixture.root(), &third_id, &id);
+    order(fixture.root(), &third_id, &other_id);
     let amend = UnprotectedAmend::land(fixture, id, &old_tip);
     let root = amend.fixture.root();
     let other = reanchoring_templates::other_reservation_worktree(root);
@@ -2188,15 +2494,12 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
         .expect("Git wrapper should execute");
 }
 
-/// Run the board with one failed read. The checkpoint and `marker` stay. The next board moves the
-/// checkpoint.
-fn assert_failed_rewrite_read_is_retried(
+/// Run the board with one failed read of the rewrite of `old_tip`.
+fn board_with_failed_rewrite_read(
     fixture: &RewriteFixture,
-    id: &str,
-    marker: &Path,
+    old_tip: &str,
     failure: RewriteReadFailure,
 ) {
-    let old_tip = retained_tip(fixture, id);
     let wrapper_directory = tempdir().expect("Git wrapper directory should exist");
     write_git_with_failed_rewrite_read(&wrapper_directory.path().join("git"));
     let failure_log = wrapper_directory.path().join("failed-rewrite-read");
@@ -2241,6 +2544,18 @@ fn assert_failed_rewrite_read_is_retried(
         String::from_utf8_lossy(&failed.stdout),
         String::from_utf8_lossy(&failed.stderr)
     );
+}
+
+/// Run the board with one failed read. The checkpoint and `marker` stay. The next board moves the
+/// checkpoint.
+fn assert_failed_rewrite_read_is_retried(
+    fixture: &RewriteFixture,
+    id: &str,
+    marker: &Path,
+    failure: RewriteReadFailure,
+) {
+    let old_tip = retained_tip(fixture, id);
+    board_with_failed_rewrite_read(fixture, &old_tip, failure);
     assert!(
         marker.exists(),
         "an unavailable comparison must remain retryable"

@@ -190,12 +190,14 @@ A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for e
 | Work in one pass | Before List 6407 | Now |
 | --- | --- | --- |
 | Scoped comparisons for each target commit | 1 | 2: one from `budget`, and one from `stopped_budget` only for stopped rewrites |
-| Checkpoint reads (`rewritten_checkpoint`) | at most 1 for each target commit | 1 for each stopped reservation |
+| Checkpoint reads (`rewritten_checkpoint`) | at most 1 for each target commit | at most 1 for each stopped reservation |
 
-- One comparison of a stopped rewrite starts 12 to 24 Git processes.
+- One comparison of a stopped rewrite starts at most 4 Git processes: one `merge-base`, one `diff --name-status`, one `merge-tree` and one `diff --name-only`.
+- If this comparison gives `Equivalent` and the checkpoint has accepted files, `rewritten_accepted_files` starts 2 more `diff` processes. Each accepted file that differs adds at most 4.
 - A checkpoint read reads the files of the new commits, and starts one `rev-list` for each sibling that holds such a file.
 - A pass without a stopped rewrite has no second comparison.
-- The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation. Without a read for each stopped reservation, the new commit of a later one gets no ref.
+- The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
+- The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
 
 ## How it works
 

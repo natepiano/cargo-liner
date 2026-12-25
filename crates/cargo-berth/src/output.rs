@@ -41,7 +41,6 @@ use crate::constants::KEEP_HEAD_STEP;
 use crate::constants::KEPT_WORK_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
-use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
 use crate::constants::REVIEW_JOURNAL;
 use crate::constants::REVIEW_ORDER;
 use crate::coordination_identity;
@@ -4843,7 +4842,7 @@ impl OutputEnvelope {
         let mut blocks = self.rendered_blocks();
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
             blocks.push(presentation::engine_message_block(
-                RETENTION_MAINTENANCE_DEFERRED_SUMMARY,
+                lock.summary(),
                 &lock.maintenance_notice(),
             ));
         }
@@ -5050,7 +5049,11 @@ impl OutputEnvelope {
 
     fn with_maintenance_rendering(&self, rendering: PostToolUseRendering) -> PostToolUseRendering {
         let mut notices = self.automatic_release_notices.clone();
+        let mut summary = "cargo-berth released a reservation automatically.";
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
+            if notices.is_empty() {
+                summary = lock.summary();
+            }
             notices.push(lock.maintenance_notice());
         }
         if notices.is_empty() {
@@ -5059,11 +5062,7 @@ impl OutputEnvelope {
         let notice = notices.join("\n");
         match rendering {
             PostToolUseRendering::NoFeedback => PostToolUseRendering::Feedback {
-                summary: if self.automatic_release_notices.is_empty() {
-                    RETENTION_MAINTENANCE_DEFERRED_SUMMARY.to_owned()
-                } else {
-                    "cargo-berth released a reservation automatically.".to_owned()
-                },
+                summary: summary.to_owned(),
                 detail:  notice,
                 effect:  FeedbackEffect::Notice,
             },

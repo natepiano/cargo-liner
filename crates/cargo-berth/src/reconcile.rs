@@ -194,6 +194,8 @@ pub(crate) struct ReconciliationReport {
     /// Release uses this reader to confirm a missing commit after reconciliation.
     pub(crate) object_reader:                 OperationObjectReader,
     pub(crate) retention_maintenance:         RetentionMaintenance,
+    /// Reservations that stay open because Git refused the ref of a commit.
+    refused_commit_refs:                      Vec<ReservationId>,
     /// Durable alerts derived from retained journal state.
     pub(crate) alerts:                        Vec<Alert>,
     /// Integration conclusions appended by this reconciliation.
@@ -262,6 +264,12 @@ impl ReconciliationReport {
             .recovered_bypass_markers
             .splice(0..0, self.recovered_bypass_markers);
         later
+    }
+
+    /// Whether Git refused the ref of a commit of this reservation. A command must not end the
+    /// reservation before a ref holds the commit.
+    pub(crate) fn commit_ref_is_refused(&self, reservation_id: ReservationId) -> bool {
+        self.refused_commit_refs.contains(&reservation_id)
     }
 
     /// The reservations that this reconciliation ended.
@@ -529,18 +537,8 @@ struct ReconciliationEvidenceContext<'context> {
     scoped_patch_evaluation_budget: &'context mut ReconciliationScopedPatchEvaluationBudget,
     successor_scoped_patch_evaluation_budget:
         &'context mut ReconciliationSuccessorScopedPatchEvaluationBudget,
-    unrecorded_commit_refs:                   UnrecordedCommitRefs<'context>,
-}
-
-/// When the commits that no record names get their refs.
-#[derive(Clone, Copy)]
-enum UnrecordedCommitRefs<'context> {
-    /// The append writes them under the ledger lock. A refused ref stops the append.
-    WithAppend,
-    /// The plan needs the result, because it leaves out the end of each refused reservation.
-    BeforeEnds {
-        stopped_commits: &'context [(ReservationId, GitObjectId)],
-    },
+    /// See [`RewriteReconciliationPreflight::rewritten_commits`].
+    rewritten_commits:                        &'context [(ReservationId, GitObjectId)],
 }
 
 struct TargetIntegrationEvidenceContext<'context> {
@@ -1754,7 +1752,7 @@ enum CoverCreation {
     Created,
 }
 
-/// Commits that no record names. Each one needs a ref.
+/// Commits that no record names. Each one needs a ref before this pass ends its reservation.
 #[derive(Default)]
 struct UnrecordedCommits {
     commits:       Vec<(ReservationId, GitObjectId)>,
@@ -1791,14 +1789,14 @@ impl UnrecordedCommits {
         PlannedEnd::Permitted
     }
 
-    /// Name each reservation that stays open because Git refused the ref of its commit.
-    fn report_refused_refs(&self) {
-        for (reservation_id, error) in &self.refused_refs {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "{error}. Reservation {reservation_id} stays open. The next reconciliation will try again."
-            );
-        }
+    /// Add each refused ref to the `maintenance` that the command reports. Call this after the
+    /// ledger lock is released, because the message looks for the holders of the Git lock.
+    fn report_with(&self, maintenance: RetentionMaintenance) -> RetentionMaintenance {
+        maintenance.with_refused_commit_refs(&self.refused_refs)
+    }
+
+    fn refused_reservations(&self) -> Vec<ReservationId> {
+        self.refused_refs.iter().map(|(id, _)| *id).collect()
     }
 }
 
@@ -2697,7 +2695,6 @@ fn reconcile_with_open_ledger_once(
                             preflight,
                         ) {
                             Ok(prepared) => ReconciliationValidation::Apply {
-                                unrecorded_commits:     prepared.unrecorded_commits,
                                 operations:             prepared.operations,
                                 cover_actors:           prepared.cover_actors,
                                 recoverable_operations: prepared.recoverable_operations,
@@ -2892,8 +2889,8 @@ struct RewriteReconciliationPreflight {
     updated_markers:        Vec<PendingBranchRewriteMarker>,
     /// Pending destinations conservatively included in the gate's entry decision.
     deferred_subjects:      Vec<DeferredRewriteIntegrationSubject>,
-    /// The new commit of each rewrite that cannot move. No record names it.
-    stopped_commits:        Vec<(ReservationId, GitObjectId)>,
+    /// The new commit of each rewrite that did not move its checkpoint. No record names it.
+    rewritten_commits:      Vec<(ReservationId, GitObjectId)>,
     /// Shared admission and comparison cache for this reconciliation pass.
     budget:                 ReconciliationScopedPatchEvaluationBudget,
     /// One comparison for each target, only for the rewrites that cannot move.
@@ -3073,7 +3070,16 @@ fn read_rewrite_preflight(
     read_reservations: impl FnOnce() -> Result<RetainedReservationSet, ReconcileError>,
 ) -> Result<RewriteReconciliationPreflight, ReconcileError> {
     let worktree_context = repository.context();
-    let markers = ready_rewrite_markers(worktree_context)?;
+    let mut preflight = RewriteReconciliationPreflight::default();
+    let pending = permit::pending_branch_rewrite_markers(worktree_context.common_git_directory())?;
+    if pending.is_empty() {
+        return Ok(preflight);
+    }
+    let markers = pending
+        .iter()
+        .filter(|marker| rewrite_is_ready(marker))
+        .cloned()
+        .collect::<Vec<_>>();
     let mut rewrites = markers
         .iter()
         .enumerate()
@@ -3085,10 +3091,6 @@ fn read_rewrite_preflight(
             others:    OtherRewrites::around(&markers, position),
         })
         .collect::<Vec<_>>();
-    let mut preflight = RewriteReconciliationPreflight::default();
-    if rewrites.is_empty() {
-        return Ok(preflight);
-    }
     let mut reservations = read_reservations()?;
     let requested_then_others: [Vec<ReservationId>; 2] = reservations
         .iter()
@@ -3122,22 +3124,61 @@ fn read_rewrite_preflight(
                 .map_err(|error| ReconcileError::Replay(worktree_context.journal_path(), error))?,
         );
     }
+    preflight.rewritten_commits =
+        unmoved_rewritten_commits(&pending, &reservations, &preflight.rewritten_commits);
     Ok(preflight)
 }
 
-/// Read the pending markers of each worktree that has no rebase in progress.
-fn ready_rewrite_markers(
-    worktree_context: &WorktreeContext,
-) -> Result<Vec<PendingBranchRewriteMarker>, LedgerError> {
-    Ok(
-        permit::pending_branch_rewrite_markers(worktree_context.common_git_directory())?
-            .into_iter()
-            .filter(|marker| {
-                WorktreeOperation::observe(&marker.rewrite.worktree_administrative_directory)
-                    != WorktreeOperation::Rebase
-            })
-            .collect(),
-    )
+/// Whether the worktree of this marker has no rebase in progress.
+fn rewrite_is_ready(marker: &PendingBranchRewriteMarker) -> bool {
+    WorktreeOperation::observe(&marker.rewrite.worktree_administrative_directory)
+        != WorktreeOperation::Rebase
+}
+
+/// List the newest commit of each rewrite that did not move the checkpoint of its reservation.
+///
+/// The target can have the protected commits already, so the reservation can end in this pass. The
+/// new commit then needs its ref first. `markers` has also the rewrites that this pass cannot
+/// judge: those of a rebase in progress, and those with a history that Git cannot read.
+/// `mapped` has the commit of each judged rewrite. A rewrite can drop the last protected commit,
+/// and then no pair of a marker starts at the protected tip.
+fn unmoved_rewritten_commits(
+    markers: &[PendingBranchRewriteMarker],
+    reservations: &RetainedReservationSet,
+    mapped: &[(ReservationId, GitObjectId)],
+) -> Vec<(ReservationId, GitObjectId)> {
+    let mut unmoved = Vec::new();
+    for reservation in reservations.iter() {
+        let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
+            continue;
+        };
+        let id = reservation.id();
+        let protected_tip: &GitObjectId = protected_tip.as_ref();
+        let mut newest = mapped
+            .iter()
+            .filter(|(mapped_id, _)| *mapped_id == id)
+            .map(|(_, commit)| commit)
+            .chain([protected_tip])
+            .collect::<HashSet<_>>();
+        for marker in markers {
+            let replaced = marker
+                .rewrite
+                .pairs
+                .iter()
+                .filter(|pair| newest.contains(&pair.old))
+                .collect::<Vec<_>>();
+            for pair in &replaced {
+                // After a reset without hooks, a later marker can start at this commit again.
+                if pair.old != *protected_tip {
+                    newest.remove(&pair.old);
+                }
+            }
+            newest.extend(replaced.into_iter().map(|pair| &pair.new));
+        }
+        newest.remove(protected_tip);
+        unmoved.extend(newest.into_iter().map(|commit| (id, commit.clone())));
+    }
+    unmoved
 }
 
 /// A marker that is ready for import, with the histories that all its reservations use.
@@ -3472,11 +3513,7 @@ fn stopped_phase_outcome(
     key: ScopedPatchEvaluationKey,
     preflight: &mut RewriteReconciliationPreflight,
 ) -> MappedPhaseOutcome {
-    let id = reservation.id();
     let target_tip = key.target_trunk.clone();
-    preflight
-        .stopped_commits
-        .push((id, interval.protected_tip.clone()));
     let comparison = compare_mapped_phase(
         repository_root,
         reservation,
@@ -3491,7 +3528,10 @@ fn stopped_phase_outcome(
     ) {
         return MappedPhaseOutcome::Refused;
     }
-    preflight.budget.stopped_rewrites.insert((id, target_tip));
+    preflight
+        .budget
+        .stopped_rewrites
+        .insert((reservation.id(), target_tip));
     MappedPhaseOutcome::Waits
 }
 
@@ -3624,7 +3664,9 @@ pub(crate) fn waiting_rewrite(
         return None;
     };
     let repository_root = repository.repository_root();
-    let markers = ready_rewrite_markers(repository.context()).ok()?;
+    let mut markers =
+        permit::pending_branch_rewrite_markers(repository.context().common_git_directory()).ok()?;
+    markers.retain(rewrite_is_ready);
     markers
         .iter()
         .enumerate()
@@ -3717,27 +3759,28 @@ fn import_rewrite_candidates(
             target_observations,
             &mut preflight.trunk_resolution_calls,
         )?;
-        let RewriteTargetTip::Resolved(target_tip) = target_tip else {
-            deferred = true;
-            preflight.defer_subject(
+        let outcome = match target_tip {
+            RewriteTargetTip::Resolved(tip) => mapped_phase_outcome(
+                repository,
+                reservations,
                 reservation,
-                marker,
-                rewritten_phase.interval.destinations.into_iter(),
-            );
-            continue;
+                protected_tip,
+                RewriteTarget {
+                    tip,
+                    repository_trunk,
+                },
+                &rewritten_phase,
+                preflight,
+            ),
+            RewriteTargetTip::Unavailable => MappedPhaseOutcome::Waits,
         };
-        match mapped_phase_outcome(
-            repository,
-            reservations,
-            reservation,
-            protected_tip,
-            RewriteTarget {
-                tip: target_tip,
-                repository_trunk,
-            },
-            &rewritten_phase,
-            preflight,
-        ) {
+        if !matches!(outcome, MappedPhaseOutcome::Moves(_)) {
+            preflight.rewritten_commits.push((
+                reservation_id,
+                rewritten_phase.interval.protected_tip.clone(),
+            ));
+        }
+        match outcome {
             MappedPhaseOutcome::Moves(operation) => {
                 preflight
                     .validations
@@ -3854,7 +3897,6 @@ fn compare_mapped_phase(
 }
 
 struct PreparedReconciliationTransaction {
-    unrecorded_commits:     Vec<(ReservationId, GitObjectId)>,
     operations:             Vec<JournalOperation>,
     cover_actors:           HashMap<ReservationId, CoverClaimActor>,
     recoverable_operations: Vec<JournalOperation>,
@@ -3894,7 +3936,7 @@ fn prepare_reconciliation_transaction(
         evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
-        unrecorded_commit_refs: UnrecordedCommitRefs::WithAppend,
+        rewritten_commits: &rewrite_preflight.rewritten_commits,
     };
     let mut reconciliation_plan = build_plan(
         &reservations,
@@ -3914,14 +3956,13 @@ fn prepare_reconciliation_transaction(
             ReconciliationPlanningError::WorktreeRegistry(error)
         },
     })?;
-    let mut unrecorded_commits =
-        std::mem::take(&mut reconciliation_plan.action.unrecorded_commits.commits);
-    unrecorded_commits.extend(rewrite_preflight.stopped_commits);
     let mut operations = rewrite_preflight.operations;
     operations.append(&mut reconciliation_plan.operations);
     reconciliation_plan.operations = operations;
-    reconciliation_plan.action.completed_rewrite_markers = rewrite_preflight.completed_markers;
-    reconciliation_plan.action.updated_rewrite_markers = rewrite_preflight.updated_markers;
+    reconciliation_plan.action.record_rewrite_progress(
+        rewrite_preflight.completed_markers,
+        rewrite_preflight.updated_markers,
+    );
     reconciliation_plan.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let coordination_events = match state.loaded_coordination_events() {
         CoordinationEvents::Loaded(events) => events,
@@ -3946,7 +3987,6 @@ fn prepare_reconciliation_transaction(
     reconciliation_plan.action.unrecorded_bypass_occurrences =
         pending_bypasses.take_unrecorded_occurrences();
     Ok(PreparedReconciliationTransaction {
-        unrecorded_commits,
         operations: reconciliation_plan.operations,
         cover_actors: reconciliation_plan.cover_actors,
         recoverable_operations,
@@ -4738,13 +4778,10 @@ fn complete_reconciliation_plan(
     let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
     plan.action.covered_targets.extend(covered_targets);
     list_unrecorded_heads(context.repository, reservations, &extents, plan);
-    if let UnrecordedCommitRefs::BeforeEnds { stopped_commits } = context.unrecorded_commit_refs {
-        let unrecorded_commits = &mut plan.action.unrecorded_commits;
-        unrecorded_commits
-            .commits
-            .extend_from_slice(stopped_commits);
-        unrecorded_commits.write_refs(&plan.action.repository_root, reservations);
-    }
+    list_rewritten_commits(context, &mut plan.action);
+    plan.action
+        .unrecorded_commits
+        .write_refs(&plan.action.repository_root, reservations);
     plan.operations.extend(extents.operations);
     let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
@@ -4868,21 +4905,45 @@ fn list_unrecorded_heads(
         let Ok(head) = observed_holder_head(reservation, snapshot) else {
             continue;
         };
-        let landed = matches!(
-            snapshot.target_for(reservation.id()),
-            JudgedTargetTip::Resolved(trunk)
-                if matches!(
-                    repository.trunk_history_has(repository.repository_root(), trunk, head),
-                    Ok(true)
-                )
-        );
-        if !landed {
+        if !target_history_has(repository, snapshot, reservation.id(), head) {
             plan.action
                 .unrecorded_commits
                 .commits
                 .push((reservation.id(), head.clone()));
         }
     }
+}
+
+/// Add the new commits of the rewrites. A commit that the target has needs no ref.
+fn list_rewritten_commits(
+    context: &ReconciliationEvidenceContext<'_>,
+    action: &mut ReconciliationAction,
+) {
+    let snapshot = &action.repository_snapshot;
+    action.unrecorded_commits.commits.extend(
+        context
+            .rewritten_commits
+            .iter()
+            .filter(|(id, commit)| !target_history_has(context.repository, snapshot, *id, commit))
+            .cloned(),
+    );
+}
+
+/// Whether the target of the reservation has `commit`. A failed read gives `false`.
+fn target_history_has(
+    repository: &git::RepositorySnapshot,
+    snapshot: &RepositorySnapshot,
+    reservation_id: ReservationId,
+    commit: &GitObjectId,
+) -> bool {
+    matches!(
+        snapshot.target_for(reservation_id),
+        JudgedTargetTip::Resolved(trunk)
+            if matches!(
+                repository.trunk_history_has(repository.repository_root(), trunk, commit),
+                Ok(true)
+            )
+    )
 }
 
 /// Apply the live-path judgment while preserving an orphan's committed-work recovery evidence.
@@ -5768,9 +5829,7 @@ pub(crate) fn prepare_gate_reconciliation(
         evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
-        unrecorded_commit_refs: UnrecordedCommitRefs::BeforeEnds {
-            stopped_commits: &rewrite_preflight.stopped_commits,
-        },
+        rewritten_commits: &rewrite_preflight.rewritten_commits,
     };
     let mut reconciliation = build_plan(
         &reservations,
@@ -5791,17 +5850,10 @@ pub(crate) fn prepare_gate_reconciliation(
     let mut operations = rewrite_preflight.operations;
     operations.append(&mut reconciliation.operations);
     reconciliation.operations = operations;
-    // Only a marker names the commit of a stopped rewrite. After a refused ref, the next pass thus
-    // needs the markers.
-    if reconciliation
-        .action
-        .unrecorded_commits
-        .refused_refs
-        .is_empty()
-    {
-        reconciliation.action.completed_rewrite_markers = rewrite_preflight.completed_markers;
-        reconciliation.action.updated_rewrite_markers = rewrite_preflight.updated_markers;
-    }
+    reconciliation.action.record_rewrite_progress(
+        rewrite_preflight.completed_markers,
+        rewrite_preflight.updated_markers,
+    );
     reconciliation.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let reservations = match purpose {
         GateReconciliationPurpose::PreparedDecision => reservations
@@ -6266,6 +6318,7 @@ impl GateReconciliation {
                 retention_transaction,
                 completed_markers: self.reconciliation.action.completed_rewrite_markers,
                 updated_markers: self.reconciliation.action.updated_rewrite_markers,
+                unrecorded_commits: self.reconciliation.action.unrecorded_commits,
             },
         })
     }
@@ -6307,6 +6360,17 @@ pub(crate) struct CommittedHookReconciliationAction {
     completed_markers:     Vec<PendingBranchRewriteMarker>,
     /// Partial import progress retained for the next pass.
     updated_markers:       Vec<PendingBranchRewriteMarker>,
+    unrecorded_commits:    UnrecordedCommits,
+}
+
+/// What the audit reports after the ledger lock is released.
+pub(crate) struct CommittedHookMaintenance {
+    retention:          RetentionMaintenance,
+    unrecorded_commits: UnrecordedCommits,
+}
+
+impl CommittedHookMaintenance {
+    pub(crate) fn report(self) { self.unrecorded_commits.report_with(self.retention).report(); }
 }
 
 impl CommittedHookReconciliationAction {
@@ -6315,13 +6379,16 @@ impl CommittedHookReconciliationAction {
         self,
         _state: &ReplayedLedgerState<'_>,
         recoverable_failures: &RecoverableReconciliationAppendFailures,
-    ) -> Result<RetentionMaintenance, ReconcileError> {
-        let maintenance = self
+    ) -> Result<CommittedHookMaintenance, ReconcileError> {
+        let retention = self
             .retention_transaction
             .commit_maintenance(&recoverable_failures.head_maintenance)?;
         permit::update_branch_rewrite_markers(&self.updated_markers)?;
         permit::delete_branch_rewrite_markers(&self.completed_markers)?;
-        Ok(maintenance)
+        Ok(CommittedHookMaintenance {
+            retention,
+            unrecorded_commits: self.unrecorded_commits,
+        })
     }
 }
 
@@ -6341,7 +6408,6 @@ impl<Decision> GateReconciliationAction<Decision> {
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
     ) -> Result<(ReconciliationReport, Decision), ReconcileError> {
-        self.reconciliation.unrecorded_commits.report_refused_refs();
         let report =
             self.reconciliation
                 .finish(state, invoking_worktree, ReportReservations::CopyReplay)?;
@@ -7547,15 +7613,6 @@ fn append_orphan_retirements(
     }
     reconciliation.operations.extend(retained);
     for reservation_id in retired {
-        if matches!(
-            reconciliation
-                .action
-                .unrecorded_commits
-                .plan_end(reservation_id),
-            PlannedEnd::Withheld
-        ) {
-            continue;
-        }
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
         reconciliation.operations.push(JournalOperation::Release {
             reservation_id,
@@ -7713,6 +7770,12 @@ fn append_stale_unchanged_releases(
                 MergeConfirmation::Withheld
             )
         {
+            continue;
+        }
+        if matches!(
+            plan.action.unrecorded_commits.plan_end(reservation.id()),
+            PlannedEnd::Withheld
+        ) {
             continue;
         }
         let disposition = ReleaseDisposition::UnchangedScopes(evidence);
@@ -8432,6 +8495,21 @@ fn reservation_alerts(
 }
 
 impl ReconciliationAction {
+    /// Set `completed_rewrite_markers` and `updated_rewrite_markers`, unless Git refused a ref.
+    ///
+    /// Only a marker names the commit of a rewrite that did not move. After a refused ref, the next
+    /// pass thus needs all the markers.
+    fn record_rewrite_progress(
+        &mut self,
+        completed: Vec<PendingBranchRewriteMarker>,
+        updated: Vec<PendingBranchRewriteMarker>,
+    ) {
+        if self.unrecorded_commits.refused_refs.is_empty() {
+            self.completed_rewrite_markers = completed;
+            self.updated_rewrite_markers = updated;
+        }
+    }
+
     fn finish_cover_markers(
         marker_contexts: &[WorktreeMarkerSweepContext],
         active_holders: &[ActiveHolder],
@@ -8543,7 +8621,10 @@ impl ReconciliationAction {
         };
         Ok(ReconciliationReport {
             object_reader: self.object_reader,
-            retention_maintenance: self.retention_maintenance,
+            refused_commit_refs: self.unrecorded_commits.refused_reservations(),
+            retention_maintenance: self
+                .unrecorded_commits
+                .report_with(self.retention_maintenance),
             alerts,
             evidence: self.evidence,
             settlements: self.settlements,

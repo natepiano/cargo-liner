@@ -92,7 +92,6 @@ use crate::git;
 use crate::git::AppendedRecords;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
-use crate::ids::GitObjectId;
 use crate::ids::JournalByteOffset;
 use crate::ids::ProjectionGeneration;
 use crate::ids::RepoInstanceId;
@@ -428,8 +427,6 @@ pub(crate) enum CommittedActionValidation<Rejection, CommittedAction> {
 pub(crate) enum ReconciliationValidation<Rejection, CommittedAction> {
     /// Append each operation, then execute the repair action under the same lock.
     Apply {
-        /// Commits that no record names. A refused ref of one of them stops the append.
-        unrecorded_commits:     Vec<(ReservationId, GitObjectId)>,
         /// Journal operations whose failure invalidates the entire reconciliation.
         operations:             Vec<JournalOperation>,
         /// Worktree actors for cover claims within the operation batch.
@@ -616,7 +613,6 @@ impl<Rejection, Action> PreparedCommittedActionValidation<Rejection, Action> {
 /// A reconciliation whose encoding and resulting replay precede lock acquisition.
 enum PreparedReconciliationValidation<Rejection, Action> {
     Apply {
-        unrecorded_commits:     Vec<(ReservationId, GitObjectId)>,
         batch:                  Result<Box<PreparedReconciliationAppend>, LedgerTransactionError>,
         recoverable_operations: Vec<PreparedOperationSessionChange>,
         action:                 Action,
@@ -633,7 +629,6 @@ impl<Rejection, Action> PreparedReconciliationValidation<Rejection, Action> {
     ) -> Self {
         match validation {
             ReconciliationValidation::Apply {
-                unrecorded_commits,
                 operations,
                 cover_actors,
                 recoverable_operations,
@@ -646,7 +641,6 @@ impl<Rejection, Action> PreparedReconciliationValidation<Rejection, Action> {
                     reservations.require_complete_history();
                 }
                 Self::Apply {
-                    unrecorded_commits,
                     batch: PreparedReconciliationAppend::prepare(
                         replay,
                         actor,
@@ -1669,14 +1663,12 @@ impl Ledger {
             transaction,
             |transaction| match validation {
                 PreparedReconciliationValidation::Apply {
-                    unrecorded_commits,
                     batch,
                     recoverable_operations,
                     action,
                 } => {
                     let (batch_publication, head_maintenance) = transaction
                         .append_prepared_reconciliation(
-                            &unrecorded_commits,
                             *batch.map_err(LedgerCommittedActionError::Transaction)?,
                         )
                         .map_err(LedgerCommittedActionError::Transaction)?;
@@ -2380,7 +2372,6 @@ impl LedgerTransaction {
 
     fn append_prepared_reconciliation(
         &mut self,
-        unrecorded_commits: &[(ReservationId, GitObjectId)],
         batch: PreparedReconciliationAppend,
     ) -> Result<(SessionIdentityMappingPublication, RetentionMaintenance), LedgerTransactionError>
     {
@@ -2391,16 +2382,6 @@ impl LedgerTransaction {
             },
         };
         self.keep_commits_of_earlier_ends(appended)?;
-        if let Ok(reservations) = &self.replay.reservations
-            && let Some((_, error)) = git::protect_unrecorded_commits(
-                &self.repository_root,
-                reservations,
-                unrecorded_commits,
-            )
-            .pop()
-        {
-            return Err(error.into());
-        }
         let retire = match (&self.replay.reservations, reservations_after) {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
@@ -3272,7 +3253,6 @@ mod tests {
                 |_| super::ReconciliationValidation::<(), ()>::Apply {
                     operations:             vec![claim.clone()],
                     cover_actors:           std::collections::HashMap::new(),
-                    unrecorded_commits:     Vec::new(),
                     recoverable_operations: Vec::new(),
                     action:                 (),
                 },
@@ -3296,16 +3276,15 @@ mod tests {
             .split_once(" seconds; ")
             .ok_or("missing holders")?;
         let seconds = age.parse::<f64>()?;
-        let advice = if details.starts_with("no process holds it)") {
-            format!(
-                "no process holds it) exists. Remove {} and retry the command.",
-                lock.display()
-            )
+        let holders = if details.starts_with("no process holds it)") {
+            "no process holds it"
         } else {
-            String::from(
-                "process holders unavailable) exists. Retry the command when the lock is clear.",
-            )
+            "process holders unavailable"
         };
+        let advice = format!(
+            "{holders}) exists. Make sure that no Git process runs in this repository. Then remove {} and run the command again.",
+            lock.display()
+        );
         assert_eq!(
             message,
             format!(
@@ -3479,7 +3458,6 @@ mod tests {
             |_| super::ReconciliationValidation::<(), ()>::Apply {
                 operations:             vec![move_to(&third)],
                 cover_actors:           std::collections::HashMap::new(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: Vec::new(),
                 action:                 (),
             },
@@ -3887,7 +3865,7 @@ mod tests {
         };
         let expected = expected.as_ref().clone();
         ledger.conclude(transaction, |transaction| {
-            transaction.append_prepared_reconciliation(&[], batch)
+            transaction.append_prepared_reconciliation(batch)
         })?;
         let actual = journal::Journal::replay_read_only(&ledger.paths.journal)?;
         assert_eq!(actual, expected);
@@ -4250,7 +4228,6 @@ mod tests {
             |_| super::ReconciliationValidation::<(), ()>::Apply {
                 operations:             vec![renewal_operation()],
                 cover_actors:           std::collections::HashMap::new(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: Vec::new(),
                 action:                 (),
             },
@@ -4677,7 +4654,6 @@ mod tests {
             |_| super::ReconciliationValidation::<(), ()>::Apply {
                 operations:             operations.clone(),
                 cover_actors:           std::collections::HashMap::new(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: vec![],
                 action:                 (),
             },
@@ -4705,7 +4681,6 @@ mod tests {
             |_| super::ReconciliationValidation::<(), ()>::Apply {
                 operations:             operations[..2].to_vec(),
                 cover_actors:           std::collections::HashMap::new(),
-                unrecorded_commits:     Vec::new(),
                 recoverable_operations: vec![],
                 action:                 (),
             },

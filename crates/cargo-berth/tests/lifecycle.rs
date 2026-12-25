@@ -1025,6 +1025,56 @@ fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
 }
 
 #[test]
+fn a_refused_ref_stops_no_command_of_another_reservation() {
+    reanchoring::a_refused_ref_stops_no_command_of_another_reservation();
+}
+
+#[test]
+fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
+    reanchoring::a_refused_ref_puts_no_end_of_its_reservation_in_the_journal();
+}
+
+#[test]
+fn a_refused_ref_keeps_the_marker_of_a_refused_rewrite() {
+    reanchoring::a_refused_ref_keeps_the_marker_of_a_refused_rewrite();
+}
+
+#[test]
+fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
+    reanchoring::a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit();
+}
+
+#[test]
+fn a_rebase_in_progress_does_not_lose_an_amended_commit() {
+    reanchoring::a_rebase_in_progress_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn an_unreadable_history_does_not_lose_an_amended_commit() {
+    reanchoring::an_unreadable_history_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn a_second_amend_of_the_protected_commit_does_not_lose_its_commit() {
+    reanchoring::a_second_amend_of_the_protected_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref() {
+    reanchoring::an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref();
+}
+
+#[test]
+fn an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn the_audit_of_a_committed_update_names_a_refused_ref() {
+    reanchoring::the_audit_of_a_committed_update_names_a_refused_ref();
+}
+
+#[test]
 fn a_gate_that_ends_a_reservation_keeps_its_amended_commit() {
     reanchoring::a_gate_that_ends_a_reservation_keeps_its_amended_commit();
 }
