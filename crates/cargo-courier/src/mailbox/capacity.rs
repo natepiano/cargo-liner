@@ -1,13 +1,13 @@
-//! The room of a mailbox and the recount of its files.
+//! The room of a mailbox and the recount of its message files.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Error;
-use std::io::ErrorKind;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
-use super::constants::FILE_FOLDERS;
+use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::durable;
@@ -22,7 +22,9 @@ use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 
-/// Whether a message has room. Routine and urgent mail never use the room of each other.
+/// Whether a message has room. Each priority has the room of its own setting. The fixed limit of
+/// the files applies to the sum of the two, and routine mail leaves the room of urgent mail free
+/// below it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Admission {
     Fits,
@@ -30,32 +32,14 @@ pub(super) enum Admission {
     UrgentReserveFull,
 }
 
-pub(super) const fn admission(
-    schedule: &Schedule,
-    priority: Priority,
-    bytes: u64,
-    settings: &Settings,
-) -> Admission {
-    let (used, room, full) = match priority {
-        Priority::Routine => (
-            schedule.counts.routine,
-            settings.mailbox.routine,
-            Admission::RoutineFull,
-        ),
-        Priority::Urgent => (
-            schedule.counts.urgent,
-            settings.mailbox.urgent,
-            Admission::UrgentReserveFull,
-        ),
-    };
-    if used.messages < room.messages && used.bytes.saturating_add(bytes) <= room.bytes {
-        Admission::Fits
-    } else {
-        full
-    }
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RebuildNext {
+    /// The name of the last file of this group. The next call starts after it.
+    After(String),
+    Done,
 }
 
-/// The count of one group of files. The sum of all groups is the count of the mailbox.
+/// The count of one group of message files. The sum of all groups is the count of the mailbox.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RebuildStep {
     pub(super) routine:         Usage,
@@ -64,11 +48,13 @@ pub(super) struct RebuildStep {
     pub(super) next:            RebuildNext,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum RebuildNext {
-    /// The last file of this group. The next call starts after it.
-    After(String),
-    Done,
+impl RebuildStep {
+    const fn usage(&mut self, priority: Priority) -> &mut Usage {
+        match priority {
+            Priority::Routine => &mut self.routine,
+            Priority::Urgent => &mut self.urgent,
+        }
+    }
 }
 
 /// Why the files were not counted.
@@ -82,7 +68,40 @@ pub(crate) enum CapacityError {
     Deadline(#[from] DeadlineError),
 }
 
-/// Counts at most `limit` files after the position `after` from their metadata.
+pub(super) fn admission(
+    schedule: &Schedule,
+    priority: Priority,
+    bytes: u64,
+    settings: &Settings,
+) -> Admission {
+    let (routine, urgent) = (schedule.counts.routine, schedule.counts.urgent);
+    let rooms = &settings.mailbox;
+    // `other` is the number of places that belong to the other priority.
+    let (used, room, other, full) = match priority {
+        Priority::Routine => (
+            routine,
+            rooms.routine,
+            urgent.messages.max(rooms.urgent.messages),
+            Admission::RoutineFull,
+        ),
+        Priority::Urgent => (
+            urgent,
+            rooms.urgent,
+            routine.messages,
+            Admission::UrgentReserveFull,
+        ),
+    };
+    if used.messages.saturating_add(other) < MAILBOX_MESSAGES as u64
+        && used.messages < room.messages
+        && used.bytes.saturating_add(bytes) <= room.bytes
+    {
+        Admission::Fits
+    } else {
+        full
+    }
+}
+
+/// Counts at most `limit` files of `pending/` after the file `after` from their metadata.
 ///
 /// The first group also has the reservations. A pending file that the index does not have adds only
 /// its disk blocks, because its reservation has its place. The caller holds the lock for all
@@ -91,10 +110,11 @@ pub(super) fn rebuild(
     lock: &MailboxLock,
     schedule: &Schedule,
     index: &Index,
-    limit: usize,
+    limit: NonZeroUsize,
     after: Option<&str>,
     deadline: &Deadline,
 ) -> Result<RebuildStep, CapacityError> {
+    deadline.remaining()?;
     let mut step = RebuildStep {
         routine:         Usage::default(),
         urgent:          Usage::default(),
@@ -111,93 +131,43 @@ pub(super) fn rebuild(
         .iter()
         .map(|entry| (entry.id, entry.priority))
         .collect();
-    let group = files_after(lock.folder(), limit, after, deadline)?;
-    for file in &group {
+    let folder = lock.folder().join(PENDING_FOLDER);
+    let mut group = names_after(&folder, limit.get(), after, deadline)?;
+    for name in &group {
         deadline.remaining()?;
-        let path = lock.folder().join(file);
-        let allocated = match durable::allocated_bytes(&path) {
-            Ok(bytes) => bytes,
-            // A writer creates its temporary file, and can remove it, with no lock.
-            Err(DurableError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => 0,
-            Err(error) => return Err(error.into()),
-        };
-        step.allocated_bytes = step.allocated_bytes.saturating_add(allocated);
-        if let Some(priority) = message_id(file).and_then(|id| priorities.get(&id)) {
-            step.usage(*priority)
-                .add(fs::symlink_metadata(&path)?.len());
+        let path = folder.join(name);
+        let metadata = fs::symlink_metadata(&path).map_err(DurableError::at(&path))?;
+        step.allocated_bytes = step
+            .allocated_bytes
+            .saturating_add(durable::blocks(&metadata));
+        if let Some(priority) = message_id(name).and_then(|id| priorities.get(&id)) {
+            step.usage(*priority).add(metadata.len());
         }
     }
-    if group.len() == limit
-        && let Some(last) = group.into_iter().next_back()
+    if group.len() == limit.get()
+        && let Some(last) = group.pop_last()
     {
         step.next = RebuildNext::After(last);
     }
     Ok(step)
 }
 
-impl RebuildStep {
-    const fn usage(&mut self, priority: Priority) -> &mut Usage {
-        match priority {
-            Priority::Routine => &mut self.routine,
-            Priority::Urgent => &mut self.urgent,
-        }
-    }
-}
-
-/// The first `limit` files after `after`, as paths in the mailbox. It holds no more names.
-fn files_after(
+/// The first `limit` names of files in `folder` after `after`, in the order of the names. It holds
+/// no more names.
+fn names_after(
     folder: &Path,
     limit: usize,
     after: Option<&str>,
     deadline: &Deadline,
-) -> Result<Vec<String>, CapacityError> {
-    let position = after.map(|path| path.rsplit_once('/').unwrap_or(("", path)));
-    let start = position
-        .and_then(|(area, _)| FILE_FOLDERS.iter().position(|folder| *folder == area))
-        .unwrap_or_default();
-    let mut files = Vec::new();
-    for area in &FILE_FOLDERS[start..] {
-        let last = position
-            .filter(|(position_area, _)| position_area == area)
-            .map(|(_, name)| name);
-        let free = limit - files.len();
-        files.extend(
-            first_names(&folder.join(area), free, last, deadline)?
-                .into_iter()
-                .map(|name| {
-                    if area.is_empty() {
-                        name
-                    } else {
-                        format!("{area}/{name}")
-                    }
-                }),
-        );
-        if files.len() == limit {
-            break;
-        }
-    }
-    Ok(files)
-}
-
-/// The first `limit` names of files after `last` in the order of the names.
-fn first_names(
-    folder: &Path,
-    limit: usize,
-    last: Option<&str>,
-    deadline: &Deadline,
 ) -> Result<BTreeSet<String>, CapacityError> {
-    let entries = match fs::read_dir(folder) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        entries => entries?,
-    };
     let mut names = BTreeSet::new();
-    for entry in entries {
+    for entry in fs::read_dir(folder)? {
         deadline.remaining()?;
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if entry.file_type()?.is_file() && last.is_none_or(|last| name.as_str() > last) {
+        if entry.file_type()?.is_file() && after.is_none_or(|after| name.as_str() > after) {
             names.insert(name);
             if names.len() > limit {
                 names.pop_last();
@@ -207,8 +177,7 @@ fn first_names(
     Ok(names)
 }
 
-/// The message of a file in `pending/`.
-fn message_id(file: &str) -> Option<MessageId> {
-    let name = file.strip_prefix(PENDING_FOLDER)?.strip_prefix('/')?;
+/// The message of the file `name` in `pending/`.
+fn message_id(name: &str) -> Option<MessageId> {
     MessageId::try_from(name.strip_suffix(RECORD_SUFFIX)?).ok()
 }

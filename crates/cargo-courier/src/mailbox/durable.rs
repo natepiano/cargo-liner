@@ -46,32 +46,45 @@ impl DurableError {
     }
 }
 
-/// Puts `bytes` in the place of `target`. A reader sees the old file or the new one.
-pub(crate) fn replace(lock: &MailboxLock, target: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+/// Puts `bytes` in the place of the file `target` of the locked folder. A reader sees the old file
+/// or the new one.
+pub(crate) fn replace(lock: &MailboxLock, target: &str, bytes: &[u8]) -> Result<(), DurableError> {
+    let target = lock.folder().join(target);
     let temporary = temporary_path(lock.folder(), target.file_name().unwrap_or_default());
-    write_flushed(&temporary, bytes)?;
-    rename(&temporary, target)
+    write_flushed(&temporary, bytes)
+        .and_then(|()| rename(&temporary, &target))
+        .inspect_err(|_| {
+            // The first error is the cause. The next write of this file replaces what stays.
+            let _ = fs::remove_file(&temporary);
+        })
 }
 
-/// Moves the flushed file `temporary` to `target`, which must not exist.
+/// Moves the flushed file `temporary` to `target` of the locked folder, which must not exist.
 pub(super) fn publish(
-    _: &MailboxLock,
+    lock: &MailboxLock,
     temporary: &Path,
-    target: &Path,
+    target: &str,
 ) -> Result<(), DurableError> {
-    if target.try_exists().map_err(DurableError::at(target))? {
-        return Err(DurableError::Exists(target.to_owned()));
+    let target = lock.folder().join(target);
+    if target.try_exists().map_err(DurableError::at(&target))? {
+        return Err(DurableError::Exists(target));
     }
-    rename(temporary, target)
+    rename(temporary, &target)
 }
 
-/// Removes files of one folder with one flush, and gives the size of their disk blocks. A file that
-/// is already gone is no error.
-pub(super) fn remove(_: &MailboxLock, targets: &[PathBuf]) -> Result<u64, DurableError> {
+/// Removes files of one folder in the locked folder with one flush, and gives the size of their
+/// disk blocks. A file that is already gone is no error. A folder in the place of a file stays, and
+/// frees nothing.
+pub(super) fn remove(lock: &MailboxLock, targets: &[String]) -> Result<u64, DurableError> {
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|target| lock.folder().join(target))
+        .collect();
     let mut freed = 0_u64;
-    for target in targets {
+    for target in &targets {
         match fs::symlink_metadata(target) {
             Err(error) if error.kind() == ErrorKind::NotFound => {},
+            Ok(metadata) if metadata.is_dir() => {},
             metadata => {
                 freed = freed.saturating_add(blocks(&metadata.map_err(DurableError::at(target))?));
                 fs::remove_file(target).map_err(DurableError::at(target))?;
@@ -91,7 +104,7 @@ pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
         .map_err(DurableError::at(path))
 }
 
-fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
+pub(super) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
 
 /// Creates `folder` with the folder of its temporary files, so that `replace` can write in it.
 pub(crate) fn create_record_folder(folder: &Path) -> Result<(), DurableError> {
@@ -149,7 +162,7 @@ fn flush(file: &File) -> io::Result<()> { file.sync_all() }
 fn flush(file: &File) -> io::Result<()> { fixture::flush(file) }
 
 /// Flushes the folder that holds the name of `path`.
-fn flush_parent(path: &Path) -> Result<(), DurableError> {
+pub(super) fn flush_parent(path: &Path) -> Result<(), DurableError> {
     let parent = path.parent().unwrap_or(path);
     File::open(parent)
         .and_then(|folder| flush(&folder))

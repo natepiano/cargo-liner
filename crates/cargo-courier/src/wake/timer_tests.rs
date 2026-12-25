@@ -20,6 +20,7 @@ use super::timer::TimerError;
 use super::timer::Timers;
 use crate::budget::Deadline;
 use crate::budget::tests;
+use crate::config::TimerPlace;
 use crate::identity::MessageId;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::STARTS;
@@ -48,7 +49,7 @@ struct TestTimer {
 impl TestTimer {
     fn new() -> Self {
         Self {
-            timers: Timers::from_path().unwrap(),
+            timers: Timers::from_path(TimerPlace::ThisMachine).unwrap(),
             unit:   format!("cargo-courier-test-{}", MessageId::new()),
         }
     }

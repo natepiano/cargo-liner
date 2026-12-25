@@ -57,6 +57,8 @@
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
 - Wake the mailbox that waits longest for an urgent slot after an urgent delivery of `send`.
 - Print the cause of a rejected delivery in `send` and `wake`.
+- Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
+- Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
 - Accept `--summary` in `send` and do not use it.
 - Build the index one time when `send` finds no index or an index that does not fit the staff record.
 - Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.

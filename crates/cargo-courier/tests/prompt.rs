@@ -60,6 +60,7 @@ impl Mail {
         };
         json!({
             "layout": 1, "version": 1, "index_version": 1, "writer_generation": 1,
+            "receipt_pages": 1,
             "batch_start": batch_start, "last_user_prompt": null, "prompt_holds": [],
             "deadlines": {
                 "delivery": delivery, "receipt_check": null, "retry": null, "notice": null,

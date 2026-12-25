@@ -1,6 +1,9 @@
 //! The pages of receipts. One entry is the durable proof of what happened to one message.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::iter;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -11,7 +14,8 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::constants::RECEIPT_ENTRY_BYTES;
-use super::constants::RECEIPT_ENTRY_VALUES;
+use super::constants::RECEIPT_PAGE_ENTRIES;
+use super::constants::RECEIPT_PAGE_LIMITS;
 use super::constants::RECORD_SUFFIX;
 use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::constants::URGENT_RECEIPTS_FOLDER;
@@ -24,6 +28,8 @@ use super::record;
 use super::record::RecordError;
 use super::schedule::Schedule;
 use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -115,28 +121,31 @@ impl ReceiptEntry {
 }
 
 impl Page {
-    fn read(path: &Path, settings: &Settings, budget: &mut Budget) -> Result<Self, ReceiptError> {
-        let entries = usize::try_from(settings.receipts.page_entries).unwrap_or(usize::MAX);
-        let limits = record::list_limits(entries, RECEIPT_ENTRY_BYTES, RECEIPT_ENTRY_VALUES);
-        match record::read(path, limits, budget) {
+    /// Reads the page `file` of the mailbox `folder`.
+    fn read(folder: &Path, file: &str, budget: &mut Budget) -> Result<Self, ReceiptError> {
+        let path = folder.join(file);
+        match record::read(&path, RECEIPT_PAGE_LIMITS, budget) {
             Err(RecordError::Missing) => Ok(Self::default()),
-            page => page.map_err(|error| ReceiptError::Read(path.to_owned(), error)),
+            page => page.map_err(|error| ReceiptError::Read(path, error)),
         }
     }
 
     fn to_json(&self) -> Result<Vec<u8>, Error> { serde_json::to_vec(self) }
 }
 
-pub(super) fn page_of(id: MessageId, settings: &Settings) -> PageNumber {
+/// The page of `id` in a mailbox with `pages` pages. The schedule of the mailbox holds this number.
+pub(super) fn page_of(id: MessageId, pages: NonZeroU64) -> PageNumber {
     let number = Sha256::digest(id.to_string())
         .into_iter()
         .take(size_of::<u64>())
         .fold(0, |number, byte| (number << u8::BITS) | u64::from(byte));
-    PageNumber(number % settings.receipts.pages)
+    PageNumber(number % pages)
 }
 
 /// Whether the page of `id` has a place for its receipt. Each stored message and each reservation
-/// of that page keeps one place, because its receipt comes later.
+/// of that page keeps one place, because its receipt comes later. A message that has its receipt
+/// uses no second place. Only this check applies the settings of a page, so a smaller setting stops
+/// no delivery that has its place.
 pub(super) fn has_room(
     lock: &MailboxLock,
     (schedule, index): (&Schedule, &Index),
@@ -145,20 +154,31 @@ pub(super) fn has_room(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Room, ReceiptError> {
-    let page = page_of(id, settings);
+    let number = page_of(id, schedule.receipt_pages);
     let reserved = schedule
         .reservations
         .iter()
-        .filter(|reservation| reservation.priority == priority && reservation.receipt_page == page);
+        .filter(|held| held.priority == priority && held.receipt_page == number)
+        .map(|held| held.id);
     let stored = index
         .entries
         .iter()
-        .filter(|entry| entry.priority == priority && page_of(entry.id, settings) == page);
-    let places = reserved.count() + stored.count() + 1;
+        .filter(|entry| {
+            entry.priority == priority && page_of(entry.id, schedule.receipt_pages) == number
+        })
+        .map(|entry| entry.id);
+    let mut open: BTreeSet<_> = reserved.chain(stored).chain(iter::once(id)).collect();
 
-    let page = Page::read(&path(lock.folder(), page, priority), settings, budget)?;
-    let bytes = page.to_json()?.len() + places * RECEIPT_ENTRY_BYTES;
-    if fits(page.entries.len() + places, bytes, settings) {
+    let page = Page::read(lock.folder(), &file_name(number, priority), budget)?;
+    for entry in &page.entries {
+        open.remove(&entry.id);
+    }
+    let entries = page.entries.len() + open.len();
+    let bytes = page.to_json()?.len() + open.len() * RECEIPT_ENTRY_BYTES;
+    if entries <= RECEIPT_PAGE_ENTRIES
+        && entries as u64 <= settings.receipts.page_entries
+        && bytes as u64 <= settings.receipts.page_bytes
+    {
         Ok(Room::Fits)
     } else {
         Ok(Room::Full)
@@ -167,41 +187,46 @@ pub(super) fn has_room(
 
 /// Stores each entry in place of the entry with the same ID, and gives the number of new IDs. The
 /// last one of several entries with one ID stays. It writes each page one time, and no page when
-/// one of them has no room.
+/// one of them would pass `RECEIPT_PAGE_ENTRIES` with a new ID. The pages have a read allowance of
+/// their own, so the reads before this call cannot stop the end of a delivery.
 pub(super) fn record(
     lock: &MailboxLock,
     entries: &[ReceiptEntry],
-    settings: &Settings,
-    budget: &mut Budget,
+    pages: NonZeroU64,
+    deadline: Deadline,
 ) -> Result<usize, ReceiptError> {
-    let mut batches: BTreeMap<PathBuf, Vec<&ReceiptEntry>> = BTreeMap::new();
+    let mut batches: BTreeMap<String, Vec<&ReceiptEntry>> = BTreeMap::new();
     for entry in entries {
-        let page = page_of(entry.id, settings);
-        let batch = batches
-            .entry(path(lock.folder(), page, entry.priority))
-            .or_default();
+        let page = page_of(entry.id, pages);
+        let batch = batches.entry(file_name(page, entry.priority)).or_default();
         batch.retain(|earlier| earlier.id != entry.id);
         batch.push(entry);
     }
+    // A read needs one more byte to find the end of a file.
+    let allowance = batches.len() * (RECEIPT_PAGE_LIMITS.bytes + 1);
+    let mut budget = Budget {
+        reads: ReadAllowance::new(allowance as u64),
+        deadline,
+    };
     let mut added = 0;
     let mut files = Vec::with_capacity(batches.len());
-    for (path, batch) in batches {
-        let mut page = Page::read(&path, settings, budget)?;
-        added += batch
+    for (file, batch) in batches {
+        let mut page = Page::read(lock.folder(), &file, &mut budget)?;
+        let new = batch
             .iter()
             .filter(|entry| page.entries.iter().all(|stored| stored.id != entry.id))
             .count();
+        added += new;
         page.entries
             .retain(|stored| batch.iter().all(|entry| entry.id != stored.id));
         page.entries.extend(batch.into_iter().cloned());
-        let json = page.to_json()?;
-        if !fits(page.entries.len(), json.len(), settings) {
-            return Err(ReceiptError::PageFull(path));
+        if new > 0 && page.entries.len() > RECEIPT_PAGE_ENTRIES {
+            return Err(ReceiptError::PageFull(lock.folder().join(file)));
         }
-        files.push((path, json));
+        files.push((file, page.to_json()?));
     }
-    for (path, json) in files {
-        durable::replace(lock, &path, &json)?;
+    for (file, json) in files {
+        durable::replace(lock, &file, &json)?;
     }
     Ok(added)
 }
@@ -210,12 +235,12 @@ pub(super) fn record(
 pub(super) fn find(
     folder: &Path,
     id: MessageId,
-    settings: &Settings,
+    pages: NonZeroU64,
     budget: &mut Budget,
 ) -> Result<Option<ReceiptEntry>, ReceiptError> {
     for priority in [Priority::Routine, Priority::Urgent] {
-        let path = path(folder, page_of(id, settings), priority);
-        let page = Page::read(&path, settings, budget)?;
+        let file = file_name(page_of(id, pages), priority);
+        let page = Page::read(folder, &file, budget)?;
         if let Some(entry) = page.entries.into_iter().find(|entry| entry.id == id) {
             return Ok(Some(entry));
         }
@@ -231,29 +256,25 @@ pub(super) fn expire(
     priority: Priority,
     now: Timestamp,
     referenced: &[MessageId],
-    settings: &Settings,
     budget: &mut Budget,
 ) -> Result<usize, ReceiptError> {
-    let path = path(lock.folder(), page, priority);
-    let mut page = Page::read(&path, settings, budget)?;
+    let file = file_name(page, priority);
+    let mut page = Page::read(lock.folder(), &file, budget)?;
     let before = page.entries.len();
     page.entries
         .retain(|entry| now < entry.expires || referenced.contains(&entry.id));
     let removed = before - page.entries.len();
     if removed > 0 {
-        durable::replace(lock, &path, &page.to_json()?)?;
+        durable::replace(lock, &file, &page.to_json()?)?;
     }
     Ok(removed)
 }
 
-const fn fits(entries: usize, bytes: usize, settings: &Settings) -> bool {
-    entries as u64 <= settings.receipts.page_entries && bytes as u64 <= settings.receipts.page_bytes
-}
-
-fn path(folder: &Path, PageNumber(page): PageNumber, priority: Priority) -> PathBuf {
+/// The file of a page in the folder of the mailbox.
+fn file_name(PageNumber(page): PageNumber, priority: Priority) -> String {
     let area = match priority {
         Priority::Routine => ROUTINE_RECEIPTS_FOLDER,
         Priority::Urgent => URGENT_RECEIPTS_FOLDER,
     };
-    folder.join(area).join(format!("{page:03}{RECORD_SUFFIX}"))
+    format!("{area}/{page:03}{RECORD_SUFFIX}")
 }

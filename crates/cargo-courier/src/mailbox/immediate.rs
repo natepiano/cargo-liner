@@ -11,6 +11,7 @@ use super::delivery::DeliveryError;
 use super::delivery::ReadRecipient;
 use super::delivery::Selection;
 use super::delivery::SlotUse;
+use super::settlement;
 use crate::budget::Budget;
 use crate::cli;
 use crate::config::Settings;
@@ -34,7 +35,7 @@ pub(crate) fn deliver_now(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
-    let timers = Timers::from_path()?;
+    let timers = Timers::from_path(settings.machines.timer_place())?;
     let slots = Slots::open().map_err(DeliveryError::Slot)?;
     let mailbox = Mailbox::open(&message.mailbox(), settings, budget)?;
     let slot_use = Cell::default();
@@ -54,7 +55,7 @@ pub(crate) fn deliver_now(
     };
     let delivered = delivery::deliver(&context, &selection, budget);
     if !matches!(delivered, Ok(Delivered::Confirmed)) {
-        let budget = &mut delivery::settlement_budget(settings);
+        let budget = &mut settlement::budget(settings);
         // The admission left a wake too, so the message is not lost after an error here.
         if let Err(error) = arming::wake_again(&mailbox, now, &timers, settings, budget) {
             cli::print_error(format_args!("{PROGRAM}: {:#}", anyhow::Error::from(error)));
@@ -70,7 +71,8 @@ pub(crate) fn deliver_now(
 /// gave its slot back. The delivery can use up its budget, so this has its own. That mailbox also
 /// has its own next wake, so an error here stops nothing.
 pub(crate) fn wake_next(slots: &Slots, priority: Priority, settings: &Settings) {
-    let (Ok(root), Ok(timers)) = (super::root(), Timers::from_path()) else {
+    let timers = Timers::from_path(settings.machines.timer_place());
+    let (Ok(root), Ok(timers)) = (super::root(), timers) else {
         return;
     };
     pass::wake_waiting(
@@ -80,6 +82,6 @@ pub(crate) fn wake_next(slots: &Slots, priority: Priority, settings: &Settings) 
         Timestamp::now(),
         &timers,
         settings,
-        &mut delivery::settlement_budget(settings),
+        &mut settlement::budget(settings),
     );
 }

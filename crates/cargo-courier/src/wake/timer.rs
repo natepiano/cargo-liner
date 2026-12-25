@@ -93,8 +93,10 @@ pub(crate) enum TimerError {
 }
 
 impl Timers {
-    /// Finds the programs one time, at the start of a command.
-    pub(crate) fn from_path() -> Result<Self, TimerError> {
+    /// Finds the programs one time, at the start of a command. A machine whose timers are in
+    /// another place needs no program.
+    pub(crate) fn from_path(place: TimerPlace) -> Result<Self, TimerError> {
+        require_this_machine(place)?;
         Self::in_folders(&env::var_os(PATH_VARIABLE).unwrap_or_default())
     }
 
@@ -119,9 +121,7 @@ impl Timers {
         settings: &Settings,
         deadline: &Deadline,
     ) -> Result<ArmedWake, TimerError> {
-        if settings.machines.timer_place() == TimerPlace::OtherMachine {
-            return Err(TimerError::RemoteNotBuilt);
-        }
+        require_this_machine(settings.machines.timer_place())?;
         let WakeRequest {
             mailbox,
             version,
@@ -185,6 +185,13 @@ impl Timers {
             },
             result => result,
         }
+    }
+}
+
+const fn require_this_machine(place: TimerPlace) -> Result<(), TimerError> {
+    match place {
+        TimerPlace::ThisMachine => Ok(()),
+        TimerPlace::OtherMachine => Err(TimerError::RemoteNotBuilt),
     }
 }
 

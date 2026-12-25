@@ -86,7 +86,7 @@ impl StatusOptions {
             recipient: recipient.mailbox.clone(),
         };
         if settings.machines.this.as_ref() == Some(recipient.machine()) {
-            return Ok(mailbox::stored_result(&query, settings, &mut budget)?.into());
+            return Ok(mailbox::stored_result(&query, &mut budget)?.into());
         }
         Ok(Ssh::default().call(
             recipient.machine(),
