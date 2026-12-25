@@ -72,6 +72,9 @@ pub(super) const ADDED_PEAK_BYTES: u64 = 4_194_304;
 /// The largest number of bytes that a refused HTTP message can add to the reads of `send`. It is
 /// half of `MESSAGE_BYTES`, where a command that ignores the declared length stops its read.
 pub(super) const ADDED_READ_BYTES: u64 = SENT_BODY_BYTES as u64 / 4;
+/// The largest distance between the cursor and the limit of a check that used all its bytes. The
+/// transcript has one small record before the message, and the check ends at a whole record.
+pub(super) const CURSOR_DISTANCE: u64 = 64;
 /// An allowance that pays for the delivery of one short message. The transcript of
 /// `Recording::Queued` has more bytes, so the first check uses all bytes that it can have.
 pub(super) const DELIVERY_BYTES: u64 = 524_288;

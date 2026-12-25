@@ -12,6 +12,7 @@ use super::claude_scenarios;
 use super::constants::ADDED_PEAK_BYTES;
 use super::constants::ADDED_READ_BYTES;
 use super::constants::CLAUDE_ON;
+use super::constants::CURSOR_DISTANCE;
 use super::constants::DELIVERY_BYTES;
 use super::constants::EXHAUSTED_CHECK;
 use super::constants::FIRST_CHECK;
@@ -261,8 +262,7 @@ fn wake_later(attempt: &Attempt, claim: ClaimFile) -> Result<ClaimFile, StepErro
 fn receipt_allowance(attempt: &Attempt) -> Result<(), StepError> {
     let claim = submit(attempt, Outcome::Kept, DeliveryState::Submitted)?;
     let limit = attempt.settings().receipts.check_bytes;
-    // The delivery has bytes for one more check, so its own allowance did not stop this one. With
-    // no limit of the check, the cursor is at the end of the transcript.
+    // The delivery has bytes for one more check, so its own allowance did not stop this one.
     let left = claim.read_bytes()?;
     step::require(
         left > limit,
@@ -271,7 +271,7 @@ fn receipt_allowance(attempt: &Attempt) -> Result<(), StepError> {
     )?;
     let offset = claim.cursor_offset()?;
     step::require(
-        offset > limit / 2,
+        offset.abs_diff(limit) <= CURSOR_DISTANCE,
         FIRST_CHECK,
         format_args!("the cursor is at {offset}, and a check can read {limit} bytes"),
     )?;

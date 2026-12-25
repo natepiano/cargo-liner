@@ -9,7 +9,6 @@ use serde_json::json;
 use super::claude_peers;
 use super::claude_peers::ClaudePeers;
 use super::claude_peers::RECIPIENT_RECORD;
-use super::claude_peers::Recording;
 
 /// The size of each record of `ClaudePeers::add_large_records`, the largest that the program reads.
 const LARGE_RECORD_BYTES: usize = 4_096;
@@ -21,11 +20,7 @@ impl ClaudePeers<'_> {
     /// Delivers the next request and gives the text that arrived. The transcript of the recipient
     /// is then empty, so no later check can find the message.
     pub(crate) fn deliver_with_empty_transcript(&self) -> io::Result<String> {
-        let request = self.next_request()?;
-        // `send` cannot write before it has the input of the Courier, so the transcript is empty
-        // before a check.
-        fs::write(self.scene.transcript(), "")?;
-        self.deliver(&request, Recording::Missing, || {})
+        self.deliver_next_with(|_| fs::write(self.scene.transcript(), ""))
     }
 
     /// Does the work of the Courier for the next request, and ends the conversation of the

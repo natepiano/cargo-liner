@@ -93,13 +93,15 @@ impl PairRecord {
 
 /// The files of the send limit of this machine.
 pub(super) struct SendLimit {
-    folder: PathBuf,
+    state_root: PathBuf,
+    folder:     PathBuf,
 }
 
 impl SendLimit {
     pub(super) fn new(state_root: &Path) -> Self {
         Self {
-            folder: state_root.join(SEND_LIMIT_FOLDER),
+            state_root: state_root.to_owned(),
+            folder:     state_root.join(SEND_LIMIT_FOLDER),
         }
     }
 
@@ -140,8 +142,9 @@ impl SendLimit {
         Ok(place)
     }
 
+    /// Takes the lock of the folder. A link in the place of the folder is an error.
     fn lock(&self, budget: &Budget) -> Result<MailboxLock, LimitError> {
-        durable::create_record_folder(&self.folder)?;
+        durable::create_record_folder_below(&self.state_root, &self.folder)?;
         Ok(MailboxLock::acquire(
             &self.folder,
             budget.deadline.remaining()?,
@@ -247,6 +250,7 @@ fn file_name(pair: Pair<'_>) -> Result<String, LimitError> {
 mod tests {
     use std::cell::Cell;
     use std::fs;
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::Barrier;
     use std::sync::atomic::AtomicU64;
@@ -501,16 +505,21 @@ mod tests {
 
     #[test]
     fn a_folder_error_takes_no_place() {
-        let root = TempDir::new().unwrap();
-        fs::write(root.path().join(SEND_LIMIT_FOLDER), "").unwrap();
-        let send_limit = SendLimit::new(root.path());
-        let budget = &mut tests::ample();
-        for result in [
-            send_limit.check(PAIR, now, budget),
-            send_limit.take(PAIR, now, budget),
-        ] {
-            assert!(matches!(result, Err(LimitError::Durable(_))), "{result:?}");
+        let outside = TempDir::new().unwrap();
+        let [file, link] = [(); 2].map(|()| TempDir::new().unwrap());
+        fs::write(file.path().join(SEND_LIMIT_FOLDER), "").unwrap();
+        symlink(outside.path(), link.path().join(SEND_LIMIT_FOLDER)).unwrap();
+        for root in [file, link] {
+            let send_limit = SendLimit::new(root.path());
+            let budget = &mut tests::ample();
+            for result in [
+                send_limit.check(PAIR, now, budget),
+                send_limit.take(PAIR, now, budget),
+            ] {
+                assert!(matches!(result, Err(LimitError::Durable(_))), "{result:?}");
+            }
         }
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

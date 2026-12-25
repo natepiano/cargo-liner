@@ -385,7 +385,11 @@ impl Restore<'_> {
     /// saves time, so they also continue after an error of its file.
     pub(super) fn run(&self) -> Result<(), RestoreError> {
         let settings = self.check.settings;
-        let file = StateFile::new(self.state_root.to_owned(), RESTORE_FILE.to_owned());
+        let file = StateFile::new(
+            self.state_root,
+            self.state_root.to_owned(),
+            RESTORE_FILE.to_owned(),
+        );
         let mut position_errors = 0;
         let position = match file.read::<RestorePosition>(&mut pass::attempt_budget(settings)) {
             Ok(StoredState::Present(position)) => Some(position),
@@ -528,7 +532,11 @@ fn count_error(errors: &mut usize, error: StateError) {
 }
 
 fn failure_file(state_root: &Path) -> StateFile {
-    StateFile::new(state_root.to_owned(), RESTORE_FAILURE_FILE.to_owned())
+    StateFile::new(
+        state_root,
+        state_root.to_owned(),
+        RESTORE_FAILURE_FILE.to_owned(),
+    )
 }
 
 /// Stores the error `text` of a `restore` for all mailboxes. The second failure in sequence opens

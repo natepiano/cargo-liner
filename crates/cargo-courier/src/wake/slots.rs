@@ -77,9 +77,10 @@ impl Slots {
     /// Opens the slots of the state root.
     pub(crate) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
 
+    /// Creates the folder of the slots below `root`. A link in its place is an error.
     pub(crate) fn open_in(root: &Path) -> Result<Self, SlotError> {
         let folder = root.join(SLOTS_FOLDER);
-        durable::create_record_folder(&folder)?;
+        durable::create_record_folder_below(root, &folder)?;
         Ok(Self { folder })
     }
 
@@ -201,9 +202,11 @@ impl Slots {
 )]
 mod tests {
     use std::fs;
+    use std::os::unix;
 
     use tempfile::TempDir;
 
+    use super::DurableError;
     use super::SLOTS_FOLDER;
     use super::SlotError;
     use super::Slots;
@@ -242,6 +245,19 @@ mod tests {
 
         drop(first);
         slots.take(Priority::Routine, &settings).map(drop).unwrap();
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_folder_is_not_followed() {
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let folder = root.path().join(SLOTS_FOLDER);
+        unix::fs::symlink(outside.path(), &folder).unwrap();
+        assert!(matches!(
+            Slots::open_in(root.path()),
+            Err(SlotError::Durable(DurableError::NoFolder(link))) if link == folder
+        ));
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
     }
 
     #[test]

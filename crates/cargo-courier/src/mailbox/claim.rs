@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Mailbox;
+use super::capacity;
 use super::constants::CLAIM_LIMITS;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::RECORD_SUFFIX;
@@ -416,11 +417,7 @@ pub(super) fn list(folder: &Path) -> Result<Vec<DeliveryId>, ClaimError> {
     let mut deliveries = Vec::new();
     for file in fs::read_dir(folder.join(DELIVERY_FOLDER)).map_err(ClaimError::List)? {
         let name = file.map_err(ClaimError::List)?.file_name();
-        deliveries.extend(
-            name.to_str()
-                .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
-                .and_then(|id| DeliveryId::try_from(id).ok()),
-        );
+        deliveries.extend(name.to_str().and_then(capacity::record_id::<DeliveryId>));
     }
     deliveries.sort_unstable();
     Ok(deliveries)

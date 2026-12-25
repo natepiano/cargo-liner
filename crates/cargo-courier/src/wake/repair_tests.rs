@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::os::unix;
 use std::path::PathBuf;
 
 use serde_json::json;
@@ -38,6 +39,7 @@ use crate::mailbox::delivery_tests;
 use crate::mailbox::delivery_tests::REFUSED;
 use crate::mailbox::delivery_tests::Scene;
 use crate::mailbox::delivery_tests::ScriptedTransport;
+use crate::mailbox::durable::DurableError;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::MAILBOX;
@@ -221,6 +223,36 @@ fn a_failed_pass_changes_only_the_version_and_the_error_of_its_request() {
         ..first
     };
     assert_eq!(failed.request(), Some(second));
+}
+
+#[test]
+fn a_request_behind_a_link_does_not_change() {
+    let failed = Failed::new();
+    let now = delivery_tests::arrival();
+    failed.record_failure(FAILED, "first", now);
+    let path = failed.request_path();
+    let folder = path.parent().unwrap();
+    let outside = failed.machine.fixture.root().join("outside");
+    fs::rename(folder, &outside).unwrap();
+    unix::fs::symlink(&outside, folder).unwrap();
+    let before = failed.request();
+    assert!(before.is_some());
+
+    let file = failed.request_file();
+    let budget = &mut tests::ample();
+    for result in [
+        file.record_failure(WakeVersion::Unknown, "second", now, budget),
+        file.end(budget),
+    ] {
+        assert!(
+            matches!(
+                &result,
+                Err(StateError::Durable(DurableError::NoFolder(link))) if link == folder
+            ),
+            "{result:?}"
+        );
+    }
+    assert_eq!(failed.request(), before);
 }
 
 #[test]

@@ -40,13 +40,8 @@ const ENDPOINTS: &str = "cargo-courier/claude";
 const ENDPOINT_FILE: &str = "endpoint.json";
 const GET_REQUEST: &[u8] = b"GET /request HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
 /// The end of the head of an HTTP message.
-const HEAD_END: &str = "\r\n\r\n";
-/// The number of small records after a queue row. A command with the smallest read limit cannot
-/// read all of them, and also not one whose allowance only pays for a delivery.
-const LATER_RECORDS: usize = 64 * 1_024;
+pub(super) const HEAD_END: &str = "\r\n\r\n";
 const OK: &str = "HTTP/1.1 200 OK\r\n";
-/// The first line of the call that `hook-check` makes.
-const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 /// The session record of the recipient.
 pub(super) const RECIPIENT_RECORD: &str = "recipient.json";
 const RECIPIENT_SOCKET: &str = "recipient.sock";
@@ -54,7 +49,7 @@ const SEND_TOOL: &str = "SendMessage";
 /// The session records below the home folder.
 const SESSIONS: &str = ".claude/sessions";
 /// A record with no use for the check.
-const SMALL_RECORD: &str = "{\"a\":[]}\n";
+pub(super) const SMALL_RECORD: &str = "{\"a\":[]}\n";
 /// The folder of one project with its transcripts below the home folder.
 const TRANSCRIPTS: &str = ".claude/projects/project";
 const UDS_PREFIX: &str = "uds:";
@@ -127,16 +122,6 @@ impl Scene<'_> {
     }
 }
 
-/// What the transcript of the recipient shows about a message that it takes.
-#[derive(Clone, Copy)]
-pub(crate) enum Recording {
-    /// The conversation read the message.
-    Written,
-    /// The message waits in the input queue. `LATER_RECORDS` come after its row.
-    Queued,
-    Missing,
-}
-
 /// The two conversations with the `listen` process of the Courier. The drop ends that process.
 pub(crate) struct ClaudePeers<'a> {
     pub(super) scene: Scene<'a>,
@@ -194,54 +179,25 @@ impl<'a> ClaudePeers<'a> {
     }
 
     /// Does the work of the Courier and of the recipient for the next request, and gives the text
-    /// that arrived. `when_recorded` runs directly after the record of `Recording::Written`, and
-    /// not for another `recording`.
-    pub(crate) fn deliver_next(
+    /// that arrived. `record` gets the envelope and changes the transcript of the recipient.
+    pub(super) fn deliver_next_with(
         &self,
-        recording: Recording,
-        when_recorded: impl FnOnce(),
+        record: impl FnOnce(&str) -> io::Result<()>,
     ) -> io::Result<String> {
-        self.deliver(&self.next_request()?, recording, when_recorded)
+        self.deliver(&self.next_request()?, record)
     }
 
-    /// Declares a body of `declared` bytes to the next request and sends `sent` bytes of it. The
-    /// program must close the connection with no reply. The same request is then delivered as
-    /// `Recording::Written`, and the result is the text that arrived.
-    pub(crate) fn refuse_large_message(&self, declared: u64, sent: usize) -> io::Result<String> {
-        let socket = self.next_socket()?;
-        let mut call = connect(&socket)?;
-        let head = format!("{POST_VERIFY}\r\nContent-Length: {declared}{HEAD_END}");
-        require_refusal(&mut call, &[head.into_bytes(), vec![b' '; sent]].concat())?;
-        self.deliver(&self.request_at(&socket)?, Recording::Written, || {})
-    }
-
-    /// Writes `length` spaces as the input of the Courier for the next request. The program must
-    /// close the connection with no reply, before or after the last byte.
-    pub(crate) fn submit_large_request(&self, length: usize) -> io::Result<()> {
-        let request = self.next_request()?;
-        let mut courier = connect(delivery_socket(&request)?)?;
-        require_refusal(&mut courier, &vec![b' '; length])
-    }
-
-    /// Delivers the approved `request`. The recipient closes the connection with no reply, as a
-    /// session does.
+    /// The same for the approved `request`. The recipient closes the connection with no reply, as
+    /// a session does.
     pub(super) fn deliver(
         &self,
         request: &Value,
-        recording: Recording,
-        when_recorded: impl FnOnce(),
+        record: impl FnOnce(&str) -> io::Result<()>,
     ) -> io::Result<String> {
         let envelope = envelope(request)?;
         // `send` cannot write before it has the input of the Courier, so the transcript has its
         // last state before a check.
-        match recording {
-            Recording::Written => {
-                self.record(&envelope)?;
-                when_recorded();
-            },
-            Recording::Queued => self.queue(&envelope)?,
-            Recording::Missing => {},
-        }
+        record(&envelope)?;
         let Submitted { mut courier, frame } = submit(request, &envelope)?;
 
         let mut sender = self.accept()?;
@@ -251,12 +207,6 @@ impl<'a> ClaudePeers<'a> {
         drop(sender);
         require_no_reply(&mut courier)?;
         Ok(field(request, "message")?.to_owned())
-    }
-
-    /// Ends `listen`, which must end with no error.
-    pub(crate) fn finish(mut self) -> io::Result<()> {
-        let status = self.end_listen()?;
-        require(status.success(), &format!("`listen` ended: {status}"))
     }
 
     /// Requires that no message waits at the recipient.
@@ -270,7 +220,7 @@ impl<'a> ClaudePeers<'a> {
 
     /// Closes the input of `listen`, which ends the process, and waits for that end. A process that
     /// does not end is stopped, and the result is the error of the wait. A second call has no wait.
-    fn end_listen(&mut self) -> io::Result<ExitStatus> {
+    pub(super) fn end_listen(&mut self) -> io::Result<ExitStatus> {
         drop(self.listen.stdin.take());
         let status = live_process::poll(|| self.listen.try_wait());
         if status.is_err() {
@@ -289,7 +239,7 @@ impl<'a> ClaudePeers<'a> {
     pub(super) fn next_request(&self) -> io::Result<Value> { self.request_at(&self.next_socket()?) }
 
     /// The socket of the request that the next wake names.
-    fn next_socket(&self) -> io::Result<String> {
+    pub(super) fn next_socket(&self) -> io::Result<String> {
         let wake = self
             .wakes
             .recv_timeout(WAIT_LIMIT)
@@ -299,7 +249,7 @@ impl<'a> ClaudePeers<'a> {
     }
 
     /// Takes the request that waits at `socket` and gets its approval.
-    fn request_at(&self, socket: &str) -> io::Result<Value> {
+    pub(super) fn request_at(&self, socket: &str) -> io::Result<Value> {
         let request = get_request(socket)?;
         self.approve(&request)?;
         Ok(request)
@@ -343,7 +293,7 @@ impl<'a> ClaudePeers<'a> {
     }
 
     /// Adds the read record of the message in `envelope`, as an idle conversation does.
-    fn record(&self, envelope: &str) -> io::Result<()> {
+    pub(super) fn record(&self, envelope: &str) -> io::Result<()> {
         let record = json!({
             "sessionId": self.scene.recipient,
             "isSidechain": false,
@@ -357,19 +307,7 @@ impl<'a> ClaudePeers<'a> {
         self.append(&format!("{record}\n"))
     }
 
-    /// Adds the queue row of the message in `envelope` and then `LATER_RECORDS`.
-    fn queue(&self, envelope: &str) -> io::Result<()> {
-        let row = json!({
-            "type": "queue-operation",
-            "operation": "enqueue",
-            "timestamp": "2026-01-01T00:00:00.000Z",
-            "sessionId": self.scene.recipient,
-            "content": envelope,
-        });
-        self.append(&format!("{row}\n{}", SMALL_RECORD.repeat(LATER_RECORDS)))
-    }
-
-    fn append(&self, records: &str) -> io::Result<()> {
+    pub(super) fn append(&self, records: &str) -> io::Result<()> {
         let mut transcript = OpenOptions::new()
             .append(true)
             .open(self.scene.transcript())?;
@@ -415,30 +353,9 @@ pub(super) fn submit(request: &Value, envelope: &str) -> io::Result<Submitted> {
 }
 
 /// The socket that takes the input of the Courier for `request`.
-fn delivery_socket(request: &Value) -> io::Result<&str> {
+pub(super) fn delivery_socket(request: &Value) -> io::Result<&str> {
     let address = field(request, "to")?;
     Ok(address.strip_prefix(UDS_PREFIX).unwrap_or(address))
-}
-
-/// Writes `bytes`, and requires that the program closes the connection with no reply, before or
-/// after the last byte.
-fn require_refusal(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
-    let written = stream.write_all(bytes);
-    let mut reply = Vec::new();
-    let read = stream.read_to_end(&mut reply).map(drop);
-    for result in [written, read] {
-        match result {
-            // The program closed the connection before it read each byte.
-            // macOS gives `NotConnected` when the close comes during a write.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
-                ) => {},
-            result => result?,
-        }
-    }
-    require(reply.is_empty(), &String::from_utf8_lossy(&reply))
 }
 
 /// Requires that the connection of the Courier ends with no byte.
@@ -449,11 +366,11 @@ pub(super) fn require_no_reply(courier: &mut UnixStream) -> io::Result<()> {
 }
 
 /// Gives the error `text` when a step did not end as it must.
-fn require(holds: bool, text: &str) -> io::Result<()> {
+pub(super) fn require(holds: bool, text: &str) -> io::Result<()> {
     holds.then_some(()).ok_or_else(|| io::Error::other(text))
 }
 
-fn connect(socket: &str) -> io::Result<UnixStream> {
+pub(super) fn connect(socket: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(WAIT_LIMIT))?;
     Ok(stream)

@@ -105,3 +105,9 @@
 - Give `delivery_failed` with its time in the reply of `receive` for a stored message whose delivery failed. `failed` now says only that the request stored nothing.
 - Say for a `submitted` direct message that the session can end before it reads the message.
 - Show the memory of `listen` in swap in its own column of the report of `measure`.
+- Refuse each change through a symbolic link in the place of the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder. Before, the commands wrote and removed files behind such a link.
+- Refuse a folder of the sockets behind a symbolic link in `listen` and in a delivery. At its end, a command removes its sockets only when its own folder is still at the path.
+- Write the endpoint file of `listen` only as a new file, so a link at its temporary name changes no other file.
+- Name an unknown entry in `tmp/`, `pending/` or `delivery/` of an empty mailbox in `wake`, and return 3. Before, such an entry kept the files with no error.
+- Refuse a symbolic link in the place of `run/` of the state folder in `listen` and in a delivery. The sockets are there without `XDG_RUNTIME_DIR`.
+- Move and remove nothing in the rotation of the log while an entry that is no file has the name of a log file, and name that entry on stderr. The cleanup still removes expired log files. Before, the entry moved, and then the log lost lines.

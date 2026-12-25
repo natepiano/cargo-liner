@@ -25,8 +25,10 @@ use rustix::net::SocketAddrUnix;
 use rustix::net::SocketType;
 
 use crate::budget::Deadline;
+use crate::constants;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::constants::SOCKET_PATH_BYTES;
+use crate::mailbox::durable;
 
 /// Limits each transfer of a nonblocking socket to the time that the attempt still has.
 ///
@@ -101,8 +103,14 @@ pub(crate) fn connect(path: &Path) -> IoResult<UnixStream> {
     Ok(stream)
 }
 
-/// Creates `folder` and each missing parent for this user only.
-pub(crate) fn create_folder(folder: &Path) -> IoResult<()> {
+/// Creates `folder` and each missing parent for this user only. A link below `base` is an error.
+/// When `base` is below the state root, a link between the two or at `base` is an error too.
+pub(crate) fn create_folder(base: &Path, folder: &Path) -> IoResult<()> {
+    let state_root = constants::state_root()
+        .ok()
+        .filter(|state_root| base.starts_with(state_root));
+    durable::require_folders(state_root.as_deref().unwrap_or(base), folder)
+        .map_err(Error::other)?;
     DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)

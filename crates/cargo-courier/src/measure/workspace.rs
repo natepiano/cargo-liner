@@ -61,7 +61,7 @@ impl Workspace {
     /// Makes a new folder below `out`, and `out` too when it is absent.
     pub(super) fn create(out: &Path) -> io::Result<Self> {
         let helper = env::current_exe()?;
-        stream::create_folder(out)?;
+        stream::create_folder(out, out)?;
         let folder = PrivateFolder::create(out)?;
         let program = folder.path.join(PROGRAM);
         fs::copy(&helper, &program)?;
