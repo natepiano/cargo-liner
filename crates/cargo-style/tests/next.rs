@@ -894,6 +894,57 @@ fn next_uses_rank_order_for_decision_rank_notes() -> TestResult<()> {
 }
 
 #[test]
+fn next_reports_each_owned_family_that_waits() -> TestResult<()> {
+    // Values and names cells wait for types at one path. No decision member is open.
+    with_next_fixture("decision-rank-order", |answers| {
+        let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let waived = ledger.execute("UPDATE held_findings SET state = 'waived'", [])?;
+        assert_eq!(waived, 1);
+        answers.add_types_rule("docs/alpha/style/types.md")?;
+        answers.check_rank_waits(
+            &["names", "values"],
+            &json!([
+                {"kind": "rank_wait", "family": "values", "path": "crates/alpha/src/lib.rs",
+                    "higher_family": "types"},
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/lib.rs",
+                    "higher_family": "types"},
+            ]),
+        )
+    })?;
+    // Only a names decision member waits. Types is the owned family with the highest rank.
+    with_next_fixture("rank-notes-after-follow", |answers| {
+        answers.check_rank_waits(
+            &["names", "types"],
+            &json!([
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/other.rs",
+                    "higher_family": "values"},
+            ]),
+        )
+    })?;
+    // The follow withdraws the names member. Types work stays open at the old path of the member.
+    with_next_fixture("follow-withdrawals", |answers| {
+        answers.add_types_rule("docs/style/types.md")?;
+        let ledger = Connection::open(answers.directory.join("ledger.sqlite"))?;
+        let inserted = ledger.execute(
+            "INSERT INTO held_findings (finding_id, rule, path, line, text, kind, before, after,
+             rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit)
+             SELECT 'types-at-old-path', 'local:docs/style/types.md', path, line, text, kind, before,
+                    after, rule_blob, ticket, state, '', created_at, updated_at, anchor_commit
+             FROM held_findings",
+            [],
+        )?;
+        assert_eq!(inserted, 1);
+        answers.check_rank_waits(
+            &["names", "types"],
+            &json!([
+                {"kind": "rank_wait", "family": "names", "path": "crates/alpha/src/other.rs",
+                    "higher_family": "types"},
+            ]),
+        )
+    })
+}
+
+#[test]
 fn next_skips_a_decision_when_the_rule_link_cannot_be_read() -> TestResult<()> {
     compare_group("refresh-without-origin")
 }
@@ -2008,6 +2059,44 @@ impl NextFixture<'_> {
         run_next(self.root, self.directory, self.unit, StaffSource::Local)
     }
 
+    /// Commit a types rule at `path` and move each branch and the synced tip to the commit.
+    fn add_types_rule(&self, path: &str) -> TestResult<()> {
+        let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
+        let synced: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+        let tip = self.commit_after(
+            &synced,
+            "Add a types rule",
+            &[(
+                path,
+                "---\ntier: C\nfamily: types\ninput_scope: file\n---\n\nUse the fixture rule types.\n",
+            )],
+        )?;
+        self.sync_to(&tip)
+    }
+
+    /// Give the unit these families in all crates, then compare the rank waits in the reply.
+    #[track_caller]
+    fn check_rank_waits(&self, families: &[&str], expected: &Value) -> TestResult<()> {
+        let path = self.directory.join("state.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        state["families"] = json!(families);
+        for &family in families {
+            state["family_pilot_scopes"][family] = json!({"kind": "all_crates"});
+        }
+        fs::write(&path, serde_json::to_vec(&state)?)?;
+        let output = self.next_without_store()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut reply: Value = serde_json::from_slice(&output.stdout)?;
+        let notes = reply["notes"].as_array_mut().ok_or("missing notes")?;
+        notes.retain(|note| note["kind"] == "rank_wait");
+        assert_eq!(reply["notes"], *expected);
+        Ok(())
+    }
+
     fn database(&self) -> TestResult<Connection> {
         Ok(Connection::open(self.store.join("repo/selection.sqlite"))?)
     }
@@ -2079,9 +2168,10 @@ fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
     compare_case_with_work_tree(root, case, None)
 }
 
-// The saved notes omit the waiting family. Read it once from the unit's ordered ranks.
+// Some saved rank waits omit the waiting family. Fill it from the unit's ordered ranks.
 fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
-    if !notes.iter().any(|note| note["kind"] == "rank_wait") {
+    let omits_family = |note: &Value| note["kind"] == "rank_wait" && note.get("family").is_none();
+    if !notes.iter().any(omits_family) {
         return Ok(());
     }
     let state: Value = serde_json::from_slice(&fs::read(directory.join("state.json"))?)?;
@@ -2090,7 +2180,7 @@ fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
         .into_iter()
         .find(|name| families.contains(&json!(name)))
         .ok_or("missing waiting family")?;
-    for note in notes.iter_mut().filter(|note| note["kind"] == "rank_wait") {
+    for note in notes.iter_mut().filter(|note| omits_family(note)) {
         note["family"] = json!(family);
     }
     Ok(())

@@ -301,6 +301,12 @@
         "tip": "a6cd2407acf98bd503a6c84eddf4fe40c1ce6522"
       },
       {
+        "family": "names",
+        "higher_family": "types",
+        "kind": "rank_wait",
+        "path": "crates/alpha/src/other.rs"
+      },
+      {
         "issue": "@FIXTURE@/coverage-releases-old-path/proposals/decision.md",
         "kind": "decision_wait",
         "reason": "crates/alpha/src/other.rs busy"

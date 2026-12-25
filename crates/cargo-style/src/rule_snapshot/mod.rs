@@ -34,12 +34,13 @@ struct RuleDefinition {
     identities: BTreeMap<String, JudgmentIdentity>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
+/// The rule families in rank order, highest rank first.
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Family {
-    Names,
-    Values,
     Types,
+    Values,
+    Names,
     Modules,
 }
 
