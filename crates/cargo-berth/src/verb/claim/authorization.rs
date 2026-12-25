@@ -13,6 +13,8 @@ use crate::answer::DeferAnswerRequest;
 use crate::answer::OrderingReplacement;
 use crate::answer::PermissiveOverlapAnswer;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
+use crate::answer::RecordedOrdering;
+use crate::answer::RecordedOrderings;
 use crate::config::DefaultAnswer;
 use crate::edge::OrderingGraph;
 use crate::ids::CoordinationRunId;
@@ -20,6 +22,7 @@ use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
 use crate::ledger::JournalOperation;
+use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::TransactionValidation;
 use crate::reservation::Reservation;
@@ -161,6 +164,28 @@ pub(super) fn answered_blockers(
     )
 }
 
+/// The recorded order of each holder that a [`JournalOperation::Answer`] names.
+///
+/// The answer itself records no direction. An earlier answer of the same worktree can have one.
+/// Another operation names no holder here.
+pub(super) fn answered_orderings(
+    state: &ReplayedLedgerState<'_>,
+    operation: &JournalOperation,
+    requester: OrderingRequester,
+    answering_worktree: AnsweringWorktree,
+) -> Result<RecordedOrderings, ClaimRejection> {
+    let JournalOperation::Answer { authorizations, .. } = operation else {
+        return Ok(RecordedOrderings::default());
+    };
+    let ordering_context = OrderingContext {
+        requester,
+        ordering_graph: state.ordering_graph().map_err(ClaimRejection::EdgeReplay)?,
+        reservations: state.reservations().map_err(ClaimRejection::Replay)?,
+        answering_worktree,
+    };
+    Ok(ordering_context.recorded_orderings(answered_blockers(authorizations).into_vec()))
+}
+
 /// Bind an overlap answer independently of whether it appends or widens a reservation.
 pub(super) fn bind_claim_authorization(
     request: PermissiveOverlapAuthorizationRequest,
@@ -186,10 +211,10 @@ pub(super) fn bind_claim_authorization(
         return Err(ClaimRejection::IncompleteAnswer(Box::new(
             IncompleteClaimAnswerRejection::new(
                 conflicts,
-                IncompleteClaimAnswer::Permissive(PermissiveOverlapAuthorizationRequest {
-                    answer,
-                    reason,
-                }),
+                IncompleteClaimAnswer::Permissive {
+                    request:            PermissiveOverlapAuthorizationRequest { answer, reason },
+                    recorded_orderings: ordering_context.recorded_orderings(holders),
+                },
             ),
         )));
     }
@@ -240,6 +265,66 @@ pub(super) struct OrderingContext<'state> {
     pub(super) answering_worktree: AnsweringWorktree,
 }
 
+impl OrderingContext<'_> {
+    /// The nonterminal reservations of the answering worktree, in each coordination run.
+    fn worktree_reservations(&self) -> impl Iterator<Item = &Reservation> {
+        self.reservations.iter().filter(|reservation| {
+            !reservation.is_terminal()
+                && reservation.actor().worktree == self.answering_worktree.worktree_id
+        })
+    }
+
+    /// The claimant's own reservations: the nonterminal ones of its coordination run and
+    /// worktree, or only the reservation that an [`OrderingRequester::Existing`] names.
+    fn requesters(&self) -> HashSet<ReservationId> {
+        self.worktree_reservations()
+            .filter(|reservation| match self.requester {
+                OrderingRequester::New(_) => true,
+                OrderingRequester::Existing(id) => reservation.id() == id,
+            })
+            .filter(|reservation| {
+                reservation.actor().run == self.answering_worktree.coordination_run_id
+            })
+            .map(Reservation::id)
+            .collect()
+    }
+
+    /// The [`RecordedOrdering`] of each of `holders`.
+    ///
+    /// Only an edge of [`Self::requesters`] gives a direction. Each other recorded answer of the
+    /// worktree gives [`RecordedOrdering::Undirected`].
+    fn recorded_orderings(
+        &self,
+        holders: impl IntoIterator<Item = ReservationId>,
+    ) -> RecordedOrderings {
+        let requesters = self.requesters();
+        let worktree_reservations = self
+            .worktree_reservations()
+            .map(Reservation::id)
+            .collect::<HashSet<_>>();
+        holders
+            .into_iter()
+            .map(|holder| {
+                let recorded_ordering = match self.ordering_graph.recorded_ordering(
+                    holder,
+                    &requesters,
+                    &worktree_reservations,
+                ) {
+                    RecordedOrdering::Unanswered
+                        if self
+                            .reservations
+                            .answer_records_name(self.answering_worktree.worktree_id, holder) =>
+                    {
+                        RecordedOrdering::Undirected
+                    },
+                    recorded_ordering => recorded_ordering,
+                };
+                (holder, recorded_ordering)
+            })
+            .collect()
+    }
+}
+
 /// The reservation the sequence answer orders against its holders.
 #[derive(Clone, Copy)]
 pub(super) enum OrderingRequester {
@@ -249,12 +334,11 @@ pub(super) enum OrderingRequester {
 
 /// Return the live edges a sequence answer retires, or the rejection that stops it.
 ///
-/// The claimant's own reservations are the nonterminal ones of its coordination run and
-/// worktree. An edge between one of them and a named holder that points opposite to the order
-/// the answer chose is a contradiction: without `--replace` the claim is refused, so two live
-/// edges never order the same work both ways; with it the edges are recorded as retired. A
-/// `--replace` that contradicts nothing is refused too, so a stale re-ruling never records
-/// silently. An override orders nothing, so it retires nothing.
+/// An edge between one of [`OrderingContext::requesters`] and a named holder that points
+/// opposite to the order the answer chose is a contradiction: without `--replace` the claim is
+/// refused, so two live edges never order the same work both ways; with it the edges are
+/// recorded as retired. A `--replace` that contradicts nothing is refused too, so a stale
+/// re-ruling never records silently. An override orders nothing, so it retires nothing.
 fn replaced_orderings(
     answer: &PermissiveOverlapAnswer,
     ordering_context: &OrderingContext<'_>,
@@ -266,24 +350,7 @@ fn replaced_orderings(
     else {
         return Ok(Vec::new());
     };
-    let AnsweringWorktree {
-        coordination_run_id,
-        worktree_id,
-    } = ordering_context.answering_worktree;
-    let requesters = ordering_context
-        .reservations
-        .iter()
-        .filter(|reservation| match ordering_context.requester {
-            OrderingRequester::New(_) => true,
-            OrderingRequester::Existing(id) => reservation.id() == id,
-        })
-        .filter(|reservation| {
-            !reservation.is_terminal()
-                && reservation.actor().run == coordination_run_id
-                && reservation.actor().worktree == worktree_id
-        })
-        .map(Reservation::id)
-        .collect::<HashSet<_>>();
+    let requesters = ordering_context.requesters();
     let contradicted = blockers
         .iter()
         .flat_map(|sequenced_blocker| {

@@ -2699,21 +2699,36 @@ impl ReservationFacts {
         overlap_scope: &ReservationScope,
         path_case: PathCase,
     ) -> bool {
+        self.answered_coverage(worktree).any(|overlap_coverage| {
+            matches!(
+                overlap_coverage.coverage(
+                    counterpart_id,
+                    counterpart_scope_revision,
+                    overlap_scope,
+                    path_case,
+                ),
+                CoverageMatch::Covered
+            )
+        })
+    }
+
+    /// Whether an [`AnswerRecord`] of `worktree` names `counterpart_id` for any scope.
+    pub(crate) fn answer_records_name(
+        &self,
+        worktree: WorktreeId,
+        counterpart_id: ReservationId,
+    ) -> bool {
+        self.answered_coverage(worktree)
+            .flat_map(OverlapCoverage::overlaps)
+            .any(|overlap| overlap.reservation_id == counterpart_id)
+    }
+
+    /// The [`OverlapCoverage`] of each [`AnswerRecord`] of `worktree`.
+    fn answered_coverage(&self, worktree: WorktreeId) -> impl Iterator<Item = &OverlapCoverage> {
         self.answer_records
             .iter()
-            .filter(|answer_record| answer_record.worktree == worktree)
+            .filter(move |answer_record| answer_record.worktree == worktree)
             .flat_map(|answer_record| &answer_record.overlap_coverage)
-            .any(|overlap_coverage| {
-                matches!(
-                    overlap_coverage.coverage(
-                        counterpart_id,
-                        counterpart_scope_revision,
-                        overlap_scope,
-                        path_case,
-                    ),
-                    CoverageMatch::Covered
-                )
-            })
     }
 
     /// Remove each of `files` that an answer or its overlap names on the side of `worktree`.

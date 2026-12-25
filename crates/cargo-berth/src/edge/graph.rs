@@ -33,6 +33,7 @@ use crate::answer::ClaimSequenceBinding;
 use crate::answer::ConflictAuthorization;
 use crate::answer::ContradictedOrdering;
 use crate::answer::OverlapAuthorizationReason;
+use crate::answer::RecordedOrdering;
 use crate::answer::SequencedBlocker;
 use crate::answer::SequencedHolder;
 use crate::ids::EdgeId;
@@ -71,6 +72,13 @@ enum DeferralResolution {
 struct DeferredOverlapEndpoints {
     deferred: ReservationId,
     blocker:  ReservationId,
+}
+
+/// One live edge of a holder, read from the side of the other reservation.
+struct HolderEdge {
+    reservation_id: ReservationId,
+    edge_id:        EdgeId,
+    direction:      OrderingDirection,
 }
 
 /// The shared scopes one `Override` answer recorded between its requester and the holder it
@@ -691,23 +699,82 @@ impl OrderingGraph {
         requesters: &HashSet<ReservationId>,
     ) -> Vec<ContradictedOrdering> {
         let holder = sequenced_blocker.blocker;
-        self.edges
-            .iter()
-            .filter_map(|edge| {
-                let (reservation_id, direction) =
-                    match (edge.before == holder, edge.after == holder) {
-                        (true, false) => (edge.after, OrderingDirection::HolderBeforeRequester),
-                        (false, true) => (edge.before, OrderingDirection::RequesterBeforeHolder),
-                        (true, true) | (false, false) => return None,
-                    };
-                (direction != sequenced_blocker.direction && requesters.contains(&reservation_id))
-                    .then_some(ContradictedOrdering {
-                        reservation_id,
-                        edge_id: edge.edge_id,
-                        holder,
-                    })
+        self.holder_edges(holder)
+            .filter(|holder_edge| {
+                holder_edge.direction != sequenced_blocker.direction
+                    && requesters.contains(&holder_edge.reservation_id)
+            })
+            .map(|holder_edge| ContradictedOrdering {
+                reservation_id: holder_edge.reservation_id,
+                edge_id: holder_edge.edge_id,
+                holder,
             })
             .collect()
+    }
+
+    /// Return what the graph records between `holder` and the claimant's worktree.
+    ///
+    /// The edges between `holder` and one of `requesters` give the direction. Without such an
+    /// edge, an answer that joins `holder` with one of `worktree_reservations` gives this claim
+    /// no direction.
+    pub(crate) fn recorded_ordering(
+        &self,
+        holder: ReservationId,
+        requesters: &HashSet<ReservationId>,
+        worktree_reservations: &HashSet<ReservationId>,
+    ) -> RecordedOrdering {
+        let directions = self
+            .holder_edges(holder)
+            .filter(|holder_edge| requesters.contains(&holder_edge.reservation_id))
+            .map(|holder_edge| holder_edge.direction)
+            .collect::<Vec<_>>();
+        match directions.as_slice() {
+            [first, others @ ..] if others.iter().all(|direction| direction == first) => {
+                RecordedOrdering::Directed(*first)
+            },
+            [_, ..] => RecordedOrdering::BothWays,
+            [] if self.answer_joins(holder, worktree_reservations) => RecordedOrdering::Undirected,
+            [] => RecordedOrdering::Unanswered,
+        }
+    }
+
+    /// Return whether an edge, a deferral or an `Override` answer joins `holder` with one of
+    /// `worktree_reservations`.
+    fn answer_joins(
+        &self,
+        holder: ReservationId,
+        worktree_reservations: &HashSet<ReservationId>,
+    ) -> bool {
+        let joins_worktree = |first: ReservationId, second: ReservationId| {
+            (first == holder && worktree_reservations.contains(&second))
+                || (second == holder && worktree_reservations.contains(&first))
+        };
+        self.holder_edges(holder)
+            .any(|holder_edge| worktree_reservations.contains(&holder_edge.reservation_id))
+            || self
+                .deferrals
+                .iter()
+                .any(|deferral| joins_worktree(deferral.deferred, deferral.blocker))
+            || self
+                .overridden_overlaps
+                .iter()
+                .any(|overlap| joins_worktree(overlap.requester, overlap.blocker))
+    }
+
+    /// Return each live edge of `holder` with its direction for the other reservation.
+    fn holder_edges(&self, holder: ReservationId) -> impl Iterator<Item = HolderEdge> {
+        self.edges.iter().filter_map(move |edge| {
+            let (reservation_id, direction) = match (edge.before == holder, edge.after == holder) {
+                (true, false) => (edge.after, OrderingDirection::HolderBeforeRequester),
+                (false, true) => (edge.before, OrderingDirection::RequesterBeforeHolder),
+                (true, true) | (false, false) => return None,
+            };
+            Some(HolderEdge {
+                reservation_id,
+                edge_id: edge.edge_id,
+                direction,
+            })
+        })
     }
 
     /// Return whether this predecessor still has a nonterminal dependent successor.
@@ -1446,6 +1513,7 @@ mod tests {
     use crate::answer::ConflictAuthorization;
     use crate::answer::ContradictedOrdering;
     use crate::answer::OverlapScopeRevision;
+    use crate::answer::RecordedOrdering;
     use crate::answer::SequencedBlocker;
     use crate::answer::SequencedHolder;
     use crate::edge::DeferralOrigin;
@@ -1978,6 +2046,48 @@ mod tests {
             replay_graph(&[holder_claim, reruled_claim]),
             Err(EdgeReplayError::UnknownReplacedEdge(edge_id)) if edge_id == earlier_edge
         ));
+        Ok(())
+    }
+
+    /// An edge gives its direction. An answer without an edge gives no direction. A holder without
+    /// an answer stays unanswered.
+    #[test]
+    fn a_recorded_ordering_reads_edges_before_answers_without_a_direction()
+    -> Result<(), Box<dyn Error>> {
+        let ordered = ReservationId::new();
+        let overridden = ReservationId::new();
+        let unanswered = ReservationId::new();
+        let requester = ReservationId::new();
+        let sibling = ReservationId::new();
+        let mut events = [ordered, overridden, unanswered]
+            .into_iter()
+            .map(|holder| enrolled_claim(holder, &ConflictAuthorization::NoConflict))
+            .collect::<Result<Vec<_>, _>>()?;
+        events.push(OrderingChain::ordered_claim(requester, &[ordered])?);
+        events.push(enrolled_claim(
+            sibling,
+            &ConflictAuthorization::Override {
+                overlaps: overlaps_with(&[overridden])?,
+                blocker:  overridden,
+                reason:   "both edit the shared file".parse()?,
+            },
+        )?);
+        let graph = replay_graph(&events)?;
+        let requesters = HashSet::from([requester]);
+        let worktree_reservations = HashSet::from([requester, sibling]);
+        let ordering =
+            |holder| graph.recorded_ordering(holder, &requesters, &worktree_reservations);
+
+        assert_eq!(
+            ordering(ordered),
+            RecordedOrdering::Directed(OrderingDirection::HolderBeforeRequester)
+        );
+        assert_eq!(ordering(overridden), RecordedOrdering::Undirected);
+        assert_eq!(ordering(unanswered), RecordedOrdering::Unanswered);
+        assert_eq!(
+            graph.recorded_ordering(ordered, &HashSet::from([sibling]), &worktree_reservations),
+            RecordedOrdering::Undirected
+        );
         Ok(())
     }
 

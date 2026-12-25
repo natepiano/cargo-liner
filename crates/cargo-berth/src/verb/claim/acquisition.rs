@@ -37,6 +37,7 @@ use crate::answer::OrderingReplacement;
 use crate::answer::OverlapApprover;
 use crate::answer::OverlapAuthorizationRequest;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
+use crate::answer::RecordedOrderings;
 use crate::config::BerthConfig;
 use crate::config::DefaultAnswer;
 use crate::config::Enrollment;
@@ -244,9 +245,16 @@ fn claim_acquisition_output(
         Ok(Enrollment::Enrolled(ClaimExecution::Answered {
             reservation_id,
             blockers,
+            recorded_orderings,
             scopes,
             answer_policy,
-        })) => OutputEnvelope::answered(reservation_id, blockers, scopes, answer_policy),
+        })) => OutputEnvelope::answered(
+            reservation_id,
+            blockers,
+            &recorded_orderings,
+            scopes,
+            answer_policy,
+        ),
         Ok(Enrollment::Enrolled(ClaimExecution::NoScopeAdded(id))) => {
             OutputEnvelope::claim_scopes_already_held(id)
         },
@@ -344,11 +352,13 @@ enum ClaimExecution {
     /// A `--defer` claim, or an unanswered one under the repository's default answer, recorded
     /// its answers without acquiring a reservation.
     Answered {
-        reservation_id: Option<ReservationId>,
-        blockers:       WireOrderedReservationIds,
-        scopes:         ReservationScopeSet,
+        reservation_id:     Option<ReservationId>,
+        blockers:           WireOrderedReservationIds,
+        /// The orders that earlier answers of the worktree record for `blockers`.
+        recorded_orderings: RecordedOrderings,
+        scopes:             ReservationScopeSet,
         /// Whether the repository default or the caller's explicit `--defer` recorded answers.
-        answer_policy:  ClaimAnswerPolicy,
+        answer_policy:      ClaimAnswerPolicy,
     },
     Blocked {
         conflicts: Vec<ReservationConflict>,
@@ -965,7 +975,7 @@ fn acquire_new(
         maximum_ordering_edges: berth_config.maximum_ordering_edges,
         repository_trunk,
     };
-    let outcome = prepared_claim.transact_with_capacity_recovery(
+    let claim_transaction = prepared_claim.transact_with_capacity_recovery(
         &ledger,
         journal_mutation_actor,
         &mut validation_context,
@@ -973,7 +983,7 @@ fn acquire_new(
         capacity_recovery,
     )?;
     finish_new_claim(
-        outcome,
+        claim_transaction,
         &worktree_context,
         journal_mutation_actor,
         approver,
@@ -994,13 +1004,24 @@ struct NewClaimPublication {
     answer_policy:  ClaimAnswerPolicy,
 }
 
+/// The result of one new claim and the orders in the journal state that it appends to.
+struct ClaimTransaction {
+    outcome:            LedgerTransactionOutcome<ClaimRejection>,
+    /// Empty unless the transaction appended a [`JournalOperation::Answer`].
+    recorded_orderings: RecordedOrderings,
+}
+
 fn finish_new_claim(
-    outcome: LedgerTransactionOutcome<ClaimRejection>,
+    claim_transaction: ClaimTransaction,
     worktree_context: &WorktreeContext,
     requester: ResolvedJournalMutationActor,
     approver: Option<OverlapApprover>,
     publication: NewClaimPublication,
 ) -> Result<Enrollment<ClaimExecution>, ClaimError> {
+    let ClaimTransaction {
+        outcome,
+        recorded_orderings,
+    } = claim_transaction;
     let execution = match outcome {
         LedgerTransactionOutcome::Rejected(rejection) => audited_claim_rejection_execution(
             rejection,
@@ -1016,6 +1037,7 @@ fn finish_new_claim(
             &event,
             session_mapping_publication,
             publication,
+            recorded_orderings,
             worktree_context,
         ),
     };
@@ -1772,6 +1794,7 @@ fn claim_execution_from_outcome(
     event: &JournalEvent,
     session_mapping_publication: SessionIdentityMappingPublication,
     publication: NewClaimPublication,
+    recorded_orderings: RecordedOrderings,
     worktree_context: &WorktreeContext,
 ) -> ClaimExecution {
     let NewClaimPublication {
@@ -1790,6 +1813,7 @@ fn claim_execution_from_outcome(
         return ClaimExecution::Answered {
             reservation_id: subject.reservation_id(),
             blockers: authorization::answered_blockers(authorizations),
+            recorded_orderings,
             scopes: scopes.clone(),
             answer_policy,
         };
@@ -3419,17 +3443,17 @@ impl PreparedClaim {
         context: &mut ClaimValidationContext,
         config: &BerthConfig,
         capacity_recovery: &mut ClaimCapacityRecovery,
-    ) -> Result<LedgerTransactionOutcome<ClaimRejection>, ClaimError> {
-        let outcome = self.clone().transact(ledger, requester, context)?;
+    ) -> Result<ClaimTransaction, ClaimError> {
+        let claim_transaction = self.clone().transact(ledger, requester, context)?;
         if matches!(
-            outcome,
+            claim_transaction.outcome,
             LedgerTransactionOutcome::Rejected(ClaimRejection::ReservationLimitReached(_))
         ) {
             capacity_recovery.recover(&context.repository, ledger, config)?;
             context.repository = Arc::new(context.repository.fresh_observation());
             self.transact(ledger, requester, context)
         } else {
-            Ok(outcome)
+            Ok(claim_transaction)
         }
     }
 
@@ -3439,13 +3463,28 @@ impl PreparedClaim {
         ledger: &Ledger,
         requester: ResolvedJournalMutationActor,
         context: &ClaimValidationContext,
-    ) -> Result<LedgerTransactionOutcome<ClaimRejection>, ClaimError> {
-        Ok(ledger.transact(
+    ) -> Result<ClaimTransaction, ClaimError> {
+        let answering_worktree = AnsweringWorktree {
+            coordination_run_id: requester.coordination_run_id,
+            worktree_id:         requester.worktree_id,
+        };
+        let mut recorded_orderings = RecordedOrderings::default();
+        let outcome = ledger.transact(
             requester.worktree_id,
             requester.coordination_run_id,
             |state| match validate_claim_transaction(&state, self.clone(), context.clone()) {
                 TransactionValidation::Append(operation) => {
-                    match checked_claim_operation(&state, *operation) {
+                    let checked = authorization::answered_orderings(
+                        &state,
+                        &operation,
+                        OrderingRequester::New(self.reservation_id),
+                        answering_worktree,
+                    )
+                    .and_then(|answered_orderings| {
+                        recorded_orderings = answered_orderings;
+                        checked_claim_operation(&state, *operation)
+                    });
+                    match checked {
                         Ok(checked) => TransactionValidation::AppendChecked(Box::new(checked)),
                         Err(rejection) => TransactionValidation::Reject(rejection),
                     }
@@ -3457,7 +3496,11 @@ impl PreparedClaim {
                     TransactionValidation::Reject(rejection)
                 },
             },
-        )?)
+        )?;
+        Ok(ClaimTransaction {
+            outcome,
+            recorded_orderings,
+        })
     }
 
     fn into_operation(self, authorization: ConflictAuthorization) -> JournalOperation {

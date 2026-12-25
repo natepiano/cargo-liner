@@ -185,7 +185,7 @@ pub(crate) enum ClaimReservationSelection {
 `claim::acquire` sends `Existing` to `acquire_named` in `src/verb/claim/acquisition.rs`:
 
 - `validate_named` selects with the same `from_explicit_selection` rule as `check --reservation`. An unknown, inactive, foreign-run or foreign-worktree id is `ClaimRejection::IneligibleExplicitReservation` (`invalid_input`, exit 5) and changes neither the journal nor the mapping.
-- Conflicts come from `conflicts_for_claim`. `authorization` binds the answer through `bind_claim_authorization` with an `OrderingContext` whose `reservation_selection` is `Existing(id)`, so `replaced_orderings` (`--replace`) considers only edges incident on the selected reservation. `--defer`, and a conflict answered by the repository's `default_answer`, bind through `bind_answer_authorizations`.
+- Conflicts come from `conflicts_for_claim`. `authorization` binds the answer through `bind_claim_authorization` with an `OrderingContext` whose `requester` is `Existing(id)`, so `replaced_orderings` (`--replace`) considers only edges incident on the selected reservation. `--defer`, and a conflict answered by the repository's `default_answer`, bind through `bind_answer_authorizations`.
 - `coverage` adds only paths neither the selected reservation nor an active sibling holds, and reports sibling coverage in `already_held`.
 - `mutation` chooses the journal record:
 
@@ -226,7 +226,7 @@ A blocked `claim` adds one paragraph for each holder with a saved checkpoint tha
 - Some holder left unnamed: `The answer names <named> but not <unnamed>, which also holds paths that overlap the requested paths; one claim answers every holder.` (`hold` when several are unnamed).
 - Every current holder named, plus ids that no longer overlap: `The answer names <named>, including reservations that no longer overlap the requested paths; one claim answers every holder.`
 - Each named id that no longer overlaps appends `<id> no longer overlaps the requested paths, so the command leaves it out.`
-- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and the command `cargo-berth board --json` to inspect the holders. A stale `--override` with one current holder gets a command overriding that holder.
+- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and the command `cargo-berth board --json` to inspect the holders. A stale `--override` with one current holder gets a command for that holder. The rules for an unnamed holder below select its flag, so the flag is `--override` when no recorded answer names the holder.
 
 `complete_command` builds the claim to copy:
 
@@ -234,8 +234,14 @@ A blocked `claim` adds one paragraph for each holder with a saved checkpoint tha
 cargo-berth claim <paths> <selectors> <named flags> <unnamed flags> --overlap-why=<quoted> [--replace] [--json] [-- <paths>]
 ```
 
-- Each named holder that still overlaps keeps its own flag, in wire order. Each unnamed holder gets the flag every named holder shares (`--before`, `--after`, `--defer` or `--override`); when `--before` and `--after` are mixed it gets `--<before|after>` for the caller to choose.
-- The non-answer parts come from `ClaimRecoveryCommand` (`src/verb/claim/recovery_command.rs`), which `ClaimArguments::answer_recovery` (`src/cli.rs`) captures from clap's parsed values before `into_claim_request` consumes them. Process argv is never read. It keeps the paths, the selectors in the order `--reservation`, `--target`, `--why`, `--plan`, `--phase`, `--run`, `--head`, and `--replace` and `--json`.
+- Each named holder that still overlaps keeps its own flag, in wire order. `IncompleteClaimAnswer::unnamed_flag` selects the flag of each unnamed holder. The first rule that applies is used:
+  1. An edge joins the holder and one of the claimant's own reservations (`OrderingContext::requesters`): the holder gets the direction of that edge. Edges in both directions give `--<before|after>`.
+  2. A different recorded answer joins the holder and the worktree: the holder gets `--<before|after>`. Such an answer is a deferral, an override, an answer without a reservation, or an edge of another reservation of the worktree. The default answer `first_ready` records an override, so it gives no direction.
+  3. No recorded answer names the holder: it gets the flag that every named holder shares (`--before`, `--after`, `--defer` or `--override`), or `--<before|after>` when `--before` and `--after` are mixed.
+- A refused `--defer` answer gives `--defer` for each unnamed holder, also when an order is recorded. One claim cannot mix `--defer` with an order.
+- The command keeps `--replace` only when one of its flags contradicts an edge of the claimant's own reservations (`RecordedOrdering::is_contradicted_by`). A claim with `--replace` that contradicts no edge is `invalid_input`. A `--<before|after>` for a holder with edges in both directions keeps `--replace`, because each choice contradicts one edge.
+- `RecordedOrderings` (`src/answer/suggested_ordering.rs`) holds one `RecordedOrdering` for each holder: `Directed` and `BothWays` for the first rule, `Undirected` for the second rule, and `Unanswered` for the third rule. `OrderingContext::recorded_orderings` makes it from the journal state that the transaction appends to or that refuses the answer. `OutputEnvelope::answered` uses the same data for the claim that it prints, and gives `--<before|after>` when no recorded answer names the holder.
+- The non-answer parts come from `ClaimRecoveryCommand` (`src/verb/claim/recovery_command.rs`), which `ClaimArguments::answer_recovery` (`src/cli.rs`) captures from clap's parsed values before `into_claim_request` consumes them. Process argv is never read. It keeps the paths, the selectors in the order `--reservation`, `--target`, `--why`, `--plan`, `--phase`, `--run`, `--head`, and `--json`. It also keeps `--replace` for the rule above.
 - Every value is quoted with `coordination_identity::shell_quote`. A selector value starting with `-` prints as `--flag=<quoted>`; when any path starts with `-`, every path moves after a trailing `--`. The reason always prints as `--overlap-why=<quoted>`.
 
 ### Ambiguous edit
@@ -264,6 +270,7 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 | `src/verb/claim/phase_candidate.rs` | `PhaseReservationCandidate`: ambiguity candidates and their session labels |
 | `src/verb/claim/incomplete_answer.rs` | `IncompleteClaimAnswerRejection`: the incomplete-answer refusal |
 | `src/verb/claim/recovery_command.rs` | `ClaimRecoveryCommand`: renders the claim to copy |
+| `src/answer/suggested_ordering.rs` | `SuggestedOrdering`, `RecordedOrdering`, `RecordedOrderings`: the order that a printed command gives each holder |
 | `src/session/mod.rs` | `FirstTouchSessionReservationMapping`, `SessionIdentityMappingPublication::LeftUnmapped`, `apply_journal_event`, `phase_reservation_sessions`, `claim_handoff` |
 | `src/drift/selection.rs`, `src/hook/post_tool_use.rs` | `SoleRunCandidate` |
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
@@ -274,11 +281,11 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 | `src/git/accepted_files.rs` | `UnlandedAcceptedFiles` and `rewritten_accepted_files`: compare the accepted files with the target and with a rewritten tip. `has_same_content`: compare scopes between two commits. |
 | `src/git/reachability.rs`, `src/verb/release/mod.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
 | `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
-| `src/edge/graph.rs` | `bind_claim_sequence` |
+| `src/edge/graph.rs` | `bind_claim_sequence`, `recorded_ordering` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |
 | `tests/parallel_phases.rs` | two-phase end-to-end, `left_unmapped`, sibling coverage, limit, released-sibling checkpoint, named claims |
 | `tests/hooks.rs`, `tests/lifecycle.rs`, `tests/overlap.rs` | hook selection, single-phase lifecycle, refusal text, ambiguity session labels |
-| `tests/answers.rs` | incomplete answers: before, defer, named phase, mixed, chooser after holder facts |
+| `tests/answers.rs` | incomplete answers: before, defer, named phase, mixed, recorded orders, `--replace`, chooser after holder facts |
 
 `tests/parallel_phases.rs` holds the shared helpers `initialized_repository`, `run_berth_with_session`, `run_post_tool_use`, `journal_events`, `open_phase`, `phase_board`, `session_mappings`, `SESSION_MAPPING_PATH` and `CONFIGURATION_PATH`.
 

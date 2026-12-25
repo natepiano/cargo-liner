@@ -26,6 +26,7 @@ use super::overview;
 use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
+use crate::answer;
 use crate::answer::OverlapAuthorizationReason;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::constants::KEEP_HEAD_STEP;
@@ -1058,8 +1059,12 @@ fn overlap_hold(overlap: &UnresolvedOverlap) -> WaitingHold {
         blocker:              overlap.blocker,
         action:               OverlapWaitingAction::OverlapNotSequenced {
             instruction: format!(
-                "order this pair: cargo berth sequence <first> <then> --why '<reason>', naming {} and {} in the order they must integrate",
-                overlap.deferred, overlap.blocker
+                "order this pair: cargo berth {}",
+                answer::unordered_sequence_instruction(
+                    overlap.deferred,
+                    overlap.blocker,
+                    "'<reason>'",
+                ),
             ),
         },
     }

@@ -25,8 +25,11 @@ use serde_json::Value;
 
 use crate::alert::Alert;
 use crate::alert::AlertRouting;
+use crate::answer;
 use crate::answer::ContradictedOrdering;
 use crate::answer::OverlapApprover;
+use crate::answer::RecordedOrderings;
+use crate::answer::SuggestedOrdering;
 use crate::board;
 use crate::board::BoardModel;
 use crate::board::BoardReportRendering;
@@ -3074,16 +3077,17 @@ impl OutputEnvelope {
     pub(crate) fn answered(
         reservation_id: Option<ReservationId>,
         blockers: WireOrderedReservationIds,
+        recorded_orderings: &RecordedOrderings,
         scopes: ReservationScopeSet,
         answer_policy: ClaimAnswerPolicy,
     ) -> Self {
         let scope_count = scopes.as_slice().len();
-        let blocker_ids = blockers
+        let blocker_list = blockers
             .as_slice()
             .iter()
             .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        let blocker_list = blocker_ids.join(", ");
+            .collect::<Vec<_>>()
+            .join(", ");
         let (mut message, summary) = match answer_policy {
             ClaimAnswerPolicy::CallerRequest(()) => {
                 let message = reservation_id.map_or_else(
@@ -3107,13 +3111,7 @@ impl OutputEnvelope {
                 )
             },
         };
-        message.push_str(
-            " Use `--before` in place of `--after` for each holder this work must precede. To acquire a reservation, run `cargo-berth claim --head <phase start>",
-        );
-        for id in blocker_ids {
-            let _ = write!(message, " --after {id}");
-        }
-        message.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
+        message.push_str(&acquiring_claim_instruction(&blockers, recorded_orderings));
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -5626,6 +5624,45 @@ const fn default_answer_preface(default_answer: DefaultAnswer) -> &'static str {
     }
 }
 
+/// The end of an answer's message: the claim that acquires a reservation with every holder.
+///
+/// The answer itself records no direction. Thus a holder without an earlier recorded order
+/// leaves the choice to the caller.
+fn acquiring_claim_instruction(
+    blockers: &WireOrderedReservationIds,
+    recorded_orderings: &RecordedOrderings,
+) -> String {
+    let holder_orderings = blockers
+        .as_slice()
+        .iter()
+        .map(|id| {
+            (
+                id,
+                SuggestedOrdering::from(recorded_orderings.ordering(*id)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut instruction = String::new();
+    if holder_orderings
+        .iter()
+        .any(|(_, suggested_ordering)| *suggested_ordering == SuggestedOrdering::Choose)
+    {
+        let _ = write!(
+            instruction,
+            " For each `{}`, use `{}` if this work must precede that holder, or `{}` if it must follow.",
+            SuggestedOrdering::Choose.argument(),
+            SuggestedOrdering::Before.argument(),
+            SuggestedOrdering::After.argument(),
+        );
+    }
+    instruction.push_str(" To acquire a reservation, run `cargo-berth claim --head <phase start>");
+    for (id, suggested_ordering) in holder_orderings {
+        let _ = write!(instruction, " {} {id}", suggested_ordering.argument());
+    }
+    instruction.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
+    instruction
+}
+
 fn blocked_message(
     conflicts: &[ReservationConflict],
     approver: Option<&OverlapApprover>,
@@ -7009,9 +7046,13 @@ fn integration_hold_message(
                 *deferred
             };
             format!(
-                "Unresolved deferral with reservation {counterpart}; covered paths: {}; recorded reason: {reason}; recovery: cargo-berth sequence {counterpart} {subject} --why \"{}\".",
+                "Unresolved deferral with reservation {counterpart}; covered paths: {}; recorded reason: {reason}; recovery: cargo-berth {}.",
                 path_listing.render(scopes),
-                shell_double_quoted(&reason.to_string()),
+                answer::unordered_sequence_instruction(
+                    counterpart,
+                    subject,
+                    &format!("\"{}\"", shell_double_quoted(&reason.to_string())),
+                ),
             )
         },
     }

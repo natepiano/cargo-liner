@@ -390,6 +390,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later commit on the branch.
 - An ambiguous first touch gives the work-start command for the checkout.
   Run the printed reservation selection command from the session that issued the check.
+- A refused claim no longer prints a wrong direction for a holder that the answer does
+  not name. When this work already has an order with that holder, the printed command
+  gives that direction. When an earlier answer has no direction, or the orders differ,
+  the command gives `--<before|after>`. Before, it copied the flag of the other holders,
+  so the command could reverse a recorded order. The message of an answer without an
+  order follows the same rule. Before, it gave `--after` for each holder. A refused
+  `--defer` answer still gives `--defer` for each holder, because one claim cannot mix
+  `--defer` with an order. The printed command keeps `--replace` only when it contradicts
+  a recorded order. Before, it always kept `--replace`, so the command could be refused.
+  The refusal of a merge for a deferred overlap now names the two reservations and gives
+  no fixed order in the `sequence` command (List 6352).
 - A mismatch for a named reservation or a Git hook names the session's work folder
   and the step's work folder. Run the step from the session that has that work.
   For unit work, dispatch the step to the worker of that phase.

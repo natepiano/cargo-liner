@@ -5,6 +5,7 @@ mod conflict_authorization;
 mod constants;
 mod request;
 mod scope_binding;
+mod suggested_ordering;
 
 pub(crate) use approver::OverlapApprover;
 pub(crate) use conflict_authorization::ClaimSequenceBinding;
@@ -25,3 +26,7 @@ pub(crate) use scope_binding::AuthorizedOverlap;
 pub(crate) use scope_binding::AuthorizedOverlapScopeSet;
 pub(crate) use scope_binding::AuthorizedOverlapSet;
 pub(crate) use scope_binding::OverlapScopeRevision;
+pub(crate) use suggested_ordering::RecordedOrdering;
+pub(crate) use suggested_ordering::RecordedOrderings;
+pub(crate) use suggested_ordering::SuggestedOrdering;
+pub(crate) use suggested_ordering::unordered_sequence_instruction;
