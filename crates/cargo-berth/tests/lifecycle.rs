@@ -6403,6 +6403,8 @@ mod merge_extent {
 
     #[derive(Clone, Copy, Debug)]
     enum SharedHistory {
+        RemovesSecondFileEdit,
+        SideCopiesFirstPart,
         MainMergesRevert(usize),
         MainCopiesRevertedChangeAgain,
         AmendsCopiedChange,
@@ -6457,6 +6459,15 @@ mod merge_extent {
 
     fn integrate_shared_history(trunk: &Path, history: SharedHistory) {
         match history {
+            SharedHistory::RemovesSecondFileEdit => return,
+            SharedHistory::SideCopiesFirstPart => {
+                GIT.run(trunk, ["switch", "side"]);
+                GIT.run(trunk, ["cherry-pick", "holder^"]);
+                change_line(trunk, FIRST_FILE, "last", "last part");
+                GIT.run(trunk, ["switch", "main"]);
+                GIT.run(trunk, ["merge", "--no-ff", "--no-edit", "side"]);
+                return;
+            },
             SharedHistory::SecondFile(_, later)
             | SharedHistory::RevertsCopiedChange(later)
             | SharedHistory::MainMergesRevert(later) => {
@@ -6705,6 +6716,15 @@ mod merge_extent {
     fn amend_copied_change(trunk: &Path, holder: &Path) -> String {
         let id = claim_shared_files(trunk, holder, &BOTH_FILES);
         change_line(trunk, FIRST_FILE, "last", "shared change");
+        copy_both_file_edits(trunk, holder);
+        write(holder, SECOND_FILE, HELD_CONTENT);
+        GIT.run(holder, ["commit", "-a", "--amend", "--no-edit"]);
+        GIT.run(holder, ["merge", "--no-edit", "main^"]);
+        change_line(holder, FIRST_FILE, "old", "next part");
+        id
+    }
+
+    fn copy_both_file_edits(trunk: &Path, holder: &Path) {
         write(
             holder,
             FIRST_FILE,
@@ -6717,10 +6737,24 @@ mod merge_extent {
         );
         GIT.run(holder, ["commit", "-am", "both files"]);
         GIT.run(trunk, ["cherry-pick", "-x", "holder"]);
-        write(holder, SECOND_FILE, HELD_CONTENT);
-        GIT.run(holder, ["commit", "-a", "--amend", "--no-edit"]);
-        GIT.run(holder, ["merge", "--no-edit", "main^"]);
-        change_line(holder, FIRST_FILE, "old", "next part");
+    }
+
+    fn prepare_side_copy(trunk: &Path, holder: &Path) -> String {
+        commit(trunk, FIRST_FILE, HELD_CONTENT);
+        GIT.run(trunk, ["branch", "side"]);
+        change_line(trunk, FIRST_FILE, "old", "main work");
+        GIT.run(holder, ["merge", "--ff-only", "main"]);
+        let id = claim(holder, "tree:held", FIRST_RUN);
+        let contents = fs::read_to_string(holder.join(FIRST_FILE)).expect("held file should read");
+        let first = contents
+            .replace("first", "first part")
+            .replace("side", "temp");
+        commit(holder, FIRST_FILE, &first);
+        commit(
+            holder,
+            FIRST_FILE,
+            &first.replace("temp", "side").replace("last", "last part"),
+        );
         id
     }
 
@@ -6736,6 +6770,13 @@ mod merge_extent {
         let holder = &fixture.holder;
         let files = &[FIRST_FILE];
         let id = match history {
+            SharedHistory::RemovesSecondFileEdit => {
+                let id = claim_shared_files(trunk, holder, &BOTH_FILES);
+                copy_both_file_edits(trunk, holder);
+                commit(holder, SECOND_FILE, HELD_CONTENT);
+                id
+            },
+            SharedHistory::SideCopiesFirstPart => prepare_side_copy(trunk, holder),
             SharedHistory::MainMergesRevert(_) => merge_reverted_copy(trunk, holder),
             SharedHistory::MainCopiesRevertedChangeAgain => {
                 copy_reverted_change_again(trunk, holder)
@@ -6829,9 +6870,13 @@ mod merge_extent {
     #[track_caller]
     fn assert_named_commit_accepts(history: SharedHistory) {
         let (fixture, id) = shared_checkpoint(history);
-        let trunk = fixture.trunk();
+        assert_named_tip_accepts(fixture.trunk(), &id);
+    }
+
+    #[track_caller]
+    fn assert_named_tip_accepts(trunk: &Path, id: &str) {
         let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
-        succeed(&integrate_as(trunk, &id, named.trim()));
+        succeed(&integrate_as(trunk, id, named.trim()));
     }
 
     #[track_caller]
@@ -6951,6 +6996,129 @@ mod merge_extent {
         shared_history_rename_one_later => SharedHistory::MovesEditOutsideScope(1),
     }
 
+    #[track_caller]
+    fn removed_text_checkpoint(
+        history: SharedHistory,
+        file: &str,
+        removed: &str,
+    ) -> (Repository, String) {
+        let (fixture, id) = shared_checkpoint(history);
+        let trunk = fixture.trunk();
+        let main = GIT.stdout(trunk, ["show", &format!("main:{file}")]);
+        let holder = GIT.stdout(trunk, ["show", &format!("holder:{file}")]);
+        assert!(main.lines().any(|line| line == removed), "{main}");
+        assert!(!holder.lines().any(|line| line == removed), "{holder}");
+        assert!(holder.lines().any(|line| line == "side"), "{holder}");
+        (fixture, id)
+    }
+
+    // Main keeps the copy after one intervening commit.
+    #[test]
+    fn shared_history_resolve_revert_one_later_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::RevertsCopiedChange(1),
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_named_tip_accepts(fixture.trunk(), &id);
+    }
+
+    // Main keeps the copy after one intervening commit.
+    #[test]
+    fn shared_history_board_revert_one_later_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::RevertsCopiedChange(1),
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    // Main keeps the copy when it merges the revert.
+    #[test]
+    fn shared_history_resolve_merged_revert_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::MainMergesRevert(0),
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_named_tip_accepts(fixture.trunk(), &id);
+    }
+
+    // Main keeps the copy when it merges the revert.
+    #[test]
+    fn shared_history_board_merged_revert_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::MainMergesRevert(0),
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    // Main keeps the second edit after the holder removes it.
+    #[test]
+    fn shared_history_resolve_partial_revert_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::RemovesSecondFileEdit,
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_named_tip_accepts(fixture.trunk(), &id);
+    }
+
+    // Main keeps the second edit after the holder removes it.
+    #[test]
+    fn shared_history_board_partial_revert_limit() {
+        let (fixture, id) = removed_text_checkpoint(
+            SharedHistory::RemovesSecondFileEdit,
+            SECOND_FILE,
+            "temporary change",
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    // Main keeps the removed line from the side branch.
+    #[test]
+    fn shared_history_resolve_side_copy_limit() {
+        let (fixture, id) =
+            removed_text_checkpoint(SharedHistory::SideCopiesFirstPart, FIRST_FILE, "temp");
+        assert_named_tip_accepts(fixture.trunk(), &id);
+    }
+
+    // Main keeps the removed line from the side branch.
+    #[test]
+    fn shared_history_board_side_copy_limit() {
+        let (fixture, id) =
+            removed_text_checkpoint(SharedHistory::SideCopiesFirstPart, FIRST_FILE, "temp");
+        assert_board_stage(&fixture, &id, "released");
+    }
+
+    #[test]
+    fn shared_history_merge_before_removal_protects_the_removal() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let holder = &fixture.holder;
+        let id = claim_shared_files(trunk, holder, &BOTH_FILES);
+        copy_both_file_edits(trunk, holder);
+        GIT.run(holder, ["merge", "--no-edit", "main"]);
+        commit(holder, SECOND_FILE, HELD_CONTENT);
+        assert_reservation_open(&berth(holder, &["release", &id, "--json"], FIRST_RUN));
+        let observed = assert_board_stage(&fixture, &id, "outstanding");
+        assert_eq!(
+            snapshot(&observed, &id)["merge_extent"]["status"],
+            "protected",
+            "{observed}"
+        );
+        GIT.run(trunk, ["merge", "--no-ff", "--no-edit", "holder"]);
+        let main = GIT.stdout(trunk, ["show", &format!("main:{SECOND_FILE}")]);
+        assert!(
+            !main.lines().any(|line| line == "temporary change"),
+            "{main}"
+        );
+        assert_board_stage(&fixture, &id, "released");
+    }
+
     // After the amendment, the copied text looks like another author's work on main.
     #[test]
     fn shared_history_amended_copy_no_gap_limit() {
@@ -6992,6 +7160,39 @@ mod merge_extent {
     #[test]
     fn shared_history_rename_no_gap_limit() {
         assert_only_named_commit_accepts(SharedHistory::MovesEditOutsideScope(0));
+    }
+
+    #[track_caller]
+    fn assert_resolution_keeps_saved_commit(
+        history: SharedHistory,
+        main_file: &str,
+        missing_line: &str,
+    ) {
+        let (fixture, id) = shared_checkpoint(history);
+        let trunk = fixture.trunk();
+        let saved = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        assert_named_tip_accepts(trunk, &id);
+        assert_saved_commit_has_missing_line(trunk, &id, saved.trim(), main_file, missing_line);
+        assert_board_stage(&fixture, &id, "released");
+        assert_saved_commit_has_missing_line(trunk, &id, saved.trim(), main_file, missing_line);
+    }
+
+    #[test]
+    fn shared_history_manual_resolution_keeps_the_saved_commit() {
+        assert_resolution_keeps_saved_commit(
+            SharedHistory::KeepsLine(KeptLine::Manual, 0),
+            FIRST_FILE,
+            "side",
+        );
+    }
+
+    #[test]
+    fn shared_history_rename_resolution_keeps_the_saved_commit() {
+        assert_resolution_keeps_saved_commit(
+            SharedHistory::MovesEditOutsideScope(0),
+            "outside.txt",
+            "new text of the holder",
+        );
     }
 
     // After the holder resets to main, a saved ref keeps the commit with the restored line.
@@ -7089,6 +7290,7 @@ mod merge_extent {
             snapshot(&json(&observed), &id)["lifecycle"]["stage"],
             "outstanding"
         );
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]

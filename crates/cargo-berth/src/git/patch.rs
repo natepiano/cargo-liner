@@ -121,6 +121,7 @@ pub(crate) fn discover_historical_integration_candidate(
 
 pub(super) enum ScopedPatchComparisonError {
     Git(GitError),
+    CoverageUnavailable,
 }
 
 impl From<GitError> for ScopedPatchComparisonError {
@@ -622,9 +623,10 @@ pub(crate) fn scoped_patch_equivalence_with_target_history(
         target_history,
     ) {
         Ok(scoped_patch_comparison) => Ok(scoped_patch_comparison),
-        Err(ScopedPatchComparisonError::Git(GitError::Io(_))) => {
-            Ok(ScopedPatchComparison::Unavailable)
-        },
+        Err(
+            ScopedPatchComparisonError::Git(GitError::Io(_))
+            | ScopedPatchComparisonError::CoverageUnavailable,
+        ) => Ok(ScopedPatchComparison::Unavailable),
         Err(ScopedPatchComparisonError::Git(error)) => Err(error),
     }
 }
@@ -871,37 +873,32 @@ fn shared_history_coverage(
     ) {
         return Ok(ReplayCoverage::NeedsFullHistory);
     }
-    let replay = |base: ScopedReplayBase<'_>| {
-        replay_protected_change(
-            repository_root,
-            base,
-            protected_tip,
-            target,
-            scopes,
-            rename_detection,
-            ScopedReplayConflicts::Reported,
-        )
+    let contained = |base: ScopedReplayBase<'_>| match replay_protected_change(
+        repository_root,
+        base,
+        protected_tip,
+        target,
+        scopes,
+        rename_detection,
+        ScopedReplayConflicts::Reported,
+    )? {
+        ProtectedChangeReplay::Contained => Ok(true),
+        ProtectedChangeReplay::Conflict | ProtectedChangeReplay::Missing => Ok(false),
+        ProtectedChangeReplay::Unavailable => Err(ScopedPatchComparisonError::CoverageUnavailable),
     };
-    if !matches!(
-        replay(ScopedReplayBase::RealMergeBase)?,
-        ProtectedChangeReplay::Contained
-    ) {
+    if !contained(ScopedReplayBase::RealMergeBase)? {
         return Ok(ReplayCoverage::NeedsFullHistory);
     }
-    let Ok(commits) = scoped_commits_off_target_first_parent(
+    let commits = scoped_commits_off_target_first_parent(
         repository_root,
         phase_start_head,
         protected_tip,
         target_history,
         scopes,
-    ) else {
-        return Ok(ReplayCoverage::NeedsFullHistory);
-    };
+    )
+    .map_err(|_| ScopedPatchComparisonError::CoverageUnavailable)?;
     for commit in &commits {
-        if !matches!(
-            replay(ScopedReplayBase::Commit(commit))?,
-            ProtectedChangeReplay::Contained
-        ) {
+        if !contained(ScopedReplayBase::Commit(commit))? {
             return Ok(ReplayCoverage::NeedsFullHistory);
         }
     }
@@ -2291,7 +2288,10 @@ mod tests {
             panicked_read
                 .as_ref()
                 .err()
-                .map(|ScopedPatchComparisonError::Git(error)| error.to_string())
+                .and_then(|error| match error {
+                    ScopedPatchComparisonError::Git(error) => Some(error.to_string()),
+                    ScopedPatchComparisonError::CoverageUnavailable => None,
+                })
                 .as_deref(),
             Some(
                 "scoped patch worker panicked while attempting to read panicking fixture at /repo"

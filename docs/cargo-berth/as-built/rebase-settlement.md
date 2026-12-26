@@ -223,10 +223,12 @@ The check ignores target commits that the protected tip contains.
 It also ignores target merges if that tip contains every parent after the first.
 The remaining commits that brought the work must follow each other.
 The check keeps all commits if none would remain or no protected patch needs a separate copy.
-It also keeps all commits for a rename inside the reservation, a failed commit list or any replay result other than `Contained`.
+It also keeps all commits for a rename inside the reservation or a coverage replay that finds a change or conflict.
 In these cases the check counts scoped holder merges as unmatched work.
 
-The second replay runs only if the check would ignore a commit or merge and found no protected rename.
+Coverage runs only if the check would otherwise ignore a shared target commit or exclude a holder merge from unmatched work.
+It skips protected renames.
+It can run even when the replay from the phase start already reports missing work.
 It costs up to two extra Git processes. `git merge-tree` merges the protected tip into the target without `--merge-base`.
 Git selects the real merge base. `git diff` compares the result with the target across all reservation scopes.
 If this replay returns `Contained`, one `git rev-list --full-history` process lists scoped commits on the holder's branch since the phase start.
@@ -234,13 +236,22 @@ The check uses the existing target log to exclude commits on the target's first-
 It keeps commits from merged branches because the target can retain a copy even after it merges a revert.
 Git replays from each listed commit at a cost of up to two processes per commit.
 The check stops at the first result other than `Contained`.
+If Git fails, exceeds its time limit or gives unreadable output, cargo-berth stores no verdict for that comparison.
+The reservation stays open and the next pass repeats the check.
+For N listed commits, coverage adds up to `2 + 1 + 2N` processes per comparison.
+N has no limit.
+One evaluation can compare the historical candidate and then the current target.
+If each list has N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
+Each comparison can also start one `git rev-list --parents`, even without a copy.
 A conflict that the holder resolved earlier does not by itself make the check keep all commits.
 
-A check that keeps all commits can still accept the work when main immediately copies the other work and misses a line the holder kept or restored.
+A check that keeps all commits can still accept incomplete work.
+Main can immediately copy the other work and miss a line the holder kept or restored.
 One intervening commit can give the same result if the shared main commit also changed a file of the work.
 `resolve --integrated-as` then accepts the state.
 Automatic release keeps the reservation while a merge of the holder's current branch still changes a reserved file.
 After the holder resets its branch to main, automatic release can also accept this state.
+Automatic release can also accept this state when the worktree is at main and the holder deleted or renamed the claim branch or claimed with a detached `HEAD`.
 The reservation then ends, and the commit with the line stays in a saved ref ([Kept commits](worktree-coordination.md#kept-commits)).
 If main itself removed the line while merging the holder, the next merge cannot detect that loss.
 An edit can also escape the comparison when a holder rename makes replay follow another file outside the reservation.
@@ -250,8 +261,13 @@ If another open reservation of the holder covers that path, automatic release ca
 The reservation then ends, and the commit with the edit stays in a saved ref.
 The check can also accept the work if the holder amends a commit to remove a part after main copied that commit.
 In that case the target keeps the removed part.
-Main can take a commit and its revert by fast-forward and then copy the commit again.
+Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff`.
+Main then copies the commit again.
 The replay and the position check accept the text, because main made the last decision.
+Even with all target commits, both release paths can accept text that main copied before the holder removed it in a later commit.
+The copies can follow each other or have one commit between them.
+This can happen without shared history or when one merge on main brought only part of the work.
+If the holder removed a complete file change, a saved ref keeps the commit.
 
 If replay finds no change but the position remains unclear, `separate_paths_position` can locate each file separately.
 It reuses the same history and exclusions. A file with one target commit needs no further read.
@@ -276,7 +292,8 @@ The combined positions must still be consecutive.
 
 New verdicts use `historical_candidate` and `shared_history`.
 Both caches keep the evaluator version and the position rules through compaction.
-Lookup reuses positive verdicts. It retries older refusals once for the same subject and target.
+Lookup reuses positive verdicts.
+It retries a refusal for the same subject and target if the evaluator version or position rules differ from the current rules.
 The new verdict takes precedence in either journal order.
 The target cache also keeps the witness so delayed settlement can release at the historical commit.
 
