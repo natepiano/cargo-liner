@@ -194,6 +194,9 @@ pub(super) const MAX_RECORDS: usize = 256;
 /// The bytes of session records that one search accepts. A search reads at most one byte more,
 /// which shows that the records are larger.
 pub(super) const MAX_SEARCH_BYTES: u64 = 131_072;
+/// A search that reads more bytes than this opens an alert to the owner. An alert to a Claude agent
+/// cannot arrive above `MAX_SEARCH_BYTES`, so it opens at 3/4 of that limit.
+pub(super) const NEAR_LIMIT_BYTES: u64 = MAX_SEARCH_BYTES / 4 * 3;
 /// The parent processes that can have the session record of a command.
 pub(super) const PARENT_STEPS: usize = 32;
 pub(super) const RECORD_EXTENSION: &str = "json";

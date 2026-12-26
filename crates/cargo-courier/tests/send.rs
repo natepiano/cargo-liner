@@ -12,12 +12,16 @@ mod folder;
 mod live_process;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/mark_names.rs"]
+mod mark_names;
 #[path = "support/recorded_machine.rs"]
 mod recorded_machine;
 #[path = "support/recorders.rs"]
 mod recorders;
 #[path = "support/running_command.rs"]
 mod running_command;
+#[path = "support/staff_record.rs"]
+mod staff_record;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 #[path = "support/tree.rs"]
@@ -50,8 +54,13 @@ use machine::Machine;
 use machine::SYSTEMCTL;
 use machine::SYSTEMD_RUN;
 use machine::THERE;
+use mark_names::DIRECT_FAILURES;
+use mark_names::MACHINE_FAILURES;
+use mark_names::SESSION_RECORDS;
 use serde_json::Value;
 use serde_json::json;
+use staff_record::OWNER_DUTY;
+use staff_record::set_duties;
 use temporary_machine::TemporaryMachine;
 use two_machines::Connection;
 use two_machines::SSH;
@@ -237,8 +246,10 @@ fn id_of(time: Duration) -> io::Result<String> {
 }
 
 /// The command that sends the urgent `text` to builder from the conversation of the caller.
-fn urgent(machine: &Machine, text: &str) -> Command {
-    let mut command = machine.command(&["send", "--to", "builder", "--urgent", "--text", text]);
+fn urgent(machine: &Machine, text: &str) -> Command { urgent_to(machine, "builder", text) }
+
+fn urgent_to(machine: &Machine, recipient: &str, text: &str) -> Command {
+    let mut command = machine.command(&["send", "--to", recipient, "--urgent", "--text", text]);
     command.stdin(Stdio::null());
     command
 }
@@ -308,6 +319,20 @@ fn stored(machine: &Machine, mailbox: &str, file: &str) -> io::Result<Value> {
 }
 
 fn read_json(path: &Path) -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) }
+
+/// The names of the marks of the alerts, first those of the recipients.
+fn alert_marks(machine: &Machine) -> io::Result<[Vec<String>; 2]> {
+    let names = |folder: &str| -> io::Result<Vec<String>> {
+        let path = machine.state().join("cargo-courier").join(folder);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        fs::read_dir(path)?
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect()
+    };
+    Ok([names(DIRECT_FAILURES)?, names(MACHINE_FAILURES)?])
+}
 
 /// The one waiting message of the mailbox `mailbox`.
 fn only_message(machine: &Machine, mailbox: &str) -> io::Result<Value> {
@@ -969,9 +994,11 @@ fn a_native_request_above_the_allowance_is_not_sent() -> io::Result<()> {
     let (output, ()) =
         running_command::output_during(command, || peers.submit_large_request(ATTEMPT_READ_BYTES))?;
     let result = SendResult::read(&output)?;
-    assert_eq!(result.outcome, "FAILED", "{result:?}");
-    assert_eq!(result.state.as_deref(), Some("failed"), "{result:?}");
-    assert!(result.detail.contains("0 bytes are left"), "{result:?}");
+    let detail = format!(
+        "the attempt read {ATTEMPT_READ_BYTES} of the {ATTEMPT_READ_BYTES} bytes that it permits \
+         before the write"
+    );
+    result.assert((["FAILED", &detail], [None, Some("failed"), None]));
     peers.assert_no_arrival();
     assert_nothing_stored(&machine)
 }
@@ -1088,6 +1115,121 @@ fn a_direct_message_with_too_many_session_record_bytes_is_a_failure() -> io::Res
     assert!(text.contains("URGENT: second"), "{text}");
     peers.assert_no_arrival();
     assert_nothing_stored(&machine)
+}
+
+#[test]
+fn repeated_failures_of_direct_mail_give_one_alert_and_the_same_result() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    // Without a Courier, no direct message can go. Without an owner, the alert cannot go either.
+    set_duties(&machine, &[("courier", &[])])?;
+    let without_owner = SendResult::read(&urgent(&machine, "private").output()?)?;
+    assert_eq!(without_owner.outcome, "FAILED", "{without_owner:?}");
+    assert_nothing_stored(&machine)?;
+
+    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let result = SendResult::read(&urgent(&machine, "private").output()?)?;
+        assert_eq!(
+            (&result.outcome, &result.detail, &result.state),
+            (
+                &without_owner.outcome,
+                &without_owner.detail,
+                &without_owner.state
+            )
+        );
+        ids.extend(result.id);
+    }
+    let alert = only_message(&machine, READER)?;
+    let body = alert["body"].as_str().unwrap_or_default();
+    let start = format!("The direct message {} to staff:s00000000001 failed", ids[0]);
+    assert!(body.starts_with(&start), "{body}");
+    assert!(!body.contains("private"), "{body}");
+    assert_eq!(alert["priority"], "urgent");
+    assert_eq!(
+        alert_marks(&machine)?,
+        [vec![format!("{BUILDER}.sent")], Vec::new()]
+    );
+
+    set_duties(&machine, &[("courier", &["claude-delivery"])])?;
+    let (result, _) = send_through(&peers, urgent(&machine, "second"), Recording::Written)?;
+    result.assert(RECORDED);
+    assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
+    only_message(&machine, READER)?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_direct_message_prints_its_result_before_the_alert() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    set_duties(&machine, &[("courier", &[]), ("reader", &[OWNER_DUTY])])?;
+    let [result, before_alert] = ["result", "before-alert"].map(|name| machine.root().join(name));
+    // The store of the alert starts a timer. This copies the result that the caller has then.
+    let copy = format!(
+        "while read -r line; do echo \"$line\"; done < '{}' > '{}'\n",
+        result.display(),
+        before_alert.display()
+    );
+    machine.add_recorder(SYSTEMD_RUN, &copy)?;
+    let status = urgent(&machine, "a")
+        .stdout(File::create(&result)?)
+        .status()?;
+    assert_eq!(status.code(), Some(3));
+    only_message(&machine, READER)?;
+    let result = fs::read_to_string(result)?;
+    assert!(result.starts_with("FAILED: "), "{result}");
+    assert_eq!(fs::read_to_string(before_alert)?, result);
+    peers.assert_no_arrival();
+    Ok(())
+}
+
+#[test]
+fn direct_and_stored_mail_share_the_alert_about_the_session_records() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    peers.add_large_records()?;
+    let direct = urgent_to(&machine, "planner", "text");
+    let stored = urgent_from_codex(&machine, "text");
+    for mut command in [direct, stored] {
+        command.output()?;
+        let alert = only_message(&machine, READER)?;
+        let body = alert["body"].as_str().unwrap_or_default();
+        assert!(body.contains(" have more than 131072 bytes. "), "{body}");
+        let marks = vec![format!("{SESSION_RECORDS}.sent")];
+        assert_eq!(alert_marks(&machine)?, [Vec::new(), marks]);
+    }
+
+    // The next pass delivers the stored message and finds small records.
+    peers.remove_large_records()?;
+    let pass = machine.command(&["wake", "--mailbox", BUILDER]);
+    let (delivered, _) =
+        running_command::output_during(pass, || peers.deliver_next(Recording::Written, || {}))?;
+    assert!(delivered.status.success(), "{delivered:?}");
+    assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
+    Ok(())
+}
+
+#[test]
+fn direct_mail_arrives_near_the_limit_of_the_session_records_and_gives_one_alert() -> io::Result<()>
+{
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    peers.add_records_near_limit()?;
+    for text in ["first", "second"] {
+        let (result, _) = send_through(&peers, urgent(&machine, text), Recording::Written)?;
+        result.assert(RECORDED);
+        let alert = only_message(&machine, READER)?;
+        let body = alert["body"].as_str().unwrap_or_default();
+        assert!(body.contains(" The limit is 131072 bytes. "), "{body}");
+        assert!(!body.contains(" more than 131072 bytes"), "{body}");
+        let marks = vec![format!("{SESSION_RECORDS}.sent")];
+        assert_eq!(alert_marks(&machine)?, [Vec::new(), marks]);
+    }
+    Ok(())
 }
 
 #[test]

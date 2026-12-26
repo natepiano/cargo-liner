@@ -42,7 +42,7 @@ pub(super) enum StoredState<T> {
 
 /// Why one of these files was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum StateError {
+pub(crate) enum StateError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error(transparent)]

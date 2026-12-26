@@ -30,12 +30,13 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
 use crate::routing;
+use crate::routing::CurrentConversation;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
 
 /// Why a notice was not sent. Its condition stays open, and a later call tries again.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum NoticeError {
+pub(crate) enum NoticeError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error(transparent)]
@@ -55,12 +56,26 @@ pub(super) enum NoticeError {
 }
 
 /// The agent that gets a notice.
-pub(super) struct Receiver {
+pub(crate) struct Receiver {
     /// The address that always names the mailbox of the agent.
     pub(super) address: Address,
     pub(super) bound:   BoundRecipient,
     pub(super) quiet:   QuietPeriod,
     pub(super) hold:    Hold,
+    pub(super) current: CurrentConversation,
+}
+
+impl Receiver {
+    /// Whether `mailbox` is the mailbox of the agent or of its current conversation.
+    pub(crate) fn has_mailbox(&self, mailbox: &MailboxId) -> bool {
+        let has_conversation = match (mailbox, &self.current) {
+            (MailboxId::Conversation(native_id), CurrentConversation::Known(current)) => {
+                native_id == current
+            },
+            _ => false,
+        };
+        has_conversation || self.address == Address::from(mailbox)
+    }
 }
 
 impl From<Recipient> for Receiver {
@@ -70,26 +85,32 @@ impl From<Recipient> for Receiver {
             bound:   recipient.bound,
             quiet:   recipient.quiet_period,
             hold:    recipient.hold,
+            current: recipient.current,
         }
     }
 }
 
 /// Finds the agent that gets the alerts.
-pub(super) type FindOwner<'a> =
+pub(crate) type FindOwner<'a> =
     dyn Fn(&Settings, &mut Budget) -> Result<Receiver, RoutingError> + 'a;
 
 /// The way of a notice into the mailbox of its receiver. The caller holds no lock.
 #[derive(Clone, Copy)]
-pub(super) struct Notifier<'a> {
+pub(crate) struct Notifier<'a> {
     /// The folder of the mailboxes.
-    pub(super) mailboxes:  &'a Path,
-    pub(super) timers:     &'a Timers,
-    pub(super) find_owner: &'a FindOwner<'a>,
-    pub(super) settings:   &'a Settings,
-    pub(super) now:        Timestamp,
+    pub(crate) mailboxes:  &'a Path,
+    pub(crate) timers:     &'a Timers,
+    pub(crate) find_owner: &'a FindOwner<'a>,
+    pub(crate) settings:   &'a Settings,
+    pub(crate) now:        Timestamp,
 }
 
 impl Notifier<'_> {
+    /// Finds the owner, who gets each alert.
+    pub(crate) fn owner(&self, budget: &mut Budget) -> Result<Receiver, NoticeError> {
+        (self.find_owner)(self.settings, budget).map_err(NoticeError::Owner)
+    }
+
     /// Stores the alert `text` in the mailbox of the owner.
     pub(super) fn alert_owner(
         &self,
@@ -97,13 +118,13 @@ impl Notifier<'_> {
         text: String,
         budget: &mut Budget,
     ) -> Result<(), NoticeError> {
-        let owner = (self.find_owner)(self.settings, budget).map_err(NoticeError::Owner)?;
+        let owner = self.owner(budget)?;
         self.store(owner, (id, Priority::Urgent), text, budget)
     }
 
     /// Stores the notice `text` in the mailbox of `receiver`. A notice that an earlier call stored
     /// has the same ID, and it is no error.
-    pub(super) fn store(
+    pub(crate) fn store(
         &self,
         receiver: Receiver,
         (id, priority): (MessageId, Priority),
@@ -143,7 +164,7 @@ impl Notifier<'_> {
 }
 
 /// The `FindOwner` of the commands: the holder of the duty in `courier.alert.duty`.
-pub(super) fn alert_holder(
+pub(crate) fn alert_holder(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Receiver, RoutingError> {

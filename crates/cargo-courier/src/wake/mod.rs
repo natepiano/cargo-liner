@@ -9,7 +9,7 @@ mod notices;
     reason = "tests should panic on unexpected values"
 )]
 mod notices_tests;
-mod notifier;
+pub(crate) mod notifier;
 pub(crate) mod pass;
 #[cfg(test)]
 #[allow(

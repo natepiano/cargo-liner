@@ -12,6 +12,8 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use self::attempt::Attempt;
+pub(crate) use self::attempt::proof_refusal;
+pub(crate) use self::attempt::read_limit_of_submission;
 pub(crate) use self::batch::Mail;
 pub(super) use self::batch::Selection;
 use super::Mailbox;

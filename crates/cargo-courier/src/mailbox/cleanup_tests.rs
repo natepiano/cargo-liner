@@ -458,6 +458,11 @@ fn a_file_in_the_place_of_a_page_folder_has_the_notice_of_a_damaged_page() {
     assert_eq!(fs::read_to_string(&path).unwrap(), BODY);
     assert_eq!(scene.files(""), files);
     assert_eq!(cleanup_deadline(&scene), Some(end_of(&scene, now)));
+    // The cleanup did its work each time, so its log lines name no failure.
+    assert_eq!(
+        log_tests::results(&log_tests::log_lines(fixture.state_root())),
+        json!([["cleanup", "finished"], ["cleanup", "finished"]])
+    );
 }
 
 #[test]

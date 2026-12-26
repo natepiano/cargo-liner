@@ -121,3 +121,8 @@
 - Name an unknown entry in `tmp/`, `pending/` or `delivery/` of an empty mailbox in `wake`, and return 3. Before, such an entry kept the files with no error.
 - Refuse a symbolic link in the place of `run/` of the state folder in `listen` and in a delivery. The sockets are there without `XDG_RUNTIME_DIR`.
 - Move and remove nothing in the rotation of the log while an entry that is no file has the name of a log file, and name that entry on stderr. The cleanup still removes expired log files. Before, the entry moved, and then the log lost lines.
+- Send one alert to the owner when a direct message fails because of a fault. A confirmed delivery to the recipient ends the condition. The alert does not change the result of `send`.
+- Name the read limit of the attempt in the `FAILED` line of a direct message that stopped near this limit. Before, the line had only the first cause, which is now on stderr.
+- Send one alert to the owner when the files that a delivery must read before its write are too large, for direct mail and for stored mail.
+- Send one alert to the owner when due mail waits 15 minutes and no notice can reach some of its senders. The alert names these senders and the reasons.
+- Send one alert to the owner when a search of the Claude session records reads more than 98,304 bytes, so the alert arrives before the limit of 131,072 bytes stops each delivery.

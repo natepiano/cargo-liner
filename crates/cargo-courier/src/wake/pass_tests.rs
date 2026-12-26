@@ -14,6 +14,7 @@ use super::constants::SYSTEMCTL;
 use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_SUFFIX;
 use super::constants::USER_MANAGER;
+use super::notifier::Notifier;
 use super::notifier::Receiver;
 use super::pass::Pass;
 use super::pass::PassError;
@@ -26,10 +27,14 @@ use crate::address::Address;
 use crate::budget::Budget;
 use crate::budget::tests;
 use crate::config::Settings;
+use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::identity::MailboxId;
+use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
+use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
@@ -48,6 +53,7 @@ use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
 use crate::mailbox::fixture::MAILBOX;
+use crate::mailbox::fixture::SECOND_MAILBOX;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::schedule::DeliveryNoticeState;
 use crate::message::BoundRecipient;
@@ -56,14 +62,26 @@ use crate::message::QuietPeriod;
 use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::routing::CurrentConversation;
 use crate::routing::RoutingError;
+use crate::send::constants::DIRECT_FAILURES_FOLDER;
+use crate::send::constants::MACHINE_FAILURES_FOLDER;
+use crate::send::failure_alert;
+use crate::send::failure_alert::ConditionChange;
+use crate::send::failure_alert::FailureAlerts;
+use crate::send::failure_alert::Listing;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
+use crate::transport::RouteError;
+use crate::transport::SessionRecords;
 use crate::transport::SubmitResult;
 
-const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
+/// The folders with the marks of the alerts about failed deliveries.
+const MARK_FOLDERS: [&str; 2] = [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER];
 /// The staff member that gets the alerts.
 const OWNER: &str = "s0a1b2c3d4e7";
+/// The current conversation of that staff member.
+const OWNER_SESSION: &str = "00000000-0000-4000-8000-000000000007";
 /// A `systemd-run` of `waits_once` waits while this file is in its folder.
 const HELD_FILE: &str = "held";
 /// The next `systemd-run` of `waits_once` changes the name of this file to `HELD_FILE`.
@@ -130,6 +148,7 @@ impl Machine {
             read_recipient,
             find_owner: &find_owner,
             find_sender: &find_sender,
+            failure_alerts: &self.failure_alerts(&scene.settings, now),
             slots: &scene.slots,
             timers: &self.timers,
             used_unit,
@@ -137,6 +156,30 @@ impl Machine {
             now,
         }
         .run(&start)
+    }
+
+    /// The alerts about failed deliveries, with `owner` as the owner and with an empty staff
+    /// record. The marks are in the folder of the mailboxes.
+    pub(super) fn failure_alerts<'a>(
+        &'a self,
+        settings: &'a Settings,
+        now: Timestamp,
+    ) -> FailureAlerts<'a> {
+        FailureAlerts {
+            state_root: self.fixture.root().to_owned(),
+            store: Box::new(move |subject, text, budget| {
+                let notifier = Notifier {
+                    mailboxes: self.fixture.root(),
+                    timers: &self.timers,
+                    find_owner: &|_, _| Ok(owner()),
+                    settings,
+                    now,
+                };
+                failure_alert::alert_owner(&notifier, subject, text, budget)
+            }),
+            find_listing: Box::new(|_, _| Ok(Listing::Unlisted)),
+            settings,
+        }
     }
 
     pub(super) fn calls(&self) -> Vec<String> { fixture::calls(self.programs.path()) }
@@ -150,7 +193,14 @@ pub(super) fn owner() -> Receiver {
         bound:   BoundRecipient::Staff { staff_id },
         quiet:   QuietPeriod::None,
         hold:    Hold::Active,
+        current: CurrentConversation::Known(NativeId::Claude(OWNER_SESSION.to_owned())),
     }
+}
+
+/// The number of marks in each folder of `MARK_FOLDERS`, which can be absent.
+fn marks(machine: &Machine) -> [usize; 2] {
+    MARK_FOLDERS
+        .map(|folder| fs::read_dir(machine.fixture.root().join(folder)).map_or(0, Iterator::count))
 }
 
 /// The messages in the mailbox `name`, which can be absent.
@@ -167,7 +217,7 @@ pub(super) fn messages(machine: &Machine, name: &str) -> Vec<StoredMessage> {
 
 /// The text of each alert in the mailbox of the owner.
 pub(super) fn alerts(machine: &Machine) -> Vec<String> {
-    messages(machine, &format!("staff-{OWNER}"))
+    messages(machine, &format!("{STAFF_MAILBOX_PREFIX}{OWNER}"))
         .into_iter()
         .map(|message| message.body)
         .collect()
@@ -1215,6 +1265,101 @@ fn a_cleanup_follows_the_delivery_and_continues_in_a_pass_at_once() {
     assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 1);
     assert!(scene.schedule()["cleanup_position"].is_null());
     assert_eq!(wake(&scene), Some(end.plus(RESERVATION_WAIT)));
+}
+
+#[test]
+fn large_session_records_give_one_alert_and_stop_no_delivery() {
+    let machine = Machine::new();
+    let mailboxes = [machine.mailbox(), machine.second_mailbox()];
+    let records = |session_records| ScriptedTransport {
+        session_records,
+        ..confirms(1)
+    };
+    for scene in &mailboxes {
+        scene.add_new("body", delivery_tests::arrival());
+        let transport = records(SessionRecords::NearLimit {
+            bytes: 8,
+            limit: 10,
+        });
+        machine.pass(scene, &transport, delivery_tests::due());
+        assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
+        let alerts = alerts(&machine);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].contains(" have 8 bytes. "), "{alerts:?}");
+        assert_eq!(marks(&machine), [0, 1]);
+    }
+
+    let [scene, _] = mailboxes;
+    scene.add_new("body", delivery_tests::due());
+    let later = delivery_tests::due().plus(QUIET);
+    machine.pass(&scene, &records(SessionRecords::Small), later);
+    assert_eq!((alerts(&machine).len(), marks(&machine)), (1, [0, 0]));
+}
+
+#[test]
+fn a_stop_at_the_read_limit_gives_one_alert_until_the_delivery() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    let stops = ScriptedTransport {
+        proof: Proof::ReadLimit,
+        ..ScriptedTransport::new()
+    };
+    let mut now = delivery_tests::due();
+    for _ in 0..2 {
+        machine.pass(&scene, &stops, now);
+        assert_eq!((stops.count(), scene.unclaimed()), (0, 1));
+        let alerts = alerts(&machine);
+        assert_eq!(alerts.len(), 1, "{alerts:?}");
+        assert!(alerts[0].contains(MAILBOX.trim_start_matches(STAFF_MAILBOX_PREFIX)));
+        assert_eq!(marks(&machine), [1, 0]);
+        now = wake(&scene).unwrap();
+    }
+    machine.pass(&scene, &confirms(1), now);
+    assert_eq!(scene.unclaimed(), 0);
+    assert_eq!((alerts(&machine).len(), marks(&machine)), (1, [0, 0]));
+}
+
+#[test]
+fn an_alert_about_the_owner_is_not_stored() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    // The current conversation of the owner waits for the same delivery as the owner.
+    for mailbox in [
+        format!("{STAFF_MAILBOX_PREFIX}{OWNER}"),
+        format!("session-{OWNER_SESSION}"),
+    ] {
+        let mailbox = MailboxId::try_from(mailbox.as_str()).unwrap();
+        let error = RouteError::ReadLimit {
+            allowance: 10,
+            read:      9,
+        };
+        let refused = Ok(Delivered::RouteRefused(error));
+        machine
+            .failure_alerts(&scene.settings, delivery_tests::due())
+            .after_delivery(ConditionChange::after_stored(&mailbox, &refused))
+            .unwrap();
+        assert_eq!((alerts(&machine).len(), marks(&machine)), (0, [0, 0]));
+    }
+}
+
+#[test]
+fn a_cleanup_removes_the_mark_of_a_recipient_that_ended() {
+    let machine = Machine::new();
+    let (scene, second) = (machine.mailbox(), machine.second_mailbox());
+    let stops = ScriptedTransport {
+        proof: Proof::ReadLimit,
+        ..ScriptedTransport::new()
+    };
+    second.add_new("body", delivery_tests::arrival());
+    machine.pass(&second, &stops, delivery_tests::due());
+    scene.add_new("body", delivery_tests::arrival());
+    machine.pass(&scene, &confirms(1), delivery_tests::due());
+    assert_eq!(marks(&machine), [1, 0]);
+
+    let end = cleanup_after(&scene, delivery_tests::due());
+    machine.pass(&scene, &ScriptedTransport::new(), end);
+    assert_eq!(marks(&machine), [0, 0]);
 }
 
 #[test]

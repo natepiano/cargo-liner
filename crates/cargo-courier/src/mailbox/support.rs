@@ -9,7 +9,7 @@ use crate::cli;
 use crate::constants::PROGRAM;
 
 /// The text of `error` and of each error below it.
-pub(super) fn text_with_causes(error: &(dyn error::Error + 'static)) -> String {
+pub(crate) fn text_with_causes(error: &(dyn error::Error + 'static)) -> String {
     let texts: Vec<_> = Chain::new(error).map(ToString::to_string).collect();
     texts.join(": ")
 }

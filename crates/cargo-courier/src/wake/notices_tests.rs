@@ -60,6 +60,11 @@ use crate::transport::SubmitResult;
 /// Two senders of this machine.
 const SESSION: &str = "session:00000000-0000-4000-8000-00000000000a";
 const STAFF: &str = "staff:s0a1b2c3d4e8";
+/// More senders of this machine.
+const THIRD: &str = "session:00000000-0000-4000-8000-00000000000b";
+const FOURTH: &str = "session:00000000-0000-4000-8000-00000000000c";
+/// A sender that the staff record does not have.
+const UNLISTED: &str = "staff:s0a1b2c3d4e9";
 /// The holder of the alert duty.
 const OWNER: &str = "staff:s0a1b2c3d4e7";
 /// A text that is in each message and that no notice can have.
@@ -140,7 +145,8 @@ impl Office {
             route,
             read_recipient,
             find_owner,
-            find_sender: &|address, _, _| Ok(receiver(address)),
+            find_sender: &|address, _, _| find_sender(address),
+            failure_alerts: &self.machine.failure_alerts(&scene.settings, now),
             slots: &scene.slots,
             timers: &self.machine.timers,
             used_unit: None,
@@ -219,13 +225,18 @@ impl Office {
     }
 
     /// Keeps one due message with `transport` and proves that its sender gets one notice, which
-    /// names `cause`.
-    fn assert_one_delay_notice(&self, transport: &ScriptedTransport<'_>, cause: &str) {
+    /// names `cause`. The owner gets `alerts` from the first pass.
+    fn assert_one_delay_notice(
+        &self,
+        transport: &ScriptedTransport<'_>,
+        cause: &str,
+        alerts: usize,
+    ) {
         let message = self.message(SESSION, "body", delivery_tests::arrival());
         self.admit(&message);
         for (seconds, notices) in [(0, 0), (LATE - 1, 0), (LATE, 1), (LATE + 300, 1)] {
             self.pass(transport, delivery_tests::after(seconds));
-            assert_eq!(self.counts(), [notices, 0, 0], "{cause}: {seconds}");
+            assert_eq!(self.counts(), [notices, 0, alerts], "{cause}: {seconds}");
         }
         assert_eq!(self.scene.unclaimed(), 1);
         let notice = self.one_notice(SESSION);
@@ -322,6 +333,14 @@ fn receiver(address: &ReplyAddress) -> Receiver {
         bound,
         ..pass_tests::owner()
     }
+}
+
+/// Finds each sender but `UNLISTED`.
+fn find_sender(address: &ReplyAddress) -> Result<Receiver, RoutingError> {
+    if *address == ReplyAddress::try_from(UNLISTED).unwrap() {
+        return Err(RoutingError::Unknown(UNLISTED.to_owned()));
+    }
+    Ok(receiver(address))
 }
 
 /// Nobody has the alert duty.
@@ -755,9 +774,9 @@ fn a_sender_learns_one_time_that_its_recipient_is_not_live() {
         assert_eq!(
             office.one_notice(SESSION),
             format!(
-                "Message {} from builder to director waits for 15 minutes or more. Cause: the \
-                 recipient is not live. The mailbox keeps the message and tries again. Do not send \
-                 it again.",
+                "Message {} from builder to director waits for {DELAY_MINUTES} minutes or \
+                 more. Cause: the recipient is not live. The mailbox keeps the message and tries \
+                 again. Do not send it again.",
                 first.id
             )
         );
@@ -793,8 +812,136 @@ fn a_sender_learns_one_time_that_its_recipient_is_not_live() {
 }
 
 #[test]
+fn one_alert_names_the_senders_that_no_notice_about_a_delay_can_reach() {
+    let mut office = Office::new();
+    office.scene.recipient.destination = CurrentDestination::None;
+    let [known, mut away, mut no_route, unlisted, unread] =
+        [SESSION, THIRD, STAFF, UNLISTED, FOURTH]
+            .map(|sender| office.message(sender, sender, delivery_tests::arrival()));
+    away.reply_route.as_mut().unwrap().machine = MachineName::try_from("laptop").unwrap();
+    no_route.reply_route = None;
+    let messages = [known, away, no_route, unlisted, unread];
+    for message in &messages {
+        office.admit(message);
+    }
+    let transport = ScriptedTransport::new();
+    office.pass(&transport, delivery_tests::due());
+    fs::write(office.scene.body_file(messages[4].id), "{").unwrap();
+    office.pass(&transport, delivery_tests::after(LATE - 1));
+    assert_eq!(office.counts(), [0, 0, 0]);
+
+    let assert_one_alert = |seconds, senders| {
+        office.pass(&transport, delivery_tests::after(seconds));
+        assert_eq!(office.counts(), [1, 0, 1], "{seconds}");
+        assert_eq!(office.markers().len(), senders, "{seconds}");
+    };
+    assert_one_alert(LATE, 5);
+    let alert = office.one_notice(OWNER);
+    let first = alert.lines().next().unwrap();
+    assert!(
+        first.ends_with(&format!(
+            "waits for {DELAY_MINUTES} minutes or more. Cause: the recipient is not live. The \
+             mailbox keeps the mail and tries again."
+        )),
+        "{alert}"
+    );
+    let mut lines: Vec<_> = alert
+        .lines()
+        .filter(|line| line.contains(NO_NOTICE))
+        .collect();
+    lines.sort_unstable();
+    let mut expected = [
+        "the sender is on the machine `laptop`".to_owned(),
+        "the message has no reply route".to_owned(),
+        RoutingError::Unknown(UNLISTED.to_owned()).to_string(),
+    ]
+    .map(|reason| format!("The sender builder {NO_NOTICE}: {reason}."))
+    .to_vec();
+    expected.push(format!(
+        "The sender {FOURTH} {NO_NOTICE}: the file of the message cannot be read."
+    ));
+    expected.sort_unstable();
+    assert_eq!(lines, expected, "{alert}");
+
+    assert_one_alert(LATE + 300, 5);
+    // A process stopped between the store of the notices and their markers.
+    office.change_schedule(|schedule| schedule["notices"] = json!([]));
+    assert_one_alert(LATE + 600, 5);
+
+    // A sender whose mail is late after the alert gives no second one.
+    let later = delivery_tests::after(LATE + 600);
+    let mut other = office.message(
+        "session:00000000-0000-4000-8000-00000000000d",
+        "later",
+        later,
+    );
+    other.reply_route = None;
+    office.admit(&other);
+    assert_one_alert(2 * LATE + 600, 6);
+}
+
+#[test]
+fn one_route_to_a_sender_is_sufficient_for_all_of_its_late_mail() {
+    let office = Office::new();
+    let [mut no_route, mut away, here] = ["no route", "away", "here"]
+        .map(|body| office.message(SESSION, body, delivery_tests::arrival()));
+    no_route.reply_route = None;
+    away.reply_route.as_mut().unwrap().machine = MachineName::try_from("laptop").unwrap();
+    let messages = [no_route, away, here];
+    for message in &messages {
+        office.admit(message);
+    }
+    let transport = not_live();
+    for (seconds, notices) in [(0, 0), (LATE, 1), (LATE + 300, 1)] {
+        office.pass(&transport, delivery_tests::after(seconds));
+        assert_eq!(office.counts(), [notices, 0, 0], "{seconds}");
+    }
+    let notice = office.one_notice(SESSION);
+    for message in &messages {
+        assert!(notice.contains(&message.id.to_string()), "{notice}");
+    }
+}
+
+#[test]
+fn each_delay_without_a_notice_gives_one_alert_when_an_owner_is_there() {
+    let office = Office::new();
+    let admit = |office: &Office, body, at| {
+        let mut message = office.message(SESSION, body, at);
+        message.reply_route = None;
+        office.admit(&message);
+        message.id
+    };
+    let first = admit(&office, "first", delivery_tests::arrival());
+    let transport = not_live();
+    office.pass(&transport, delivery_tests::due());
+    // The sender is not told while nobody has the alert.
+    let late = delivery_tests::after(LATE);
+    office
+        .pass_of(&office.scene, PassRoute::On(&transport), &no_owner, late)
+        .unwrap();
+    assert_eq!((office.counts(), office.markers()), ([0, 0, 0], Vec::new()));
+    office.pass(&transport, delivery_tests::after(LATE + 300));
+    assert_eq!(
+        (office.counts(), office.markers()),
+        ([0, 0, 1], vec![first])
+    );
+
+    // The recipient is live for some time, and then a new delay starts.
+    let back = delivery_tests::after(LATE + 600);
+    office.pass(&confirms(), back);
+    assert_eq!(office.scene.unclaimed(), 0);
+    admit(&office, "second", back);
+    let due = back.plus(QUIET);
+    for (seconds, alerts) in [(0, 1), (LATE - 1, 1), (LATE, 2), (LATE + 300, 2)] {
+        office.pass(&transport, due.plus(Duration::from_secs(seconds)));
+        assert_eq!(office.counts(), [0, 0, alerts], "{seconds}");
+    }
+}
+
+#[test]
 fn each_cause_that_keeps_due_mail_gives_one_notice_with_its_text() {
     let later = SubmitResult::Later(delivery_tests::due());
+    // The owner gets an alert only when the files of the delivery are too large.
     let cases = [
         // The proof reads all bytes of the attempt.
         (
@@ -803,6 +950,7 @@ fn each_cause_that_keeps_due_mail_gives_one_notice_with_its_text() {
                 ..ScriptedTransport::new()
             },
             "bytes left",
+            1,
         ),
         (
             ScriptedTransport {
@@ -810,6 +958,7 @@ fn each_cause_that_keeps_due_mail_gives_one_notice_with_its_text() {
                 ..ScriptedTransport::new()
             },
             "bytes that it permits before the write",
+            1,
         ),
         (
             ScriptedTransport {
@@ -817,21 +966,23 @@ fn each_cause_that_keeps_due_mail_gives_one_notice_with_its_text() {
                 ..ScriptedTransport::new()
             },
             "no server is proved to own the conversation",
+            0,
         ),
         (
             ScriptedTransport::with(&vec![later; 4], &[]),
             "the send limit of the recipient is reached",
+            0,
         ),
     ];
-    for (transport, cause) in cases {
+    for (transport, cause, alerts) in cases {
         let office = Office::new();
-        office.assert_one_delay_notice(&transport, cause);
+        office.assert_one_delay_notice(&transport, cause, alerts);
         assert_eq!(transport.count(), 0, "{cause}");
     }
 
     let office = Office::new();
     let _slots = office.scene.take_slots();
-    office.assert_one_delay_notice(&ScriptedTransport::new(), "each slot is in use");
+    office.assert_one_delay_notice(&ScriptedTransport::new(), "each slot is in use", 0);
 }
 
 #[test]
@@ -892,6 +1043,7 @@ fn a_delivery_of_other_mail_keeps_the_delay_of_a_retry_that_waits() {
     // The first retry finds the cause, and the next ones wait for the repair interval.
     let start = office.scene.settings.delivery.retry_delays[0].as_secs();
     let interval = office.scene.settings.repair_interval.as_secs();
+    let mut alerts = 0;
     for round in 0..=2 * LATE / interval {
         let seconds = start + round * interval;
         let too_large = ScriptedTransport {
@@ -900,7 +1052,9 @@ fn a_delivery_of_other_mail_keeps_the_delay_of_a_retry_that_waits() {
         };
         office.pass(&too_large, delivery_tests::after(seconds));
         let notices = usize::from(seconds >= start + LATE);
-        assert_eq!(office.counts(), [notices, 0, 0], "{seconds}");
+        // The delivery of the other mail ends the alert, so the next try gives a new one.
+        alerts += 1;
+        assert_eq!(office.counts(), [notices, 0, alerts], "{seconds}");
 
         // This pass delivers other mail between two tries of the retry.
         let between = delivery_tests::after(seconds + 60);
@@ -908,7 +1062,7 @@ fn a_delivery_of_other_mail_keeps_the_delay_of_a_retry_that_waits() {
         let live = confirms();
         office.pass(&live, between);
         assert_eq!(live.count(), 1, "{seconds}");
-        assert_eq!(office.counts(), [notices, 0, 0], "{seconds}");
+        assert_eq!(office.counts(), [notices, 0, alerts], "{seconds}");
         assert_eq!(
             office.scene.schedule()["delay"]["since"],
             json!(delivery_tests::after(start))
@@ -1207,10 +1361,15 @@ fn a_prompt_gives_the_notice_about_a_delay_a_later_time() {
 fn mail_whose_delivery_nobody_expects_gives_no_notice_about_a_delay() {
     let transport = ScriptedTransport::new();
     let on = PassRoute::On(&transport);
-    let cases: [(Hold, PassRoute<'_>, Change, &str); 4] = [
+    // No notice can reach the sender of this message.
+    let no_route: Change = |message| message.reply_route = None;
+    let cases: [(Hold, PassRoute<'_>, Change, &str); 7] = [
         (Hold::Paused, on, |_| (), "not_delayed"),
         (Hold::Exited, on, |_| (), "not_delayed"),
         (Hold::Active, PassRoute::Off, |_| (), "not_delayed"),
+        (Hold::Paused, on, no_route, "not_delayed"),
+        (Hold::Exited, on, no_route, "not_delayed"),
+        (Hold::Active, PassRoute::Off, no_route, "not_delayed"),
         // The mail of the delivery service waits also for an absent recipient.
         (
             Hold::Active,

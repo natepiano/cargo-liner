@@ -15,6 +15,9 @@ const LARGE_RECORD_BYTES: usize = 4_096;
 /// These records alone have 131,072 bytes, the limit of one search. The records of the two
 /// conversations bring the sum above it.
 const LARGE_RECORDS: usize = 32;
+/// These records and the records of the two conversations have more than 98,304 bytes, where the
+/// alert opens, and fewer than the limit of one search.
+const RECORDS_NEAR_LIMIT: usize = 26;
 
 impl ClaudePeers<'_> {
     /// Delivers the next request and gives the text that arrived. The transcript of the recipient
@@ -35,21 +38,29 @@ impl ClaudePeers<'_> {
 
     /// Adds valid session records of other conversations. All records together are then above the
     /// limit of one search.
-    pub(crate) fn add_large_records(&self) -> io::Result<()> {
+    pub(crate) fn add_large_records(&self) -> io::Result<()> { self.write_records(LARGE_RECORDS) }
+
+    /// Adds fewer of these records, so that one search still reads each record.
+    pub(crate) fn add_records_near_limit(&self) -> io::Result<()> {
+        self.write_records(RECORDS_NEAR_LIMIT)
+    }
+
+    fn write_records(&self, count: usize) -> io::Result<()> {
         let record = json!({ "pid": 1, "sessionId": "other", "procStart": "1" }).to_string();
         // The spaces do not change the value of the record.
         let record = format!("{record:<LARGE_RECORD_BYTES$}");
-        self.large_records()
+        self.large_records(count)
             .try_for_each(|path| fs::write(path, &record))
     }
 
     pub(crate) fn remove_large_records(&self) -> io::Result<()> {
-        self.large_records().try_for_each(fs::remove_file)
+        self.large_records(LARGE_RECORDS)
+            .try_for_each(fs::remove_file)
     }
 
-    fn large_records(&self) -> impl Iterator<Item = PathBuf> {
+    fn large_records(&self, count: usize) -> impl Iterator<Item = PathBuf> {
         let sessions = self.scene.sessions();
-        (0..LARGE_RECORDS).map(move |number| sessions.join(format!("other-{number}.json")))
+        (0..count).map(move |number| sessions.join(format!("other-{number}.json")))
     }
 
     /// Stops the test when a message waits at the recipient.

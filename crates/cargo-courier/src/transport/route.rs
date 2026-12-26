@@ -19,6 +19,23 @@ use crate::identity::NativeId;
 use crate::identity::StaffId;
 use crate::message::BoundRecipient;
 
+/// The size of the session records in the largest search of a delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRecords {
+    /// No search was complete, so nothing is known about the size.
+    NotSearched,
+    Small,
+    /// Each delivery still works, but few more sessions can start.
+    NearLimit {
+        bytes: u64,
+        limit: u64,
+    },
+    /// No message can go to an agent of the family. The search stopped, so the size is not known.
+    AboveLimit {
+        limit: u64,
+    },
+}
+
 /// The route to the conversations of one agent family.
 pub(crate) trait Transport {
     /// Proves the route to the recipient and saves the receipt cursor. Writes nothing to the
@@ -51,6 +68,9 @@ pub(crate) trait Transport {
         submission: &Submission,
         budget: &mut Budget,
     ) -> ReceiptCheck;
+
+    /// Takes the size of the session records in the largest search since the last call.
+    fn take_session_records(&self) -> SessionRecords { SessionRecords::NotSearched }
 }
 
 /// The conversation that a delivery is for.

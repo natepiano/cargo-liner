@@ -50,6 +50,7 @@ use crate::constants::RECEIVE;
 use crate::mailbox::SCHEDULE_FILE;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
+use crate::transport::RouteError;
 
 /// Gives an error when a command does not stop at its limit.
 type Proof = fn(&Attempt) -> Result<(), StepError>;
@@ -415,13 +416,17 @@ fn http_length(attempt: &Attempt) -> Result<(), StepError> {
 /// An input of the Courier that is larger than the allowance of `send`.
 fn native_request(attempt: &Attempt) -> Result<(), StepError> {
     let peers = attempt.peers()?;
-    let length =
-        usize::try_from(attempt.settings().delivery.read_bytes).map_err(io::Error::other)?;
+    let allowance = attempt.settings().delivery.read_bytes;
+    let length = usize::try_from(allowance).map_err(io::Error::other)?;
     let command = claude_scenarios::direct(attempt, SEND, SHORT_TEXT);
     let (output, ()) = peers::output_during(command, || peers.submit_large_request(length))?;
     step::require_result(SEND, &output, Outcome::Failed, DeliveryState::Failed)?;
     let text = String::from_utf8_lossy(&output.stdout);
-    step::require(text.contains(NO_BYTES_LEFT), SEND, &text)?;
+    let read_limit = RouteError::ReadLimit {
+        allowance,
+        read: allowance,
+    };
+    step::require(text.contains(&read_limit.to_string()), SEND, &text)?;
     peers.require_no_arrival()?;
     peers.finish()?;
     Ok(())
