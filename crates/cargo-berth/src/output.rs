@@ -23,6 +23,7 @@ use serde_json::Error;
 use serde_json::Map;
 use serde_json::Value;
 
+use crate::alert;
 use crate::alert::Alert;
 use crate::alert::AlertRouting;
 use crate::answer;
@@ -5015,7 +5016,7 @@ impl OutputEnvelope {
             ) => PostToolUseRendering::Feedback {
                 summary: "cargo-berth could not select one active reservation for first-touch attribution."
                     .to_owned(),
-                detail:  format!("DRIFT ATTRIBUTION REQUIRED: {}", self.message),
+                detail:  attribution_required_line(&self.message),
                 effect:  FeedbackEffect::stop(StopCause::AttributionRequired),
             },
             OutputFacts::NoFacts if matches!(self.status, OutputStatus::Unconfigured) => {
@@ -5423,8 +5424,9 @@ fn untold_incursion_blocks(
 /// tells the reader a footprint grew on the invocation that refused to grow it. Front ends
 /// publish these blocks and never parse `message`, so the summary is the whole of what the
 /// reader is told. It leads because a refusal is a stop, which is the order
-/// `post_tool_use_feedback` and the board's own notices already rank in. A collision is also a
-/// stop, so its block comes next. An unreadable phase start is a notice, so its block is last.
+/// `post_tool_use_feedback` and the board's own notices already rank in. A collision and an
+/// ambiguous attribution are also stops, so their block comes next. An unreadable phase start is a
+/// notice, so its block is last.
 fn drift_non_incursion_presentation(
     report: &DriftReport,
     alerts: &[Alert],
@@ -5442,11 +5444,19 @@ fn drift_non_incursion_presentation(
             &refusal,
         ));
     }
-    let collisions = collision_details(report);
-    if !collisions.is_empty() {
+    let mut stops = collision_details(report);
+    if matches!(
+        report.path_attribution,
+        DriftPathAttributionOutcome::Ambiguous { .. }
+    ) {
+        stops.push(attribution_required_line(&drift_path_attribution_message(
+            &report.path_attribution,
+        )));
+    }
+    if !stops.is_empty() {
         blocks.push(presentation::engine_message_block(
             IMMEDIATE_STOP_SUMMARY,
-            &collisions.join("\n"),
+            &stops.join("\n"),
         ));
     }
     match (
@@ -5992,10 +6002,11 @@ fn with_waiting_proofs(mut message: String, conflicts: &[ReservationConflict]) -
         match conflict.integration_proof {
             IntegrationProofState::NotNeeded => {},
             IntegrationProofState::Waits => {
-                let reservation_id = conflict.reservation_id;
+                let reservation_id = conflict.reservation_id.to_string();
                 let _ = write!(
                     message,
-                    "\n\nThe proof of reservation {reservation_id} waits. When the integration target has its work, run `cargo-berth release {reservation_id}`. That command ends the reservation, or it tells why the reservation stays open."
+                    "\n\nThe proof of reservation {reservation_id} waits. When the integration target has its work, {}",
+                    alert::waiting_proof_step(&reservation_id)
                 );
             },
         }
@@ -6514,15 +6525,17 @@ fn append_live_path_attribution_rendering(
         DriftPathAttributionOutcome::Ambiguous { .. } => {
             feedback_lines.state(
                 attribution.fact_effect(),
-                format!(
-                    "DRIFT ATTRIBUTION REQUIRED: {}",
-                    drift_path_attribution_message(attribution)
-                ),
+                attribution_required_line(&drift_path_attribution_message(attribution)),
             );
         },
         DriftPathAttributionOutcome::NotNeeded | DriftPathAttributionOutcome::Attributed { .. } => {
         },
     }
+}
+
+/// State that the caller must choose one of several reservations for the changed paths.
+fn attribution_required_line(message: &str) -> String {
+    format!("{}{message}", DriftCondition::AttributionRequired.label())
 }
 
 /// The strongest drift effect an observation's own results carry, ranked as the prefix reports it.
@@ -6601,7 +6614,8 @@ impl<'report> DriftCondition<'report> {
         }
     }
 
-    /// The label the engine message is stated under when no line of its own names the condition.
+    /// The label before the engine message when no line of its own names the condition. Each line
+    /// of `attribution_required_line` also starts with its label.
     const fn label(&self) -> &'static str {
         match self {
             Self::UnprotectedIncursion => "POST-WRITE INCURSION: nothing was reserved. ",
@@ -7688,6 +7702,49 @@ mod tests {
                 {"summary": IMMEDIATE_STOP_SUMMARY, "detail": collision_line},
                 {"summary": unreadable_line, "detail": unreadable_line}
             ])
+        );
+        Ok(())
+    }
+
+    /// The hook states the same line. The status and the message state the incursion.
+    #[test]
+    fn the_presentation_beside_an_incursion_names_an_ambiguous_attribution()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let ambiguous =
+            test_support::ambiguous_attribution([ReservationId::new(), ReservationId::new()]);
+        let incident_id = IncursionIncidentId::new();
+        let entered = incursion(ReservationId::new(), &[incident_id]);
+        let collided = test_support::collision(ReservationId::new(), ReservationId::new());
+        let (collision_line, _) =
+            stated(checked_drift(&json!([collided]))?.post_tool_use_rendering())?;
+        let beside_incursion = |results: &Value| {
+            test_support::permitted_report(&ambiguous, results).map(test_support::drift_envelope)
+        };
+        let output = beside_incursion(&json!([entered]))?;
+        let (attribution_line, effect) =
+            stated(Ok(output.post_tool_use_rendering_without_live_incursions()))?;
+        assert_eq!(effect, FeedbackEffect::stop(StopCause::AttributionRequired));
+
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "incursion");
+        assert!(
+            envelope["message"]
+                .to_string()
+                .contains(&incident_id.to_string()),
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["presentation"]["blocks"],
+            json!([{"summary": IMMEDIATE_STOP_SUMMARY, "detail": attribution_line}])
+        );
+
+        let envelope = serde_json::to_value(beside_incursion(&json!([entered, collided]))?)?;
+        assert_eq!(
+            envelope["presentation"]["blocks"],
+            json!([{
+                "summary": IMMEDIATE_STOP_SUMMARY,
+                "detail": format!("{collision_line}\n{attribution_line}")
+            }])
         );
         Ok(())
     }

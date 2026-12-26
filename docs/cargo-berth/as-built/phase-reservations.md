@@ -213,7 +213,7 @@ Without `--reservation`, a permissive claim opens a new reservation and an ordin
 - One holder: `Reservation <H> (coordination run <run>) on <branch> (<source>, <purpose>) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry.`
 - Several holders: `<n> reservations hold paths that overlap the requested paths: reservation <H> (coordination run <run>) on <branch> (<source>, <purpose>); …; reduce the requested scopes or coordinate with the holders, then retry.` Entries are joined by `; `.
 
-A blocked `claim` adds one paragraph for each holder with a saved checkpoint that did not land (`with_waiting_proofs`, `IntegrationProofState::Waits`): "The proof of reservation <H> waits. When the integration target has its work, run `cargo-berth release <H>`. That command ends the reservation, or it tells why the reservation stays open." A `check` does not have this paragraph, and no JSON field has the state.
+A blocked `claim` adds one paragraph for each holder with a saved checkpoint that did not land (`with_waiting_proofs`, `IntegrationProofState::Waits`): "The proof of reservation <H> waits. When the integration target has its work, run `cargo-berth release <H>`. That command ends the reservation, or it tells why the reservation stays open." `waiting_proof_step` (`src/alert.rs`) gives the command, also to the `target_uncovered` alert. A `check` does not have this paragraph, and no JSON field has the state.
 
 `ReservationConflict.holder_run_id` supplies the run. The README's collision example carries the same text.
 
