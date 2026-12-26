@@ -73,7 +73,7 @@ pub(crate) struct DriftReport {
     /// beside them rather than in place of them: a refused run's report still states every
     /// consequence the commit had, and states the refusal too.
     pub(crate) scope_acquisition: DriftScopeAcquisition,
-    /// The files that commits before `HEAD` changed and no reservation holds.
+    /// Files that a commit before `HEAD` changed and no open reservation declares.
     ///
     /// Only the message names them. They are no effect, and they stop no run.
     #[serde(skip)]
