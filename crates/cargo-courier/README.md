@@ -283,14 +283,30 @@ These causes are no fault and give no alert:
 - the limit of messages to the recipient is reached
 - the message is a notice or an alert of the delivery service
 
-A recipient gets one alert, and a later failure of a direct message to it gives no other one. A confirmed delivery to this recipient ends the condition, also a delivery of stored mail. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
+A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A confirmed delivery of stored mail ends it too. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
 Direct mail and stored mail both give the alert about files that are too large, and they share the one alert of the recipient. The alert has the cause with its numbers.
-An alert about a delivery to the owner is not stored, because it would wait for the same delivery.
+An alert about a delivery to the owner is stored too. It waits in `pending/` of the owner until a delivery there works, and a failure of its own delivery gives no second alert.
 
 One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
 An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
-These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert, and it ends after that. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
+These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. All alerts of one `send` then have 1.5 seconds together, and the command ends. An alert that has no file at the end of this time is not stored. When another command then holds the mailbox of the owner, the removal of this alert can take 5 seconds more. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
+
+### Files that another program can read
+
+Another program can read the messages that wait in the state folder. These facts stay the same in each version:
+
+- Each `mailboxes/<mailbox>/pending/<message ID>.json` is one message. The mailbox of a staff member is `staff-<staff ID>`. The file stays until the proof that the recipient has the message, so the file of a `failed` or `uncertain` message stays too. After a stop of a command, the file can stay for a short time after this proof.
+- A damaged file stays in `pending/` or goes to `damaged/` in the same mailbox. Thus a reader must continue after a file that it cannot read.
+- `from.identity` of a notice and of an alert is `{"kind":"unavailable","reason":"service_notice"}`.
+- `sent_at` is the time of the message in UTC, for example `2026-02-28T10:15:00.000000Z`.
+- `priority` is `urgent` for an alert and `routine` for a notice. So `from.identity` and `priority` together show an alert to the owner.
+- Each `mailboxes/<mailbox>/delivery/<delivery ID>.json` is one claim. `messages` has the IDs of the messages that this delivery takes.
+- When the `state` of a claim is `rejected` and `retry_at` is `null`, its messages are not sent again. With a time in `retry_at`, they are sent again.
+- The messages of an `uncertain` claim are not sent again while the claim has this state. In a rare case, a later proof that the recipient did not get them changes the state to `rejected`. So a reader must read the claim again at each check.
+- A damaged claim stays in `delivery/`, and its messages are not sent again.
+
+Only `cargo-courier` changes these files.
 
 ## `repair`
 
@@ -374,10 +390,9 @@ The service needs the same `PATH` and the same variables for the folders as the 
 ```sh
 systemctl --user daemon-reload
 systemctl --user enable --now --no-reload cargo-courier-restore.timer
-loginctl enable-linger
 ```
 
-The second command starts the timer now and at each start of the user manager. The third one starts the user manager at each boot, also when the user does not log in.
+The second command starts the timer now and at each start of the user manager. After a boot, the user manager starts at the first login of the user, so the timer starts then too. If agents run before that login, also run `loginctl enable-linger`. The user manager then starts at each boot.
 To remove the units, run `systemctl --user disable --now --no-reload cargo-courier-restore.timer`, remove both files, and run `systemctl --user daemon-reload`.
 Without `--no-reload`, `enable` and `disable` each reload the user manager one more time. With it, `systemctl` can print the warning that a unit file changed on disk until the next reload. You can ignore this warning here.
 

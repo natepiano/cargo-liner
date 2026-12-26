@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::fs;
+use std::path::Path;
 use std::path::PathBuf;
 use std::slice;
 use std::time::Duration;
@@ -352,6 +353,19 @@ fn confirms() -> ScriptedTransport<'static> {
     ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
 }
 
+/// The one record in `folder`. Its file has the name of the ID in the field `id`.
+fn only_record(folder: &Path, id: &str) -> Value {
+    let files: Vec<_> = fs::read_dir(folder)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    let record: Value = serde_json::from_slice(&fs::read(&files[0]).unwrap()).unwrap();
+    let name = format!("{}.json", record[id].as_str().unwrap());
+    assert!(files[0].ends_with(&name), "{files:?}");
+    record
+}
+
 /// A transport that finds no live conversation.
 fn not_live() -> ScriptedTransport<'static> {
     ScriptedTransport {
@@ -420,6 +434,65 @@ fn a_delivery_without_proof_gives_one_notice_to_each_sender_and_one_alert() {
             ([1, 1, 1], vec!["sent".to_owned()])
         );
     }
+}
+
+/// Another program reads these files, so each text here is a contract with it.
+#[test]
+fn another_program_can_find_the_alerts_that_wait_for_their_receipt() {
+    let office = Office::new();
+    office.admit(&office.message(SESSION, "body", delivery_tests::arrival()));
+    let transport = ScriptedTransport::new();
+    let now = office.end_delivery(&transport);
+    office.pass(&transport, now);
+
+    let state = office.machine.fixture.root().parent().unwrap();
+    assert_eq!(fixture::damaged_folder(state), state.join("damaged"));
+    for (mailbox, priority) in [
+        ("staff-s0a1b2c3d4e7", "urgent"),
+        ("session-00000000-0000-4000-8000-00000000000a", "routine"),
+    ] {
+        let pending = state.join("mailboxes").join(mailbox).join("pending");
+        let message = only_record(&pending, "id");
+        assert_eq!(
+            message["from"]["identity"],
+            json!({ "kind": "unavailable", "reason": "service_notice" })
+        );
+        assert_eq!(message["priority"], priority);
+        assert_eq!(message["sent_at"], "2026-02-28T10:30:00.000000Z");
+    }
+}
+
+/// Another program reads these files, so each text here is a contract with it.
+#[test]
+fn another_program_can_find_the_mail_that_is_not_sent_again() {
+    let stored_claim = |office: &Office, message: &StoredMessage| {
+        let claim = only_record(&office.folder().join("delivery"), "delivery");
+        assert_eq!(claim["messages"], json!([message.id]));
+        let stored = only_record(&office.folder().join("pending"), "id");
+        assert_eq!(stored["id"], json!(message.id));
+        claim
+    };
+    let cases: [(&[SubmitResult], &str); 2] = [(&[], "uncertain"), (&[REFUSED], "rejected")];
+    for (submits, state) in cases {
+        let mut office = Office::new();
+        office.scene.settings.delivery.retry_delays = Vec::new();
+        let message = office.message(SESSION, "body", delivery_tests::arrival());
+        office.admit(&message);
+        office.end_delivery(&ScriptedTransport::with(submits, &[]));
+        let claim = stored_claim(&office, &message);
+        assert_eq!(claim["state"], state);
+        assert_eq!(claim.get("retry_at"), Some(&Value::Null), "{claim}");
+    }
+
+    // With one more try, the claim has the time of this try.
+    let office = Office::new();
+    let message = office.message(SESSION, "body", delivery_tests::arrival());
+    office.admit(&message);
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    office.pass(&transport, delivery_tests::due());
+    let claim = stored_claim(&office, &message);
+    assert_eq!(claim["state"], "rejected");
+    assert!(claim["retry_at"].is_string(), "{claim}");
 }
 
 #[test]
