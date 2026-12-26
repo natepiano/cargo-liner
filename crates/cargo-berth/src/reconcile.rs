@@ -45,7 +45,6 @@ use crate::edge::SuccessorLanding;
 use crate::edge::TargetObservation;
 use crate::gate;
 use crate::gate::ProposedTargetMove;
-use crate::gate::RemovedCommits;
 use crate::gate::RewriteCreatedCommits;
 use crate::gate::permit;
 use crate::gate::permit::CompletedRewriteSubject;
@@ -76,6 +75,8 @@ use crate::git::Reachability;
 use crate::git::ReservationRetentionRefRepair;
 use crate::git::ResolvedBatchCommitCandidates;
 use crate::git::RetentionMaintenance;
+use crate::git::RewriteJudgmentHistory;
+use crate::git::RewritePhaseRange;
 use crate::git::ScopedPatchComparison;
 use crate::git::ScopedPatchTargetHistory;
 use crate::git::WorktreeOperation;
@@ -2914,11 +2915,15 @@ enum RewriteProjectionError {
 
 impl RewriteReconciliationPreflight {
     /// Keep the commits of a judged phase for [`unmoved_rewritten_commits`].
-    fn record_phase_commits(&mut self, reservation_id: ReservationId, phase: &[GitObjectId]) {
+    fn record_phase_commits(
+        &mut self,
+        reservation_id: ReservationId,
+        phase: impl IntoIterator<Item = GitObjectId>,
+    ) {
         self.phase_commits
             .entry(reservation_id)
             .or_default()
-            .extend(phase.iter().cloned());
+            .extend(phase);
     }
 
     /// Retain nominated destinations without claiming that their protected contents match.
@@ -3092,18 +3097,21 @@ fn read_rewrite_preflight(
         .filter(|marker| rewrite_is_ready(marker))
         .cloned()
         .collect::<Vec<_>>();
+    let mut reservations = read_reservations()?;
+    let judgment_history =
+        rewrite_judgment_history(repository.repository_root(), &markers, &reservations);
     let mut rewrites = markers
         .iter()
         .enumerate()
         .map(|(position, marker)| PendingRewrite {
-            marker:    marker.clone(),
+            judgment_history: &judgment_history,
+            marker:           marker.clone(),
             // Unavailable first-parent histories defer affected subjects, not unrelated markers.
-            histories: rewritten_tip_histories(repository.repository_root(), marker)
+            histories:        rewritten_tip_histories(repository.repository_root(), marker)
                 .unwrap_or_default(),
-            others:    OtherRewrites::around(&markers, position),
+            others:           OtherRewrites::around(&markers, position),
         })
         .collect::<Vec<_>>();
-    let mut reservations = read_reservations()?;
     let requested_then_others: [Vec<ReservationId>; 2] = reservations
         .iter()
         .map(Reservation::id)
@@ -3158,10 +3166,11 @@ fn rewrite_is_ready(marker: &PendingBranchRewriteMarker) -> bool {
 /// new commit then needs its ref first. `markers` has also the rewrites that this pass cannot
 /// judge: those of a rebase in progress, and those with a history that Git cannot read.
 ///
-/// A marker belongs to a reservation if it rewrites a commit of [`known_phase_commits`] or a new
-/// commit of an earlier marker. The last such pair has the newest commit, also when the rewrite
-/// dropped the last protected commit.
-/// `mapped` has the commit of each judged rewrite, which can be above that pair after a split.
+/// A marker belongs to a reservation if it rewrites a commit from
+/// [`git::RewritePhase::known_commits`] or a new commit of an earlier marker.
+/// The last such pair has the newest commit, also when the rewrite dropped the last protected
+/// commit. `mapped` has the commit of each judged rewrite, which can be above that pair after a
+/// split.
 fn unmoved_rewritten_commits(
     repository_root: &Path,
     markers: &[PendingBranchRewriteMarker],
@@ -3172,18 +3181,29 @@ fn unmoved_rewritten_commits(
     let mut unmoved = Vec::new();
     // An earlier pass can have written the ref of a refused rewrite and deleted its marker.
     let held = git::held_commits(repository_root).unwrap_or_default();
+    let mut outstanding = Vec::new();
+    let mut phases = Vec::new();
     for reservation in reservations.iter() {
         let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
             continue;
         };
         let id = reservation.id();
-        let mut known = known_phase_commits(
-            repository_root,
-            reservation,
-            protected_tip,
-            held.get(&id),
+        let tips = reservation
+            .replaced_protected_tips()
+            .iter()
+            .chain([protected_tip])
+            .map(AsRef::as_ref)
+            .chain(held.get(&id).into_iter().flat_map(HeldCommits::commits));
+        outstanding.push((id, protected_tip));
+        phases.push(git::RewritePhase::new(
+            reservation.phase_start_head().as_ref(),
+            tips,
             phase_commits.remove(&id).unwrap_or_default(),
-        );
+        ));
+    }
+    git::RewritePhase::read_all(repository_root, &mut phases);
+    for ((id, protected_tip), phase) in outstanding.into_iter().zip(phases) {
+        let mut known = phase.known_commits();
         let mut newest = mapped
             .iter()
             .filter(|(mapped_id, _)| *mapped_id == id)
@@ -3222,51 +3242,72 @@ fn unmoved_rewritten_commits(
     unmoved
 }
 
-/// The commits of each phase that `reservation` protects or protected before a rewrite, and those
-/// of the commits that its refs hold.
-///
-/// `judged` has the commits that this pass already read. An earlier pass can have moved the
-/// checkpoint, or this pass could not judge a rewrite. Git then reads the missing phases one time.
-/// If that read fails, only the recorded tips and the held commits are known.
-///
-/// The result can also have commits of a different phase of the same worktree. For example, a held
-/// HEAD can be above this phase. A new commit of the other phase then gets one more ref.
-fn known_phase_commits(
-    repository_root: &Path,
-    reservation: &Reservation,
-    protected_tip: &ProtectedReservationTip,
-    held: Option<&HeldCommits>,
-    judged: HashSet<GitObjectId>,
-) -> HashSet<GitObjectId> {
-    let mut known = judged;
-    let unread = reservation
-        .replaced_protected_tips()
-        .iter()
-        .chain([protected_tip])
-        .map(AsRef::as_ref)
-        .chain(held.into_iter().flat_map(HeldCommits::commits))
-        .filter(|tip| !known.contains(*tip))
-        .collect::<Vec<&GitObjectId>>();
-    if unread.is_empty() {
-        return known;
+/// Read the checkpoints that need a judgment for at least one ready marker.
+fn rewrite_judgment_history(
+    root: &Path,
+    markers: &[PendingBranchRewriteMarker],
+    reservations: &RetainedReservationSet,
+) -> RewriteJudgmentHistory {
+    let mut ranges = Vec::new();
+    for reservation in reservations.iter() {
+        if let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle()
+            && markers
+                .iter()
+                .any(|marker| !rewrite_subject_is_complete(marker, reservation))
+        {
+            ranges.push((
+                reservation.phase_start_head().as_ref(),
+                protected_tip.as_ref(),
+            ));
+        }
     }
-    let read = gate::rewrite_commits_after(
-        repository_root,
-        &unread,
-        reservation.phase_start_head().as_ref(),
-        RemovedCommits::Omitted,
-    )
-    .unwrap_or_default();
-    known.extend(unread.into_iter().cloned().chain(read));
-    known
+    git::RewriteJudgmentHistory::read(root, &ranges)
 }
 
 /// A marker that is ready for import, with the histories that all its reservations use.
-struct PendingRewrite {
-    marker:    PendingBranchRewriteMarker,
+struct PendingRewrite<'history> {
+    judgment_history: &'history RewriteJudgmentHistory,
+    marker:           PendingBranchRewriteMarker,
     /// Empty when Git cannot read them.
-    histories: Vec<RewrittenTipHistory>,
-    others:    OtherRewrites,
+    histories:        Vec<RewrittenTipHistory>,
+    others:           OtherRewrites,
+}
+
+impl PendingRewrite<'_> {
+    /// Only a possible match needs the order that Git gives to `map_phase_interval`.
+    fn candidate(
+        &self,
+        root: &Path,
+        reservation: &Reservation,
+        protected_tip: &ProtectedReservationTip,
+        preflight: &mut RewriteReconciliationPreflight,
+    ) -> OutstandingRewriteCandidate<'_> {
+        let start = reservation.phase_start_head().as_ref();
+        if let RewritePhaseRange::Known(commits) =
+            self.judgment_history.phase(start, protected_tip.as_ref())
+            && !self
+                .marker
+                .rewrite
+                .pairs
+                .iter()
+                .any(|pair| commits.contains(&pair.old))
+        {
+            preflight.record_phase_commits(reservation.id(), commits.iter().cloned());
+            return OutstandingRewriteCandidate::NotMapped;
+        }
+        let old_phase = protected_phase_commits(root, reservation, protected_tip);
+        if let Ok(commits) = &old_phase {
+            preflight.record_phase_commits(reservation.id(), commits.iter().cloned());
+        }
+        outstanding_rewrite_candidate(
+            reservation,
+            protected_tip,
+            old_phase.as_deref(),
+            &self.marker,
+            &self.histories,
+            &self.others,
+        )
+    }
 }
 
 /// The pairs of the pending markers before and after one marker, in the order of the markers.
@@ -3300,7 +3341,7 @@ impl OtherRewrites {
 /// because the deferred reservation follows it in a later pass.
 fn import_rewrites(
     repository: &git::RepositorySnapshot,
-    rewrites: &mut [PendingRewrite],
+    rewrites: &mut [PendingRewrite<'_>],
     candidates: &[ReservationId],
     reservations: &mut RetainedReservationSet,
     repository_trunk: &IntegrationTarget,
@@ -3668,7 +3709,7 @@ fn commits_protected_by(
 ) -> Result<HashSet<GitObjectId>, CheckpointRefusal> {
     let start = claim.phase_start_head().as_ref();
     let work_through = |tips: &[&GitObjectId]| {
-        gate::rewrite_commits_after(repository_root, tips, start, RemovedCommits::Refused)
+        gate::rewrite_commits_after(repository_root, tips, start)
             .map(|work| work.into_iter().collect::<HashSet<_>>())
             .map_err(|error| CheckpointEvidenceStep::Ancestry.refusal(start, error))
     };
@@ -3717,13 +3758,8 @@ fn lower_work_after_phase_start(
         return Ok(Vec::new());
     }
     let phase_start = reservation.phase_start_head().as_ref();
-    let later = gate::rewrite_commits_after(
-        repository_root,
-        &sources,
-        phase_start,
-        RemovedCommits::Refused,
-    )
-    .map_err(|error| CheckpointEvidenceStep::Ancestry.refusal(phase_start, error))?;
+    let later = gate::rewrite_commits_after(repository_root, &sources, phase_start)
+        .map_err(|error| CheckpointEvidenceStep::Ancestry.refusal(phase_start, error))?;
     Ok(lower_commits
         .filter(|lower| lower.sources.iter().any(|source| later.contains(source)))
         .map(|lower| lower.commit.clone())
@@ -3806,7 +3842,7 @@ pub(crate) fn waiting_rewrite(
 /// Compare this marker's outstanding phases and retain deferred work for a later pass.
 fn import_rewrite_candidates(
     repository: &git::RepositorySnapshot,
-    rewrite: &mut PendingRewrite,
+    rewrite: &mut PendingRewrite<'_>,
     candidates: &[ReservationId],
     reservations: &mut RetainedReservationSet,
     repository_trunk: &IntegrationTarget,
@@ -3814,11 +3850,6 @@ fn import_rewrite_candidates(
     preflight: &mut RewriteReconciliationPreflight,
 ) -> Result<bool, ReconcileError> {
     let repository_root = repository.repository_root();
-    let PendingRewrite {
-        marker,
-        histories,
-        others,
-    } = rewrite;
     let mut deferred = false;
     for &reservation_id in candidates {
         let reservation = reservations
@@ -3827,29 +3858,19 @@ fn import_rewrite_candidates(
         let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
             continue;
         };
-        if rewrite_subject_is_complete(marker, reservation) {
+        if rewrite_subject_is_complete(&rewrite.marker, reservation) {
             continue;
         }
-        let old_phase = protected_phase_commits(repository_root, reservation, protected_tip);
-        if let Ok(old_phase) = &old_phase {
-            preflight.record_phase_commits(reservation_id, old_phase);
-        }
-        let rewritten_phase = match outstanding_rewrite_candidate(
-            reservation,
-            protected_tip,
-            old_phase.as_deref(),
-            marker,
-            histories,
-            others,
-        ) {
-            OutstandingRewriteCandidate::NotMapped => continue,
-            OutstandingRewriteCandidate::HistoryUnavailable(destinations) => {
-                deferred = true;
-                preflight.defer_subject(reservation, marker, destinations.into_iter());
-                continue;
-            },
-            OutstandingRewriteCandidate::Mapped(rewritten_phase) => rewritten_phase,
-        };
+        let rewritten_phase =
+            match rewrite.candidate(repository_root, reservation, protected_tip, preflight) {
+                OutstandingRewriteCandidate::NotMapped => continue,
+                OutstandingRewriteCandidate::HistoryUnavailable(destinations) => {
+                    deferred = true;
+                    preflight.defer_subject(reservation, &rewrite.marker, destinations.into_iter());
+                    continue;
+                },
+                OutstandingRewriteCandidate::Mapped(rewritten_phase) => rewritten_phase,
+            };
         let target_tip = rewrite_target_tip_for_reservation(
             repository,
             reservation_id,
@@ -3892,7 +3913,8 @@ fn import_rewrite_candidates(
                 preflight.operations.push(*operation);
             },
             MappedPhaseOutcome::Refused => {
-                marker
+                rewrite
+                    .marker
                     .rewrite
                     .completed_subjects
                     .push(CompletedRewriteSubject {
@@ -3904,7 +3926,7 @@ fn import_rewrite_candidates(
                 deferred = true;
                 preflight.defer_subject(
                     reservation,
-                    marker,
+                    &rewrite.marker,
                     rewritten_phase.interval.destinations.into_iter(),
                 );
             },
@@ -10554,6 +10576,91 @@ mod tests {
         Ok(())
     }
 
+    fn base_rewrite_marker(
+        root: &Path,
+        base: &str,
+    ) -> Result<PendingBranchRewriteMarker, serde_json::Error> {
+        let new = "3333333333333333333333333333333333333333";
+        Ok(PendingBranchRewriteMarker {
+            path:    root.join("pending-rewrite.json"),
+            rewrite: serde_json::from_value(json!({
+                "kind": "branch_rewrite",
+                "pairs": [{"old": base, "new": new}],
+                "new_tips": [new],
+                "created_commits": [new],
+                "worktree_administrative_directory": ".git",
+            }))?,
+        })
+    }
+
+    #[test]
+    fn pending_rewrite_history_distinguishes_a_missing_start_from_an_unrelated_phase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (directory, base, tip) = shared_checkpoint_repository()?;
+        let root = directory.path();
+        let marker = base_rewrite_marker(root, &base)?;
+        let id = RESERVATION_ID.parse::<ReservationId>()?;
+        let tip_text = tip.to_string();
+        for start in [TRUNK, base.as_str(), tip_text.as_str()] {
+            let events = checkpoint_events_for(start, &tip_text)?;
+            let reservations = RetainedReservationSet::replay(&events)?;
+            let reservation = reservations.reservation(id)?;
+            let super::ReservationLifecycle::Outstanding { protected_tip } =
+                reservation.lifecycle()
+            else {
+                return Err("the checkpoint must be outstanding".into());
+            };
+            let markers = std::slice::from_ref(&marker);
+            let judgment_history = super::rewrite_judgment_history(root, markers, &reservations);
+            let rewrite = super::PendingRewrite {
+                judgment_history: &judgment_history,
+                marker:           marker.clone(),
+                histories:        Vec::new(),
+                others:           super::OtherRewrites::around(markers, 0),
+            };
+            let mut preflight = super::RewriteReconciliationPreflight::default();
+            if start == TRUNK {
+                assert!(matches!(
+                    rewrite.candidate(root, reservation, protected_tip, &mut preflight),
+                    super::OutstandingRewriteCandidate::HistoryUnavailable(destinations)
+                        if destinations == marker.rewrite.new_tips
+                ));
+            } else {
+                // Git cannot start in this directory. The saved range must give the answer.
+                let absent = root.join("absent");
+                assert!(matches!(
+                    rewrite.candidate(&absent, reservation, protected_tip, &mut preflight),
+                    super::OutstandingRewriteCandidate::NotMapped
+                ));
+                let expected = if start == base {
+                    HashSet::from([tip.clone()])
+                } else {
+                    HashSet::new()
+                };
+                assert_eq!(preflight.phase_commits[&id], expected);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rewrite_history_excludes_a_base_when_the_phase_start_is_missing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (directory, base, tip) = shared_checkpoint_repository()?;
+        let events = checkpoint_events_for(TRUNK, &tip.to_string())?;
+        let reservations = RetainedReservationSet::replay(&events)?;
+        let marker = base_rewrite_marker(directory.path(), &base)?;
+        let unmoved = super::unmoved_rewritten_commits(
+            directory.path(),
+            &[marker],
+            &reservations,
+            &[],
+            HashMap::new(),
+        );
+        assert!(unmoved.is_empty(), "{unmoved:?}");
+        Ok(())
+    }
+
     #[test]
     fn deferred_rewrite_entry_follows_later_markers() -> Result<(), Box<dyn std::error::Error>> {
         let outstanding = RetainedReservationSet::replay(&checkpoint_events()?)?;
@@ -11017,15 +11124,22 @@ mod tests {
     }
 
     fn checkpoint_events() -> Result<[JournalEvent; 2], serde_json::Error> {
+        checkpoint_events_for(TRUNK, TIP)
+    }
+
+    fn checkpoint_events_for(
+        start: &str,
+        tip: &str,
+    ) -> Result<[JournalEvent; 2], serde_json::Error> {
         let claim = journal_event(
             1,
             &json!({
                 "op": "claim", "reservation_id": RESERVATION_ID,
                 "scopes": [{"path": "src", "kind": "tree"}],
                 "source": {"kind": "explicit"}, "purpose": {"kind": "not_provided_by_caller"},
-                "trunk_at_claim": TRUNK,
-                "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/phase", "head": TIP},
-                "phase_start_head": TRUNK, "worktree_root": "/repo",
+                "trunk_at_claim": start,
+                "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/phase", "head": tip},
+                "phase_start_head": start, "worktree_root": "/repo",
                 "worktree_administrative_locator": ".", "authorization": {"kind": "no_conflict"},
                 "coordination_identity_provenance": "presented",
             }),
@@ -11034,7 +11148,7 @@ mod tests {
             2,
             &json!({
                 "op": "checkpoint", "reservation_id": RESERVATION_ID,
-                "protected_tip": TIP, "trunk_snapshot": TRUNK,
+                "protected_tip": tip, "trunk_snapshot": start,
             }),
         )?;
         Ok([claim, checkpoint])

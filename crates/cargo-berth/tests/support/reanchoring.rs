@@ -819,6 +819,98 @@ pub(super) fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
     assert_eq!(&retained_tip(&fixture, open_id), open_commit);
 }
 
+#[derive(Clone, Copy)]
+enum OtherReservation {
+    Active,
+    Outstanding,
+}
+
+/// Compare one outstanding reservation with two in the same pair of worktrees.
+fn pending_rewrite_fixture(
+    other_reservation: OtherReservation,
+) -> (
+    RewriteFixture,
+    reanchoring_templates::OtherReservationState,
+    PathBuf,
+) {
+    let fixture = RewriteFixture::from_repository(CHECKPOINT_BEFORE_OTHER_REBASE.instantiate());
+    let root = fixture.root();
+    let state: reanchoring_templates::OtherReservationState =
+        reanchoring_templates::read_state(root);
+    if matches!(other_reservation, OtherReservation::Outstanding) {
+        let other = reanchoring_templates::other_reservation_worktree(root);
+        assert_reservation_open(&run_berth(&other, &["release", &state.other_id, "--json"]));
+        // The judgment reads through the checkpoint. The ref for the later HEAD adds an unread tip.
+        fs::write(other.join("other.txt"), "later work\n").expect("the file should change");
+        GIT.run(
+            &other,
+            [
+                "commit",
+                "--quiet",
+                "-m",
+                "later work",
+                "--only",
+                "--",
+                "other.txt",
+            ],
+        );
+        reanchoring_templates::board(root);
+        let head = GIT.stdout(&other, ["rev-parse", "HEAD"]);
+        assert_ref_holds_commit(root, &state.other_id, &head);
+    }
+    let marker = fixture.deferred_amend("base", "later");
+    (fixture, state, marker)
+}
+
+fn board_rev_list_count(root: &Path) -> usize {
+    let (output, trace) = reanchoring_templates::traced_board(root);
+    assert!(output.status.success(), "{}", json_output(&output));
+    trace
+        .lines()
+        .filter(|line| line.contains("built-in: git rev-list "))
+        .count()
+}
+
+pub(super) fn pending_rewrite_history_cost_during_rebase() {
+    let [one, two] = [OtherReservation::Active, OtherReservation::Outstanding].map(|other| {
+        let (fixture, state, marker) = pending_rewrite_fixture(other);
+        GIT.run_without_hooks(
+            &fixture.holder,
+            [
+                "-c",
+                "sequence.editor=echo break >",
+                "rebase",
+                "--quiet",
+                "-i",
+                "--force-rebase",
+                "main",
+            ],
+        );
+        reanchoring_templates::board(fixture.root());
+        let count = board_rev_list_count(fixture.root());
+        assert!(marker.exists());
+        assert!(!has_ended(fixture.root(), &state.id));
+        count
+    });
+    assert_eq!(one, two);
+}
+
+pub(super) fn pending_rewrite_history_cost_after_a_refused_ref() {
+    let [one, two] = [OtherReservation::Active, OtherReservation::Outstanding].map(|other| {
+        let (fixture, state, marker) = pending_rewrite_fixture(other);
+        let amend = UnprotectedAmend::land(fixture, state.id, &state.old_tip);
+        amend.lock_reference();
+        let root = amend.fixture.root();
+        reanchoring_templates::board(root);
+        let counts = [board_rev_list_count(root), board_rev_list_count(root)];
+        assert!(marker.exists());
+        assert!(!amend.has_ended());
+        assert!(!has_ended(root, &state.other_id));
+        counts
+    });
+    assert_eq!(one, two);
+}
+
 /// The holder has a rebase in progress, so the pass does not read the rewrite. The target has the
 /// old commits, so the pass ends the reservation. Its new commit has a ref first.
 pub(super) fn a_rebase_in_progress_does_not_lose_an_amended_commit() {

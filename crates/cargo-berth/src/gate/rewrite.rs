@@ -345,27 +345,17 @@ pub(crate) fn rewrite_phase_commits(
     )
 }
 
-/// The answer of a history read to a start commit that Git removed.
-#[derive(Clone, Copy)]
-pub(crate) enum RemovedCommits {
-    /// The read fails.
-    Refused,
-    /// The read continues with the other start commits.
-    Omitted,
-}
-
 /// Read the commits that one of `commits` reaches and `phase_start` does not reach.
 pub(crate) fn rewrite_commits_after(
     repository_root: &Path,
     commits: &[&GitObjectId],
     phase_start: &GitObjectId,
-    removed: RemovedCommits,
 ) -> Result<Vec<GitObjectId>, GitError> {
-    let mut revisions = match removed {
-        RemovedCommits::Refused => Vec::new(),
-        RemovedCommits::Omitted => vec![GIT_IGNORE_MISSING_ARG.to_owned()],
-    };
-    revisions.extend(commits.iter().copied().map(ToString::to_string));
+    let mut revisions = commits
+        .iter()
+        .copied()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
     revisions.push(format!("^{phase_start}"));
     read_rewrite_history(
         repository_root,

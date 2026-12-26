@@ -27,7 +27,6 @@ pub(crate) use reference_transaction::ReferenceTransactionPhase;
 pub(crate) use reference_transaction::TrunkReferencePresence;
 pub(crate) use reference_transaction::evaluate_reference_transaction;
 pub(crate) use reference_transaction::parse_reference_transaction;
-pub(crate) use rewrite::RemovedCommits;
 #[cfg(test)]
 pub(crate) use rewrite::RewriteBase;
 #[cfg(test)]

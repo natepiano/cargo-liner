@@ -892,7 +892,7 @@ pub(super) fn board(root: &Path) -> Value {
     json_output(&output)
 }
 
-pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
+pub(super) fn traced_board(root: &Path) -> (Output, String) {
     let traces = tempdir().expect("git trace directory should exist");
     let trace_path = traces.path().join("git.trace");
     let output = berth_command(BERTH_EXECUTABLE)
@@ -904,6 +904,12 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
         .env_remove("CARGO_BERTH_BYPASS")
         .bounded_output()
         .expect("traced board should run");
+    let trace = fs::read_to_string(trace_path).expect("git trace should read");
+    (output, trace)
+}
+
+pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
+    let (output, trace) = traced_board(root);
     assert!(
         output.status.success(),
         "{} {}",
@@ -911,7 +917,6 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
-    let trace = fs::read_to_string(trace_path).expect("git trace should read");
     let mapped_comparisons = trace
         .lines()
         .filter_map(|line| {

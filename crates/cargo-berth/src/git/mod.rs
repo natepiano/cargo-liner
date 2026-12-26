@@ -76,6 +76,7 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+pub(crate) use history::RewritePhaseRange;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
@@ -124,6 +125,8 @@ pub(crate) use reachability::ProtectedTipSuccessorHeads;
 pub(crate) use reachability::Reachability;
 pub(crate) use reachability::ReservationCheckpointCommits;
 pub(crate) use reachability::ResolvedBatchCommitCandidates;
+pub(crate) use reachability::RewriteJudgmentHistory;
+pub(crate) use reachability::RewritePhase;
 pub(crate) use reachability::ahead_behind_for_heads;
 pub(crate) use reachability::branch_commit_reachability;
 pub(crate) use reachability::commits_in_intervals;

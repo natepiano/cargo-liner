@@ -1055,6 +1055,16 @@ fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
 }
 
 #[test]
+fn pending_rewrite_history_cost_during_rebase() {
+    reanchoring::pending_rewrite_history_cost_during_rebase();
+}
+
+#[test]
+fn pending_rewrite_history_cost_after_a_refused_ref() {
+    reanchoring::pending_rewrite_history_cost_after_a_refused_ref();
+}
+
+#[test]
 fn a_rebase_in_progress_does_not_lose_an_amended_commit() {
     reanchoring::a_rebase_in_progress_does_not_lose_an_amended_commit();
 }
