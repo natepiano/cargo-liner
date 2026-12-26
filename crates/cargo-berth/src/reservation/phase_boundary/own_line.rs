@@ -62,11 +62,11 @@ impl<'range> OwnLine<'range> {
     }
 
     /// Read the paths that each first-parent commit changed. Return no commit when an `EndedClaim`
-    /// has work that is not on `target`, or when the commits do not continue from the `start` of
-    /// the `PhaseCheckpointRange`.
+    /// has work without a proof on `target`, or when the commits do not continue from the `start`
+    /// of the `PhaseCheckpointRange`.
     fn read(&self) -> Result<HashMap<GitObjectId, Vec<Vec<u8>>>, CheckpointRefusal> {
         if !self.ended.iter().all(|ended_claim| {
-            checkpoint::ended_work_is_on(self.repository, ended_claim, self.target)
+            checkpoint::prove_ended_work(self.repository, ended_claim, self.target).is_ok()
         }) {
             return Ok(HashMap::new());
         }

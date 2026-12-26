@@ -70,12 +70,17 @@ work reaches the repository trunk, unless the successor has already
 incorporated it. After trunk receives the predecessor, the successor must
 still incorporate that work. In enforce mode, a proposed update to any live
 integration target that brings in a held successor is rejected by the
-reference-transaction gate. One move is exempt: when the repository trunk moves
+reference-transaction gate. An order across targets holds the successor when the
+proposed tip contains its released work without the predecessor, also when the
+`HEAD` of its worktree already contains the predecessor. One move is exempt: when the repository trunk moves
 to a commit that its upstream already contains, the gate clears the move,
 reports the entering holds as observed, and needs no permit
 ([worktree-coordination.md](worktree-coordination.md) owns the gate).
 Board instructions and gate recovery name the shared target for a same-target
-edge and the repository trunk for an edge across targets.
+edge and the repository trunk for an edge across targets. Across targets, both also
+name the step after a squash or a rebase of the predecessor's target. That step merges
+that target and the successor's target into the successor's worktree, then lands its
+`HEAD`.
 
 
 Reconciliation judges each reservation at its recorded target. If an unreleased lane's non-trunk target ref disappears, the `target_missing` alert supplies `cargo-berth retarget <id> --target <branch>` and the board shows that target's commit as `"unresolved"`. Until the reservation is retargeted, the alert persists and reconciliation judges that reservation at the repository trunk. A released lane keeps its proof if its target branch is later deleted; lost evidence is reported only if the proving commits leave history and fail revalidation on two passes. This report ends 24 hours after the release, with the exceptions below. A deleted target remains in `gate-targets` while unreleased reservations record it, so a prepared update recreating it is judged at its proposed commit.
@@ -473,6 +478,26 @@ file that the target does not have. When the files are there, run `cargo-berth r
 Each file can land in its own commit. If the owner dropped the work, run
 `cargo-berth release <id> --abandon --why <why>`.
 
+After a rewrite, the reservation can wait before it moves to the new commits. Its
+old commit stays protected. There are two usual causes:
+
+- One command compares one rewrite for each target commit. If a rebase rewrites
+  the commits of several reservations, the others wait for the next commands. A
+  `release` moves its own reservation first. If it says that the reservation did
+  not move, run the same command again. A reservation moves over one rewrite for each
+  command. If the next answer names the same protected tip, Git cannot compare the
+  commits. To end the reservation, use the command with `--keep-work` below.
+- A file name that is not valid, for example with a backslash, stops the move
+  until you correct it. `release` names the file and the ref that keeps the new
+  commit. Put the commits directly on the protected commit with a different name
+  for the file, and run `release <id>` again. To end the reservation, run
+  `cargo-berth release <id> --keep-work --why <why>`. Other reservations still
+  end by themselves.
+
+If Git cannot read the new commits, `release` names that cause. If Git cannot read
+their history, `release` names only your HEAD and the protected commit, with the
+commands that you can use.
+
 A live holder can change to a different branch before its claim branch is on the
 target. The unmerged paths of the reservation on the claim branch then stay in
 its merge extent. `check`, `claim` and the edit hook refuse them to other
@@ -606,7 +631,7 @@ happen; rerun the command or let the next reconciliation repair the Git side
 effect. Do not repeat the underlying work.
 
 Exit 6 is the opposite: another mutation held the lock until the command's
-ten-second wait was exhausted, so nothing was decided. Run the command again by
+sixty-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
 
@@ -614,8 +639,10 @@ wait.
 
 When a reservation ends, `cargo-berth` keeps a ref for each of its commits that
 has no proof on the target. If no branch has such a commit, the owner gets one
-message with the commit and the commands. A later `board`, `claim` or `release`
-by hand removes the ref after the target has the work.
+message with the commit and the commands. A later `board` or `release` by hand
+removes the ref after the target has the work. A `claim` gives no such proof. If a
+saved reservation refuses a `claim`, the message names the command that gives its
+proof: `cargo-berth release <id>`.
 
 - List the kept commits: `git for-each-ref refs/cargo-berth/kept-work/`.
 - Get a commit back: `git branch <name> <commit>`.

@@ -70,6 +70,9 @@ mod target_rebase_templates;
 #[path = "support/integration_templates.rs"]
 mod integration_templates;
 
+#[path = "support/gate_mode.rs"]
+mod gate_mode;
+
 #[path = "support/reanchoring.rs"]
 mod reanchoring;
 
@@ -140,6 +143,8 @@ use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 
+/// A run that is not one of the two that hold the first reservations of a fixture.
+const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 /// The Git arguments that disable the hooks of a fixture repository.
 const DISABLE_HOOKS: [&str; 3] = ["config", "core.hooksPath", "/dev/null"];
 const EXECUTABLE_PERMISSIONS: u32 = 0o755;
@@ -992,6 +997,161 @@ fn a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_file() {
 #[test]
 fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
     reanchoring::a_release_names_the_file_that_stops_the_move_to_an_amended_commit();
+}
+
+#[test]
+fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+    reanchoring::a_release_between_two_rewrites_asks_for_the_same_command_again();
+}
+
+#[test]
+fn a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation() {
+    reanchoring::a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation();
+}
+
+#[test]
+fn a_release_with_an_unreadable_rewrite_names_the_protected_tip() {
+    reanchoring::a_release_with_an_unreadable_rewrite_names_the_protected_tip();
+}
+
+#[test]
+fn a_release_keeps_an_amended_commit_that_it_cannot_judge() {
+    reanchoring::a_release_keeps_an_amended_commit_that_it_cannot_judge();
+}
+
+#[test]
+fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
+    reanchoring::a_reservation_stays_open_until_a_ref_holds_its_amended_commit();
+}
+
+#[test]
+fn a_refused_ref_stops_no_command_of_another_reservation() {
+    reanchoring::a_refused_ref_stops_no_command_of_another_reservation();
+}
+
+#[test]
+fn an_edit_of_a_free_file_continues_beside_a_refused_ref() {
+    reanchoring::an_edit_of_a_free_file_continues_beside_a_refused_ref();
+}
+
+#[test]
+fn an_old_unchanged_reservation_stays_open_beside_a_refused_ref() {
+    reanchoring::an_old_unchanged_reservation_stays_open_beside_a_refused_ref();
+}
+
+#[test]
+fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
+    reanchoring::a_refused_ref_puts_no_end_of_its_reservation_in_the_journal();
+}
+
+#[test]
+fn a_refused_ref_keeps_the_marker_of_a_refused_rewrite() {
+    reanchoring::a_refused_ref_keeps_the_marker_of_a_refused_rewrite();
+}
+
+#[test]
+fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
+    reanchoring::a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit();
+}
+
+#[test]
+fn pending_rewrite_history_cost_during_rebase() {
+    reanchoring::pending_rewrite_history_cost_during_rebase();
+}
+
+#[test]
+fn pending_rewrite_history_cost_after_a_refused_ref() {
+    reanchoring::pending_rewrite_history_cost_after_a_refused_ref();
+}
+
+#[test]
+fn a_rebase_in_progress_does_not_lose_an_amended_commit() {
+    reanchoring::a_rebase_in_progress_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn an_unreadable_history_does_not_lose_an_amended_commit() {
+    reanchoring::an_unreadable_history_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn a_second_amend_of_the_protected_commit_does_not_lose_its_commit() {
+    reanchoring::a_second_amend_of_the_protected_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend() {
+    reanchoring::a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend();
+}
+
+#[test]
+fn a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit() {
+    reanchoring::a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit();
+}
+
+#[test]
+fn an_amend_of_a_rebased_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_rebased_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_refused_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_refused_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref() {
+    reanchoring::an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref();
+}
+
+#[test]
+fn an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn the_audit_of_a_committed_update_names_a_refused_ref() {
+    reanchoring::the_audit_of_a_committed_update_names_a_refused_ref();
+}
+
+#[test]
+fn a_gate_that_ends_a_reservation_keeps_its_amended_commit() {
+    reanchoring::a_gate_that_ends_a_reservation_keeps_its_amended_commit();
+}
+
+#[test]
+fn a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later() {
+    reanchoring::a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later();
+}
+
+#[test]
+fn a_refused_ref_in_the_gate_does_not_keep_another_reservation_open() {
+    reanchoring::a_refused_ref_in_the_gate_does_not_keep_another_reservation_open();
+}
+
+#[test]
+fn an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
+    reanchoring::a_used_force_permit_is_recorded_beside_a_refused_ref();
+}
+
+#[test]
+fn an_order_still_refuses_unlanded_work_when_git_refuses_its_ref() {
+    reanchoring::an_order_still_refuses_unlanded_work_when_git_refuses_its_ref();
+}
+
+#[test]
+fn a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation() {
+    reanchoring::a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation();
 }
 
 #[test]
@@ -2444,6 +2604,27 @@ fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Model old owner activity without sleeping or changing production clocks.
+fn age_claims(root: &Path) {
+    let rewritten = journal_events(root)
+        .into_iter()
+        .map(|mut event| {
+            if event["op"] == "claim" || event["op"] == "checkpoint" {
+                event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
+            }
+            serde_json::to_string(&event).expect("event should serialize")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join(JOURNAL_PATH), format!("{rewritten}\n")).expect("journal should rewrite");
+    for name in ["reservations.json", "replay-checkpoint.json"] {
+        let path = root.join(".git/cargo-berth").join(name);
+        if path.exists() {
+            fs::remove_file(path).expect("derived replay cache should clear");
+        }
+    }
+}
+
 fn last_claim_event(repository_root: &Path) -> serde_json::Value {
     journal_events(repository_root)
         .into_iter()
@@ -2540,6 +2721,7 @@ mod merge_extent {
     use cargo_berth_test_support::berth_command;
     use cargo_berth_test_support::claim_id;
     use cargo_berth_test_support::is_merge_extent_observation;
+    use cargo_berth_test_support::lock_reference;
     use cargo_berth_test_support::observes_merge_extent_of;
     use cargo_berth_test_support::spawn_hook_verb;
     use serde_json::Value;
@@ -2554,6 +2736,8 @@ mod merge_extent {
     use super::RELEASE_LANE_READY;
     use super::RETENTION_REF_PREFIX;
     use super::SESSION_MAPPING_PATH;
+    use super::THIRD_RUN;
+    use super::age_claims;
     use super::integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX;
@@ -2611,6 +2795,7 @@ mod merge_extent {
     use super::integration_templates::SAVED_HOLDER;
     use super::integration_templates::SAVED_ON_CLAIM_BRANCH;
     use super::integration_templates::SAVED_ON_DETACHED_HEAD;
+    use super::integration_templates::SECOND_UNIT_ABANDONED;
     use super::integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING;
     use super::integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT;
     use super::integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH;
@@ -2635,9 +2820,6 @@ mod merge_extent {
             "CARGO_BERTH_BYPASS",
         ],
     };
-    /// Distinct runs allow a shared checkout race to be tested without a second account.
-    /// The independent branch making edit requests.
-    const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
     /// Each command and option that ends a reservation without integrated work.
     const RESERVATION_ENDINGS: [(&str, &str); 3] = [
         ("release", "--abandon"),
@@ -6850,9 +7032,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
-                    let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+                    let (ended, commit) = second_unit_work(&repo, &holder);
                     let end = [command, &ended, ending, "--why", "ended", "--json"];
                     succeed(&berth(&holder, &end, FIRST_RUN));
                     assert_first_release_refuses_ended_work(&repo, &id, &ended, &commit);
@@ -6888,9 +7068,7 @@ mod merge_extent {
     fn keep_work_records_the_tip_of_the_left_claim_branch() {
         let (repo, _, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
-        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let (kept, tip) = second_unit_work(&repo, &holder);
         repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
@@ -6930,8 +7108,7 @@ mod merge_extent {
     fn first_release_accepts_its_own_commit_in_the_last_head_of_a_finished_reservation() {
         let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let finished = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (finished, _) = second_unit_work(&repo, &holder);
         assert_reservation_open(&berth(
             &holder,
             &["release", &finished, "--json"],
@@ -7189,8 +7366,7 @@ mod merge_extent {
             &holder,
             &["switch", "--quiet", "--create", "kept-branch", "main"],
         );
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (kept, _) = second_unit_work(&repo, &holder);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
         repo.git(&holder, &["switch", "--quiet", CHECKPOINT_LANE]);
@@ -7275,7 +7451,9 @@ mod merge_extent {
             &response,
             &[
                 &format!("HEAD {head} does not contain protected tip {tip}"),
-                &format!("put them directly on {tip}. Then run `cargo-berth release {id}`"),
+                &format!(
+                    "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put them directly on {tip}. Run `cargo-berth release {id}`"
+                ),
             ],
         );
     }
@@ -7300,6 +7478,7 @@ mod merge_extent {
             &[
                 &format!("commit {foreign} does not continue from the start commit"),
                 "early.rs",
+                "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put your own commits directly on the start commit",
                 &format!("run `cargo-berth release {id} --keep-work --why <why>`"),
                 &format!("run `cargo-berth release {id} --abandon --why <why>`"),
             ],
@@ -7461,8 +7640,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
+                    let (ended, _) = second_unit_work(&repo, &holder);
                     repo.git(
                         repo.root(),
                         &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
@@ -7494,11 +7672,77 @@ mod merge_extent {
         );
 
         let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
-            + &ended_claim_text(&ended);
+            + &ended_claim_text(&id, &ended);
         assert_ambiguous_first_release(&repo, &id, &expected);
         repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
         commit(&holder, "late.rs", "work without a reservation\n");
         assert_first_release_names_unreserved_files(&holder, &id, &["late.rs"]);
+    }
+
+    /// The journal of this claim has no commit, so no landing can prove its work.
+    #[test]
+    fn first_release_names_an_ended_claim_without_a_recorded_commit() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        drop_merge_extent_observations(&repo, &ended);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                "berth recorded no commit of it. It can own this work.",
+            );
+        let response = first_release_ownership_response(&repo, &id, &expected);
+        let command = response["payload"]["checkpoint_ownership"][0]["command"]
+            .as_str()
+            .expect("the command of the path");
+        let arguments = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        succeed(&berth(&holder, &arguments, FIRST_RUN));
+        let _ = open_release(&holder, &id);
+    }
+
+    #[test]
+    fn first_release_names_the_missing_commit_of_an_ended_claim() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let missing = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        GIT.run_without_hooks(&holder, ["reset", "--quiet", "--hard", "HEAD~1"]);
+        commit(&holder, "other.rs", "second version of the work\n");
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let _ = repo.board();
+        prune_commit(repo.root(), &missing);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                &format!(
+                    "Git does not have its commit {missing}. It can own this work. To get the commit from a remote, run `git fetch --all`. Then run `cargo-berth release {id}`."
+                ),
+            );
+        let _ = first_release_ownership_response(&repo, &id, &expected);
+    }
+
+    /// Commit `other.rs` under a claim of a second unit. Return the claim and the commit.
+    fn second_unit_work(repo: &IntegrationRepository, holder: &Path) -> (String, String) {
+        let id = session_claim(holder, "file:other.rs", SECOND_UNIT_SESSION);
+        commit(holder, "other.rs", "work of the second unit\n");
+        (id, repo.git_stdout(holder, &["rev-parse", "HEAD"]))
+    }
+
+    /// Delete each ref and reflog entry of `commit`, then remove its object.
+    fn prune_commit(root: &Path, commit: &str) {
+        let refs = GIT.stdout(
+            root,
+            ["for-each-ref", "--format=%(refname)", "--points-at", commit],
+        );
+        for name in refs.lines() {
+            GIT.run_without_hooks(root, ["update-ref", "-d", name]);
+        }
+        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
+        GIT.run(root, ["prune", "--expire=now"]);
+        assert!(!GIT.succeeds(root, &["cat-file", "-e", commit]));
     }
 
     /// The other branch is the first parent of the merge, so its commits are on the first-parent
@@ -7529,9 +7773,21 @@ mod merge_extent {
         )
     }
 
-    fn ended_claim_text(ended: &str) -> String {
+    /// The refusal of `id` for a claim whose work is not on `main`.
+    fn ended_claim_text(id: &str, ended: &str) -> String {
+        ended_claim_refusal(
+            id,
+            ended,
+            &format!(
+                "its work is not on `main`. It can own this work. When that work is on `main`, run `cargo-berth release {id}`."
+            ),
+        )
+    }
+
+    /// The refusal of `id` for an ended claim. `cause` tells why the claim blocks.
+    fn ended_claim_refusal(id: &str, ended: &str, cause: &str) -> String {
         format!(
-            " Reservation {ended} of another unit ended, but its work is not on `main`. It can own this work."
+            " Reservation {ended} of another unit ended, but {cause} If your unit made this work, run the `cargo-berth check` command of each path. Then run `cargo-berth release {id}`."
         )
     }
 
@@ -7561,7 +7817,7 @@ mod merge_extent {
             "{response}"
         );
         let message = response["message"].as_str().expect("release message");
-        assert!(message.contains(&ended_claim_text(ended)), "{message}");
+        assert!(message.contains(&ended_claim_text(id, ended)), "{message}");
         assert_stage(repo, id, "active");
     }
 
@@ -8948,29 +9204,7 @@ mod merge_extent {
             ],
         );
         GIT.run(root, ["branch", "-D", "holder"]);
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("{RETENTION_REF_PREFIX}{holder}"),
-            ],
-        );
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("refs/cargo-berth/heads/{holder}/{missing}"),
-            ],
-        );
-        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
-        GIT.run(root, ["prune", "--expire=now"]);
-        assert!(
-            !GIT.output(root, ["cat-file", "-e", &missing])
-                .status
-                .success()
-        );
+        prune_commit(root, &missing);
         // Advance the target so the board evaluates the missing checkpoint again.
         commit(root, "trunk.rs", "independent trunk work\n");
         assert_eq!(
@@ -9022,13 +9256,13 @@ mod merge_extent {
                 r"bad\377.rs",
                 r"bad\xff.rs",
                 encoding.as_str(),
-                "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
+                "Then give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
             ),
             (
                 r"bad\\name.rs",
                 r"bad\\name.rs",
                 r"invalid repository-relative reservation scope path: bad\name.rs",
-                "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
+                "Then rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
             ),
         ] {
             let release = checkpoint_release_with_git_fixture(
@@ -9042,7 +9276,7 @@ mod merge_extent {
             assert_unavailable_checkpoint_evidence(
                 &release,
                 &format!(
-                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. {advice} Run `cargo-berth release {id}`."
+                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. {advice} Run `cargo-berth release {id}`."
                 ),
             );
         }
@@ -9055,12 +9289,27 @@ mod merge_extent {
         pattern: &str,
         script: &str,
     ) -> Output {
+        berth_with_git_fixture(
+            &repo.recorded_lane(CHECKPOINT_LANE),
+            &["release", id, "--json"],
+            pattern,
+            script,
+        )
+    }
+
+    /// Run `cargo-berth` in `root`. A Git command that fits `pattern` runs `script` instead.
+    fn berth_with_git_fixture(
+        root: &Path,
+        arguments: &[&str],
+        pattern: &str,
+        script: &str,
+    ) -> Output {
         let (_wrapper, path) = super::git_wrapper(&format!(
             "#!/bin/sh\ncase \" $* \" in {pattern}) {script} ;; esac\nexec \"$CARGO_BERTH_TEST_REAL_GIT\" \"$@\"\n"
         ));
         berth_command(BERTH)
-            .args(["release", id, "--json"])
-            .current_dir(repo.recorded_lane(CHECKPOINT_LANE))
+            .args(arguments)
+            .current_dir(root)
             .env("PATH", path)
             .env("CARGO_BERTH_TEST_REAL_GIT", real_git())
             .env("CARGO_BERTH_RUN", FIRST_RUN)
@@ -9111,19 +9360,37 @@ mod merge_extent {
 
     /// Rewrite the journal as a release written before kept releases recorded their tip.
     fn drop_kept_work_records(repo: &IntegrationRepository) {
-        let legacy_journal = events(repo.root())
+        rewrite_journal(repo, |mut event| {
+            event
+                .as_object_mut()
+                .expect("journal event should be an object")
+                .remove("kept_work");
+            Some(event)
+        });
+    }
+
+    /// Remove each merge extent observation of `id`, which records the commits of its holder.
+    fn drop_merge_extent_observations(repo: &IntegrationRepository, id: &str) {
+        rewrite_journal(repo, |mut event| {
+            if !observes_merge_extent_of(&event, id) {
+                return Some(event);
+            }
+            let observed = event["reservations"].as_array_mut()?;
+            observed.retain(|reservation| reservation["reservation_id"] != id);
+            (!observed.is_empty()).then_some(event)
+        });
+    }
+
+    /// Replace each journal event with the result of `rewrite`, and remove the derived projection.
+    fn rewrite_journal(repo: &IntegrationRepository, rewrite: impl FnMut(Value) -> Option<Value>) {
+        let journal = events(repo.root())
             .into_iter()
-            .map(|mut event| {
-                event
-                    .as_object_mut()
-                    .expect("journal event should be an object")
-                    .remove("kept_work");
-                serde_json::to_string(&event).expect("event should serialize")
-            })
+            .filter_map(rewrite)
+            .map(|event| serde_json::to_string(&event).expect("event should serialize"))
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(repo.root().join(JOURNAL), format!("{legacy_journal}\n"))
-            .expect("legacy journal should write");
+        fs::write(repo.root().join(JOURNAL), format!("{journal}\n"))
+            .expect("the journal should write");
         let projection = repo.root().join(PROJECTION);
         if projection.exists() {
             fs::remove_file(projection).expect("discard derived projection");
@@ -10594,6 +10861,250 @@ mod merge_extent {
         });
     }
 
+    /// A reservation cannot hold a file name with a backslash. The commit still gets a ref, and the
+    /// message comes after its branch goes. The board and the message name the file and the ref.
+    #[test]
+    fn a_later_commit_with_a_name_that_no_reservation_holds_keeps_a_ref() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let saved = head_of(&fixture.holder);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let observed = board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+        let recorded_ref = format!("refs/cargo-berth/heads/{id}/{later}");
+        assert!(
+            observed["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("board should list alerts")
+                .iter()
+                .any(|alert| alert["kind"] == "merge_extent_unavailable"
+                    && alert["reservation_id"] == id
+                    && alert["failure"].as_str().is_some_and(
+                        |failure| failure.contains(file) && failure.contains(&recorded_ref)
+                    )),
+            "{observed}"
+        );
+
+        squash_into_trunk(&fixture, &saved);
+        delete_claim_branch(&fixture.holder);
+        let ended = assert_board_stage(&fixture, &id, "released");
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([later.clone()]));
+        assert_message_names(
+            &ended,
+            &[
+                &format!("no proof of commit {later}"),
+                r#""bad\\name.rs""#,
+                &format!("{}/{later}", kept_work_ref(&id)),
+            ],
+        );
+        // The commit gets no new proof for the same target.
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(
+            record.contains("Unproved") && !record.contains("Unavailable"),
+            "{record}"
+        );
+    }
+
+    /// No record names the new HEAD, because no reservation can hold its file. A lock stops its
+    /// ref, but the board continues and names the lock. After the lock goes, the next board writes
+    /// the ref.
+    #[test]
+    fn a_refused_ref_of_an_unrecorded_head_does_not_stop_the_board() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run_without_hooks(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run_without_hooks(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let reference = format!("refs/cargo-berth/heads/{id}/{later}");
+        let lock = lock_reference(fixture.trunk(), &reference);
+
+        let observed = board(fixture.trunk());
+        assert_message_names(
+            &observed,
+            &[
+                &format!("{reference}.lock"),
+                &format!("Reservation {id} stays open"),
+            ],
+        );
+        assert!(!kept_commits(&fixture, &id).contains(&later));
+
+        fs::remove_file(lock).expect("fixture removes its own lock");
+        board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+    }
+
+    /// The answer has the same status and holder as for each other overlap. Its message names the
+    /// command that gives the proof.
+    #[test]
+    fn a_claim_beside_a_saved_checkpoint_gives_no_proof() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, _, refused) = claim_beside_a_replaced_commit(&fixture);
+
+        assert_eq!(refused["status"], "blocked_by_overlap", "{refused}");
+        assert_eq!(refused["exit_code"], 1, "{refused}");
+        assert_eq!(refused["blocked_by"], serde_json::json!([id]), "{refused}");
+        assert_message_names(
+            &refused,
+            &[&format!(
+                "The proof of reservation {id} waits. When the integration target has its work, run `cargo-berth release {id}`."
+            )],
+        );
+    }
+
+    /// The requester runs the command that the refused claim named. The holder left its branch
+    /// before, because a file in its checkout that the target does not have keeps the reservation
+    /// open.
+    #[test]
+    fn a_release_after_a_refused_claim_gives_the_proof_and_ends_the_reservation() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, replaced, _) = claim_beside_a_replaced_commit(&fixture);
+        let unlanded = head_of(&fixture.holder);
+        squash_into_trunk(&fixture, &replaced);
+        delete_claim_branch(&fixture.holder);
+
+        let release = berth(fixture.trunk(), &["release", &id, "--json"], THIRD_RUN);
+        assert_release_answer(&release, 0, "ended_now");
+        // The target has the replaced commit, but not the last commit.
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([unlanded]));
+    }
+
+    /// Save a checkpoint, record one later commit, and replace it with a commit of another file.
+    /// Then claim the reserved file from `main`. The claim keeps the ref of the replaced commit and
+    /// records no result of a proof. Return the reservation, the replaced commit and the answer.
+    fn claim_beside_a_replaced_commit(fixture: &Repository) -> (String, String, Value) {
+        let claim_saved_file = || {
+            let output = berth(
+                fixture.trunk(),
+                &["claim", "file:branch.rs", "--run", THIRD_RUN, "--json"],
+                THIRD_RUN,
+            );
+            json(&output)
+        };
+        let id = save_checkpoint(fixture);
+        let saved = head_of(&fixture.holder);
+        commit(&fixture.holder, "later.rs", "later work\n");
+        let replaced = head_of(&fixture.holder);
+        claim_saved_file();
+        GIT.run(&fixture.holder, ["reset", "--quiet", "--hard", &saved]);
+        commit(&fixture.holder, "other.rs", "other work\n");
+        let before = proof_results(fixture);
+
+        let refused = claim_saved_file();
+        assert!(kept_commits(fixture, &id).contains(&replaced), "{refused}");
+        assert_eq!(proof_results(fixture), before, "{refused}");
+        (id, replaced, refused)
+    }
+
+    /// Git gives no answer about the branches after the proof. The record keeps the proof, and the
+    /// next board gives the message.
+    #[test]
+    fn a_failed_read_of_the_branches_keeps_the_results_of_the_proofs() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, [later]) = record_unlanded_commits(&fixture, ["later work\n"]);
+        delete_claim_branch(&fixture.holder);
+        let failed = berth_with_git_fixture(
+            fixture.trunk(),
+            &["board", "--json"],
+            "*' --ignore-missing '*' --not --branches'*",
+            "exit 128",
+        );
+        succeed(&failed);
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(record.contains(&later), "{record}");
+
+        let told = assert_board_stage(&fixture, &id, "released");
+        assert_message_names(&told, &[&format!("no proof of commit {later}")]);
+    }
+
+    /// Read the file with the results of the proofs, if a pass saved it.
+    fn proof_results(fixture: &Repository) -> Option<String> {
+        fs::read_to_string(fixture.trunk().join(".git/cargo-berth/kept-work.json")).ok()
+    }
+
+    /// A person changed the ref of a kept tip. The landing of that tip proves nothing about the
+    /// new value, so the ref and the branch stay. The ref of another landed tip goes in the same
+    /// pass.
+    #[test]
+    fn a_landing_keeps_a_kept_ref_that_a_person_changed() {
+        std::thread::scope(|scope| {
+            for change in [KeptRefChange::OtherCommit, KeptRefChange::SymbolicRef] {
+                scope.spawn(move || assert_landing_keeps_the_changed_ref(change));
+            }
+        });
+    }
+
+    /// How a person changed `kept-work/<id>`. After each change, the ref gives the last commit of
+    /// `holder`.
+    #[derive(Clone, Copy, Debug)]
+    enum KeptRefChange {
+        OtherCommit,
+        SymbolicRef,
+    }
+
+    #[track_caller]
+    fn assert_landing_keeps_the_changed_ref(change: KeptRefChange) {
+        let fixture = Repository::with_trunk_requester();
+        let [changed, unchanged] = ["first.rs", "second.rs"].map(|file| {
+            let id = save_checkpoint_of(&fixture, &format!("file:{file}"), &[file]);
+            succeed(&keep_work(&fixture, &id));
+            kept_work_ref(&id)
+        });
+        let landed = head_of(&fixture.holder);
+        commit(&fixture.holder, "own.rs", "work of a person\n");
+        let own = head_of(&fixture.holder);
+        match change {
+            KeptRefChange::OtherCommit => {
+                GIT.run(fixture.trunk(), ["update-ref", &changed, &own]);
+            },
+            KeptRefChange::SymbolicRef => {
+                GIT.run(
+                    fixture.trunk(),
+                    ["symbolic-ref", &changed, "refs/heads/holder"],
+                );
+            },
+        }
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        let held = |reference: &str| ref_commit(&fixture, reference);
+        assert_eq!(held(&changed), own, "{change:?}");
+        assert_eq!(held("refs/heads/holder"), own, "{change:?}");
+        assert_eq!(held(&unchanged), "", "{change:?}");
+    }
+
+    /// The commit of `reference`, or no text when the ref does not exist.
+    fn ref_commit(fixture: &Repository, reference: &str) -> String {
+        GIT.stdout(
+            fixture.trunk(),
+            ["for-each-ref", "--format=%(objectname)", reference],
+        )
+    }
+
+    /// The target has the commit that the symbolic ref gives, so the ref can go. The branch that it
+    /// names stays.
+    #[test]
+    fn a_landing_keeps_the_branch_that_a_kept_ref_names() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint_of(&fixture, "file:first.rs", &["first.rs"]);
+        succeed(&keep_work(&fixture, &id));
+        let kept = kept_work_ref(&id);
+        let landed = head_of(&fixture.holder);
+        GIT.run(
+            fixture.trunk(),
+            ["symbolic-ref", &kept, "refs/heads/holder"],
+        );
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        assert_eq!(ref_commit(&fixture, "refs/heads/holder"), landed);
+    }
+
     /// The second reservation starts on the commit of the first one and removes a part of it. The
     /// target gets only the result, so it never had that part.
     #[test]
@@ -11139,27 +11650,6 @@ mod merge_extent {
             "{observed}"
         );
         observed
-    }
-
-    /// Model old owner activity without sleeping or changing production clocks.
-    fn age_claims(root: &Path) {
-        let rewritten = events(root)
-            .into_iter()
-            .map(|mut event| {
-                if event["op"] == "claim" || event["op"] == "checkpoint" {
-                    event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
-                }
-                serde_json::to_string(&event).expect("event should serialize")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(root.join(JOURNAL), format!("{rewritten}\n")).expect("journal should rewrite");
-        for name in ["reservations.json", "replay-checkpoint.json"] {
-            let path = root.join(".git/cargo-berth").join(name);
-            if path.exists() {
-                fs::remove_file(path).expect("derived replay cache should clear");
-            }
-        }
     }
 
     /// A completed observation that proved emptiness stays proof after a later observation fails,

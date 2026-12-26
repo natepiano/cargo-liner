@@ -38,6 +38,15 @@ pub(crate) struct ProtectedReservationTip(
     GitObjectId,
 );
 
+impl ProtectedReservationTip {
+    /// Whether this tip can hold work of a reservation that starts at `phase_start_head`.
+    ///
+    /// A release without a commit of the reservation protects the start itself.
+    pub(super) fn holds_work_after(&self, phase_start_head: &GitObjectId) -> bool {
+        self.0 != *phase_start_head
+    }
+}
+
 impl Display for ProtectedReservationTip {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { self.0.fmt(formatter) }
 }

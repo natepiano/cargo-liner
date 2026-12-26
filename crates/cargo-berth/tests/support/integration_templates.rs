@@ -572,11 +572,22 @@ pub(super) const SECOND_UNIT_CHECKPOINT_FOR_LANDING: LedgerTemplate = LedgerTemp
     ..CHECKPOINT_WITH_LATER_WORK
 };
 
+/// A second unit committed `other.rs` and then abandoned its claim. The commit is `HEAD`.
+pub(super) const SECOND_UNIT_ABANDONED: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-abandoned",
+        build: |root| build_second_unit_work(root, SecondUnitStage::Abandoned),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
 #[derive(Clone, Copy)]
 enum SecondUnitStage {
     LeftClaimBranch,
     CommitAfterCheckpoint,
     CheckpointForLanding,
+    Abandoned,
 }
 
 /// A holder with a saved checkpoint of `branch.rs` on its claim branch.
@@ -978,6 +989,11 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
         },
         SecondUnitStage::CommitAfterCheckpoint | SecondUnitStage::CheckpointForLanding => {
             release_unlanded(&holder, &unit);
+        },
+        SecondUnitStage::Abandoned => {
+            let _ = repo.board();
+            let abandon = ["release", &unit, "--abandon", "--why", "ended", "--json"];
+            assert_success(&berth(&holder, &abandon, FIRST_RUN));
         },
     }
     if matches!(stage, SecondUnitStage::CommitAfterCheckpoint) {

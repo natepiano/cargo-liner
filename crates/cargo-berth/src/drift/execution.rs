@@ -219,13 +219,13 @@ impl BashObservation {
         };
         *self = Self::from_status(repository, authorization);
         let issuing_work = match &*self {
-            Self::Unavailable => IssuingWorktreeWork::Unknown,
+            Self::Unavailable => IssuingWorktreeWork::UncheckedFiles,
             Self::Observed { paths, .. } if paths.is_empty() => {
                 committed_work(repository, reservations)
             },
             Self::Observed { paths, .. } => {
                 PathCase::read(repository.context().common_git_directory()).map_or(
-                    IssuingWorktreeWork::Unknown,
+                    IssuingWorktreeWork::UncheckedFiles,
                     |path_case| IssuingWorktreeWork::Present {
                         unclaimed_files: unclaimed_files(
                             paths,
@@ -278,10 +278,10 @@ fn committed_work(
     let Ok(Enrollment::Enrolled(berth_config)) =
         BerthConfig::read(&repository.context().configuration_lookup())
     else {
-        return IssuingWorktreeWork::Unknown;
+        return IssuingWorktreeWork::UncheckedCommits;
     };
     let Ok(trunk) = berth_config.repository_trunk() else {
-        return IssuingWorktreeWork::Unknown;
+        return IssuingWorktreeWork::UncheckedCommits;
     };
     let open_reservations = || {
         reservations
@@ -303,7 +303,7 @@ fn committed_work(
         Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
             unclaimed_files: Vec::new(),
         },
-        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::Unknown,
+        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::UncheckedCommits,
     }
 }
 

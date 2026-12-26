@@ -3,14 +3,20 @@
 use std::path::Path;
 
 use super::decision;
+use super::decision::EnteringReservation;
 use super::decision::GatePurpose;
+use super::decision::HookMoveIntegration;
 use super::error::GateError;
 use super::error::GateTransactionRejection;
 use super::reference_transaction::ProposedTargetMove;
 use super::reference_transaction::ReferenceTransactionPhase;
 use crate::config::BerthConfig;
+use crate::config::GateMode;
+use crate::edge::IntegrationConstraintProjection;
 use crate::ids::CoordinationRunId;
 use crate::ledger;
+use crate::ledger::JournalEvent;
+use crate::ledger::JournalOperation;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerReconciliationOutcome;
@@ -77,7 +83,7 @@ pub(super) fn commit_forced_permit_audits(
                         &update.target,
                         &repository_trunk,
                     );
-                    let (_, operations) = match decision::decide(
+                    let operations = match permit_operations(
                         root,
                         state.coordination_events(),
                         prepared.constraints(),
@@ -86,7 +92,7 @@ pub(super) fn commit_forced_permit_audits(
                         berth_config.gate_mode,
                         integration,
                     ) {
-                        Ok(decision) => decision,
+                        Ok(operations) => operations,
                         Err(error) => return ReconciliationValidation::Reject(error),
                     };
                     let PreparedCommittedHookReconciliation {
@@ -125,4 +131,31 @@ pub(super) fn commit_forced_permit_audits(
             LedgerReconciliationOutcome::Rejected(rejection) => Err(rejection.into()),
         }
     })
+}
+
+/// Record each force permit that the update used. The audit decides each reservation alone, so an
+/// uncovered hold of one reservation does not stop the record of another.
+fn permit_operations(
+    root: &Path,
+    events: &[JournalEvent],
+    constraints: &IntegrationConstraintProjection,
+    entering: &[EnteringReservation],
+    purpose: &GatePurpose,
+    gate_mode: GateMode,
+    integration: HookMoveIntegration,
+) -> Result<Vec<JournalOperation>, GateTransactionRejection> {
+    let mut operations = Vec::new();
+    for entering in entering.chunks(1) {
+        let (_, decided) = decision::decide(
+            root,
+            events,
+            constraints,
+            entering,
+            purpose,
+            gate_mode,
+            integration,
+        )?;
+        operations.extend(decided);
+    }
+    Ok(operations)
 }

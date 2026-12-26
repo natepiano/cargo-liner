@@ -14,21 +14,30 @@ mod recorded_history;
 #[path = "support/stale_session_index.rs"]
 mod stale_session_index;
 
+use answers_fixtures::AnsweredHolders;
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
 use answers_fixtures::FIRST_RUN;
 use answers_fixtures::GIT;
 use answers_fixtures::RUN_ENVIRONMENT;
+use answers_fixtures::RecordedOrders;
+use answers_fixtures::THIRD_RUN;
 use answers_fixtures::claim;
+use answers_fixtures::claim_explicit;
 use answers_fixtures::commit_file;
+use answers_fixtures::dirty_source;
 use answers_fixtures::foreign_worktree;
 use answers_fixtures::git;
 use answers_fixtures::initialized_repository;
 use answers_fixtures::json_output;
 use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
+use answers_fixtures::set_default_answer;
+use answers_fixtures::two_holders_of_the_library;
+use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 
@@ -79,7 +88,6 @@ const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";
 const SHELL_COMMAND_ARG: &str = "-c";
-const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 
 #[derive(Clone, Copy)]
 struct AnswerReasons<'text> {
@@ -787,9 +795,10 @@ fn an_answer_naming_one_holder_is_refused_while_another_holder_conflicts() {
     );
 }
 
-/// A partial answer prints a complete command that records an edge to each holder.
+/// A partial answer gives no order for the other holder. The printed command records an edge to
+/// each holder after the caller makes the choice.
 #[test]
-fn incomplete_before_answer_prints_a_complete_executable_claim() {
+fn incomplete_before_answer_prints_a_claim_with_a_choice() {
     let repository = initialized_repository();
     let (_requester_directory, requester) = foreign_worktree(&repository, "requester");
     let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
@@ -811,7 +820,7 @@ fn incomplete_before_answer_prints_a_complete_executable_claim() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --before {} --before {} --overlap-why='-both holders build on this director'\\''s work' --json",
+        "cargo-berth claim --path file:src/lib.rs --before {} --before-or-after {} --overlap-why='-both holders build on this director'\\''s work' --json",
         holders[0], holders[1],
     );
     let message = format!(
@@ -848,7 +857,7 @@ fn incomplete_before_answer_prints_a_complete_executable_claim() {
         &envelope,
     );
 
-    let completed = run_printed_claim(&requester, &envelope);
+    let completed = run_printed_claim_with_choice(&requester, &envelope, "--before");
     let completed_envelope = json_output(&completed);
     assert!(completed.status.success(), "{completed_envelope:#}");
     assert_before_edges(repository.path(), &holders, reason);
@@ -2288,7 +2297,7 @@ fn claim_and_check_refuse_multiple_paths_in_one_argument() {
 
 /// A phase answer keeps its explicit reservation in the command and widens that phase.
 #[test]
-fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
+fn incomplete_named_phase_answer_prints_a_claim_with_a_choice() {
     let repository = initialized_repository();
     let (_requester_directory, requester) = foreign_worktree(&repository, "requester");
     let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
@@ -2329,7 +2338,7 @@ fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --path='-director'\\''s notes.rs' --reservation {phase_id} --run {phase_run} --before {} --before {} --overlap-why='{reason}' --json",
+        "cargo-berth claim --path file:src/lib.rs --path='-director'\\''s notes.rs' --reservation {phase_id} --run {phase_run} --before {} --before-or-after {} --overlap-why='{reason}' --json",
         holders[0], holders[1],
     );
     let message = format!(
@@ -2351,7 +2360,7 @@ fn incomplete_named_phase_answer_prints_a_complete_executable_claim() {
         &envelope,
     );
 
-    let completed = run_printed_claim(&requester, &envelope);
+    let completed = run_printed_claim_with_choice(&requester, &envelope, "--before");
     let completed_envelope = json_output(&completed);
     assert!(completed.status.success(), "{completed_envelope:#}");
     assert_eq!(completed_envelope["status"], "widened");
@@ -2385,7 +2394,7 @@ fn incomplete_mixed_answer_prints_a_choice_for_the_missing_holder() {
     let (_requester_directory, requester) = foreign_worktree(&repository, "requester");
     let (_holder_directory, holder_root) = foreign_worktree(&repository, "holder");
     let (_third_directory, third_root) = foreign_worktree(&repository, "third-holder");
-    let mut holders = two_holders_of_the_library(repository.path(), &holder_root);
+    let mut holders = Vec::from(two_holders_of_the_library(repository.path(), &holder_root));
     dirty_source(&third_root, "src/lib.rs");
     let third = run_berth(
         &third_root,
@@ -2423,7 +2432,7 @@ fn incomplete_mixed_answer_prints_a_choice_for_the_missing_holder() {
     );
     let envelope = json_output(&refused);
     let command = format!(
-        "cargo-berth claim --path file:src/lib.rs --before {} --after {} --<before|after> {} --overlap-why='{reason}' --json",
+        "cargo-berth claim --path file:src/lib.rs --before {} --after {} --before-or-after {} --overlap-why='{reason}' --json",
         holders[0], holders[1], holders[2],
     );
     let message = format!(
@@ -2448,14 +2457,28 @@ fn incomplete_mixed_answer_prints_a_choice_for_the_missing_holder() {
 
 /// Execute the shell command users copy, substituting only the tested binary's location.
 fn run_printed_claim(root: &Path, envelope: &serde_json::Value) -> Output {
-    let message = envelope["message"].as_str().expect("refusal message");
-    let command = message
+    run_printed_berth(root, printed_claim(envelope), None)
+}
+
+/// Execute the printed command after the caller replaces each choice with `direction`.
+fn run_printed_claim_with_choice(
+    root: &Path,
+    envelope: &serde_json::Value,
+    direction: &str,
+) -> Output {
+    let command = printed_claim(envelope).replace("--before-or-after", direction);
+    run_printed_berth(root, &command, None)
+}
+
+fn printed_claim(envelope: &serde_json::Value) -> &str {
+    envelope["message"]
+        .as_str()
+        .expect("refusal message")
         .split("Run: `")
         .nth(1)
         .expect("complete command")
         .strip_suffix('`')
-        .expect("command terminator");
-    run_printed_berth(root, command, None)
+        .expect("command terminator")
 }
 
 fn run_printed_berth(root: &Path, command: &str, session: Option<&str>) -> Output {
@@ -2600,9 +2623,7 @@ fn one_claim_orders_after_one_holder_and_before_the_other() {
     let repository = initialized_repository();
     let (_second_directory, second_root) = foreign_worktree(&repository, "second");
     let (_third_directory, third_root) = foreign_worktree(&repository, "third");
-    let [earlier_holder, later_holder] =
-        <[String; 2]>::try_from(two_holders_of_the_library(repository.path(), &third_root))
-            .expect("the fixture should create two holders");
+    let [earlier_holder, later_holder] = two_holders_of_the_library(repository.path(), &third_root);
 
     let answered = run_berth(
         &second_root,
@@ -4214,30 +4235,9 @@ fn replace_with_nothing_to_replace_is_invalid_input() {
     assert_eq!(without_answer.status.code(), Some(5));
 }
 
-/// A foreign refusal requires work the holder would bring to a merge.
-fn dirty_source(root: &Path, path: &str) {
-    let target = root.join(path);
-    fs::create_dir_all(target.parent().expect("held path has a parent"))
-        .expect("held directory should exist");
-    fs::write(target, "uncommitted holder work\n").expect("held work should write");
-}
-
 /// Publish initial derived observations before comparing refusal journal bytes.
 fn reconcile_fixture(root: &Path) {
     assert!(run_berth(root, ["board", "--json"]).status.success());
-}
-
-fn claim_explicit(repository_root: &Path, scope: &str, run: &str, purpose: &str) -> Output {
-    let output = run_berth(
-        repository_root,
-        ["claim", scope, "--run", run, "--why", purpose, "--json"],
-    );
-    assert!(
-        output.status.success(),
-        "claim failed: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    output
 }
 
 fn answer_claim(
@@ -4530,46 +4530,6 @@ fn wait_for_path(path: &Path, child: &mut Child) {
     assert!(path.exists(), "git wrapper did not reach its pause point");
 }
 
-fn set_default_answer(repository: &Path) {
-    let mut configuration = fs::OpenOptions::new()
-        .append(true)
-        .open(repository.join(CONFIGURATION_PATH))
-        .expect("configuration should open");
-    writeln!(configuration, "default_answer = \"first_ready\"")
-        .expect("default answer should write");
-}
-
-/// Two holders of `src/lib.rs`: the main worktree's plain claim and a third lane's override.
-fn two_holders_of_the_library(repository: &Path, third_root: &Path) -> Vec<String> {
-    dirty_source(repository, "src/lib.rs");
-    let first_holder = reservation_id(&claim_explicit(
-        repository,
-        "file:src/lib.rs",
-        FIRST_RUN,
-        "protect the holder file",
-    ));
-    dirty_source(third_root, "src/lib.rs");
-    let second_holder = reservation_id(&run_berth(
-        third_root,
-        [
-            "claim",
-            "file:src/lib.rs",
-            "--run",
-            THIRD_RUN,
-            "--override",
-            &first_holder,
-            "--overlap-why",
-            "both lanes edit the library",
-            "--why",
-            "protect the second holder file",
-            "--json",
-        ],
-    ));
-    let mut holders = vec![first_holder, second_holder];
-    holders.sort();
-    holders
-}
-
 /// A holder of `src/lib.rs` in the main worktree, on trunk, released as integrated: the first
 /// `release` checkpoints `HEAD`, already on trunk, and the second settles it.
 fn integrated_holder_of_the_library(repository: &Path) -> String {
@@ -4612,18 +4572,14 @@ fn claim_after_every_named(requester_root: &Path, named: &[&str]) -> Output {
 }
 
 /// Claim `src/lib.rs` from `requester_root` as `SECOND_RUN` with `answer`: the order flags
-/// naming the holder, and `--replace` when the test re-rules an earlier order.
+/// naming the holder, `--replace` when the test re-rules an earlier order, and `--reservation`
+/// when the test continues a reservation. The claim gives no `--why`, because `--reservation`
+/// refuses it.
 fn claim_library_answering(requester_root: &Path, answer: &[&str]) -> Output {
     let arguments = ["claim", "file:src/lib.rs", "--run", SECOND_RUN]
         .into_iter()
         .chain(answer.iter().copied())
-        .chain([
-            "--overlap-why",
-            RERULED_ORDER_REASON,
-            "--why",
-            "protect the requester file",
-            "--json",
-        ]);
+        .chain(["--overlap-why", RERULED_ORDER_REASON, "--json"]);
     run_berth(requester_root, arguments)
 }
 
@@ -4653,6 +4609,356 @@ fn requester_ordered_before_holder(
         .expect("the first answer should record its edge")
         .to_owned();
     (holder, earlier, edge_id)
+}
+
+/// Claim `src/lib.rs` with `answer` and return the refusal of the incomplete answer.
+fn refuse_incomplete_answer(requester_root: &Path, answer: &[&str]) -> serde_json::Value {
+    let refused = claim_library_answering(requester_root, answer);
+    let envelope = json_output(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{envelope:#}");
+    assert_eq!(envelope["status"], "blocked_by_overlap", "{envelope:#}");
+    envelope
+}
+
+/// Check the order flags and the end of the command that a refusal prints.
+fn assert_printed_answer(envelope: &serde_json::Value, answer: &str, ending: &str) {
+    let message = envelope["message"].as_str().expect("refusal message");
+    let printed = format!(" {answer} --overlap-why='{RERULED_ORDER_REASON}'{ending} --json`");
+    assert!(message.ends_with(&printed), "{message}");
+}
+
+/// The printed command keeps the recorded order of the holder that the answer does not name, so
+/// `--replace` retires only the order that the caller changed.
+#[test]
+fn incomplete_answer_keeps_the_recorded_order_of_an_unnamed_holder() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        requester_id,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope = refuse_incomplete_answer(
+        &requester_root,
+        &["--after", &ordered_both_ways, "--replace"],
+    );
+    let answer = format!("--after {ordered_both_ways} --before {ordered_after_requester}");
+    assert_printed_answer(&envelope, &answer, " --replace");
+
+    let completed = run_printed_claim(&requester_root, &envelope);
+    assert!(completed.status.success(), "{:#}", json_output(&completed));
+    let recorded = last_journal_event(repository.path());
+    let replaced = recorded["authorization"]["replaced"]
+        .as_array()
+        .expect("the claim should record the orders it replaced");
+    assert_eq!(replaced.len(), 1, "{recorded:#}");
+    assert_eq!(replaced[0]["holder"], ordered_both_ways.as_str());
+    assert_eq!(replaced[0]["reservation_id"], requester_id.as_str());
+}
+
+/// Recorded orders in both directions leave the choice to the caller.
+#[test]
+fn incomplete_answer_prints_a_choice_for_a_holder_ordered_both_ways() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope =
+        refuse_incomplete_answer(&requester_root, &["--before", &ordered_after_requester]);
+
+    let answer =
+        format!("--before {ordered_after_requester} --before-or-after {ordered_both_ways}");
+    assert_printed_answer(&envelope, &answer, "");
+}
+
+/// Each choice for a holder ordered both ways contradicts one order, so the printed command keeps
+/// `--replace`.
+#[test]
+fn incomplete_answer_keeps_replace_for_a_holder_ordered_both_ways() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope = refuse_incomplete_answer(
+        &requester_root,
+        &["--before", &ordered_after_requester, "--replace"],
+    );
+
+    let answer =
+        format!("--before {ordered_after_requester} --before-or-after {ordered_both_ways}");
+    assert_printed_answer(&envelope, &answer, " --replace");
+}
+
+/// An order of a sibling reservation is not an order of the named reservation, so the caller
+/// chooses.
+#[test]
+fn incomplete_named_answer_prints_a_choice_for_a_holder_that_a_sibling_ordered() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        sibling_id,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope = refuse_incomplete_answer(
+        &requester_root,
+        &["--reservation", &sibling_id, "--after", &ordered_both_ways],
+    );
+
+    let answer = format!("--after {ordered_both_ways} --before-or-after {ordered_after_requester}");
+    assert_printed_answer(&envelope, &answer, "");
+}
+
+/// The named reservation has an opposite order with the named holder, so the printed command keeps
+/// `--replace`. The order of the sibling still leaves a choice.
+#[test]
+fn incomplete_named_answer_keeps_replace_for_its_own_order() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        sibling_id,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope = refuse_incomplete_answer(
+        &requester_root,
+        &[
+            "--reservation",
+            &sibling_id,
+            "--before",
+            &ordered_both_ways,
+            "--replace",
+        ],
+    );
+
+    let answer =
+        format!("--before {ordered_both_ways} --before-or-after {ordered_after_requester}");
+    assert_printed_answer(&envelope, &answer, " --replace");
+}
+
+/// Only a sibling has an opposite order, and a named claim cannot replace it. The printed command
+/// thus does not keep `--replace`.
+#[test]
+fn incomplete_named_answer_drops_replace_for_the_order_of_a_sibling() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        sibling_id,
+        ..
+    } = recorded_history::read(repository.path());
+
+    let envelope = refuse_incomplete_answer(
+        &requester_root,
+        &[
+            "--reservation",
+            &sibling_id,
+            "--after",
+            &ordered_after_requester,
+            "--replace",
+        ],
+    );
+    let answer = format!("--after {ordered_after_requester} --after {ordered_both_ways}");
+    assert_printed_answer(&envelope, &answer, "");
+
+    let completed = run_printed_claim(&requester_root, &envelope);
+    assert!(completed.status.success(), "{:#}", json_output(&completed));
+}
+
+/// A complete named claim with `--replace` is refused when only a sibling has an opposite order.
+#[test]
+fn named_replace_refuses_the_order_of_a_sibling() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        sibling_id,
+        ..
+    } = recorded_history::read(repository.path());
+    reconcile_fixture(repository.path());
+    let journal_before = journal_bytes(repository.path());
+
+    let refused = claim_library_answering(
+        &requester_root,
+        &[
+            "--reservation",
+            &sibling_id,
+            "--after",
+            &ordered_both_ways,
+            "--after",
+            &ordered_after_requester,
+            "--replace",
+        ],
+    );
+
+    let envelope = json_output(&refused);
+    assert_eq!(refused.status.code(), Some(5), "{envelope:#}");
+    assert_eq!(envelope["status"], "invalid_input", "{envelope:#}");
+    let message = envelope["message"].as_str().expect("refusal message");
+    assert!(
+        message.contains(&format!("selected reservation {sibling_id}")),
+        "{message}"
+    );
+    assert_eq!(journal_bytes(repository.path()), journal_before);
+}
+
+/// The default answer records no order, so the printed command does not copy the caller's flag.
+#[test]
+fn incomplete_answer_prints_a_choice_after_an_answer_without_a_direction() {
+    let repository = answers_fixtures::DEFAULT_ANSWERED_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [named, unnamed] = &holders;
+
+    let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
+
+    let answer = format!("--after {named} --before-or-after {unnamed}");
+    assert_printed_answer(&envelope, &answer, "");
+}
+
+/// The place for a choice has no shell characters and is not a flag. A copy that keeps it thus
+/// fails, records no event and makes no file.
+#[test]
+fn an_unchanged_copy_of_a_printed_choice_changes_nothing() {
+    let repository = answers_fixtures::DEFAULT_ANSWERED_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [named, unnamed] = &holders;
+    let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
+    let command = printed_claim(&envelope);
+    assert!(
+        command.contains(&format!(" --before-or-after {unnamed} ")),
+        "{command}"
+    );
+    let journal_before = journal_bytes(repository.path());
+    let files_before = DirectorySnapshot::capture(&requester_root);
+
+    let copied = run_printed_berth(&requester_root, command, None);
+
+    assert_eq!(
+        copied.status.code(),
+        Some(USAGE_ERROR_EXIT_CODE),
+        "{copied:?}"
+    );
+    assert_eq!(journal_bytes(repository.path()), journal_before);
+    assert_eq!(DirectorySnapshot::capture(&requester_root), files_before);
+}
+
+/// An order of a different run in the same worktree gives the new run no direction.
+#[test]
+fn incomplete_answer_prints_a_choice_for_a_holder_that_another_run_ordered() {
+    let repository = answers_fixtures::HOLDERS_ORDERED_BY_ANOTHER_RUN.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [named, unnamed] = &holders;
+
+    let envelope = refuse_incomplete_answer(&requester_root, &["--after", named]);
+
+    let answer = format!("--after {named} --before-or-after {unnamed}");
+    assert_printed_answer(&envelope, &answer, "");
+}
+
+/// `--replace` without a contradicted order is refused, so the printed command does not keep it.
+#[test]
+fn incomplete_answer_drops_replace_when_no_order_is_contradicted() {
+    let repository = answers_fixtures::DEFAULT_ANSWERED_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [named, unnamed] = &holders;
+    let ordered = claim_library_answering(&requester_root, &["--after", named, "--after", unnamed]);
+    assert!(ordered.status.success(), "{:#}", json_output(&ordered));
+
+    let envelope = refuse_incomplete_answer(&requester_root, &["--after", named, "--replace"]);
+    let answer = format!("--after {named} --after {unnamed}");
+    assert_printed_answer(&envelope, &answer, "");
+
+    let completed = run_printed_claim(&requester_root, &envelope);
+    assert!(completed.status.success(), "{:#}", json_output(&completed));
+}
+
+/// A recorded order stays in the command that the default answer prints.
+#[test]
+fn a_default_answer_prints_the_recorded_order_of_each_holder() {
+    let repository = answers_fixtures::RECORDED_ORDERS.instantiate();
+    let RecordedOrders {
+        requester_root,
+        ordered_both_ways,
+        ordered_after_requester,
+        ..
+    } = recorded_history::read(repository.path());
+    set_default_answer(repository.path());
+
+    let answered = claim_explicit(
+        &requester_root,
+        "file:src/lib.rs",
+        SECOND_RUN,
+        "protect the requester file",
+    );
+
+    let envelope = json_output(&answered);
+    assert_eq!(envelope["status"], "answered", "{envelope:#}");
+    let message = envelope["message"].as_str().expect("read the answer");
+    assert!(
+        message.contains(&format!(" --before-or-after {ordered_both_ways}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(" --before {ordered_after_requester}")),
+        "{message}"
+    );
+}
+
+/// When each holder has one recorded direction, the text of the answer leaves no choice.
+#[test]
+fn a_default_answer_prints_no_choice_when_each_holder_has_one_direction() {
+    let repository = answers_fixtures::DEFAULT_ANSWERED_HOLDERS.instantiate();
+    let AnsweredHolders {
+        requester_root,
+        holders,
+    } = recorded_history::read(repository.path());
+    let [first, second] = &holders;
+    let ordered = claim_library_answering(&requester_root, &["--before", first, "--after", second]);
+    assert!(ordered.status.success(), "{:#}", json_output(&ordered));
+
+    let answered = claim_explicit(
+        &requester_root,
+        "file:src/lib.rs",
+        SECOND_RUN,
+        "protect the requester file",
+    );
+
+    let envelope = json_output(&answered);
+    assert_eq!(envelope["status"], "answered", "{envelope:#}");
+    let message = envelope["message"].as_str().expect("read the answer");
+    assert!(
+        message.contains(&format!(" --before {first} --after {second} --overlap-why")),
+        "{message}"
+    );
+    assert!(!message.contains("--before-or-after"), "{message}");
 }
 
 /// The holder and edge id one recorded holder or one board hold names.
@@ -4685,11 +4991,9 @@ fn a_default_answer_names_the_claim_that_acquires_with_every_holder() {
     assert!(answered.status.success(), "{envelope}");
     assert_eq!(envelope["status"], "answered");
     let message = envelope["message"].as_str().expect("read the answer");
-    assert_eq!(holders.len(), 2, "{holders:?}");
-    let first = &holders[0];
-    let second = &holders[1];
+    let [first, second] = &holders;
     let command = format!(
-        "`cargo-berth claim --head <phase start> --after {first} --after {second} --overlap-why \"<reason>\" --path <file> ... --json`."
+        "`cargo-berth claim --head <phase start> --before-or-after {first} --before-or-after {second} --overlap-why \"<reason>\" --path <file> ... --json`."
     );
     assert!(
         message.contains("this worktree may edit those paths"),

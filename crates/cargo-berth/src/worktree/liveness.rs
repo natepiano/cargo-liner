@@ -422,10 +422,14 @@ impl WorktreeRegistry {
                 registration,
             )
         };
-        // A lock changes liveness but preserves the verified HEAD and relocation.
+        // A lock changes liveness but preserves the verified HEAD and relocation. It says nothing
+        // about the holder when the checkout has a readable identity that is not validated.
         let apply_lock = |registration: &WorktreeRegistration,
                           mut validated: WorktreeLivenessObservation| {
-            if matches!(registration.state, WorktreeRegistrationState::Locked) {
+            if matches!(registration.state, WorktreeRegistrationState::Locked)
+                && (matches!(validated.liveness, WorktreeLiveness::Live)
+                    || registration.resolved_identity().is_none())
+            {
                 validated.liveness = WorktreeLiveness::Unavailable;
             }
             validated
@@ -855,13 +859,36 @@ mod tests {
         );
     }
 
+    /// A lock on the replacement does not make the replacement the holder.
     #[test]
     fn a_replaced_holder_is_unknown_when_no_checkout_has_its_identity() {
         let parent = tempdir().expect("create the checkout parent");
         let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            state: "locked\0",
+            ..REPLACEMENT
+        };
+        for replacement in [REPLACEMENT, locked] {
+            assert_eq!(
+                classify_holder(&root, &[replacement]),
+                observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+            );
+        }
+    }
+
+    /// Nothing shows that this checkout is not the holder, so its lock counts.
+    #[test]
+    fn a_locked_checkout_without_a_valid_identity_at_the_recorded_root_is_unavailable() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            identity: "invalid",
+            state: "locked\0",
+            ..REPLACEMENT
+        };
         assert_eq!(
-            classify_holder(&root, &[REPLACEMENT]),
-            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+            classify_holder(&root, &[locked]),
+            observation(WorktreeLiveness::Unavailable, WorktreeHead::Unavailable)
         );
     }
 

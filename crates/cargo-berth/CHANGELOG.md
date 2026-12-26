@@ -206,6 +206,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).
 
+- When reservations of one worktree have the same start, `release` of the last one no longer waits for later commits of the others. Its protected tip is now its own last commit, also when the target already has that commit. A reservation without a commit does not wait for the others. A commit of the reservation that is not on the target still keeps it open. When the target branch is missing and another reservation has a later commit, `release` now refuses. The text names the missing branch and the `cargo-berth retarget` command (List 6282).
+
+- A second `release` now protects new commits of a reservation when reservations of one worktree have the same start. Before, the old protected tip could stay when another reservation held a file of the later commits. It also protects the first commit of a reservation whose first `release` had only uncommitted files (List 6282).
+
+- An empty commit (`git commit --allow-empty`) no longer stops `release` when reservations of one worktree have the same start. Before, the refusal said that the changed paths do not identify one owner. A merge without a file change still stops `release` when one merged commit is not on the target, and the text now names this cause. This is also true for a merge of more than two parents. A submodule change counts as a file change, also when the Git configuration hides it. This is also true for the comparison of released work with the target (List 6282).
+
+- When `release` refuses a commit that also changes a file of other reservations with the same start, it now names each reservation that holds the file. Before, it named only one (List 6282).
+
+- When a reservation that ended stops `release`, the text now gives the true cause and a next command. The causes are: the work is not on the target, berth recorded no commit, Git does not have the commit, or Git failed. Before, the text always said that the work is not on the target (List 6282).
+
 - `release` no longer refuses the first checkpoint of a unit because of a file that the unit committed without a reservation. The commit must be on the unit's own line after the claim, and no other unit can own the file. When the release compares the files with the reservations of the unit, its text names each such file. It names no file for a unit that is alone in its worktree, or when it only excludes the work of an earlier reservation. The text also names each other open reservation that holds the file; that reservation does not change. The release still refuses the file when another unit has an open reservation in the same worktree that can hold later work. It also refuses the file when a reservation of another unit ended after the claim and its work is not on the target of this release. The release still refuses the commits that a merge commit brought from a branch that is not on the target. After a fast-forward or a reset to another branch, the commits of that branch count as commits of the unit, because Git does not show who made them. The refusal names each reservation that can own the work. `drift` now names the files that earlier commits changed and that no reservation holds; its exit code does not change. The text of `drift` for a check without a new result no longer says that no changed path is outside the reservation, because that was not always true. The text of `drift` no longer says that it found no new problem before it refuses a second run (List 6233).
 
 - `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
@@ -215,6 +225,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
+
+- Each read of a journal that a different command replaces stops after 32 attempts. Before, two limits were nested, so some commands could try 1024 times (List 6282).
+
+- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor on its own target counts as the predecessor. A squash or a rebase of that target on the trunk does not count, because no record names the new commits. The order can thus hold although the trunk has the work. The refusal and the board line name the step that works. Merge the target of the predecessor and the target of the successor into the successor's worktree, and land its `HEAD`. This also lands the newer commits of the predecessor's target (List 6282, List 6407).
+
+- A refusal for an order between two targets names the check that failed: the predecessor, the `HEAD` of the successor's worktree, a worktree that is missing or that Berth cannot verify, or a branch. It gives `cargo-berth release <predecessor>` only for the predecessor. The board instruction names the same check. The JSON value stays `object_unknown` (List 6282).
+
+- A `session_worktree_mismatch` refusal says when Berth could not check the changed files or the commits of the worktree (List 6282).
+
+- An incursion notice for a reservation in a locked worktree says that the worktree is locked. Before, it said that no readable worktree holds the reservation (List 6282).
 
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
 
@@ -370,6 +390,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later commit on the branch.
 - An ambiguous first touch gives the work-start command for the checkout.
   Run the printed reservation selection command from the session that issued the check.
+- A refused claim no longer prints a wrong direction for a holder that the answer does
+  not name. When this work already has an order with that holder, the printed command
+  gives that direction. When an earlier answer has no direction, or the orders differ,
+  the command gives `--before-or-after`. This is also the result when no answer names that
+  holder. Before, it copied the flag of the other holders, so the command could reverse a
+  recorded order or give an order that nobody selected. The message of an answer without
+  an order follows the same rule. Before, it gave `--after` for each holder. Replace
+  `--before-or-after` with `--before` or `--after`. `cargo-berth` refuses an unchanged copy,
+  and the text has no characters that a shell uses for files. A refused
+  `--defer` answer still gives `--defer` for each holder, because one claim cannot mix
+  `--defer` with an order. The printed command keeps `--replace` only when it contradicts
+  a recorded order. Before, it always kept `--replace`, so the command could be refused.
+  The refusal of a merge for a deferred overlap now names the two reservations and gives
+  no fixed order in the `sequence` command (List 6352).
 - A mismatch for a named reservation or a Git hook names the session's work folder
   and the step's work folder. Run the step from the session that has that work.
   For unit work, dispatch the step to the worker of that phase.
@@ -394,10 +428,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reservation stays open until the target has the file. This is also true when a rebase
   puts a later commit below the released commit. A commit that only other reservations of
   the worktree protect does not add its files. Before, no record named the file, and
-  the reservation could end without it. If Git cannot read the new files, or a file name
-  is not valid, the old checkpoint stays. A `release` from the new commits then names the
-  cause. This version adds no file to a checkpoint that an older version already moved.
-  A second `release` on the same commit also does not add it (List 6281 part 2).
+  the reservation could end without it. One command compares one rewrite for each target
+  commit, so the other reservations of a rebase move in the next commands. A `release`
+  moves its own reservation first, and it says when to run the same command again. If Git
+  cannot read the new files, or a file name is not valid, the reservation waits at the old
+  checkpoint. This stops no other reservation. A `release` from the new commits then names
+  the cause, the ref that keeps the new commit and the next command. This version adds no
+  file to a checkpoint that an older version already moved. A second `release` on the same
+  commit also does not add it (List 6281 part 2).
 - `release` ends a reservation when the files of one commit landed in several commits of
   the target. Before, the reservation stayed open, although the target had each file. An
   edit of a protected file between these commits still keeps it open. A negative result
@@ -412,7 +450,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cargo-berth reads from `git log` (List 6281 part 2).
 - After the installation of this version, the first command in each repository reads the
   full journal one time, because the saved state has a new format. Other commands wait
-  for it (List 6281).
+  for it. While a program of an older version still runs, for example an open board, it can
+  write the old format again. The next command then reads the full journal again
+  (List 6281).
 - A hook compares an open incursion by its incident, its paths and its holders, and not
   by its text. A changed text thus does not state the same incursion again. A new path or
   a new holder is still stated. After the update, a hook can state an old incident one
@@ -453,10 +493,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old one. Now the commits stay at
   `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. A commit
   with a file, or a part of a file, that a later commit removed also stays.
-  `release --keep-work` also keeps the protected commit. `--abandon` and
+  `release --keep-work` also keeps the protected commit. Its other commits stay at
+  `refs/cargo-berth/heads/<id>/<commit>`. `--abandon` and
   `--retire-orphan` keep no ref. A commit that an earlier version left only at
   `refs/cargo-berth/reservations/<id>` also gets a ref before `cargo-berth` deletes that
   one (List 6291).
+- A commit with a file name that is not valid, for example with a backslash, now also gets
+  a ref. Before, no record and no ref named it. The board and the message to the owner name
+  the file and the ref. A squash gives no proof for such a commit, so its ref can stay until
+  a person deletes it. If Git refuses the ref, only that reservation stays open until a later
+  command writes the ref. The commands of the other reservations and a trunk update continue.
+  The message names the reservation, the lock file and the step that removes the lock. If only
+  the ref keeps the reservation open, its orders and overlaps do not refuse the update. Before,
+  the reservation could end, and then only a branch held the commit. The message now tells you
+  to keep a branch on the commit until its ref exists. A refused ref of a usual new commit
+  still stops each command that must record this commit (List 6407).
+- The new commit of a rewrite also gets a ref while the rewrite waits, while Git cannot read its
+  history, and while a rebase is in progress. The same is true for a second amend of the same
+  commit, and for a rewrite that drops the last commit. Before, the reservation could end
+  first. Then no ref of `cargo-berth` held the commit (List 6407).
+- The message about a Git lock file now gives a check before the removal of the file. Make sure
+  that no Git process runs in the repository. The message gives the time when the file was
+  written. Before, it gave the age of the file, so the hook repeated the message after each
+  Bash call (List 6407).
+- After an update of a target in `enforce` mode, the journal records the force permit of
+  each reservation that landed. Before, one other reservation with a hold and no permit
+  stopped all these records, and each permit stayed available. This occurred if the update
+  landed without the gate (List 6407).
+- After a landing, `cargo-berth` deletes `refs/cargo-berth/kept-work/<id>` only if the ref
+  still holds the landed commit. Before, it also deleted a ref that a person moved, and the
+  branch that a symbolic ref names. A `release --keep-work` that fails also keeps that
+  branch now (List 6407).
+- A busy lock or a failed read of the branches no longer loses the finished proofs of the
+  kept commits (List 6407).
+- A `claim` no longer gives the proofs of the kept commits before its answer, because a unit
+  waits for that answer. The next `board` or `release` by hand gives them. A `claim` that a
+  saved reservation refuses has the same status and holders as before. Its message now says
+  that the proof waits, and names `cargo-berth release <id>` (List 6407).
+- A second `release` now also names unprotected later changes after the protected commit
+  landed. This applies while the reservation is still open. The message gives the
+  `cargo-berth claim` command that protects them. Before, it said nothing (List 6407).
+- When a merge without files stops a `release`, the message now first says to land the
+  merged branch with a merge commit or a fast-forward. If the branch cannot land, the
+  message says to keep a branch on each merged commit before a rewrite removes the merge
+  (List 6407).
+- The refusal for commits that do not continue from the start commit now first says to
+  keep a branch on HEAD. A rewrite can remove the last ref of a commit. The message of a
+  second `release` says the same when HEAD does not contain the protected commit. The
+  messages for a file name that is not valid, and for a rebase onto the target of a
+  predecessor, also say it (List 6407).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

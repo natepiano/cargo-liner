@@ -207,16 +207,21 @@ pub(super) struct PhaseGroup<'claim> {
 }
 
 impl<'claim> PhaseGroup<'claim> {
+    /// A group of only `reservation`.
+    pub(super) const fn alone(reservation: &'claim Reservation) -> Self {
+        Self {
+            reservation,
+            members: Vec::new(),
+            resumed: Vec::new(),
+        }
+    }
+
     pub(super) fn from_claims(
         reservations: &'claim RetainedReservationSet,
         reservation: &'claim Reservation,
         coordination_events: &[JournalEvent],
     ) -> Self {
-        let mut group = Self {
-            reservation,
-            members: Vec::new(),
-            resumed: Vec::new(),
-        };
+        let mut group = Self::alone(reservation);
         let mut checkout_claims: HashMap<_, _> =
             checkpoint::other_checkout_claims(reservations, reservation)
                 .map(|claim| (claim.id(), claim))

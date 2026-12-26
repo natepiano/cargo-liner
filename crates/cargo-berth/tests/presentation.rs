@@ -370,7 +370,7 @@ fn integration_denial_has_a_one_line_summary_and_complete_detail() -> TestResult
     assert!(integration_hold_line.contains("covered paths: file:src/lib.rs;"));
     assert!(integration_hold_line.contains(&format!("recorded reason: {holder_id};")));
     assert!(integration_hold_line.ends_with(&format!(
-        "recovery: cargo-berth sequence {holder_id} {blocked_id} --why \"{holder_id}\"."
+        "recovery: cargo-berth sequence <first> <then> --why \"{holder_id}\", naming {holder_id} and {blocked_id} in the order they must integrate."
     )));
     let emergency_recovery_line = required_detail_line(
         rendered_block.detail,

@@ -64,6 +64,8 @@ use super::constants::MAXIMUM_JUDGED_MERGES;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
+use super::history::PhaseTips;
+use super::history::RewritePhaseRange;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::parent_graph::ParentGraph;
@@ -1835,6 +1837,135 @@ pub(crate) fn descendant_commits(
         .collect())
 }
 
+/// The phase of each checkpoint at the start of this pass.
+pub(crate) struct RewriteJudgmentHistory(HashMap<(GitObjectId, GitObjectId), RewritePhaseRange>);
+
+impl RewriteJudgmentHistory {
+    pub(crate) fn read(root: &Path, ranges: &[(&GitObjectId, &GitObjectId)]) -> Self {
+        let phases = ranges
+            .iter()
+            .map(|(start, tip)| PhaseTips {
+                start,
+                tips: std::slice::from_ref(tip),
+            })
+            .collect::<Vec<_>>();
+        let checkpoints = ranges
+            .iter()
+            .map(|&(start, tip)| (start.clone(), tip.clone()));
+        Self(
+            checkpoints
+                .zip(rewrite_phase_ranges(root, &phases))
+                .collect(),
+        )
+    }
+
+    /// An earlier marker can move the checkpoint outside the original ranges.
+    pub(crate) fn phase(&self, start: &GitObjectId, tip: &GitObjectId) -> &RewritePhaseRange {
+        self.0
+            .get(&(start.clone(), tip.clone()))
+            .unwrap_or(&RewritePhaseRange::Unavailable)
+    }
+}
+
+/// The commits that can identify a pending rewrite of one reservation.
+///
+/// A held HEAD above this phase can include commits from another phase of the same worktree.
+/// A new commit of that phase then gets one more ref.
+pub(crate) struct RewritePhase<'commit> {
+    start:  &'commit GitObjectId,
+    unread: Vec<&'commit GitObjectId>,
+    known:  HashSet<GitObjectId>,
+}
+
+impl<'commit> RewritePhase<'commit> {
+    /// Keep each recorded tip even if Git no longer has the commit.
+    pub(crate) fn new(
+        start: &'commit GitObjectId,
+        tips: impl Iterator<Item = &'commit GitObjectId>,
+        mut judged: HashSet<GitObjectId>,
+    ) -> Self {
+        let unread = tips.filter(|tip| judged.insert((*tip).clone())).collect();
+        Self {
+            start,
+            unread,
+            known: judged,
+        }
+    }
+
+    /// Read only tips that the judgments did not cover.
+    pub(crate) fn read_all(root: &Path, phases: &mut [Self]) {
+        let requests = phases
+            .iter()
+            .filter(|phase| !phase.unread.is_empty())
+            .map(|phase| PhaseTips {
+                start: phase.start,
+                tips:  &phase.unread,
+            })
+            .collect::<Vec<_>>();
+        let ranges = rewrite_phase_ranges(root, &requests);
+        let unread = phases.iter_mut().filter(|phase| !phase.unread.is_empty());
+        for (phase, range) in unread.zip(ranges) {
+            if let RewritePhaseRange::Known(commits) = range {
+                phase.known.extend(commits);
+            }
+        }
+    }
+
+    pub(crate) fn known_commits(self) -> HashSet<GitObjectId> { self.known }
+}
+
+/// Git reads all endpoints together. Retry each phase alone only if that Git process fails.
+fn rewrite_phase_ranges(root: &Path, phases: &[PhaseTips<'_>]) -> Vec<RewritePhaseRange> {
+    if phases.is_empty() {
+        return Vec::new();
+    }
+    match history::rewrite_ranges(root, phases) {
+        Ok(RepositoryRead::InProcess(ranges)) => ranges,
+        Ok(RepositoryRead::GitRequired(requirement)) => {
+            let read = |phases: &[PhaseTips<'_>]| {
+                let endpoints = phases
+                    .iter()
+                    .flat_map(|phase| {
+                        std::iter::once(phase.start).chain(phase.tips.iter().copied())
+                    })
+                    .collect::<Vec<_>>();
+                requirement.execute(|| git_tip_ancestry_graph(root, &endpoints))
+            };
+            let shared = read(phases);
+            phases
+                .iter()
+                .map(|phase| {
+                    if let Ok(graph) = &shared {
+                        return git_phase_range(graph, phase);
+                    }
+                    read(std::slice::from_ref(phase))
+                        .map_or(RewritePhaseRange::Unavailable, |graph| {
+                            git_phase_range(&graph, phase)
+                        })
+                })
+                .collect()
+        },
+        Err(_) => phases
+            .iter()
+            .map(|_| RewritePhaseRange::Unavailable)
+            .collect(),
+    }
+}
+
+fn git_phase_range(graph: &CommitAncestryGraph, phase: &PhaseTips<'_>) -> RewritePhaseRange {
+    if !graph.contains(phase.start) || !phase.tips.iter().any(|tip| graph.contains(tip)) {
+        return RewritePhaseRange::Unavailable;
+    }
+    RewritePhaseRange::Known(
+        phase
+            .tips
+            .iter()
+            .filter(|tip| graph.contains(tip))
+            .flat_map(|tip| graph.commits_between(phase.start, tip))
+            .collect(),
+    )
+}
+
 /// Read the parent links reachable from exact tips in one walk. Git walks only the
 /// histories that the in-process reader leaves to Git.
 fn tip_ancestry_graph(
@@ -1944,9 +2075,11 @@ mod tests {
     use super::MAXIMUM_BOUNDARY_COMMITS;
     use super::MergeTreeMessages;
     use super::MergeTreeProcess;
+    use super::PhaseTips;
     use super::ProtectedTipSuccessorHeadClassification;
     use super::ProtectedTipSuccessorHeads;
     use super::Reachability;
+    use super::RewritePhaseRange;
     use super::ahead_behind_for_heads;
     use super::command;
     use super::descendant_commits;
@@ -2851,6 +2984,121 @@ mod tests {
                 },
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rewrite_history_matches_git_with_grafts() -> FixtureResult {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let commits = fixture::import_line(root, 4)?;
+        let start = &commits[1];
+        let middle = &commits[2];
+        let tip = &commits[3];
+        let missing = UNAVAILABLE_OBJECT_ID.parse::<GitObjectId>()?;
+        let phases = [
+            PhaseTips {
+                start,
+                tips: &[tip],
+            },
+            PhaseTips {
+                start: &missing,
+                tips:  &[tip],
+            },
+            PhaseTips {
+                start,
+                tips: &[&missing, middle],
+            },
+        ];
+        let in_process = super::rewrite_phase_ranges(root, &phases);
+        // The graft cuts only history that the phase start already excludes.
+        std::fs::create_dir_all(root.join(".git/info"))?;
+        std::fs::write(root.join(".git/info/grafts"), format!("{start}\n"))?;
+        assert!(matches!(
+            super::history::rewrite_ranges(root, &phases)?,
+            super::RepositoryRead::GitRequired(_)
+        ));
+        let git = super::rewrite_phase_ranges(root, &phases);
+        for ranges in [in_process, git] {
+            let [
+                RewritePhaseRange::Known(normal),
+                RewritePhaseRange::Unavailable,
+                RewritePhaseRange::Known(partial),
+            ] = ranges.as_slice()
+            else {
+                return Err("only the phase with a missing start should be unavailable".into());
+            };
+            assert_eq!(normal, &HashSet::from([middle.clone(), tip.clone()]));
+            assert_eq!(partial, &HashSet::from([middle.clone()]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rewrite_history_stops_at_a_missing_start() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let start = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "middle\n")?;
+        let middle = fixture.commit("middle")?;
+        fixture.write(PRIMARY_PATH, "tip\n")?;
+        let tip = fixture.commit("tip")?;
+        let missing = UNAVAILABLE_OBJECT_ID.parse::<GitObjectId>()?;
+        let mut phases = [
+            super::RewritePhase::new(&missing, [&tip].into_iter(), HashSet::from([start.clone()])),
+            super::RewritePhase::new(start, [&tip, &missing].into_iter(), HashSet::new()),
+        ];
+        let work = crate::test_work::WorkCounter::start();
+        super::RewritePhase::read_all(fixture.root(), &mut phases);
+        assert_eq!(work.finish().history_reads, 1);
+        let [unknown, readable] = phases;
+        assert_eq!(
+            unknown.known_commits(),
+            HashSet::from([start.clone(), tip.clone()])
+        );
+        assert_eq!(
+            readable.known_commits(),
+            HashSet::from([middle, tip.clone(), missing])
+        );
+
+        let mut judged = [super::RewritePhase::new(
+            start,
+            [&tip].into_iter(),
+            HashSet::from([tip.clone()]),
+        )];
+        let work = crate::test_work::WorkCounter::start();
+        super::RewritePhase::read_all(fixture.root(), &mut judged);
+        assert_eq!(work.finish().history_reads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rewrite_history_isolates_a_broken_parent() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let start = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "middle\n")?;
+        let middle = fixture.commit("middle")?;
+        fixture.write(PRIMARY_PATH, "tip\n")?;
+        let tip = fixture.commit("tip")?;
+        fixture.write(PRIMARY_PATH, "parent\n")?;
+        let parent = fixture.commit("parent")?.to_string();
+        fixture.write(PRIMARY_PATH, "last\n")?;
+        let last = fixture.commit("last")?;
+        let objects = fixture.root().join(".git/objects");
+        std::fs::remove_file(objects.join(&parent[..2]).join(&parent[2..]))?;
+
+        let mut phases = [
+            super::RewritePhase::new(start, [&last].into_iter(), HashSet::from([middle.clone()])),
+            super::RewritePhase::new(start, [&tip].into_iter(), HashSet::new()),
+        ];
+        let work = crate::test_work::WorkCounter::start();
+        super::RewritePhase::read_all(fixture.root(), &mut phases);
+        assert_eq!(work.finish().history_reads, 1);
+        let [broken, readable] = phases;
+        assert_eq!(
+            broken.known_commits(),
+            HashSet::from([middle.clone(), last.clone()])
+        );
+        assert_eq!(readable.known_commits(), HashSet::from([middle, tip]));
         Ok(())
     }
 
