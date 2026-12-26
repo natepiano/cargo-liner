@@ -167,6 +167,7 @@ use crate::reservation::phase_boundary::RewrittenCheckpoint;
 use crate::reservation::phase_boundary::RewrittenRange;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams;
 use crate::target_upstreams::MergeConfirmation;
 use crate::target_upstreams::TargetUpstreamReads;
 use crate::target_upstreams::TargetUpstreams;
@@ -2653,6 +2654,29 @@ fn reconcile_with_open_ledger(
             report_reservations,
         )?;
         report = report.followed_by(covered);
+    }
+    // The journal shows no merge when only the local target has the saved work. A release by hand
+    // then reads the remote, because the push can be there already. Without a permitted read, the
+    // answer must stay the same as for an unpushed merge.
+    if let MergedRunEndings::CheckpointRequested { reservation_id, .. } = request.merged_run_endings
+        && !target_upstreams::remote_reads_disabled()
+        && report
+            .journal_snapshot
+            .reservations()
+            .reservation(reservation_id)
+            .is_ok_and(|reservation| {
+                unconfirmed_merge::remote_can_confirm_saved_work(
+                    &report.object_reader,
+                    &report.repository_snapshot,
+                    reservation,
+                )
+            })
+    {
+        report.target_upstreams.confirm_merge(
+            &report.object_reader,
+            &report.repository_snapshot,
+            reservation_id,
+        );
     }
     // No journal lock is held here, so other agents do not wait for the network.
     if matches!(request.target_upstream_reads, TargetUpstreamReads::Allowed)

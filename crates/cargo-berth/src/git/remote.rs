@@ -46,7 +46,7 @@ impl RemoteReadDeadline {
     /// Start the time of one command at its first remote read.
     pub(crate) fn start() -> Self { Self::after(REMOTE_READ_DEADLINE) }
 
-    fn after(duration: Duration) -> Self { Self(Instant::now() + duration) }
+    pub(crate) fn after(duration: Duration) -> Self { Self(Instant::now() + duration) }
 
     fn remaining(self) -> Duration { self.0.saturating_duration_since(Instant::now()) }
 }
