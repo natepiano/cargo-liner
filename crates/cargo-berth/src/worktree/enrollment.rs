@@ -25,6 +25,7 @@ use crate::git::GitError;
 use crate::git::GitReply;
 use crate::git::HeadAttachment;
 use crate::git::RepositorySnapshot;
+use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
 use crate::git::WorktreeOperation;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
@@ -73,6 +74,13 @@ impl WorktreeEnrollmentReport {
         self.failures.iter().any(|failure| {
             failure.reason == WorktreeEnrollmentFailureReason::ReservationLimitReached
         })
+    }
+
+    /// Return true if a failure already explains this worktree root.
+    fn has_failure(&self, root: &Path) -> bool {
+        self.failures
+            .iter()
+            .any(|failure| failure.worktree_root == root)
     }
 }
 
@@ -271,10 +279,12 @@ pub(crate) fn enroll_worktrees(
             return Ok(report);
         },
     };
+    report.failures = refused_entry_failures(context.common_git_directory());
     let path_case = PathCase::read(context.common_git_directory()).map_err(LedgerError::Io)?;
     let mut footprints = Vec::new();
     for candidate in registry.enrollment_candidates() {
         match candidate {
+            WorktreeEnrollmentCandidate::Unavailable { root } if report.has_failure(&root) => {},
             WorktreeEnrollmentCandidate::Unavailable { root } => {
                 report.failures.push(failure(
                     &root,
@@ -344,6 +354,26 @@ pub(crate) fn enroll_worktrees(
         &ledger.read_validated_journal()?.into_coordination_events(),
     );
     Ok(report)
+}
+
+/// Report each folder from `RegistrationDirectories::refused_entries`. An entry with an unreadable
+/// `gitdir` file has no worktree root to report.
+fn refused_entry_failures(common: &Path) -> Vec<WorktreeEnrollmentFailure> {
+    git::registration_directory(common, &mut Vec::new())
+        .refused_entries()
+        .map(|(root, directory)| {
+            failure(
+                root,
+                WorktreeEnrollmentFailureReason::Unavailable,
+                format!(
+                    "The worktree entry {} has a name that is not valid in a Git reference. \
+                     While this folder exists, each command that reads the worktree list starts \
+                     at least one more Git command. {UNUSED_ENTRY_REMOVAL_ADVICE}",
+                    directory.display()
+                ),
+            )
+        })
+        .collect()
 }
 
 fn reservation_history(events: &[JournalEvent], worktree_id: WorktreeId) -> ReservationHistory {
@@ -1004,12 +1034,68 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    use cargo_berth_test_support::GitDriver;
+    use cargo_berth_test_support::OptionalLocks;
+
     use super::EnrollmentRead;
     use super::WorktreeEnrollmentFailureReason;
     use super::check_enrollment_operation;
+    use crate::config::BerthConfig;
     use crate::git;
     use crate::git::GitError;
+    use crate::git::RepositorySnapshot;
+    use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
+    use crate::ledger::IntegrationTarget;
+    use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;
+
+    /// The repositories of these tests have no hooks, so Git does not start `executable`.
+    const GIT: GitDriver = GitDriver {
+        executable:          "cargo-berth",
+        optional_locks:      OptionalLocks::Taken,
+        cleared_environment: &[],
+    };
+
+    #[test]
+    fn init_names_the_entry_that_an_unfinished_removal_left()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path().canonicalize()?;
+        let root = parent.join("main");
+        let linked = parent.join("linked");
+        fs::create_dir(&root)?;
+        cargo_berth_test_support::build_scratch_repository(&root, GIT);
+        GIT.add_worktree_without_hooks(&root, &linked, "linked", "main");
+        let registrations = root.join(".git/worktrees");
+        let left = registrations.join(".removing-1");
+        fs::rename(registrations.join("linked"), &left)?;
+        fs::remove_dir_all(&linked)?;
+        Ledger::initialize(&root)?;
+
+        let report = super::enroll_worktrees(
+            &RepositorySnapshot::discover(&root)?,
+            &IntegrationTarget::from_branch_argument("main")?,
+            BerthConfig::default().maximum_reservations,
+        )?;
+
+        let [failure] = report.failures.as_slice() else {
+            return Err(format!("expected one failure: {report:?}").into());
+        };
+        assert!(
+            failure.diagnostic.contains(&left.display().to_string()),
+            "{failure:?}"
+        );
+        assert_eq!(failure.worktree_root, linked);
+        assert!(matches!(
+            failure.reason,
+            WorktreeEnrollmentFailureReason::Unavailable
+        ));
+        assert!(
+            failure.diagnostic.ends_with(UNUSED_ENTRY_REMOVAL_ADVICE),
+            "{failure:?}"
+        );
+        Ok(())
+    }
 
     #[test]
     fn enrollment_reports_the_actual_reader() -> Result<(), Box<dyn std::error::Error>> {

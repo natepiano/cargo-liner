@@ -2680,6 +2680,7 @@ mod merge_extent {
     use std::path::Path;
     use std::path::PathBuf;
     use std::process::Output;
+    use std::time::Instant;
 
     use cargo_berth_test_support::AmbientHarnessSession;
     use cargo_berth_test_support::FIRST_RUN;
@@ -2983,36 +2984,74 @@ mod merge_extent {
         Protected,
     }
 
+    fn start_pending_merge(repo: &IntegrationRepository, parent: &str) {
+        let lane = repo.recorded_lane("pending-merge-lane");
+        let merge = cargo_berth_test_support::git_command(env!("CARGO_BIN_EXE_cargo-berth"))
+            .args(["merge", "--no-ff", "--no-commit", parent])
+            .current_dir(&lane)
+            .output()
+            .expect("pending merge should run");
+        assert_eq!(
+            merge.status.code(),
+            Some(1),
+            "the merge should have a conflict"
+        );
+        repo.commit_file(&repo.integration, "later.txt", "second\n", "advance target");
+        fs::write(lane.join("staged.txt"), "lane edit\n").expect("staged edit should write");
+        repo.git(&lane, &["add", "staged.txt"]);
+        fs::write(lane.join("manual.txt"), "manual branch work\n")
+            .expect("manual edit should write");
+    }
+
     fn assert_pending_trunk_merge_protection() {
-        let repo = IntegrationRepository::from_recorded_template(PENDING_TRUNK_MERGE);
-        let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
-            .expect("lane reservation id should read");
-        let requester = repo.recorded_lane("pending-merge-requester");
-        for (path, protection) in [
-            ("conflict.txt", MergePathProtection::Protected),
-            ("manual.txt", MergePathProtection::Protected),
-            ("own.txt", MergePathProtection::Protected),
-            ("imported.txt", MergePathProtection::Allowed),
+        for (parent, later, side_paths) in [
+            ("integration", MergePathProtection::Allowed, &[][..]),
+            ("side", MergePathProtection::Protected, &["side.txt"][..]),
         ] {
-            let start = std::time::Instant::now();
-            let checked = repo.run(&requester, &["check", &format!("file:{path}"), "--json"]);
-            eprintln!(
-                "pending merge row {path}: {:.3}s",
-                start.elapsed().as_secs_f64()
-            );
-            match protection {
-                MergePathProtection::Allowed => {
-                    assert_success(&checked);
-                    assert_eq!(json(&checked)["status"], "clear", "{path}");
-                },
-                MergePathProtection::Protected => {
-                    assert!(!checked.status.success(), "{path}: {}", json(&checked));
-                    assert!(
-                        json(&checked).to_string().contains(&id),
-                        "{path}: {}",
-                        json(&checked)
-                    );
-                },
+            let repo = IntegrationRepository::from_recorded_template(PENDING_TRUNK_MERGE);
+            start_pending_merge(&repo, parent);
+            let id = fs::read_to_string(repo.root().join(INTEGRATION_STATE))
+                .expect("lane reservation id should read");
+            let requester = repo.recorded_lane("pending-merge-requester");
+            for (path, protection) in [
+                ("conflict.txt", MergePathProtection::Protected),
+                ("manual.txt", MergePathProtection::Protected),
+                ("own.txt", MergePathProtection::Protected),
+                ("staged.txt", MergePathProtection::Protected),
+                ("imported.txt", MergePathProtection::Allowed),
+                ("later.txt", later),
+            ]
+            .into_iter()
+            .chain(
+                side_paths
+                    .iter()
+                    .map(|&path| (path, MergePathProtection::Protected)),
+            ) {
+                let start = Instant::now();
+                let checked = repo.run(&requester, &["check", &format!("file:{path}"), "--json"]);
+                eprintln!(
+                    "pending merge row {path}: {:.3}s",
+                    start.elapsed().as_secs_f64()
+                );
+                match protection {
+                    MergePathProtection::Allowed => {
+                        assert_success(&checked);
+                        assert_eq!(json(&checked)["status"], "clear", "{path}");
+                    },
+                    MergePathProtection::Protected => {
+                        let answer = json(&checked);
+                        assert!(!checked.status.success(), "{parent} {path}: {answer}");
+                        assert_eq!(
+                            answer["status"], "blocked_by_overlap",
+                            "{parent} {path}: {answer}"
+                        );
+                        assert_eq!(
+                            answer["blocked_by"],
+                            serde_json::json!([id]),
+                            "{parent} {path}: {answer}"
+                        );
+                    },
+                }
             }
         }
     }
@@ -3314,6 +3353,33 @@ mod merge_extent {
         assert_refused(&stacked, "file:later.rs", SECOND_RUN, &id);
         assert_allowed(&stacked, "file:branch.rs", SECOND_RUN);
         claim(&stacked, "file:branch.rs", SECOND_RUN);
+    }
+
+    /// The overlap rule permits the work that the stack contains, so it does not judge a later
+    /// change of the same file.
+    #[test]
+    fn a_stacked_worktree_waits_for_a_holder_that_nobody_can_read() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "branch work\n");
+        write(&fixture.holder, "staged.rs", "uncommitted holder work\n");
+        board(fixture.trunk());
+        let stacked = fixture.worktrees.path().join("stacked");
+        GIT.add_worktree_without_hooks(fixture.trunk(), &stacked, "stacked", "holder");
+        write(&fixture.holder, "branch.rs", "later holder work\n");
+        let index = GIT.stdout(&fixture.holder, ["rev-parse", "--git-path", "index"]);
+        fs::write(fixture.holder.join(index), "not an index").expect("damage the holder index");
+
+        for (command, scope, status) in [
+            ("check", "file:branch.rs", "holder_unread"),
+            ("claim", "file:branch.rs", "holder_unread"),
+            ("check", "file:staged.rs", "blocked_by_overlap"),
+            ("claim", "file:staged.rs", "blocked_by_overlap"),
+        ] {
+            let answer = json(&berth(&stacked, &[command, scope, "--json"], SECOND_RUN));
+            assert_eq!(answer["status"], status, "{command} {scope}: {answer}");
+            assert_eq!(answer["blocked_by"], serde_json::json!([id]), "{answer}");
+        }
     }
 
     #[test]

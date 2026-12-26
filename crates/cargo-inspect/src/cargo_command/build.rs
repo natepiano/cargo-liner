@@ -9,6 +9,7 @@ use super::DevTable;
 use super::WorkspaceFacts;
 use super::features::FeatureScope;
 use super::features::FeatureSelection;
+use crate::call;
 use crate::call::Build;
 use crate::call::BuildTarget;
 use crate::call::Example;
@@ -16,6 +17,13 @@ use crate::call::Examples;
 use crate::call::Features;
 use crate::call::Profile;
 use crate::call::Scope;
+use crate::constants::FLAG_BIN;
+use crate::constants::FLAG_DENY;
+use crate::constants::FLAG_EXAMPLE;
+use crate::constants::FLAG_EXAMPLES;
+use crate::constants::FLAG_PACKAGE;
+use crate::constants::FLAG_RELEASE;
+use crate::constants::FLAG_WORKSPACE;
 
 fn selection(scope: &Scope) -> String {
     match scope {
@@ -44,7 +52,7 @@ fn required_features(package: &Package, target: &Target) -> Vec<String> {
         .required_features
         .iter()
         .filter(|name| !name.is_empty())
-        .map(|name| FeatureScope::Package(package.name.as_str()).qualified(name))
+        .map(|name| call::qualified_feature(&package.name, name))
         .collect()
 }
 
@@ -53,7 +61,7 @@ pub(super) fn build(
     facts: &WorkspaceFacts,
     dev: &DevTable,
 ) -> Result<CargoCommand, CommandError> {
-    let mut command = CargoCommand::cargo(facts, &["build", "--workspace"]);
+    let mut command = CargoCommand::cargo(facts, &["build", FLAG_WORKSPACE]);
     let profile = match step.profile {
         Profile::Debug => "debug",
         Profile::Release => "release",
@@ -75,9 +83,9 @@ pub(super) fn build(
         };
         command.add(&[
             if target.is_example() {
-                "--example"
+                FLAG_EXAMPLE
             } else {
-                "--bin"
+                FLAG_BIN
             },
             name,
         ]);
@@ -95,7 +103,7 @@ pub(super) fn build(
         });
     }
     if step.profile == Profile::Release {
-        command.args.push("--release".into());
+        command.args.push(FLAG_RELEASE.into());
     }
     let names = FeatureSelection::new(
         FeatureScope::from(&step.scope),
@@ -118,8 +126,10 @@ pub(super) fn example(
     let mut command = CargoCommand::cargo(facts, &["clippy"]);
     match &step.selection {
         Examples::All => match &step.scope {
-            Scope::Workspace => command.add(&["--examples", "--workspace"]),
-            Scope::Package(package) => command.add(&["--examples", "-p", package.as_ref()]),
+            Scope::Workspace => command.add(&[FLAG_EXAMPLES, FLAG_WORKSPACE]),
+            Scope::Package(package) => {
+                command.add(&[FLAG_EXAMPLES, FLAG_PACKAGE, package.as_ref()]);
+            },
         },
         Examples::One(name) => {
             let name = name.as_ref();
@@ -129,7 +139,7 @@ pub(super) fn example(
                     name:  name.into(),
                     scope: selection(&step.scope),
                 })?;
-            command.add(&["--workspace", "--example", name]);
+            command.add(&[FLAG_WORKSPACE, FLAG_EXAMPLE, name]);
             let names = FeatureSelection::new(
                 FeatureScope::Unchanged,
                 &Features::Default,
@@ -139,6 +149,6 @@ pub(super) fn example(
             command.features(names.without_dev());
         },
     }
-    command.add(&["--", "-D", "warnings"]);
+    command.add(&["--", FLAG_DENY, "warnings"]);
     Ok(command)
 }

@@ -32,6 +32,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
+use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::fixture_output_with_deadline;
 use cargo_berth_test_support::fixture_tempdir;
 use ledger_schema::SCHEMA;
@@ -43,6 +44,14 @@ use ticket_fixture::draft;
 use ticket_writer::call;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
+
+const RESERVE_ID_ARGS: [&str; 5] = ["ticket", "reserve-id", "--repo", ".", "--ledger"];
+
+fn start_reserve_id(database: &Path) -> std::io::Result<TestProcessGroup> {
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command.args(RESERVE_ID_ARGS).arg(database);
+    process::start(&mut command)
+}
 
 #[test]
 fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
@@ -59,7 +68,7 @@ fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<(
         "matching"
     );
     assert_eq!(
-        successful(&call(&database, "reserve-id", &Value::Null)?)?["id"],
+        successful(&start_reserve_id(&database)?.output_with_input(&[])?)?["id"],
         "2"
     );
     request["id"] = json!("2");
@@ -92,12 +101,8 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     let root = fixture_tempdir("ticket-counter-");
     let database = root.path().join("ledger.sqlite");
     let ledger = fixture_ledger(&database, SCHEMA)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .args(["ticket", "reserve-id", "--repo", ".", "--ledger"])
-        .arg(&database);
-    let first = process::start(&mut command)?;
-    let second = process::start(&mut command)?;
+    let first = start_reserve_id(&database)?;
+    let second = start_reserve_id(&database)?;
     let mut numbers = [
         successful(&first.output_with_input(&[])?)?["id"].to_string(),
         successful(&second.output_with_input(&[])?)?["id"].to_string(),
@@ -105,7 +110,7 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     numbers.sort();
     assert_eq!(numbers, ["\"1\"", "\"2\""]);
     ledger.execute_batch("UPDATE schema_version SET version=53")?;
-    let refused = call(&database, "reserve-id", &Value::Null)?;
+    let refused = start_reserve_id(&database)?.output_with_input(&[])?;
     assert!(!refused.status.success());
     assert_eq!(
         ledger.query_row("SELECT value FROM ticket_counter", [], |row| row

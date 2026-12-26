@@ -212,6 +212,8 @@ pub(crate) struct ReconciliationReport {
     pub(crate) target_upstreams:              TargetUpstreams,
     /// Present integration branches whose checkout carried a fresh cover extent this pass.
     covered_targets:                          HashSet<IntegrationTarget>,
+    /// The holders whose files this pass did not observe.
+    pub(crate) unread_holders:                UnreadHolders,
     cover_creation:                           CoverCreation,
     /// Mapping publication returned by the requesting reconciliation transaction.
     pub(crate) session_mapping_publication:   SessionIdentityMappingPublication,
@@ -1811,6 +1813,7 @@ struct ReconciliationAction {
     cover_creation:                CoverCreation,
     uncovered_targets:             Vec<(IntegrationTarget, Vec<ReservationId>)>,
     covered_targets:               HashSet<IntegrationTarget>,
+    unread_holders:                UnreadHolders,
     cover_requirements:            HashMap<IntegrationTarget, (WorktreeId, IntegrationTarget)>,
     marker_contexts:               Vec<WorktreeMarkerSweepContext>,
     repository_root:               PathBuf,
@@ -2173,7 +2176,35 @@ impl DisjointEditProof {
     }
 }
 
-/// Prove that whole-worktree reconciliation cannot add or answer an overlap on this path.
+/// One read of the holders that found no work in the edited path.
+///
+/// The read of all the worktrees takes time, and a holder can commit during it. Thus this is not
+/// yet a proof.
+pub(crate) struct DisjointEditObservation {
+    registry: WorktreeRegistry,
+    /// The worktrees with a live reservation.
+    holders:  HashSet<WorktreeId>,
+    position: ReplayPosition,
+}
+
+impl DisjointEditObservation {
+    /// Read the HEAD of each holder again, and give the proof when no HEAD moved.
+    pub(crate) fn prove(&self, repository: &git::RepositorySnapshot) -> Option<DisjointEditProof> {
+        let unchanged = self.holders.is_empty()
+            || matches!(
+                self.registry
+                    .compare_holder_heads(repository, &self.holders),
+                Ok(git::WorktreeHeadComparison::Unchanged)
+            );
+        unchanged.then_some(DisjointEditProof {
+            position: self.position,
+        })
+    }
+}
+
+/// Observe that whole-worktree reconciliation cannot add or answer an overlap on this path.
+///
+/// Only `DisjointEditObservation::prove` makes this answer a proof.
 pub(crate) fn observe_edit_path(
     repository: &git::RepositorySnapshot,
     reservations: &ReservationFacts,
@@ -2182,7 +2213,7 @@ pub(crate) fn observe_edit_path(
     edit_scope: &ReservationScope,
     path_case: PathCase,
     position: ReplayPosition,
-) -> Option<DisjointEditProof> {
+) -> Option<DisjointEditObservation> {
     if (path_case == PathCase::Insensitive && !edit_scope.path.as_str().is_ascii())
         || reservations.foreign_protection_overlaps(edit_scope, acting_worktree, path_case)
         || !permit::pending_branch_rewrite_markers(repository.common_directory())
@@ -2251,7 +2282,14 @@ pub(crate) fn observe_edit_path(
             return None;
         }
     }
-    Some(DisjointEditProof { position })
+    let holders = live()
+        .map(|reservation| reservation.actor().worktree)
+        .collect();
+    Some(DisjointEditObservation {
+        registry,
+        holders,
+        position,
+    })
 }
 
 fn holder_commit_protection_is_disjoint(
@@ -4168,9 +4206,29 @@ fn with_left_branch(share: MergeExtent, left_branch: &LeftClaimBranch) -> MergeE
     )
 }
 
+/// Why a reconciliation has no current observation of a holder.
+enum HolderReadFailure {
+    /// No folder is proved to be the worktree of the holder, or its target has no commit.
+    NotAvailable(String),
+    /// The worktree is there, but this pass has no answer about its files.
+    NotRead(String),
+}
+
+impl HolderReadFailure {
+    /// The text that the journal keeps with the last extent.
+    fn text(&self) -> &str {
+        match self {
+            Self::NotAvailable(text) | Self::NotRead(text) => text,
+        }
+    }
+}
+
+/// Each holder with a [`HolderReadFailure::NotRead`] in one reconciliation, with its text.
+type UnreadHolders = BTreeMap<(WorktreeId, IntegrationTarget), String>;
+
 /// One result per distinct holder and recorded target in a reconciliation pass.
 type HolderMergeExtentObservations =
-    HashMap<(WorktreeId, IntegrationTarget), Result<HolderMergeProtection, String>>;
+    HashMap<(WorktreeId, IntegrationTarget), Result<HolderMergeProtection, HolderReadFailure>>;
 
 /// One holder's new merge extent and every reservation of that holder whose extent it replaces.
 struct HolderMergeExtentChange {
@@ -4183,6 +4241,7 @@ struct HolderMergeExtentChange {
 struct MergeExtentReconciliation {
     operations:         Vec<JournalOperation>,
     observed_by_holder: HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
+    unread_by_holder:   UnreadHolders,
 }
 
 /// Share status and net branch reads across every reservation in the same holder checkout.
@@ -4215,7 +4274,8 @@ fn derive_merge_extents(
                 &holder_group(reservation, reservations, snapshot),
                 &extent,
                 cost,
-            )?;
+            )
+            .map_err(HolderReadFailure::NotRead)?;
             Ok(HolderMergeProtection { extent, left_work })
         },
         |observations| reject_moved_holders(repository, reservations, planned, observations),
@@ -4264,7 +4324,7 @@ fn reject_moved_holders(
             },
             Err(failure) => failure.clone(),
         };
-        *observation = Err(refusal);
+        *observation = Err(HolderReadFailure::NotRead(refusal));
     }
 }
 
@@ -4298,7 +4358,7 @@ fn derive_merge_extents_with_observer(
         &RepositorySnapshot,
         &[JournalOperation],
         &mut MergeExtentGitCost,
-    ) -> Result<HolderMergeProtection, String>
+    ) -> Result<HolderMergeProtection, HolderReadFailure>
     + Sync,
     reject_moved: impl FnOnce(&mut HolderMergeExtentObservations),
 ) -> Result<MergeExtentReconciliation, ReservationReplayError> {
@@ -4320,7 +4380,11 @@ fn derive_merge_extents_with_observer(
             continue;
         };
         let extent = observed.as_ref().map_or_else(
-            |failure| reservation.merge_extent().unavailable(failure.clone()),
+            |failure| {
+                reservation
+                    .merge_extent()
+                    .unavailable(failure.text().to_owned())
+            },
             |observation| {
                 let share = reservation_merge_extent(
                     reservation,
@@ -4383,9 +4447,17 @@ fn derive_merge_extents_with_observer(
                 .map(|observation| (key.clone(), observation.extent.clone()))
         })
         .collect();
+    let unread_by_holder = observed_by_worktree
+        .into_iter()
+        .filter_map(|(key, observation)| match observation {
+            Err(HolderReadFailure::NotRead(failure)) => Some((key, failure)),
+            Ok(_) | Err(HolderReadFailure::NotAvailable(_)) => None,
+        })
+        .collect();
     Ok(MergeExtentReconciliation {
         operations,
         observed_by_holder,
+        unread_by_holder,
     })
 }
 
@@ -4482,7 +4554,7 @@ fn observe_holder_merge_extents(
         &RepositorySnapshot,
         &[JournalOperation],
         &mut MergeExtentGitCost,
-    ) -> Result<HolderMergeProtection, String>
+    ) -> Result<HolderMergeProtection, HolderReadFailure>
          + Sync
      ),
 ) -> HolderMergeExtentObservations {
@@ -4642,26 +4714,29 @@ impl HolderMergeInputs<'_> {
 fn observed_holder_head<'snapshot>(
     reservation: &Reservation,
     snapshot: &'snapshot RepositorySnapshot,
-) -> Result<&'snapshot GitObjectId, String> {
+) -> Result<&'snapshot GitObjectId, HolderReadFailure> {
     let holder = snapshot
         .reservation(reservation.id())
-        .map_err(|error| error.to_string())?;
-    let WorktreeHead::Resolved(head) = &holder.worktree_head else {
-        return Err(MergeExtent::holder_unavailable(reservation.worktree_root()));
-    };
+        .map_err(|error| HolderReadFailure::NotRead(error.to_string()))?;
+    let unavailable = MergeExtent::holder_unavailable(reservation.worktree_root());
     // A locked registration stays Unavailable in the liveness report, but its HEAD
     // is usable here only after the registry validates the accessible checkout's identity.
-    if !matches!(
-        holder.worktree_liveness,
-        WorktreeLiveness::Live | WorktreeLiveness::Unavailable
-    ) {
-        return Err(MergeExtent::holder_unavailable(reservation.worktree_root()));
+    match (&holder.worktree_liveness, &holder.worktree_head) {
+        (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Resolved(head)) => {
+            Ok(head)
+        },
+        (WorktreeLiveness::Live, WorktreeHead::Unavailable) => {
+            Err(HolderReadFailure::NotRead(unavailable))
+        },
+        _ => Err(HolderReadFailure::NotAvailable(unavailable)),
     }
-    Ok(head)
 }
 
 /// Read the dirty union even on a cache hit: a fingerprint cannot be assumed unchanged. A cheap
 /// drift reads only the files that it judges, through [`HolderMergeInputs`].
+///
+/// The liveness comes before the HEAD: a holder that this pass proved live but has no readable
+/// HEAD can have work, so it is not the same as an absent folder.
 fn observe_merge_extent(
     repository: &git::RepositorySnapshot,
     reservation: &Reservation,
@@ -4670,12 +4745,12 @@ fn observe_merge_extent(
     planned: &[JournalOperation],
     holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
-) -> Result<MergeExtent, String> {
+) -> Result<MergeExtent, HolderReadFailure> {
     let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
-        return Err(format!(
+        return Err(HolderReadFailure::NotAvailable(format!(
             "cannot derive merge extent: integration target {} is unavailable",
             snapshot.recorded_target(reservation.id()).short_name()
-        ));
+        )));
     };
     let head = observed_holder_head(reservation, snapshot)?;
     let root = current_worktree_root(reservation, planned);
@@ -4704,7 +4779,8 @@ fn observe_merge_extent(
     let key = MergeExtentKey {
         trunk:             trunk.clone(),
         head:              head.clone(),
-        working_tree:      drift::observe_merge_working_tree(repository, root.as_ref(), trunk)?,
+        working_tree:      drift::observe_merge_working_tree(repository, root.as_ref(), trunk)
+            .map_err(HolderReadFailure::NotRead)?,
         reservation_group: inputs.reservation_group.clone(),
         left_branch:       None,
     };
@@ -4719,7 +4795,11 @@ fn observe_merge_extent(
     }
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
-        .map_err(|error| format!("Cannot compare merge paths from {head} into {trunk}: {error}"))?;
+        .map_err(|error| {
+            HolderReadFailure::NotRead(format!(
+                "Cannot compare merge paths from {head} into {trunk}: {error}"
+            ))
+        })?;
     git_cost.path_queries += path_queries;
     let mut paths = committed_paths;
     paths.extend(key.working_tree.uncommitted_paths().cloned());
@@ -4820,13 +4900,12 @@ fn build_plan(
         &worktree_registry,
         repository_evidence_observations,
     )?;
-    let observed_trunk = JudgedTargetTip::repository_trunk(&targets, &repository_trunk);
     let cross_target_predecessors = cross_target_predecessor_evidence(
         ordering_graph,
         repository_observation_scope,
         reservations,
         &reservation_snapshots,
-        &observed_trunk,
+        &JudgedTargetTip::repository_trunk(&targets, &repository_trunk),
         &trunk_reachability,
     );
     let repository_snapshot = RepositorySnapshot::new(
@@ -4847,6 +4926,7 @@ fn build_plan(
             cover_creation: CoverCreation::NoneCreated,
             uncovered_targets: Vec::new(),
             covered_targets: HashSet::new(),
+            unread_holders: UnreadHolders::new(),
             cover_requirements: HashMap::new(),
             marker_contexts: worktree_registry.marker_sweep_contexts(common_git_directory),
             repository_root: worktree_context.repository_root().to_path_buf(),
@@ -4927,6 +5007,7 @@ fn complete_reconciliation_plan(
     plan.action
         .unrecorded_commits
         .write_refs(&plan.action.repository_root, reservations);
+    plan.action.unread_holders = extents.unread_by_holder;
     plan.operations.extend(extents.operations);
     let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
@@ -8776,6 +8857,7 @@ impl ReconciliationAction {
             stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covered_targets: self.covered_targets,
+            unread_holders: self.unread_holders,
             cover_creation: self.cover_creation,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
@@ -9725,6 +9807,7 @@ mod tests {
         let mut serial_cost = super::MergeExtentGitCost::default();
         let mut serial_operations = Vec::new();
         let mut serial_observed = HashMap::new();
+        let mut serial_unread = super::UnreadHolders::new();
         for reservation in reservations.iter() {
             let key = (
                 reservation.actor().worktree,
@@ -9744,7 +9827,15 @@ mod tests {
                     serial_observed.insert(key, extent.clone());
                     extent
                 },
-                Err(failure) => reservation.merge_extent().unavailable(failure),
+                Err(failure) => {
+                    let extent = reservation
+                        .merge_extent()
+                        .unavailable(failure.text().to_owned());
+                    if let super::HolderReadFailure::NotRead(failure) = failure {
+                        serial_unread.insert(key, failure);
+                    }
+                    extent
+                },
             };
             serial_operations.push(JournalOperation::HolderMergeExtentObserved {
                 extent,
@@ -9759,6 +9850,7 @@ mod tests {
             super::MergeExtentReconciliation {
                 operations:         serial_operations,
                 observed_by_holder: serial_observed,
+                unread_by_holder:   serial_unread,
             },
             serial_cost,
         ))
@@ -10018,7 +10110,8 @@ mod tests {
                     &[],
                     super::HolderStatusRead::JudgedFiles(&read),
                     &mut cost,
-                )?;
+                )
+                .map_err(|failure| failure.text().to_owned())?;
                 Ok::<_, Box<dyn std::error::Error>>(cost.worktree_status_queries)
             };
             assert_eq!(complete_reads(&[], &reservations)?, landed, "no file");
@@ -10077,7 +10170,9 @@ mod tests {
             |reservation, reservations, snapshot, planned, cost| {
                 calls
                     .lock()
-                    .map_err(|_| "observer call mutex poisoned".to_owned())?
+                    .map_err(|_| {
+                        super::HolderReadFailure::NotRead("observer call mutex poisoned".to_owned())
+                    })?
                     .push(reservation.id());
                 super::observe_merge_extent(
                     &repository,
@@ -10113,11 +10208,117 @@ mod tests {
             "journal order and retained failure evidence"
         );
         assert_eq!(concurrent.observed_by_holder, serial.observed_by_holder);
+        assert_eq!(concurrent.unread_by_holder, serial.unread_by_holder);
         assert_eq!(
             concurrent_cost.worktree_status_queries,
             serial_cost.worktree_status_queries
         );
         assert_eq!(concurrent_cost.path_queries, serial_cost.path_queries);
+        Ok(())
+    }
+
+    #[test]
+    fn a_holder_that_commits_during_the_pass_is_unread() -> Result<(), Box<dyn std::error::Error>> {
+        let MergeExtentComparisonFixture {
+            worktree,
+            reservations,
+            snapshot,
+            ..
+        } = merge_extent_comparison_fixture(&ComparedReservationState::Active)?;
+        let repository = crate::git::RepositorySnapshot::discover(worktree.path())?;
+        let reconciliation = super::derive_merge_extents_with_observer(
+            &reservations,
+            &snapshot,
+            &[],
+            &mut super::MergeExtentGitCost::default(),
+            |reservation, reservations, snapshot, planned, cost| {
+                super::observe_merge_extent(
+                    &repository,
+                    reservation,
+                    reservations,
+                    snapshot,
+                    planned,
+                    super::HolderStatusRead::Complete,
+                    cost,
+                )
+                .map(|extent| super::HolderMergeProtection {
+                    extent,
+                    left_work: HashMap::new(),
+                })
+            },
+            |observations| {
+                let committed = cargo_berth_test_support::fixture_git_command()
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                    ])
+                    .args(["commit", "--quiet", "--allow-empty", "-m", "later work"])
+                    .current_dir(worktree.path())
+                    .bounded_output();
+                assert!(committed.is_ok_and(|output| output.status.success()));
+                super::reject_moved_holders(&repository, &reservations, &[], observations);
+            },
+        )?;
+        let moved = MergeExtent::holder_moved(
+            reservations
+                .iter()
+                .next()
+                .ok_or("fixture has no holders")?
+                .worktree_root(),
+        );
+
+        assert!(reconciliation.observed_by_holder.is_empty());
+        assert_eq!(
+            reconciliation
+                .unread_by_holder
+                .values()
+                .filter(|failure| **failure == moved)
+                .count(),
+            2,
+            "both targets of the worktree that moved"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_live_holder_without_a_head_is_unread() -> Result<(), Box<dyn std::error::Error>> {
+        let MergeExtentComparisonFixture {
+            worktree,
+            reservations,
+            snapshot,
+            ..
+        } = merge_extent_comparison_fixture(&ComparedReservationState::Active)?;
+        let repository = crate::git::RepositorySnapshot::discover(worktree.path())?;
+        let holder = reservations.iter().next().ok_or("fixture has no holders")?;
+        let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(holder.id()) else {
+            return Err("fixture has no target commit".into());
+        };
+        let main = snapshot.recorded_target(holder.id()).clone();
+        let mut facts = snapshot.reservation(holder.id())?.clone();
+        facts.worktree_head = WorktreeHead::Unavailable;
+        let snapshot = RepositorySnapshot::new(
+            main.clone(),
+            BTreeMap::from([(main.clone(), TargetObservation::Resolved(trunk.clone()))]),
+            HashMap::from([(holder.id(), main)]),
+            vec![facts],
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        );
+
+        assert!(matches!(
+            super::observe_merge_extent(
+                &repository,
+                holder,
+                &reservations,
+                &snapshot,
+                &[],
+                super::HolderStatusRead::Complete,
+                &mut super::MergeExtentGitCost::default(),
+            ),
+            Err(super::HolderReadFailure::NotRead(_))
+        ));
         Ok(())
     }
 

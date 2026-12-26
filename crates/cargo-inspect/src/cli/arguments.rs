@@ -1,10 +1,9 @@
-use std::collections::HashSet;
-
 use super::Refusal;
 use super::routing;
 use super::routing::Operation;
 use super::routing::Routed;
 use super::routing::StepMode;
+use super::verb::Verb;
 use crate::call::Attachment;
 use crate::call::BuildTarget;
 use crate::call::ExampleName;
@@ -16,6 +15,7 @@ use crate::call::GpuTests;
 use crate::call::HelpTopic;
 use crate::call::LintMode;
 use crate::call::OneOrMore;
+use crate::call::PackageList;
 use crate::call::Profile;
 use crate::call::ProgramName;
 use crate::call::QueryTree;
@@ -26,31 +26,28 @@ use crate::call::TargetName;
 use crate::call::TestName;
 use crate::call::TreeWord;
 use crate::call::TwoOrMore;
+use crate::constants::FLAG_BIN;
+use crate::constants::FLAG_CHECK;
+use crate::constants::FLAG_EXAMPLE;
+use crate::constants::FLAG_FEATURES;
+use crate::constants::FLAG_GPU_TESTS;
+use crate::constants::FLAG_KEEP_GOING;
+use crate::constants::FLAG_NO_CACHE;
+use crate::constants::FLAG_RELEASE;
+use crate::constants::FLAG_RUN_IGNORED;
+use crate::constants::FLAG_SAVED;
+use crate::constants::FLAG_TEST;
+use crate::constants::FLAG_WORKSPACE;
 
-pub(super) fn topic(verb: &str) -> Result<HelpTopic, Refusal> {
-    match verb {
-        "check" => Ok(HelpTopic::Check),
-        "build" => Ok(HelpTopic::Build),
-        "test" => Ok(HelpTopic::Test),
-        "lint" => Ok(HelpTopic::Lint),
-        "doc" => Ok(HelpTopic::Doc),
-        "example" => Ok(HelpTopic::Example),
-        "final" => Ok(HelpTopic::Final),
-        "example-test" => Ok(HelpTopic::ExampleTest),
-        "help" => Ok(HelpTopic::Help),
-        _ => Err(Refusal::Usage),
-    }
+pub(super) struct PendingStep<'a> {
+    pub(super) packages: Packages<'a>,
+    pub(super) action:   Action,
 }
 
 pub(super) enum Packages<'a> {
     Workspace,
     One(&'a str),
-    Several(TwoOrMore<&'a str>),
-}
-
-pub(super) struct PendingStep<'a> {
-    pub(super) packages: Packages<'a>,
-    pub(super) action:   Action,
+    Several(PackageList<&'a str>),
 }
 
 pub(super) enum Action {
@@ -109,9 +106,9 @@ struct CommandWords<'a> {
 
 pub(super) fn step<'a>(words: &[&'a str], mode: StepMode) -> Result<PendingStep<'a>, Refusal> {
     let (&verb, args) = words.split_first().ok_or(Refusal::Usage)?;
-    let help = topic(verb)?;
+    let verb = Verb::try_from(verb)?;
     let routed = routing::route(verb, args, mode.operation)?;
-    let command = command_words(help, &routed.words)?;
+    let command = command_words(verb, &routed.words)?;
     let packages = package_names(verb, command.package)?;
     if !command.targets.is_empty() {
         if matches!(packages, Packages::Several(_)) {
@@ -121,14 +118,15 @@ pub(super) fn step<'a>(words: &[&'a str], mode: StepMode) -> Result<PendingStep<
             return Err(Refusal::Ignored);
         }
     }
-    if routed.saved == SavedResults::Ignore && !matches!(verb, "test" | "lint") {
-        return Err(Refusal::Unexpected("--no-cache".into()));
+    if routed.saved_results == SavedResults::Ignore && !matches!(verb, Verb::Test | Verb::Lint) {
+        return Err(Refusal::Unexpected(FLAG_NO_CACHE.into()));
     }
     let action = verb_action(verb, &packages, command, &routed, mode)?;
     Ok(PendingStep { packages, action })
 }
 
-fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<'a>, Refusal> {
+fn command_words<'a>(verb: Verb, words: &[&'a str]) -> Result<CommandWords<'a>, Refusal> {
+    let help = HelpTopic::from(verb);
     let mut command = CommandWords {
         package:  PackageWord::Workspace,
         flags:    Vec::new(),
@@ -140,13 +138,13 @@ fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<
     let mut iter = words.iter().copied();
     while let Some(word) = iter.next() {
         match word {
-            "--saved" if help == HelpTopic::Final => {},
-            "--saved" => return Err(Refusal::Usage),
-            "--gpu-tests" => {
+            FLAG_SAVED if verb == Verb::Final => {},
+            FLAG_SAVED => return Err(Refusal::Usage),
+            FLAG_GPU_TESTS => {
                 iter.next().ok_or(Refusal::Help(help))?;
             },
             "--tree" => {
-                if help != HelpTopic::Final {
+                if verb != Verb::Final {
                     return Err(Refusal::Usage);
                 }
                 let tree = TreeWord::try_from(iter.next().ok_or(Refusal::Usage)?)?;
@@ -155,18 +153,18 @@ fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<
                 }
                 command.tree = QueryTree::Named(tree);
             },
-            "--run-ignored" => {
-                if help != HelpTopic::Test || iter.next() != Some("only") {
+            FLAG_RUN_IGNORED => {
+                if verb != Verb::Test || iter.next() != Some("only") {
                     return Err(Refusal::Ignored);
                 }
                 command.tests = TestSet::Ignored;
             },
-            "--test" if help == HelpTopic::Test => {
+            FLAG_TEST if verb == Verb::Test => {
                 let name = TargetName::try_from(iter.next().ok_or(Refusal::Help(help))?)
                     .map_err(|_| Refusal::Help(help))?;
                 command.targets.push(name);
             },
-            "--name" if help == HelpTopic::Example => {
+            "--name" if verb == Verb::Example => {
                 let name = ExampleName::try_from(iter.next().ok_or(Refusal::Help(help))?)
                     .map_err(|_| Refusal::Help(help))?;
                 if command.examples != Examples::All {
@@ -174,7 +172,7 @@ fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<
                 }
                 command.examples = Examples::One(name);
             },
-            "--workspace" | "--test" | "--name" => return Err(Refusal::Help(help)),
+            FLAG_WORKSPACE | FLAG_TEST | "--name" => return Err(Refusal::Help(help)),
             _ if routing::takes_value(word) => command
                 .flags
                 .push(Flag::Value(word, iter.next().ok_or(Refusal::Help(help))?)),
@@ -190,11 +188,11 @@ fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<
     Ok(command)
 }
 
-fn package_names<'a>(verb: &str, package: PackageWord<'a>) -> Result<Packages<'a>, Refusal> {
+fn package_names(verb: Verb, package: PackageWord<'_>) -> Result<Packages<'_>, Refusal> {
     let PackageWord::Named(word) = package else {
         return Ok(Packages::Workspace);
     };
-    if verb != "test" {
+    if verb != Verb::Test {
         return Ok(Packages::One(word));
     }
     let Some((first, rest)) = word.split_once(',') else {
@@ -206,19 +204,11 @@ fn package_names<'a>(verb: &str, package: PackageWord<'a>) -> Result<Packages<'a
     if word.contains(char::is_whitespace) {
         return Err(Refusal::PackageSpace);
     }
-    let mut seen = HashSet::new();
-    for name in word.split(',') {
-        if !seen.insert(name) {
-            return Err(Refusal::RepeatedPackage(name.into()));
-        }
-    }
     let mut names = rest.split(',');
     let second = names.next().ok_or(Refusal::EmptyPackage)?;
-    Ok(Packages::Several(TwoOrMore::new(
-        first,
-        second,
-        names.collect(),
-    )))
+    PackageList::new(TwoOrMore::new(first, second, names.collect()))
+        .map(Packages::Several)
+        .map_err(|name| Refusal::RepeatedPackage(name.into()))
 }
 
 fn features(packages: &Packages<'_>, value: &str) -> Result<Features, Refusal> {
@@ -236,13 +226,10 @@ fn features(packages: &Packages<'_>, value: &str) -> Result<Features, Refusal> {
         .filter(|s| !s.is_empty())
         .map(|name| -> Result<FeatureName, Refusal> {
             let feature = FeatureName::try_from(name)?;
-            match packages {
-                Packages::One(package) if !name.contains('/') => {
-                    Ok(FeatureName::qualified(package, &feature))
-                },
-                Packages::Several(_) if !name.contains('/') => Err(Refusal::FeatureScope),
-                _ => Ok(feature),
+            if matches!(packages, Packages::Several(_)) && !name.contains('/') {
+                return Err(Refusal::FeatureScope);
             }
+            Ok(feature)
         });
     let Some(first) = names.next() else {
         return Ok(Features::Default);
@@ -287,11 +274,11 @@ fn build(flags: &[Flag<'_>], features: Features, routed: &Routed<'_>) -> Result<
     let mut profile = Profile::Debug;
     for &flag in flags {
         match flag {
-            Flag::Switch("--release") => profile = Profile::Release,
-            Flag::Value("--bin", value) if target == BuildTarget::All => {
+            Flag::Switch(FLAG_RELEASE) => profile = Profile::Release,
+            Flag::Value(FLAG_BIN, value) if target == BuildTarget::All => {
                 target = BuildTarget::Program(ProgramName::try_from(value)?);
             },
-            Flag::Value("--example", value) if target == BuildTarget::All => {
+            Flag::Value(FLAG_EXAMPLE, value) if target == BuildTarget::All => {
                 target = BuildTarget::Example(ExampleName::try_from(value)?);
             },
             _ => return Err(Refusal::Usage),
@@ -307,7 +294,7 @@ fn build(flags: &[Flag<'_>], features: Features, routed: &Routed<'_>) -> Result<
 }
 
 fn verb_action(
-    verb: &str,
+    verb: Verb,
     packages: &Packages<'_>,
     command: CommandWords<'_>,
     routed: &Routed<'_>,
@@ -316,17 +303,17 @@ fn verb_action(
     let mut requested = RequestedFeatures::Default;
     let mut flags = Vec::new();
     for flag in command.flags {
-        if let Flag::Value("--features", value) = flag
-            && matches!(verb, "test" | "check" | "doc" | "build")
+        if let Flag::Value(FLAG_FEATURES, value) = flag
+            && matches!(verb, Verb::Test | Verb::Check | Verb::Doc | Verb::Build)
         {
             if matches!(requested, RequestedFeatures::Named(_)) {
-                return Err(if verb == "build" {
+                return Err(if verb == Verb::Build {
                     Refusal::Unexpected(flag.word().into())
                 } else {
                     Refusal::Usage
                 });
             }
-            if value.is_empty() || (verb != "build" && value.starts_with("--")) {
+            if value.is_empty() || (verb != Verb::Build && value.starts_with("--")) {
                 return Err(Refusal::Usage);
             }
             requested = RequestedFeatures::Named(value);
@@ -339,10 +326,10 @@ fn verb_action(
         RequestedFeatures::Named(value) => features(packages, value)?,
     };
     let action = match (verb, flags.as_slice()) {
-        ("check", rest)
+        (Verb::Check, rest)
             if rest
                 .iter()
-                .all(|f| matches!(f, Flag::Switch("--keep-going"))) =>
+                .all(|f| matches!(f, Flag::Switch(FLAG_KEEP_GOING))) =>
         {
             Action::Check(
                 if rest.is_empty() {
@@ -353,20 +340,22 @@ fn verb_action(
                 features,
             )
         },
-        ("lint", []) => Action::Lint(LintMode::RepairAndJudge, routed.saved),
-        ("lint", [Flag::Switch("--check")]) => Action::Lint(LintMode::JudgeOnly, routed.saved),
-        ("doc", []) => Action::Doc(features),
-        ("build", rest) => build(rest, features, routed)?,
-        ("test", rest) => Action::Test(
+        (Verb::Lint, []) => Action::Lint(LintMode::RepairAndJudge, routed.saved_results),
+        (Verb::Lint, [Flag::Switch(FLAG_CHECK)]) => {
+            Action::Lint(LintMode::JudgeOnly, routed.saved_results)
+        },
+        (Verb::Doc, []) => Action::Doc(features),
+        (Verb::Build, rest) => build(rest, features, routed)?,
+        (Verb::Test, rest) => Action::Test(
             selection(rest, command.tests, command.targets)?,
             features,
-            mode.gpu,
-            routed.saved,
+            mode.gpu_tests,
+            routed.saved_results,
         ),
-        ("example", []) => Action::Example(command.examples),
-        ("example", [flag, ..]) => return Err(Refusal::Unexpected(flag.word().into())),
-        ("final", []) => final_action(mode, command.package, command.tree)?,
-        ("final", _) => return Err(Refusal::Help(HelpTopic::Final)),
+        (Verb::Example, []) => Action::Example(command.examples),
+        (Verb::Example, [flag, ..]) => return Err(Refusal::Unexpected(flag.word().into())),
+        (Verb::Final, []) => final_action(mode, command.package, command.tree)?,
+        (Verb::Final, _) => return Err(Refusal::Help(HelpTopic::Final)),
         _ => return Err(Refusal::Usage),
     };
     Ok(action)
@@ -384,11 +373,11 @@ fn final_action(
         (Operation::SavedFinalQuery, PackageWord::Workspace) => {
             Ok(Action::Query(SavedFinalQuery {
                 tree,
-                gpu: mode.gpu,
+                gpu_tests: mode.gpu_tests,
             }))
         },
         (Operation::Run, _) if tree == QueryTree::CleanTreeOfTheWorktree => {
-            Ok(Action::Final(mode.gpu))
+            Ok(Action::Final(mode.gpu_tests))
         },
         (Operation::Run, _) => Err(Refusal::Help(HelpTopic::Final)),
     }

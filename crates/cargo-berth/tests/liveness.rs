@@ -1533,6 +1533,67 @@ fn locked_worktree_protects_changes_after_the_last_observation() {
     assert_locked_worktree_protection(repository.path(), &holder, &reservation_id(&claim));
 }
 
+/// The edit hook of a session claims first, so the claim needs the same answer as the check.
+#[test]
+fn a_claim_refuses_a_reserved_file_of_a_holder_that_it_cannot_read() {
+    let repository = initialized_repository();
+    let parent = tempdir().expect("create the worktree parent");
+    let holder = parent.path().join("holder");
+    GIT.add_worktree_without_hooks(repository.path(), &holder, "unread-phase", "HEAD");
+    let id = reservation_id(&run_berth(
+        &holder,
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+    ));
+    assert_success(&run_berth(repository.path(), &["board", "--json"]));
+    fs::write(
+        linked_worktree_administrative_directory(&holder).join("index"),
+        "not an index",
+    )
+    .expect("damage the index of the holder");
+    let claim = |scope: &str| {
+        run_berth(
+            repository.path(),
+            &["claim", scope, "--run", SECOND_RUN, "--json"],
+        )
+    };
+
+    let refused = claim("file:held.rs");
+    let refusal = json_output(&refused);
+    assert_eq!(refused.status.code(), Some(6), "{refusal}");
+    assert_eq!(refusal["status"], "holder_unread", "{refusal}");
+    assert_eq!(refusal["blocked_by"], serde_json::json!([id]));
+    assert_eq!(refusal["reservations"], serde_json::json!([]));
+
+    // An overlap answer gives no knowledge of the present work of the holder.
+    let answered = json_output(&run_berth(
+        repository.path(),
+        &[
+            "claim",
+            "file:held.rs",
+            "--run",
+            SECOND_RUN,
+            "--override",
+            &id,
+            "--overlap-why",
+            "the holder permits it",
+            "--json",
+        ],
+    ));
+    assert_eq!(answered["status"], "holder_unread", "{answered}");
+
+    for (scope, alerts) in [("file:first.rs", 1), ("file:second.rs", 0)] {
+        let claimed = json_output(&claim(scope));
+        assert_eq!(claimed["status"], "claimed", "{claimed}");
+        let stated = claimed["payload"]["alerts"]
+            .as_array()
+            .expect("a claim has alerts")
+            .iter()
+            .filter(|alert| alert["kind"] == "holder_unread")
+            .count();
+        assert_eq!(stated, alerts, "{claimed}");
+    }
+}
+
 fn assert_locked_worktree_protection(root: &Path, checkout: &Path, id: &str) {
     let checkout = checkout.canonicalize().expect("resolve the checkout path");
     let path = checkout.to_str().expect("read the checkout path");
