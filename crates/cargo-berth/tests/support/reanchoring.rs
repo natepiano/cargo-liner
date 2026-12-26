@@ -560,7 +560,7 @@ impl UnprotectedAmend {
         let mut arguments = vec!["commit-tree", "main^{tree}", "-m", "later", "-p", "main"];
         arguments.extend(merged.iter().flat_map(|parent| ["-p", *parent]));
         let later = GIT.stdout(root, arguments);
-        // Without the previous commit, the hook gets no old value, and all history is new.
+        // Without the previous commit, the committed hook sees no move, and the audit does not run.
         let updated = GIT.output(root, ["update-ref", "refs/heads/main", &later, &previous]);
         (later, updated)
     }

@@ -19,6 +19,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::read_journal;
+use cargo_berth_test_support::remove_loose_object;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
 use gate_fixtures::AssertReferenceTransactionRejectsStaleMarkerHistory;
@@ -2677,6 +2678,66 @@ fn listed_target_recreation_is_gated_at_its_proposed_tip() {
         "{}",
         String::from_utf8_lossy(&admitted.stderr)
     );
+}
+
+/// Git gives the hook no old commit for these commands. The gate reads the present commit of the
+/// branch, so the work that the branch already has does not enter again.
+#[test]
+fn a_move_without_an_old_commit_enters_only_the_new_commits() {
+    let pair = target_pair(false);
+    let root = pair.repository.root();
+    let integration = &pair.repository.integration;
+    let landed = &pair.successor_tip;
+    let later = commit_with_head_tree(integration, landed, "later");
+    set_gate_mode(root, "enforce");
+    GIT.run_without_hooks(integration, ["switch", "--quiet", "--detach"]);
+    for command in [
+        ["update-ref", "refs/heads/integration", &later].as_slice(),
+        &["branch", "--force", "integration", &later],
+        &["checkout", "--quiet", "-B", "integration", &later],
+    ] {
+        GIT.run_without_hooks(root, ["update-ref", "refs/heads/integration", landed]);
+        let moved = git_output(integration, command);
+        assert!(
+            moved.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&moved.stderr)
+        );
+        assert_eq!(git_stdout(root, &["rev-parse", "integration"]), later);
+    }
+}
+
+/// Without an old commit from Git, the gate still refuses work that the branch does not have.
+#[test]
+fn a_move_without_an_old_commit_still_holds_an_ordered_successor() {
+    assert_successor_held_without_an_old_commit(&target_pair(false));
+}
+
+/// If the gate cannot read the present commit, it reads all history of the proposed commit.
+#[test]
+fn a_move_without_an_old_commit_from_an_unreadable_one_still_holds_an_ordered_successor() {
+    let pair = target_pair(false);
+    let root = pair.repository.root();
+    let unreadable = commit_with_head_tree(root, &pair.integration_before, "unreadable");
+    GIT.run_without_hooks(root, ["update-ref", "refs/heads/integration", &unreadable]);
+    remove_loose_object(root, &unreadable);
+    assert_successor_held_without_an_old_commit(&pair);
+}
+
+#[track_caller]
+fn assert_successor_held_without_an_old_commit(pair: &TargetPair) {
+    let root = pair.repository.root();
+    let present = git_stdout(root, &["rev-parse", "integration"]);
+    set_gate_mode(root, "enforce");
+    let refused = git_output(
+        root,
+        &["update-ref", "refs/heads/integration", &pair.successor_tip],
+    );
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{text}");
+    assert!(text.contains(&pair.predecessor_id), "{text}");
+    assert!(text.contains(&pair.successor_id), "{text}");
+    assert_eq!(git_stdout(root, &["rev-parse", "integration"]), present);
 }
 
 #[test]
@@ -6975,15 +7036,7 @@ fn multi_ref_transactions_evaluate_only_the_trunk_update() {
         expected_projection,
     );
 
-    let (prefix, suffix) = trunk_ancestor.split_at(2);
-    fs::remove_file(
-        repository
-            .path()
-            .join(".git/objects")
-            .join(prefix)
-            .join(suffix),
-    )
-    .expect("remove the loose ancestor of the proposed trunk tip");
+    remove_loose_object(repository.path(), &trunk_ancestor);
     let broken = run_private_hook(repository.path(), "prepared", &input);
     let diagnostic = String::from_utf8_lossy(&broken.stderr);
     assert_eq!(broken.status.code(), Some(4), "{diagnostic}");

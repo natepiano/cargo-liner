@@ -121,31 +121,41 @@ pub(super) enum ReferenceObject {
 }
 
 /// Whether an update changes the logical value named by its reference.
-enum ReferenceMovement<'transaction> {
-    Move(ReferenceMove<'transaction>),
+enum ReferenceMovement {
+    Move(ReferenceMove),
     NoMove,
 }
 
 /// A reference update that changes its logical value rather than its storage.
-#[derive(Clone, Copy)]
-struct ReferenceMove<'transaction>(&'transaction ReferenceUpdate);
+struct ReferenceMove(ReferenceUpdate);
 
-impl<'transaction> ReferenceMovement<'transaction> {
-    fn classify(update: &'transaction ReferenceUpdate, objects: &OperationObjectReader) -> Self {
+impl ReferenceMovement {
+    /// `ReferenceUpdate::previous` is `ReferenceObject::Absent` for a new branch, and also for
+    /// `git update-ref` without an old value, `git branch -f` and `git checkout -B`. In
+    /// `ReferenceTransactionPhase::Prepared`, Git holds the lock of the ref, so the present commit
+    /// of the ref is the old commit. `classify` then puts that commit in `previous`.
+    fn classify(
+        update: &ReferenceUpdate,
+        phase: ReferenceTransactionPhase,
+        objects: &OperationObjectReader,
+    ) -> Self {
         if update.previous == update.proposed {
             return Self::NoMove;
         }
-        // `ReferenceMovement::classify` ignores packing's new storage entry when the ref already
-        // names this tip.
+        let mut reference_update = update.clone();
         if let (ReferenceObject::Absent, ReferenceObject::Object(proposed)) =
             (&update.previous, &update.proposed)
-            && objects
-                .commit(update.reference.as_str())
-                .is_ok_and(|current_git_object_id| current_git_object_id == *proposed)
+            && let Ok(present) = objects.commit(update.reference.as_str())
         {
-            return Self::NoMove;
+            // Packing writes a new storage entry for the tip that the ref already names: `NoMove`.
+            if present == *proposed {
+                return Self::NoMove;
+            }
+            if phase == ReferenceTransactionPhase::Prepared {
+                reference_update.previous = ReferenceObject::Object(present);
+            }
         }
-        Self::Move(ReferenceMove(update))
+        Self::Move(ReferenceMove(reference_update))
     }
 }
 
@@ -372,12 +382,12 @@ pub(crate) fn evaluate_reference_transaction(
     let objects = repository.object_reader();
     let movements = target_updates
         .into_iter()
-        .filter_map(
-            |update| match ReferenceMovement::classify(update, &objects) {
+        .filter_map(|update| {
+            match ReferenceMovement::classify(update, transaction.phase, &objects) {
                 ReferenceMovement::Move(movement) => Some(movement),
                 ReferenceMovement::NoMove => None,
-            },
-        )
+            }
+        })
         .collect::<Vec<_>>();
     if transaction.phase == ReferenceTransactionPhase::Prepared {
         return evaluate_prepared_updates(
@@ -412,7 +422,7 @@ pub(crate) fn evaluate_reference_transaction(
 fn evaluate_prepared_updates(
     repository: &RepositorySnapshot,
     berth_config: &BerthConfig,
-    movements: &[ReferenceMove<'_>],
+    movements: &[ReferenceMove],
     trunk_reference: &FullRefName,
     issuing_directory: &Path,
 ) -> Result<Vec<GateResult>, GateError> {
@@ -492,11 +502,11 @@ fn committed_target_candidates<'transaction>(
         .collect())
 }
 
-fn gated_updates<'transaction, 'reservation>(
-    movements: &[ReferenceMove<'transaction>],
+fn gated_updates<'movement, 'reservation>(
+    movements: &'movement [ReferenceMove],
     reservations: impl Iterator<Item = &'reservation Reservation>,
     trunk_reference: &FullRefName,
-) -> Vec<ReferenceMove<'transaction>> {
+) -> Vec<&'movement ReferenceMove> {
     let gated_references = reservations
         .filter(|reservation| {
             !matches!(
@@ -512,13 +522,12 @@ fn gated_updates<'transaction, 'reservation>(
         .collect::<HashSet<_>>();
     movements
         .iter()
-        .copied()
         .filter(|ReferenceMove(update)| gated_references.contains(&update.reference))
         .collect()
 }
 
 fn select_prepared_update<'reservation>(
-    movements: &[ReferenceMove<'_>],
+    movements: &[ReferenceMove],
     reservations: impl Iterator<Item = &'reservation Reservation>,
     trunk_reference: &FullRefName,
 ) -> Result<SelectedGateUpdate, GateError> {
@@ -535,8 +544,8 @@ fn select_prepared_update<'reservation>(
     }
 }
 
-impl ReferenceMove<'_> {
-    const fn proposes_commit(self) -> bool {
+impl ReferenceMove {
+    const fn proposes_commit(&self) -> bool {
         matches!(
             (&self.0.previous, &self.0.proposed),
             (
@@ -546,7 +555,7 @@ impl ReferenceMove<'_> {
         )
     }
 
-    fn select_target(self) -> Result<SelectedGateUpdate, GateError> {
+    fn select_target(&self) -> Result<SelectedGateUpdate, GateError> {
         let Self(update) = self;
         let target = IntegrationTarget::from_branch_argument(update.reference.as_str())
             .map_err(|reason| LedgerError::InvalidRepositoryTrunk(reason.to_string()))?;
