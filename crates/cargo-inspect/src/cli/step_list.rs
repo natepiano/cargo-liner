@@ -2,9 +2,14 @@ use std::fmt::Write;
 
 use super::Refusal;
 use super::routing;
+use super::verb::Verb;
 use crate::call::ListItem;
 use crate::call::ListItemChoice;
 use crate::call::SessionFolderChoice;
+use crate::constants::FLAG_GPU_TESTS;
+use crate::constants::FLAG_ITEM;
+use crate::constants::FLAG_REPLACE;
+use crate::constants::FLAG_SESSION_DIR;
 
 /// The parts of a call before the checks of the command.
 pub(super) struct CallWords<'a> {
@@ -22,29 +27,29 @@ pub(super) fn scan<'a>(words: &[&'a str]) -> Result<CallWords<'a>, Refusal> {
     let mut iter = words.iter().copied();
     while let Some(word) = iter.next() {
         match word {
-            "--item" if item != ListItemChoice::ByRule => {
+            FLAG_ITEM if item != ListItemChoice::ByRule => {
                 return Err(Refusal::Unexpected(word.into()));
             },
-            "--item" => {
+            FLAG_ITEM => {
                 item =
                     ListItemChoice::Named(ListItem::try_from(iter.next().ok_or(Refusal::Item)?)?);
             },
-            "--replace" => replaces.push(iter.next().unwrap_or_default()),
+            FLAG_REPLACE => replaces.push(iter.next().unwrap_or_default()),
             _ => {
                 args.push(word);
-                if word == "--session-dir" || routing::takes_value(word) {
+                if word == FLAG_SESSION_DIR || routing::takes_value(word) {
                     args.extend(iter.next());
                 }
             },
         }
     }
     let session = match args.as_slice() {
-        ["--session-dir", dir, ..] if !dir.is_empty() => {
+        [FLAG_SESSION_DIR, dir, ..] if !dir.is_empty() => {
             let path = SessionFolderChoice::Folder((*dir).into());
             args.drain(..2);
             path
         },
-        ["--session-dir", ..] => return Err(Refusal::Usage),
+        [FLAG_SESSION_DIR, ..] => return Err(Refusal::Usage),
         _ => SessionFolderChoice::ByRule,
     };
     Ok(CallWords {
@@ -84,7 +89,10 @@ pub(super) fn split<'a>(words: &[&'a str]) -> Result<Vec<Vec<&'a str>>, Refusal>
     steps.push(step);
     if steps.len() > 1 {
         for step in &steps {
-            if !matches!(step[0], "check" | "test" | "lint" | "doc") {
+            if !matches!(
+                Verb::try_from(step[0]),
+                Ok(Verb::Check | Verb::Test | Verb::Lint | Verb::Doc)
+            ) {
                 return Err(Refusal::Step(quote_verb(step[0])));
             }
         }
@@ -99,30 +107,33 @@ pub(super) fn comma<'a>(verbs: &'a str, args: &[&'a str]) -> Result<Vec<Vec<&'a 
         },
         _ => (&args[..0], args),
     };
-    if !matches!(flags, [] | ["--gpu-tests", ..]) {
+    if !matches!(flags, [] | [FLAG_GPU_TESTS, ..]) {
         return Err(Refusal::VerbList);
     }
     let mut steps = Vec::new();
-    if verbs
-        .split(',')
-        .any(|verb| !matches!(verb, "test" | "lint" | "doc"))
-    {
+    if verbs.split(',').any(|verb| {
+        !matches!(
+            Verb::try_from(verb),
+            Ok(Verb::Test | Verb::Lint | Verb::Doc)
+        )
+    }) {
         return Err(Refusal::VerbList);
     }
     let mut seen = Vec::new();
-    for verb in verbs.split(',') {
+    for word in verbs.split(',') {
+        let verb = Verb::try_from(word)?;
         if seen.contains(&verb) {
-            return Err(Refusal::RepeatedVerb(verb.into()));
+            return Err(Refusal::RepeatedVerb(word.into()));
         }
         seen.push(verb);
-        let mut step = vec![verb];
+        let mut step = vec![word];
         step.extend_from_slice(package);
-        if verb == "test" {
+        if verb == Verb::Test {
             step.extend_from_slice(flags);
         }
         steps.push(step);
     }
-    if !flags.is_empty() && !seen.contains(&"test") {
+    if !flags.is_empty() && !seen.contains(&Verb::Test) {
         return Err(Refusal::GpuScope);
     }
     if flags.len() > 2 {

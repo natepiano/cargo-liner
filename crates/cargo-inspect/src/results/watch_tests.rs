@@ -6,6 +6,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
+use cargo_metadata::PackageName;
+
 use super::Environment;
 use super::session::SessionFolders;
 use super::session::SessionVariables;
@@ -15,24 +17,27 @@ use super::tree::WatchScope;
 use super::watch;
 use super::watch::Check;
 use super::watch::Watch;
+use crate::call::Package;
+use crate::cli::Refusal;
+use crate::cli::tests::package;
 use crate::constants::GIT;
 use crate::constants::PREFIX;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn environment(root: &Path) -> Environment {
-    Environment::from([
-        ("PATH".into(), env!("PATH").into()),
+fn environment(root: &Path) -> Result<Environment, Box<dyn Error>> {
+    Ok(Environment::from([
+        ("PATH".into(), tests::search_path()?),
         ("HOME".into(), root.display().to_string()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
-    ])
+    ]))
 }
 
-fn start(root: &Path, packages: &[&str]) -> Result<Watch, Box<dyn Error>> {
+fn start(root: &Path, packages: &[&Package]) -> Result<Watch, Box<dyn Error>> {
     let scope = WatchScope::new(&tests::workspace(root)?, packages)?;
     Ok(Watch::start(
         root,
-        &environment(root),
+        &environment(root)?,
         &SessionFolders::default(),
         Rc::new(scope),
     )?)
@@ -61,10 +66,11 @@ fn cargo_inputs() -> TestResult {
 fn member_inputs() -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
+    let a = package("a")?;
     for (packages, path) in [
-        (&["a"][..], "a/src/lib.rs"),
-        (&["a"], "b/src/lib.rs"),
-        (&["a"], "c/Cargo.toml"),
+        (&[&a][..], "a/src/lib.rs"),
+        (&[&a], "b/src/lib.rs"),
+        (&[&a], "c/Cargo.toml"),
         (&[], "c/src/lib.rs"),
     ] {
         let mut watch = start(root, packages)?;
@@ -78,7 +84,7 @@ fn member_inputs() -> TestResult {
 fn outside_scope() -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
-    let mut env = environment(root);
+    let mut env = environment(root)?;
     for name in ["activity", "run", "session"] {
         let path = root.join("a").join(name);
         fs::create_dir(&path)?;
@@ -89,7 +95,10 @@ fn outside_scope() -> TestResult {
         activity: "activity",
     }
     .read(&env);
-    let scope = Rc::new(WatchScope::new(&tests::workspace(root)?, &["a"])?);
+    let scope = Rc::new(WatchScope::new(
+        &tests::workspace(root)?,
+        &[&package("a")?],
+    )?);
     let before = tree::read(root, &env, &folders)?.source(&scope).finish();
     let mut watch = Watch::start(root, &env, &folders, Rc::clone(&scope))?;
     for path in [
@@ -121,7 +130,7 @@ fn nested_workspace() -> TestResult {
     for name in ["Cargo.toml", "a", "b", "c"] {
         fs::rename(root.join(name), inner.join(name))?;
     }
-    let mut watch = start(&inner, &["a"])?;
+    let mut watch = start(&inner, &[&package("a")?])?;
     fs::write(root.join("Cargo.lock"), "outer")?;
     assert_eq!(watch.check(), Check::Same);
     fs::write(inner.join("Cargo.lock"), "inner")?;
@@ -133,11 +142,11 @@ fn nested_workspace() -> TestResult {
 fn git_changes() -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
-    let mut watch = start(root, &["a"])?;
+    let mut watch = start(root, &[&package("a")?])?;
     fs::set_permissions(root.join("a/src/lib.rs"), fs::Permissions::from_mode(0o755))?;
     assert_eq!(watch.check(), Check::Changed("a/src/lib.rs".into()));
 
-    let mut watch = start(root, &["a"])?;
+    let mut watch = start(root, &[&package("a")?])?;
     fs::write(root.join("a/src/new.rs"), "new")?;
     tests::git(root, &["add", "a/src/new.rs"])?;
     assert_eq!(watch.check(), Check::Changed("a/src/new.rs".into()));
@@ -146,7 +155,7 @@ fn git_changes() -> TestResult {
         ("b/src/second.rs", "a/src/lib.rs", "a/src/lib.rs"),
         ("a/src/first.rs", "b/src/lib.rs", "a/src/first.rs"),
     ] {
-        let mut watch = start(root, &["a"])?;
+        let mut watch = start(root, &[&package("a")?])?;
         fs::write(root.join(added), "other")?;
         fs::remove_file(root.join(deleted))?;
         assert_eq!(watch.check(), Check::Changed(first.into()));
@@ -179,7 +188,7 @@ fn global_excludes() -> TestResult {
                 &configured.display().to_string(),
             ],
         )?;
-        let mut watch = start(root, &["a"])?;
+        let mut watch = start(root, &[&package("a")?])?;
         fs::write(created, "local.rs\n")?;
         assert_eq!(
             watch.check(),
@@ -196,7 +205,7 @@ fn unreadable_folder_outside_scope() -> TestResult {
     let root = dir.path();
     let folder = root.join("private");
     fs::create_dir(&folder)?;
-    let mut watch = start(root, &["a"])?;
+    let mut watch = start(root, &[&package("a")?])?;
     fs::set_permissions(&folder, fs::Permissions::from_mode(0o000))?;
     fs::write(root.join("notes"), "outside")?;
     let unchanged = watch.check();
@@ -212,7 +221,9 @@ fn unreadable_folder_outside_scope() -> TestResult {
 fn unknown_package_scope() -> TestResult {
     let dir = tests::repository()?;
     let facts = tests::workspace(dir.path())?;
-    let Err(error) = WatchScope::new(&facts, &["missing"]) else {
+    let missing =
+        Package::new("missing", &[PackageName::new("missing".into())]).map_err(Refusal::from)?;
+    let Err(error) = WatchScope::new(&facts, &[&missing]) else {
         return Err("unknown package accepted".into());
     };
     assert_eq!(error.0, "missing");
@@ -237,9 +248,10 @@ exec {GIT} "$@"
 "#
         ),
     )?;
-    let mut env = environment(root);
-    env.insert("ORIGINAL_PATH".into(), env!("PATH").into());
-    env.insert("PATH".into(), format!("{}:{}", bin.display(), env!("PATH")));
+    let mut env = environment(root)?;
+    let path = env["PATH"].clone();
+    env.insert("PATH".into(), format!("{}:{path}", bin.display()));
+    env.insert("ORIGINAL_PATH".into(), path);
     let folders = SessionFolders::default();
     let facts = tests::workspace(root)?;
     let scope = Rc::new(WatchScope::new(&facts, &[])?);

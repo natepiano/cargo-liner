@@ -10,9 +10,17 @@ use super::nextest;
 use crate::call::Command;
 use crate::call::FailureMode;
 use crate::constants::CARGO;
+use crate::constants::FLAG_ALL_TARGETS;
+use crate::constants::FLAG_FEATURES;
+use crate::constants::FLAG_JOBS;
+use crate::constants::FLAG_KEEP_GOING;
+use crate::constants::FLAG_NO_DEPS;
+use crate::constants::FLAG_UNSET;
+use crate::constants::FLAG_WORKSPACE;
 use crate::constants::PREFIX;
 use crate::workspace::DevTable;
 use crate::workspace::Platform;
+use crate::workspace::UnknownPackage;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,8 +68,8 @@ pub(crate) enum CommandError {
     Example { name: String, scope: String },
     #[error("{PREFIX} {scope} has no {target}")]
     Build { scope: String, target: String },
-    #[error("{PREFIX} package {0} not found in workspace")]
-    Package(String),
+    #[error("{PREFIX} package {} not found in workspace", (.0).0)]
+    Package(#[from] UnknownPackage),
 }
 
 impl CargoCommand {
@@ -75,7 +83,7 @@ impl CargoCommand {
             words.push("env".into());
             for item in &self.env {
                 if let EnvironmentChange::Remove(name) = item {
-                    words.extend(["-u".into(), name.clone()]);
+                    words.extend([FLAG_UNSET.into(), name.clone()]);
                 }
             }
             for item in &self.env {
@@ -110,12 +118,12 @@ impl CargoCommand {
     }
     pub(super) fn features(&mut self, names: &[String]) {
         if !names.is_empty() {
-            self.add(&["--features", &names.join(",")]);
+            self.add(&[FLAG_FEATURES, &names.join(",")]);
         }
     }
 
     pub(super) fn private_jobs(&mut self, jobs: NonZeroUsize) {
-        self.add(&["--jobs", &jobs.to_string()]);
+        self.add(&[FLAG_JOBS, &jobs.to_string()]);
         self.env.extend(
             ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
                 .map(|key| EnvironmentChange::Remove(key.into())),
@@ -123,10 +131,14 @@ impl CargoCommand {
     }
 }
 
-pub(super) fn check(facts: &WorkspaceFacts, mode: FailureMode, names: &[String]) -> CargoCommand {
-    let mut command = CargoCommand::cargo(facts, &["check", "--workspace", "--all-targets"]);
-    if mode == FailureMode::KeepGoing {
-        command.args.push("--keep-going".into());
+pub(super) fn check(
+    facts: &WorkspaceFacts,
+    failure_mode: FailureMode,
+    names: &[String],
+) -> CargoCommand {
+    let mut command = CargoCommand::cargo(facts, &["check", FLAG_WORKSPACE, FLAG_ALL_TARGETS]);
+    if failure_mode == FailureMode::KeepGoing {
+        command.args.push(FLAG_KEEP_GOING.into());
     }
     command.features(names);
     command
@@ -141,7 +153,7 @@ pub(super) fn commands(
     let single = match command {
         Command::Check(step) => check(
             facts,
-            step.failure,
+            step.failure_mode,
             FeatureSelection::new(
                 FeatureScope::from(&step.scope),
                 &step.features,
@@ -154,13 +166,13 @@ pub(super) fn commands(
         Command::Example(step) => build::example(step, facts, dev)?,
         Command::Lint(step) => return Ok(CommandPlan::Lint(LintPlan::new(step, facts))),
         Command::Doc(step) => {
-            let mut doc = CargoCommand::cargo(facts, &["doc", "--no-deps"]);
+            let mut doc = CargoCommand::cargo(facts, &["doc", FLAG_NO_DEPS]);
             doc.private_jobs(inputs.doc_jobs);
             doc.env.push(EnvironmentChange::Set(
                 "RUSTDOCFLAGS".into(),
                 "-D warnings".into(),
             ));
-            doc.args.push("--workspace".into());
+            doc.args.push(FLAG_WORKSPACE.into());
             doc.features(
                 FeatureSelection::new(
                     FeatureScope::from(&step.scope),

@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 
+use cargo_metadata::PackageName;
+
+use crate::call;
 use crate::call::Features;
 use crate::call::Scope;
 
 #[derive(Clone, Copy)]
 pub(super) enum FeatureScope<'a> {
-    Package(&'a str),
+    Package(&'a PackageName),
     Unchanged,
 }
 
@@ -13,7 +16,7 @@ impl<'a> From<&'a Scope> for FeatureScope<'a> {
     fn from(scope: &'a Scope) -> Self {
         match scope {
             Scope::Workspace => Self::Unchanged,
-            Scope::Package(package) => Self::Package(package.as_ref()),
+            Scope::Package(package) => Self::Package(package.name()),
         }
     }
 }
@@ -21,8 +24,8 @@ impl<'a> From<&'a Scope> for FeatureScope<'a> {
 impl FeatureScope<'_> {
     pub(super) fn qualified(self, name: &str) -> String {
         match self {
-            Self::Package(package) if !name.contains('/') => format!("{package}/{name}"),
-            _ => name.into(),
+            Self::Package(package) => call::qualified_feature(package, name),
+            Self::Unchanged => name.into(),
         }
     }
 }

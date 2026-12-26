@@ -10,6 +10,19 @@ use crate::call::LintMode;
 use crate::call::Package;
 use crate::call::Scope;
 use crate::constants::CARGO;
+use crate::constants::FLAG_ALL;
+use crate::constants::FLAG_ALL_FEATURES;
+use crate::constants::FLAG_ALL_TARGETS;
+use crate::constants::FLAG_ALLOW_DIRTY;
+use crate::constants::FLAG_ALLOW_NO_VCS;
+use crate::constants::FLAG_ALLOW_STAGED;
+use crate::constants::FLAG_CHECK;
+use crate::constants::FLAG_DENY;
+use crate::constants::FLAG_FAIL_ON_WARN;
+use crate::constants::FLAG_FIX;
+use crate::constants::FLAG_KEEP_GOING;
+use crate::constants::FLAG_PACKAGE;
+use crate::constants::FLAG_WORKSPACE;
 use crate::constants::TAPLO;
 
 pub(crate) struct WorkingTree<'a> {
@@ -45,12 +58,15 @@ impl LintPlan {
     }
 
     pub(crate) fn mend(&self) -> CargoCommand {
-        let mut mend =
-            CargoCommand::in_folder(CARGO, &self.root, &["mend", "--all-targets", "--workspace"]);
+        let mut mend = CargoCommand::in_folder(
+            CARGO,
+            &self.root,
+            &["mend", FLAG_ALL_TARGETS, FLAG_WORKSPACE],
+        );
         if self.mode == LintMode::RepairAndJudge {
-            mend.args.push("--fix".into());
+            mend.args.push(FLAG_FIX.into());
         }
-        mend.args.push("--fail-on-warn".into());
+        mend.args.push(FLAG_FAIL_ON_WARN.into());
         mend.env.push(EnvironmentChange::Set(
             "RUSTC_WRAPPER".into(),
             String::new(),
@@ -62,7 +78,7 @@ impl LintPlan {
         let mut commands = vec![self.format_command(tree)];
         if !tree.tracked_toml.is_empty() {
             let mut taplo =
-                CargoCommand::in_folder(TAPLO, tree.git_root, &["fmt", "--check", "--"]);
+                CargoCommand::in_folder(TAPLO, tree.git_root, &["fmt", FLAG_CHECK, "--"]);
             taplo
                 .args
                 .extend(tree.tracked_toml.iter().map(|path| literal(path)));
@@ -82,7 +98,12 @@ impl LintPlan {
         }
         let mut fix = CargoCommand::in_folder(CARGO, &self.root, &["clippy"]);
         fix.private_jobs(clippy_fix_jobs);
-        fix.add(&["--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs"]);
+        fix.add(&[
+            FLAG_FIX,
+            FLAG_ALLOW_DIRTY,
+            FLAG_ALLOW_STAGED,
+            FLAG_ALLOW_NO_VCS,
+        ]);
         self.clippy_scope(&mut fix);
         vec![fix, self.format_command(tree), self.judgment()]
     }
@@ -90,14 +111,14 @@ impl LintPlan {
     fn format_command(&self, tree: &WorkingTree<'_>) -> CargoCommand {
         let mut fmt = CargoCommand::in_folder(CARGO, &self.root, &["+nightly", "fmt"]);
         match (self.mode, &self.scope) {
-            (LintMode::JudgeOnly, _) => fmt.add(&["--all", "--check"]),
-            (LintMode::RepairAndJudge, FormatScope::All) => fmt.add(&["--all"]),
+            (LintMode::JudgeOnly, _) => fmt.add(&[FLAG_ALL, FLAG_CHECK]),
+            (LintMode::RepairAndJudge, FormatScope::All) => fmt.add(&[FLAG_ALL]),
             (LintMode::RepairAndJudge, FormatScope::ChangedAnd(package)) => {
-                fmt.add(&["-p", package]);
+                fmt.add(&[FLAG_PACKAGE, package]);
                 for member in tree.changed_members {
                     let name = member.as_ref();
                     if name != package {
-                        fmt.add(&["-p", name]);
+                        fmt.add(&[FLAG_PACKAGE, name]);
                     }
                 }
             },
@@ -106,11 +127,11 @@ impl LintPlan {
     }
 
     fn clippy_scope(&self, command: &mut CargoCommand) {
-        command.add(&["--workspace", "--all-targets", "--all-features"]);
+        command.add(&[FLAG_WORKSPACE, FLAG_ALL_TARGETS, FLAG_ALL_FEATURES]);
         if self.mode == LintMode::RepairAndJudge {
-            command.args.push("--keep-going".into());
+            command.args.push(FLAG_KEEP_GOING.into());
         }
-        command.add(&["--", "-D", "warnings"]);
+        command.add(&["--", FLAG_DENY, "warnings"]);
     }
 
     fn judgment(&self) -> CargoCommand {

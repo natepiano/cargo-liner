@@ -14,15 +14,16 @@ use super::tools::LintVersions;
 use super::tools::Versions;
 use super::tree;
 use super::tree::Tree;
-use super::tree::UnknownPackage;
 use super::tree::WatchScope;
 use crate::call::Features;
 use crate::call::GpuTests;
 use crate::call::Lint;
 use crate::call::LintMode;
+use crate::call::Package;
 use crate::call::Scope;
 use crate::call::Test;
 use crate::constants::SETTINGS;
+use crate::workspace::UnknownPackage;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,23 +207,17 @@ pub(super) fn keys(
 
 pub(super) fn membership(scope: &Scope, workspace: &WorkspaceFacts) -> Membership {
     match scope {
-        Scope::Package(package)
-            if !workspace
-                .metadata()
-                .workspace_packages()
-                .iter()
-                .any(|p| p.name.as_str() == package.as_ref()) =>
-        {
-            Membership::Unknown(package.as_ref().into())
-        },
-        _ => Membership::Valid,
+        Scope::Package(package) => workspace
+            .member(package)
+            .map_or_else(Membership::Unknown, |_| Membership::Valid),
+        Scope::Workspace => Membership::Valid,
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Membership {
     Valid,
-    Unknown(String),
+    Unknown(UnknownPackage),
 }
 
 impl Display for VerdictKey {
@@ -268,7 +263,7 @@ enum TestKind<'a> {
 }
 
 struct Words<'a> {
-    packages: Vec<&'a str>,
+    packages: Vec<&'a Package>,
     command:  CommandWords<'a>,
     filters:  BTreeSet<&'a str>,
 }
@@ -276,12 +271,12 @@ struct Words<'a> {
 impl<'a> From<Step<'a>> for Words<'a> {
     fn from(step: Step<'a>) -> Self {
         let mut filters = BTreeSet::new();
-        let (kind, scope, features, gpu) = match step {
+        let (kind, scope, features, gpu_tests) = match step {
             Step::Lint(
                 Lint {
                     scope: _,
                     mode,
-                    saved: _,
+                    saved_results: _,
                 },
                 tools,
             ) => {
@@ -294,46 +289,45 @@ impl<'a> From<Step<'a>> for Words<'a> {
             Step::Test(Test::All {
                 scope,
                 features,
-                gpu,
-                saved: _,
-            }) => (TestKind::Test, scope.packages(), features, gpu),
+                gpu_tests,
+                saved_results: _,
+            }) => (TestKind::Test, scope.packages(), features, gpu_tests),
             Step::Test(Test::Names {
                 scope,
                 names,
                 features,
-                gpu,
-                saved: _,
+                gpu_tests,
+                saved_results: _,
             }) => {
                 filters.extend(names.iter().map(AsRef::as_ref));
-                (TestKind::Test, scope.packages(), features, gpu)
+                (TestKind::Test, scope.packages(), features, gpu_tests)
             },
             Step::Test(Test::Ignored {
                 scope,
                 names,
                 features,
-                gpu,
-                saved: _,
+                gpu_tests,
+                saved_results: _,
             }) => {
                 filters.extend(names.iter().map(AsRef::as_ref));
-                (TestKind::Ignored, scope.packages(), features, gpu)
+                (TestKind::Ignored, scope.packages(), features, gpu_tests)
             },
             Step::Test(Test::IntegrationTarget {
                 scope,
                 target,
                 features,
-                gpu,
-                saved: _,
-            }) => {
-                let names = match scope {
-                    Scope::Workspace => Vec::new(),
-                    Scope::Package(p) => vec![p.as_ref()],
-                };
-                (TestKind::Integration(target.as_ref()), names, features, gpu)
-            },
+                gpu_tests,
+                saved_results: _,
+            }) => (
+                TestKind::Integration(target.as_ref()),
+                scope.packages(),
+                features,
+                gpu_tests,
+            ),
         };
         Self {
             packages: scope,
-            command: CommandWords::Test(kind, features, *gpu),
+            command: CommandWords::Test(kind, features, *gpu_tests),
             filters,
         }
     }
@@ -352,9 +346,9 @@ impl Words<'_> {
             },
         );
         for name in &self.packages {
-            parts.add("package", name);
+            parts.add("package", name.as_ref());
         }
-        let CommandWords::Test(ref kind, features, gpu) = self.command else {
+        let CommandWords::Test(ref kind, features, gpu_tests) = self.command else {
             return;
         };
         if let TestKind::Integration(target) = kind {
@@ -365,7 +359,7 @@ impl Words<'_> {
                 parts.add("feature", feature.as_ref());
             }
         }
-        parts.add("gpu-mode", gpu_mode(gpu));
+        parts.add("gpu-mode", gpu_mode(gpu_tests));
         parts.add("gpu-filter", &inputs.gpu.filter);
         for target in &inputs.gpu.targets {
             parts.add("gpu-target", target);
@@ -377,8 +371,8 @@ impl Words<'_> {
         }
     }
 }
-const fn gpu_mode(gpu: GpuTests) -> &'static str {
-    match gpu {
+const fn gpu_mode(gpu_tests: GpuTests) -> &'static str {
+    match gpu_tests {
         GpuTests::WithTheOthers => "all",
         GpuTests::Only => "only",
         GpuTests::None => "none",
