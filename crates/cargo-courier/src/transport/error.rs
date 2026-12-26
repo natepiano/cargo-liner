@@ -8,15 +8,13 @@ use crate::budget::AllowanceError;
 use crate::budget::DeadlineError;
 use crate::constants::HomeError;
 use crate::identity::Family;
+use crate::routing::RoutingError;
 
 /// Why no route is proved. Nothing went to the recipient.
-#[expect(dead_code, reason = "first user: the Codex route")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RouteError {
     #[error("the {0} route is off")]
     Off(Family),
-    #[error("the route is not built")]
-    NotBuilt,
     #[error("the conversation is not of the family of this route")]
     WrongFamily,
     #[error("`machines.conf` has no alias for this machine")]
@@ -35,14 +33,18 @@ pub(crate) enum RouteError {
     NoTranscript,
     #[error("more than one record of the conversation exists")]
     SeveralTranscripts,
+    /// The staff record names no account for the conversation.
+    #[error("the account of the conversation is not known")]
+    UnknownAccount,
     #[error("no server is proved to own the conversation")]
     NoServer,
     #[error("more than one server can own the conversation")]
     SeveralOwners,
     #[error("the server refused the connection")]
     ServerRefused,
-    #[error("the recipient takes no direct mail")]
-    RecipientRefused,
+    /// The search for the owner used all of its bytes, and not the bytes of the attempt.
+    #[error("the proof of the owner of the conversation reads more than {0} bytes")]
+    ProofTooLarge(u64),
     /// The attempt read almost all of its bytes, or had too few left for the next read.
     #[error("the attempt read {read} of the {allowance} bytes that it permits before the write")]
     ReadLimit { allowance: u64, read: u64 },
@@ -78,6 +80,20 @@ impl From<TailError> for RouteError {
             error @ (TailError::Truncated | TailError::Compressed) => {
                 Self::Read(Error::other(error))
             },
+        }
+    }
+}
+
+impl From<RoutingError> for RouteError {
+    fn from(error: RoutingError) -> Self {
+        match error {
+            RoutingError::NoHolder(_)
+            | RoutingError::ExitedHolder { .. }
+            | RoutingError::NoSession(_) => Self::NoCourier,
+            RoutingError::NoAccountHome(_) => Self::UnknownAccount,
+            RoutingError::ThisMachine => Self::ThisMachine,
+            RoutingError::Record(error) | RoutingError::Index(error) => error.into(),
+            error => Self::Read(Error::other(error)),
         }
     }
 }

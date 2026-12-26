@@ -7,7 +7,9 @@ use rustix::fs::OFlags;
 
 use super::record;
 use crate::bounded::json_shape::ShapeLimits;
+use crate::cli::arguments::OptionForm;
 use crate::process;
+use crate::wake::constants::MAILBOX_OPTION;
 
 // cleanup
 /// The first part of a position in the reservations. The rest is the ID of a message.
@@ -24,13 +26,14 @@ pub(super) const PROCESS_BYTES: u64 = process::RECORD_BYTES as u64;
 /// Pays for all reads of the route before the write: the routing records, the session records, the
 /// Courier and its request. A route with larger files can end as `RouteError::ReadLimit` or
 /// `RouteError::ReadsTooLarge` before the write.
-pub(super) const ROUTE_BYTES: u64 = 393_216;
-/// The time for a change of the mailbox after its attempt used the time of its own budget.
+pub(crate) const ROUTE_BYTES: u64 = 393_216;
+/// The time for a change of the mailbox after its attempt used the time of its own budget. A `send`
+/// gives less, because its caller waits: `Deadline::settled_within` has its end.
 pub(super) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
 /// What the transport can read from its permission to write until its end: 64 KiB, and one byte to
 /// show the end of the answer. The limit of a Claude connection is lower: `CLOSE_BYTES` and one
 /// byte.
-pub(super) const WRITE_BYTES: u64 = 65_537;
+pub(crate) const WRITE_BYTES: u64 = 65_537;
 
 // files
 pub(super) const INDEX_FILE: &str = "index.json";
@@ -155,7 +158,8 @@ pub(super) const STATE_BYTES: u64 =
 // lock
 /// The wait between two tries to take the lock.
 pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
-/// The wait for the lock of the log. A result waits no longer for its line.
+/// The wait for the lock of the log. A result waits no longer for its line. It is not in the times
+/// of `send`, and the margin of their sum in the README covers it.
 pub(super) const LOG_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 // notices
@@ -168,6 +172,19 @@ pub(crate) const NOTICE_MESSAGES: usize = 20;
 pub(super) const NO_TIME_CAUSE: &str = "the wake used its processor time before this delivery";
 /// The cause of a delay when the send limit permits no more mail to the recipient now.
 pub(super) const SEND_LIMIT_CAUSE: &str = "the send limit of the recipient is reached";
+
+// review
+pub(super) const ACTION_OPTION: &str = "--action";
+pub(super) const DELIVERY_OPTION: &str = "--delivery";
+pub(super) const EVIDENCE_OPTION: &str = "--evidence";
+/// The action that gives the messages of a failed delivery to a new one.
+pub(super) const RETRY_ACTION: &str = "retry";
+pub(super) const REVIEW_OPTIONS: [(&str, OptionForm); 4] = [
+    (ACTION_OPTION, OptionForm::Value),
+    (DELIVERY_OPTION, OptionForm::Value),
+    (EVIDENCE_OPTION, OptionForm::Value),
+    (MAILBOX_OPTION, OptionForm::Value),
+];
 
 // schedule
 /// The first bytes of the schedule. They hold its first `SCHEDULE_HEAD_FIELDS` fields.

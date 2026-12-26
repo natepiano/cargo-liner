@@ -1,6 +1,8 @@
 //! One submission of a text and what is known about it later.
 
-use anyhow::Error;
+use std::io::Error;
+use std::io::ErrorKind;
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -8,6 +10,7 @@ use serde_json::Value;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::message::Timestamp;
+use crate::stream::WriteError;
 
 /// The complete text of one delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +18,17 @@ pub(crate) struct Submission {
     pub(crate) delivery: DeliveryId,
     pub(crate) text:     String,
     pub(crate) checksum: Checksum,
+}
+
+#[cfg(test)]
+impl Submission {
+    pub(super) fn of(text: &str) -> Self {
+        Self {
+            delivery: DeliveryId::new(),
+            text:     text.to_owned(),
+            checksum: Checksum::of(text),
+        }
+    }
 }
 
 /// What identifies the input that a submission makes in the record of its recipient. It holds no
@@ -54,16 +68,26 @@ pub(crate) enum SubmitResult {
     Rejected(RejectionReason),
     /// Nothing went out. The route takes the message from this time.
     Later(Timestamp),
+    /// The queue of the recipient took the message. Only a receipt check can show more.
+    Submitted,
     /// A write is possible.
     Uncertain(UncertainReason),
 }
 
+impl From<WriteError> for SubmitResult {
+    fn from(error: WriteError) -> Self {
+        match error {
+            WriteError::NothingWritten(error) => Self::Rejected(nothing_written(error)),
+            WriteError::Partial(error) => {
+                Self::Uncertain(UncertainReason::of_partial_write(&error))
+            },
+        }
+    }
+}
+
 /// Why the recipient got no byte.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Codex route"))]
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RejectionReason {
-    #[error("the route is not built")]
-    NotBuilt,
     /// The Courier made no request that can go to the recipient, with the text of `cause`.
     #[error("{0}")]
     NoRequest(String),
@@ -92,6 +116,17 @@ pub(crate) enum UncertainReason {
     /// The write is complete. Only a receipt check can show more.
     #[error("the write of the message is complete, and no proof of its arrival was found")]
     Unproven,
+}
+
+impl UncertainReason {
+    /// The reason when `error` stopped a write after its first byte.
+    fn of_partial_write(error: &Error) -> Self {
+        if error.kind() == ErrorKind::TimedOut {
+            Self::Deadline
+        } else {
+            Self::Disconnected
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,4 +170,26 @@ pub(crate) enum StopReason {
 }
 
 /// The text of `error` and of each error below it.
-pub(super) fn cause(error: impl Into<Error>) -> String { format!("{:#}", error.into()) }
+pub(super) fn cause(error: impl Into<anyhow::Error>) -> String { format!("{:#}", error.into()) }
+
+/// The reason when `error` is the proof that no byte left.
+pub(super) fn nothing_written(error: impl Into<anyhow::Error>) -> RejectionReason {
+    RejectionReason::NothingWritten(cause(error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::ErrorKind;
+
+    use super::UncertainReason;
+
+    #[test]
+    fn an_incomplete_write_keeps_its_reason() {
+        for (kind, expected) in [
+            (ErrorKind::TimedOut, UncertainReason::Deadline),
+            (ErrorKind::BrokenPipe, UncertainReason::Disconnected),
+        ] {
+            assert_eq!(UncertainReason::of_partial_write(&kind.into()), expected);
+        }
+    }
+}

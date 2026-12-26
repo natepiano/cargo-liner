@@ -40,6 +40,7 @@ use super::settlement::Books;
 use super::settlement::PublishedFile;
 use super::settlement::Terms;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -210,8 +211,9 @@ fn open_and_admit(
 /// Stores one message, or refuses it and leaves the mailbox without it. After
 /// `AdmitRefusal::Unsettled` the mailbox has the message.
 ///
-/// A refusal can come up to `SETTLEMENT_TIME` after the deadline of `budget`, because the message
-/// must leave the records first.
+/// A refusal can come up to `SETTLEMENT_TIME` after the deadline of `budget`, and never after the
+/// end of `Deadline::settled_within`, because the message must leave the records first. A
+/// reservation that stays is no message, and the next pass removes it.
 pub(super) fn admit(
     mailbox: &Mailbox,
     request: &AdmitRequest,
@@ -242,7 +244,7 @@ pub(super) fn admit(
             })
         },
         Err(refusal) => {
-            let withdrawn = withdraw(mailbox, &place, request, settings);
+            let withdrawn = withdraw(mailbox, &place, request, settings, budget.deadline);
             match (withdrawn, progress.publication) {
                 (Ok(Withdrawn::Removed), _) => {
                     arming::retire(progress.armed, timers, budget);
@@ -553,7 +555,8 @@ fn arm(
 }
 
 /// Whether a message that did not enter left its reservation.
-enum Withdrawn {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Withdrawn {
     Removed,
     /// The message has its final file, so its reservation stays for the repair.
     Published,
@@ -561,14 +564,15 @@ enum Withdrawn {
 
 /// Removes a message that did not enter from the copies of its text, and then its reservation. The
 /// records of another writer keep the reservation, and the message is no copy there too.
-fn withdraw(
+pub(super) fn withdraw(
     mailbox: &Mailbox,
     place: &Place,
     request: &AdmitRequest,
     settings: &Settings,
+    deadline: Deadline,
 ) -> Result<Withdrawn, MailboxError> {
     let id = place.entry.id;
-    let budget = &mut settlement::budget(settings);
+    let budget = &mut settlement::budget_after(deadline, settings);
     let lock = mailbox.lock(budget)?;
     if pending::is_published(&mailbox.folder, id)? {
         return Ok(Withdrawn::Published);

@@ -130,7 +130,7 @@
 - Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
 - Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
 - Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
-- Give all alerts of one `send` 1.5 seconds together after the result line. An alert that has no file at the end of this time is not stored, and the next failure tries again.
+- End `send` at most 5 seconds after `courier.urgent.total_seconds`, or after the time limit of routine mail when that is larger. The alerts take at most 4.5 seconds after the result line. An alert that has no file at this end is not stored, and the next failure tries again.
 - Name the facts of the stored messages that another program can read. They stay the same in each version.
 - Look for the proof of a direct message also after the end of `send`, at the times of `courier.receipt.check_offsets_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
 - Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.
@@ -140,3 +140,7 @@
 - Add nine scenarios for the storage to `measure`: `mailbox-full`, `receipts-day`, `cleanup`, `wake-empty`, `wake-batch`, `batches-20`, `repair`, `restore-130` and `traffic-day`.
 - Show the changed settings, the sums of equal commands and the size of each part of the mailbox in the report of `measure`.
 - Remove the settings `courier.helper.target_bytes`, `courier.helper.maximum_bytes`, `courier.program` and `courier.settings.version`. A line with one of these names in `send.conf` changes nothing.
+- Deliver direct and stored mail to a Codex conversation through the input queue of its local server, one time at most. The route stays `off`, and the check that the conversation read the message is not built.
+- Send one alert to the owner when a direct message fails because the account of a Codex conversation is not known, or because the proof of its route needs too many reads.
+- Add `review`, which shows the mail of one mailbox that needs its owner. With `--evidence` it ends a delivery that a record of the recipient proves. With `--action retry` it gives the messages of a failed delivery to a new one.
+- Permit messages of a `rejected` claim with no `retry_at` to go again after `review --action retry`. Before, they never went again.

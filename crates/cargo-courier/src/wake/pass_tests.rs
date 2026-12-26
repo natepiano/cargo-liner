@@ -52,6 +52,7 @@ use crate::mailbox::delivery_tests::WriterState;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
+use crate::mailbox::fixture::FlushMode;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::SECOND_MAILBOX;
 use crate::mailbox::fixture::STARTS;
@@ -1349,6 +1350,30 @@ fn an_alert_about_the_owner_gives_no_second_one_when_its_own_delivery_fails() {
         .after_delivery(ConditionChange::after_stored(&conversation, &refused))
         .unwrap();
     assert_eq!((owner.unclaimed(), marks(&machine)), (3, [2, 0]));
+}
+
+#[test]
+fn an_alert_has_only_the_flushes_that_keep_it() {
+    let machine = Machine::new();
+    let settings = machine.mailbox().settings;
+    let alerts = machine.failure_alerts(&settings, delivery_tests::arrival());
+    // The first alert also creates the mailbox of the owner, with four parents of its folders and
+    // the content and the name of two files.
+    let creation = 4 + 2 * 2;
+    // The content and the name of the schedule with the reservation, of the message, of the index
+    // and of the last schedule.
+    let store = 4 * 2;
+    for (recipient, expected) in [(MAILBOX, creation + store), (SECOND_MAILBOX, store)] {
+        let change = ConditionChange::Open {
+            recipient: MailboxId::try_from(recipient).unwrap(),
+            text:      "the reason".to_owned(),
+        };
+        let (stored, flushes) =
+            fixture::with_flushes(FlushMode::Counted, || alerts.after_delivery(change));
+        stored.unwrap();
+        assert_eq!(flushes, expected, "{recipient}");
+    }
+    assert_eq!(marks(&machine), [2, 0]);
 }
 
 #[test]

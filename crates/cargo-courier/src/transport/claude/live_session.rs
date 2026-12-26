@@ -6,6 +6,7 @@ use std::io::Error;
 use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -19,7 +20,6 @@ use super::session_record::RecordError;
 use super::session_record::SessionRecord;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
-use crate::budget::ReadAllowance;
 use crate::identity::NativeId;
 use crate::process::Liveness;
 use crate::process::ProcessError;
@@ -147,12 +147,9 @@ pub(super) fn find(
     budget: &mut Budget,
 ) -> Result<LiveSession, SessionError> {
     let left = budget.reads.remaining();
-    let mut search_budget = Budget {
-        reads:    ReadAllowance::new(left.min(MAX_SEARCH_BYTES + 1)),
-        deadline: budget.deadline,
-    };
-    let result = search(sessions, session, &mut search_budget);
-    budget.reads.debit(search_budget.reads.used());
+    let result = budget.with_part(MAX_SEARCH_BYTES + 1, Duration::MAX, |part| {
+        search(sessions, session, part)
+    });
     let Search {
         records,
         mut not_found,
@@ -164,7 +161,7 @@ pub(super) fn find(
         },
         result => result?,
     };
-    largest_search.record(search_budget.reads.used());
+    largest_search.record(left - budget.reads.remaining());
 
     let mut found = None;
     for record in records {

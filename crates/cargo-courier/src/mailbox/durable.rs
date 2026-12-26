@@ -157,9 +157,22 @@ pub(crate) fn create_record_folder_below(base: &Path, folder: &Path) -> Result<(
 }
 
 /// Creates `folder` below `base` as `create_folder` does. A link between the two is an error.
-pub(crate) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+pub(super) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
     require_folders(base, folder)?;
     create_folder(folder)
+}
+
+/// Creates `folder` below `base` with no flush of the new names below `base`, so a stop of the
+/// machine can remove them. The caller flushes their parents before it depends on them, or a loss
+/// is no error for it. Each folder that this creates in the path of `base` is flushed. A link
+/// between the two is an error.
+pub(crate) fn create_unflushed_folder_below(
+    base: &Path,
+    folder: &Path,
+) -> Result<(), DurableError> {
+    create_folder(base)?;
+    require_folders(base, folder)?;
+    create_private_folders(folder)
 }
 
 /// Creates `folder` and each missing parent for this user only.
@@ -171,12 +184,17 @@ fn create_folder(folder: &Path) -> Result<(), DurableError> {
     if let Some(parent) = folder.parent() {
         create_folder(parent)?;
     }
+    create_private_folders(folder)?;
+    flush_parent(folder)
+}
+
+/// Creates `folder` and each missing parent for this user only, with no flush.
+fn create_private_folders(folder: &Path) -> Result<(), DurableError> {
     DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
         .create(folder)
-        .map_err(DurableError::at(folder))?;
-    flush_parent(folder)
+        .map_err(DurableError::at(folder))
 }
 
 /// The path of the file `name` of this process before its publication.

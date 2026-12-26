@@ -14,9 +14,6 @@ use tempfile::TempDir;
 use super::constants::ENVELOPE_CLOSE;
 use super::constants::ENVELOPE_OPEN;
 use super::frame::Frame;
-use crate::identity::Checksum;
-use crate::identity::DeliveryId;
-use crate::transport::Submission;
 
 /// A process that ends with its test.
 pub(super) struct OwnedChild(pub(super) Child);
@@ -69,14 +66,6 @@ impl Drop for Peer {
 
 /// A folder whose path leaves room for the path of a socket.
 pub(super) fn short_folder() -> TempDir { Builder::new().tempdir_in("/tmp").unwrap() }
-
-pub(super) fn submission(text: &str) -> Submission {
-    Submission {
-        delivery: DeliveryId::new(),
-        text:     text.to_owned(),
-        checksum: Checksum::of(text),
-    }
-}
 
 /// The row of Claude with `body` between the tags of its envelope.
 pub(super) fn user_row(body: &str) -> Value {

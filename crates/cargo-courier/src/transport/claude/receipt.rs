@@ -192,6 +192,13 @@ pub(in crate::transport) fn expected_text(text: &str) -> ExpectedText {
     ExpectedText::of(&body::encode(text))
 }
 
+/// Whether `record`, one record of a transcript, proves that the conversation `session` read the
+/// input with the body `body`. The record of the input queue is no proof.
+pub(in crate::transport) fn proves_read(record: &[u8], session: &str, body: &ExpectedText) -> bool {
+    let expected = ExpectedInput { session, body };
+    matches!(expected.trace_in(record), Trace::Read)
+}
+
 /// Looks for the input with the body `body` in the records after `cursor`, and moves `cursor` after
 /// the records that do not confirm it. `cursor` stays before the record that confirms the input, so
 /// a repeated check also gives `ReceiptCheck::Confirmed`. It moves after the record of the input

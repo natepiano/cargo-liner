@@ -261,9 +261,23 @@ impl Transport for ScriptedTransport<'_> {
     fn take_session_records(&self) -> SessionRecords { self.session_records }
 }
 
-/// A route to `native_id`. The checks take a change of this ID for a new position.
-fn route(native_id: &str) -> ProvenRoute {
-    serde_json::from_value(json!({ "kind": "codex", "native_id": native_id })).unwrap()
+/// A route to `thread`. The checks take a change of this ID for a new position.
+fn route(thread: &str) -> ProvenRoute {
+    serde_json::from_value(json!({
+        "kind": "codex",
+        "thread": thread,
+        "staff_id": "s0a1b2c3d4e5",
+        "home": "/a",
+        "server": { "pid": 7, "start": "a" },
+        "owner": { "kind": "daemon" },
+        "courier": {
+            "staff_id": "s5e4d3c2b1a0",
+            "session": "codex:z",
+            "machine": "server",
+            "generation": 1,
+        },
+    }))
+    .unwrap()
 }
 
 /// Whether the process that wrote a record still runs.
@@ -821,7 +835,7 @@ impl<'a> StaffIndex<'a> {
     }
 }
 
-fn destination(native_id: &str) -> Destination {
+pub(super) fn destination(native_id: &str) -> Destination {
     serde_json::from_value(json!({ "native_id": native_id, "owner": { "kind": "unlisted" } }))
         .unwrap()
 }
@@ -1870,6 +1884,27 @@ fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
     let last = scene.retry(&transport, delivery, after(40)).unwrap();
     assert!(matches!(last, Delivered::Confirmed), "{last:?}");
     assert_eq!(transport.count(), 2);
+    scene.assert_delivered(&[message.id]);
+}
+
+#[test]
+fn a_message_that_the_queue_accepted_waits_for_its_proof() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("first", arrival());
+    let transport = ScriptedTransport::with(
+        &[SubmitResult::Submitted],
+        &[ReceiptCheck::NotFound, ReceiptCheck::Confirmed],
+    );
+    let delivered = scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    assert!(matches!(delivered, Delivered::Submitted), "{delivered:?}");
+    let delivery = scene.delivery();
+    let first_check = scene.later_checks()[0];
+    let checked = scene.check(&transport, delivery, first_check).unwrap();
+    assert!(matches!(checked, Delivered::Confirmed), "{checked:?}");
+    assert_eq!(transport.count(), 1);
     scene.assert_delivered(&[message.id]);
 }
 

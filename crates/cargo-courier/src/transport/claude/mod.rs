@@ -37,4 +37,5 @@ pub(crate) use constants::HOOK_INPUT_BYTES;
 pub(crate) use constants::SEND_LIMIT_FOLDER;
 pub(crate) use constants::SEND_PLACES;
 pub(super) use receipt::expected_text;
+pub(super) use receipt::proves_read;
 pub(crate) use receipt::smallest_check;

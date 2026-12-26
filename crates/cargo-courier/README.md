@@ -21,7 +21,7 @@ Each other command prints a `REFUSED` line and returns 2.
 | `prompt` | Record a user prompt (`record`, `hold`, `settle`) |
 | `hook-check` | Check one tool call before it sends |
 | `listen` | Wait for requests to the Claude Courier |
-| `review` | Show the mail that needs its owner |
+| `review` | Show the mail that needs its owner, and end or restart a delivery |
 | `measure` | Measure the resource use of each command |
 
 `cargo-courier --help` prints this list. `cargo-courier --version` prints the version.
@@ -82,7 +82,8 @@ After `PENDING`, do what `SEND_ACTION` says and do not send the message again. O
 A `send` that is stopped before its end prints no result. The message can be stored or delivered. With `--id`, ask `status` for stored mail. For direct mail, or without `--id`, ask the recipient before you send it again. A direct message then has no notice, or gets it later.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
-`courier.urgent.total_seconds` is the time limit of urgent mail. The time to store the delivery record of a direct message is not in this limit. It is 5 seconds at most, and 5 more when the timer of the record does not start.
+`courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
+Routine mail has the time limit `--timeout`, or `delivery_timeout` without this option. When this limit is larger than `courier.urgent.total_seconds`, routine mail can run longer: the command then ends at most 5 seconds after the larger limit.
 A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
 
 ### Repeat a `send`
@@ -169,7 +170,7 @@ When the files of the route are near all of their limits, the attempt can end be
 A hold of the recipient keeps the routine mail. Urgent mail still goes.
 The end of a pause starts no wake. The next `restore` finds the mail that waits. For a delivery at once, the program that ends the pause must run `wake --mailbox staff-<id>`. It must also run `wake` for the `session-<id>` or `codex-<id>` mailbox of the conversation, because the pause also holds the routine mail there.
 Mail for a conversation that never returns stays in the mailbox. It has one `wake` each `courier.repair.interval_seconds`, 300 seconds by default, with no end. No program removes this mail.
-A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
+A route that is `off` keeps all mail.
 `courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
 A delivery without proof is not sent again.
@@ -274,13 +275,15 @@ The sender of a direct message gets the result of the submission from `send`. Th
 - no Courier has the route, or its endpoint is stale
 - the transcript of the conversation is absent, or there is more than one
 - no server, more than one server, or a server that refuses the connection
-- the recipient refuses direct mail or the message
+- the account of the conversation is not known
+- the proof of the route needs more reads than its limit permits
+- the server refuses the message
 - the time limit or the read limit ends before the write
 - another fault before the first byte of the message
 
 These causes are no fault and give no alert:
 
-- the route is `off` or not built
+- the route is `off`
 - the recipient is not live, has another conversation now, or cannot have direct mail because of its row in the staff record
 - the limit of messages to the recipient is reached
 - the message is a notice or an alert of the delivery service
@@ -292,7 +295,7 @@ An alert about a delivery to the owner is stored too. It waits in `pending/` of 
 One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
 An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
-These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. All alerts of one `send` then have 1.5 seconds together, and the command ends. An alert that has no file at the end of this time is not stored. When another command then holds the mailbox of the owner, the removal of this alert can take 5 seconds more. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
+These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. An alert that has no file when the time of the command ends is not stored. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
 
 ### Files that another program can read
 
@@ -300,15 +303,16 @@ Another program can read the messages that wait in the state folder. These facts
 
 - Each `mailboxes/<mailbox>/pending/<message ID>.json` is one message. The mailbox of a staff member is `staff-<staff ID>`. The file stays until the proof that the recipient has the message, so the file of a `failed` or `uncertain` message stays too. After a stop of a command, the file can stay for a short time after this proof.
 - A damaged file stays in `pending/` or goes to `damaged/` in the same mailbox. Thus a reader must continue after a file that it cannot read.
-- `from.identity` of a notice and of an alert is `{"kind":"unavailable","reason":"service_notice"}`.
 - `sent_at` is the time of the message in UTC, for example `2026-02-28T10:15:00.000000Z`.
 - `priority` is `urgent` for an alert and for the notice about a direct message. It is `routine` for each other notice.
-- An alert is always in the mailbox of the owner, which is the agent with the duty `courier.alert.duty`. A reader finds the alerts with `from.identity`, `priority` and this mailbox. A notice about a direct message that the owner sent has the same three values.
+- An alert is always in the mailbox of the owner, which is the agent with the duty `courier.alert.duty`.
 - Each `mailboxes/<mailbox>/delivery/<delivery ID>.json` is one claim. `messages` has the IDs of the messages that this delivery takes.
-- When the `state` of a claim is `rejected` and `retry_at` is `null`, its messages are not sent again. With a time in `retry_at`, they are sent again.
+- When the `state` of a claim is `rejected` and `retry_at` is `null`, its messages are not sent again until the owner uses [`review --action retry`](#review). The claim is then absent, and a new claim takes its messages. With a time in `retry_at`, they are sent again.
 - The messages of an `uncertain` claim are not sent again while the claim has this state. In a rare case, a later proof that the recipient did not get them changes the state to `rejected`. So a reader must read the claim again at each check.
 - A claim with the `state` `direct` is the record of a direct message. `messages` has the ID of the direct message, and `retry_at` is `null`. This message has no file in `pending/`, and the program never sends it again.
 - A damaged claim stays in `delivery/` or goes to `damaged/` in the same mailbox, and its messages are not sent again.
+
+`from.identity` of a notice and of an alert is now `{"kind":"unavailable","reason":"service_notice"}`. This value can change before the first release. In the mailbox of the owner, this value and the `priority` `urgent` together show an alert now. A notice about a direct message that the owner sent has the same two values.
 
 Only `cargo-courier` changes these files.
 
@@ -399,6 +403,37 @@ systemctl --user enable --now --no-reload cargo-courier-restore.timer
 The second command starts the timer now and at each start of the user manager. After a boot, the user manager starts at the first login of the user, so the timer starts then too. If agents run before that login, also run `loginctl enable-linger`. The user manager then starts at each boot.
 To remove the units, run `systemctl --user disable --now --no-reload cargo-courier-restore.timer`, remove both files, and run `systemctl --user daemon-reload`.
 Without `--no-reload`, `enable` and `disable` each reload the user manager one more time. With it, `systemctl` can print the warning that a unit file changed on disk until the next reload. You can ignore this warning here.
+
+## `review`
+
+`review --mailbox <name>` shows the mail of one mailbox that needs its owner. It reads no message text and changes no file.
+
+| Line | Meaning |
+| --- | --- |
+| `uncertain <delivery ID>: messages <IDs>; <reason>` | The recipient can have the messages, and no receipt check found proof |
+| `failed <delivery ID>: messages <IDs>; <cause>` | The recipient did not get the messages, and no attempt remains |
+| `damaged <delivery ID>: messages <IDs>` | The record of the delivery cannot be read |
+| `damaged <ID>: <number> bytes in <path>` | This file cannot be used, and the program keeps it |
+| `repair: <error>` | The last `wake` of the mailbox failed |
+| `waiting: <number>` | The number of messages that no delivery has |
+
+Two forms change one delivery. The command prints the IDs of its messages. It never sends a message itself.
+
+| Command | Effect |
+| --- | --- |
+| `review --mailbox <name> --delivery <delivery ID> --evidence <file>` | End an `uncertain` or `damaged` delivery as `confirmed`, and remove its messages |
+| `review --mailbox <name> --delivery <delivery ID> --action retry` | Give the messages of a `failed` delivery to a new delivery with a first attempt, and start a `wake` |
+
+The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. No evidence for a Codex conversation is accepted now.
+A damaged delivery does not name its conversation. The record must then come from the current conversation of the recipient.
+An `uncertain` or `damaged` delivery has no `retry`, because the recipient can have its messages. To send such a text again, send a new message.
+A `retry` also ends the notice about the failed delivery, also when no person got it.
+The new delivery can end as `failed` too. Its sender and the owner then each get a new message about it.
+
+A refusal prints `REFUSED: <reason>`, changes no file and returns 2. A wrong option also returns 2, and stderr gives the reason. Each other failure returns 3.
+When only the timer does not start after a `retry`, the restart is stored. The messages wait until the next `restore` starts the timer.
+An earlier command can have stopped before it stored each file. The command then returns 3 and starts a `wake` that finishes the earlier change. Repeat the command after this `wake`. If the mailbox then has no such delivery, the earlier change is complete.
+When the earlier command ended a damaged delivery, its file can stay in `delivery/`. A repeat is then refused, because no message names this delivery. Its messages are `confirmed`.
 
 ## `prompt record`
 
@@ -564,7 +599,7 @@ After the last check with no proof, the sender gets one urgent notice, and the r
 A conversation that starts again after the submission is another process, so it does not count as the process that had the conversation at the submission.
 When no notice can reach the sender, the owner gets the text with the reason. When the owner cannot get it either, the record stays, and the command tries again after `courier.repair.interval_seconds`.
 The later checks use the bytes of `courier.attempt.read_bytes` that `send` did not use. With no bytes left, the first later check is the last one, and it gives a notice with this cause.
-One mailbox has at most 16 of these records. When the record cannot be stored or its timer does not start, `send` names the cause on stderr, and `SEND_ACTION` says that no later check follows. The result stays the same.
+One mailbox has at most 16 of these records. When the record cannot be stored or its timer does not start, `send` names the cause on stderr, and `SEND_ACTION` says that no later check follows. When that record cannot be removed again, `SEND_ACTION` says that a later check can send a notice. The result stays the same.
 A `send` that is stopped before it stores the record gives no notice. When it stops before the start of the timer, the notice can come late.
 `status` has no answer for direct mail, also while a record exists.
 
@@ -614,6 +649,7 @@ The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_rep
 The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr. The missing settings of one file are in one line.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
+Only Linux has the search for a Codex client that runs without the local server. On macOS, a message to the conversation of such a client gives `FAILED` when the server does not have the conversation too.
 A changed `courier.receipt.pages` applies to new mailboxes only.
 These counts have a largest value. A value outside its range is not valid.
 

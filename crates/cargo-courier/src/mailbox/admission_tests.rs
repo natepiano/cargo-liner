@@ -24,6 +24,7 @@ use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::admission::Reserved;
 use super::admission::StoreProgress;
+use super::admission::Withdrawn;
 use super::arming::PreparedWake;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::INDEX_FILE;
@@ -374,6 +375,47 @@ fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
         "{refusal}"
     );
     scene.assert_empty();
+}
+
+#[test]
+fn a_withdrawal_gets_no_time_after_the_end_of_its_caller() {
+    let scene = Scene::new();
+    let request = batched(fixture::message("body"));
+    let settings = &scene.fixture.settings;
+    let reserve = || {
+        let budget = &mut fixture::budget();
+        match admission::reserve(
+            &scene.mailbox,
+            &request,
+            start(),
+            &scene.timers,
+            settings,
+            budget,
+        ) {
+            Ok(Reserved::Place(place)) => place,
+            Ok(Reserved::AlreadyStored(result)) => panic!("{result:?}"),
+            Err(refusal) => panic!("{refusal}"),
+        }
+    };
+    let withdraw =
+        |deadline| admission::withdraw(&scene.mailbox, &reserve(), &request, settings, deadline);
+    let over = Deadline::after(Duration::ZERO);
+    assert_eq!(withdraw(over).unwrap(), Withdrawn::Removed);
+    scene.assert_empty();
+
+    withdraw(over.settled_within(Duration::ZERO)).unwrap_err();
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations.len(), 1);
+    assert_eq!(index.entries, []);
+
+    // The reservation of a writer that ended keeps no room.
+    scene.change(|schedule| {
+        schedule.reservations[0].writer.start = delivery_tests::other_start();
+    });
+    scene.admit(&request, start()).unwrap();
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations, []);
+    assert_eq!(index.entries.len(), 1);
 }
 
 #[test]
