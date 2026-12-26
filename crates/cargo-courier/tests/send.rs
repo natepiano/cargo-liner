@@ -42,6 +42,7 @@ use std::process::Output;
 use std::process::Stdio;
 use std::str;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -78,6 +79,8 @@ type UrgentCommand = fn(&Machine, &str) -> Command;
 /// The default of `courier.attempt.read_bytes`, which is also its largest value.
 const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+/// The time that a caller can wait after the time limit of the message.
+const CALLER_WAIT: Duration = Duration::from_secs(5);
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
@@ -1203,6 +1206,36 @@ fn a_failed_direct_message_prints_its_result_before_the_alert() -> io::Result<()
     let result = fs::read_to_string(result)?;
     assert!(result.starts_with("FAILED: "), "{result}");
     assert_eq!(fs::read_to_string(before_alert)?, result);
+    peers.assert_no_arrival();
+    Ok(())
+}
+
+#[test]
+fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_message() -> io::Result<()>
+{
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    set_duties(&machine, &[("courier", &[]), ("reader", &[OWNER_DUTY])])?;
+    machine.add_recorder(SYSTEMD_RUN, "kill -STOP $$\n")?;
+    let start = Instant::now();
+    let late = urgent(&machine, "a").output()?;
+    assert!(start.elapsed() < CALLER_WAIT);
+    let causes = String::from_utf8_lossy(&late.stderr);
+    assert!(
+        causes.contains("the alert to the owner is not stored"),
+        "{causes}"
+    );
+    assert_eq!(machine.pending(READER)?, Vec::<PathBuf>::new());
+    assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
+
+    // The next failure stores the alert, and the caller gets the same result.
+    machine.add_recorder(SYSTEMD_RUN, "")?;
+    let in_time = urgent(&machine, "a").output()?;
+    only_message(&machine, READER)?;
+    for output in [late, in_time] {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.starts_with(b"FAILED: "), "{output:?}");
+    }
     peers.assert_no_arrival();
     Ok(())
 }

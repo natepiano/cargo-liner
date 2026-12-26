@@ -22,7 +22,6 @@ pub(crate) use duty::Duty;
 pub(crate) use duty::DutyHolder;
 pub(crate) use duty::duty_holder;
 pub(crate) use error::RoutingError;
-pub(crate) use lookup::CurrentConversation;
 pub(crate) use lookup::CurrentDestination;
 pub(crate) use lookup::CurrentMember;
 pub(crate) use lookup::EndsError;

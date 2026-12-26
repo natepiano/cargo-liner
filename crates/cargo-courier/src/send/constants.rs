@@ -1,4 +1,5 @@
-//! The option names of `send`, the interval of its direct delivery and the marks of its alerts.
+//! The option names of `send`, the interval of its direct delivery, and the time and
+//! the marks of its alerts.
 
 use std::time::Duration;
 
@@ -17,6 +18,9 @@ pub(super) const SEND_COMMAND: &str = "send";
 pub(super) const DIRECT_INTERVAL: Duration = Duration::from_secs(1);
 
 // failure alerts
+/// The time in `AlertTime::Until` for all alerts of one `send` after its result line. The caller
+/// waits for the end of the command.
+pub(super) const ALERT_TIME: Duration = Duration::from_millis(1_500);
 /// The folder in the state root with a mark for each recipient whose deliveries fail.
 pub(crate) const DIRECT_FAILURES_FOLDER: &str = "direct-failures";
 /// The folder in the state root with the marks of the conditions of the machine.

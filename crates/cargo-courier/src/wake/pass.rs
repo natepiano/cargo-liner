@@ -81,6 +81,7 @@ use crate::message::Timestamp;
 use crate::routing;
 use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
+use crate::send::failure_alert::AlertTime;
 use crate::send::failure_alert::ConditionChange;
 use crate::send::failure_alert::FailureAlerts;
 use crate::transport;
@@ -702,7 +703,7 @@ fn wake(
         },
         find_owner: &notifier::alert_holder,
         find_sender: &notices::original_sender,
-        failure_alerts: &FailureAlerts::of_this_machine(settings, now)?,
+        failure_alerts: &FailureAlerts::of_this_machine(settings, now, AlertTime::Each)?,
         slots: &Slots::open()?,
         timers: &timers,
         used_unit: version.unit(id, settings).as_deref(),

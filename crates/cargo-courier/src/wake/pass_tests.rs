@@ -29,7 +29,7 @@ use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::STAFF_MAILBOX_PREFIX;
 use crate::identity::MailboxId;
-use crate::identity::NativeId;
+use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
 use crate::mailbox::MailboxError;
@@ -62,11 +62,10 @@ use crate::message::QuietPeriod;
 use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
-use crate::routing::CurrentConversation;
 use crate::routing::RoutingError;
 use crate::send::constants::DIRECT_FAILURES_FOLDER;
 use crate::send::constants::MACHINE_FAILURES_FOLDER;
-use crate::send::failure_alert;
+use crate::send::failure_alert::AlertTime;
 use crate::send::failure_alert::ConditionChange;
 use crate::send::failure_alert::FailureAlerts;
 use crate::send::failure_alert::Listing;
@@ -80,8 +79,6 @@ use crate::transport::SubmitResult;
 const MARK_FOLDERS: [&str; 2] = [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER];
 /// The staff member that gets the alerts.
 const OWNER: &str = "s0a1b2c3d4e7";
-/// The current conversation of that staff member.
-const OWNER_SESSION: &str = "00000000-0000-4000-8000-000000000007";
 /// A `systemd-run` of `waits_once` waits while this file is in its folder.
 const HELD_FILE: &str = "held";
 /// The next `systemd-run` of `waits_once` changes the name of this file to `HELD_FILE`.
@@ -167,7 +164,7 @@ impl Machine {
     ) -> FailureAlerts<'a> {
         FailureAlerts {
             state_root: self.fixture.root().to_owned(),
-            store: Box::new(move |subject, text, budget| {
+            store: Box::new(move |text, budget| {
                 let notifier = Notifier {
                     mailboxes: self.fixture.root(),
                     timers: &self.timers,
@@ -175,9 +172,10 @@ impl Machine {
                     settings,
                     now,
                 };
-                failure_alert::alert_owner(&notifier, subject, text, budget)
+                notifier.alert_owner(MessageId::new(), text, budget)
             }),
             find_listing: Box::new(|_, _| Ok(Listing::Unlisted)),
+            alert_time: AlertTime::Each,
             settings,
         }
     }
@@ -193,7 +191,6 @@ pub(super) fn owner() -> Receiver {
         bound:   BoundRecipient::Staff { staff_id },
         quiet:   QuietPeriod::None,
         hold:    Hold::Active,
-        current: CurrentConversation::Known(NativeId::Claude(OWNER_SESSION.to_owned())),
     }
 }
 
@@ -1321,26 +1318,36 @@ fn a_stop_at_the_read_limit_gives_one_alert_until_the_delivery() {
 }
 
 #[test]
-fn an_alert_about_the_owner_is_not_stored() {
+fn an_alert_about_the_owner_gives_no_second_one_when_its_own_delivery_fails() {
     let machine = Machine::new();
-    let scene = machine.mailbox();
-    // The current conversation of the owner waits for the same delivery as the owner.
-    for mailbox in [
-        format!("{STAFF_MAILBOX_PREFIX}{OWNER}"),
-        format!("session-{OWNER_SESSION}"),
-    ] {
-        let mailbox = MailboxId::try_from(mailbox.as_str()).unwrap();
-        let error = RouteError::ReadLimit {
-            allowance: 10,
-            read:      9,
-        };
-        let refused = Ok(Delivered::RouteRefused(error));
-        machine
-            .failure_alerts(&scene.settings, delivery_tests::due())
-            .after_delivery(ConditionChange::after_stored(&mailbox, &refused))
-            .unwrap();
-        assert_eq!((alerts(&machine).len(), marks(&machine)), (0, [0, 0]));
+    let mailbox = format!("{STAFF_MAILBOX_PREFIX}{OWNER}");
+    let owner = Scene::open_mailbox(machine.fixture.root(), &mailbox);
+    owner.add_new("body", delivery_tests::arrival());
+    let stops = ScriptedTransport {
+        proof: Proof::ReadLimit,
+        ..ScriptedTransport::new()
+    };
+    let mut now = delivery_tests::due();
+    // From the second pass on, the mailbox has the message and the alert about its delivery.
+    for _ in 0..3 {
+        machine.pass(&owner, &stops, now);
+        assert_eq!((stops.count(), owner.unclaimed()), (0, 2));
+        assert_eq!(marks(&machine), [1, 0]);
+        now = wake(&owner).unwrap();
     }
+
+    // The conversation of the owner has its own mailbox and condition.
+    let conversation = "session-00000000-0000-4000-8000-000000000007";
+    let conversation = MailboxId::try_from(conversation).unwrap();
+    let refused = Ok(Delivered::RouteRefused(RouteError::ReadLimit {
+        allowance: 10,
+        read:      9,
+    }));
+    machine
+        .failure_alerts(&owner.settings, now)
+        .after_delivery(ConditionChange::after_stored(&conversation, &refused))
+        .unwrap();
+    assert_eq!((owner.unclaimed(), marks(&machine)), (3, [2, 0]));
 }
 
 #[test]
