@@ -58,10 +58,18 @@ fn stop(machine: &Machine) -> io::Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn start(machine: &Machine) -> io::Result<()> {
+fn start(machine: &Machine, moved: usize) -> io::Result<()> {
     let output = machine.run(&["move", "start", "--mailbox", BUILDER], b"")?;
     assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, b"taking mail\n");
+    let expected = match moved {
+        0 => "taking mail\n".to_owned(),
+        1 => "taking mail\n1 waiting message is in moved/. This service does not deliver it.\n"
+            .to_owned(),
+        _ => format!(
+            "taking mail\n{moved} waiting messages are in moved/. This service does not deliver them.\n"
+        ),
+    };
+    assert_eq!(output.stdout, expected.as_bytes());
     Ok(())
 }
 
@@ -174,11 +182,11 @@ fn a_stop_makes_no_mailbox_for_an_invalid_or_unknown_name() -> io::Result<()> {
 fn a_start_changes_nothing_before_a_stop() -> io::Result<()> {
     let machine = machine()?;
     let folder = machine.mailbox(BUILDER);
-    start(&machine)?;
+    start(&machine, 0)?;
     assert!(!folder.try_exists()?);
     keep(&machine, "waiting")?;
     let before = tree::below(&folder)?;
-    start(&machine)?;
+    start(&machine, 0)?;
     assert_eq!(tree::below(&folder)?, before);
     Ok(())
 }
@@ -200,7 +208,7 @@ fn a_repeat_gets_the_stored_result_until_the_message_moves() -> io::Result<()> {
     let repeat = send(&machine, &id, "first")?;
     assert!(repeat.status.success(), "{repeat:?}");
     assert!(repeat.stdout.starts_with(b"KEPT:"), "{repeat:?}");
-    start(&machine)?;
+    start(&machine, 1)?;
     let stored = send(&machine, &id, "first")?;
     assert_refused(&stored);
     let direct = machine
@@ -214,5 +222,9 @@ fn a_repeat_gets_the_stored_result_until_the_message_moves() -> io::Result<()> {
     assert_eq!(fs::read(folder.join("moved").join(name))?, original);
     assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
     keep(&machine, "new")?;
+    keep(&machine, "another")?;
+    stop(&machine)?;
+    start(&machine, 2)?;
+    start(&machine, 0)?;
     Ok(())
 }

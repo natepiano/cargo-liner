@@ -92,8 +92,11 @@ pub(crate) fn list(scene: &Scene) -> Vec<Value> {
         .collect()
 }
 
-fn start(scene: &Scene) {
-    assert_eq!(transfer(scene).start().unwrap(), Started::TakingMail);
+fn start(scene: &Scene, moved: usize) {
+    assert_eq!(
+        transfer(scene).start().unwrap(),
+        Started::TakingMail { moved }
+    );
 }
 
 #[test]
@@ -126,7 +129,7 @@ fn a_late_rejection_stays_failed_after_the_start() {
     assert_eq!(lines[0]["failed"], 1);
     assert_eq!(lines[1]["kind"], "failed");
     assert_eq!(lines[1]["id"], json!(message.id));
-    start(&scene);
+    start(&scene, 0);
     scene.assert_failed_alone(
         message.id,
         delivery_tests::due(),
@@ -143,7 +146,7 @@ fn a_rejection_after_the_restart_never_retries_the_uncertain_message() {
         let lines = list(&scene);
         assert_eq!(lines[0]["uncertain"], 1);
         assert_eq!(lines[1]["id"], json!(message.id));
-        start(&scene);
+        start(&scene, 0);
     };
     let transport = ScriptedTransport {
         on_permission: &restart,
@@ -174,8 +177,8 @@ fn repeated_moves_flush_the_schedule_folder() {
     let (second, stops) = fixture::with_flushes(FlushMode::Counted, || list(&scene));
     assert_eq!(first, second);
     assert!(stops > 0);
-    start(&scene);
-    let ((), starts) = fixture::with_flushes(FlushMode::Counted, || start(&scene));
+    start(&scene, 0);
+    let ((), starts) = fixture::with_flushes(FlushMode::Counted, || start(&scene, 0));
     assert!(starts > 0);
 }
 
@@ -209,7 +212,7 @@ fn a_move_keeps_unreadable_and_changed_texts_without_delivering_them() {
     }
     // The other service has the good text before the file loses its read permission.
     fixture::make_unreadable(&scene.body_file(good.id));
-    start(&scene);
+    start(&scene, 3);
     assert_eq!(scene.state().1.entries, Vec::<IndexEntry>::new());
     for id in [unreadable.id, good.id] {
         fs::set_permissions(moved_path(&scene, id), permissions.clone()).unwrap();
@@ -243,7 +246,7 @@ fn a_missing_text_stays_for_the_pass_and_a_link_conflict_stops_the_start() {
     assert_eq!(scene.state(), before);
     assert_eq!(fs::read_to_string(&conflict).unwrap(), "other text");
     fs::remove_file(conflict).unwrap();
-    start(&scene);
+    start(&scene, 1);
     assert!(scene.state().1.find(absent.id).is_some());
     let transport = ScriptedTransport::new();
     machine.pass(
@@ -292,7 +295,7 @@ fn a_late_write_stays_uncertain_until_a_receipt_check() {
         assert_eq!(lines[1]["kind"], "uncertain");
         assert_eq!(lines[1]["from"], json!(message.from));
         if restart {
-            start(&scene);
+            start(&scene, 0);
         }
         let proof = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
         let checked = scene
@@ -348,7 +351,7 @@ fn a_stop_prevents_a_selected_batch_an_immediate_delivery_and_a_retry() {
     ));
     assert_eq!(transport.count(), 0);
     assert_eq!(list(&scene), lines);
-    start(&scene);
+    start(&scene, 2);
     assert_eq!(scene.generation(), 3);
     assert_eq!(scene.claims(), Vec::<StoredClaim>::new());
     let (schedule, index) = scene.state();
@@ -391,7 +394,7 @@ fn an_old_pass_and_an_immediate_delivery_cannot_send_moved_mail() {
     let before = fs::read(&claim).unwrap();
     pass::retry_across_move(&scene, &transport, now, || {
         list(&scene);
-        start(&scene);
+        start(&scene, 1);
         // The index and schedule reached the disk before the removal of the old names.
         fs::write(&claim, &before).unwrap();
         let body = scene.body_file(message.id);
@@ -548,7 +551,7 @@ fn a_move_after_an_owner_retry_refuses_the_id_and_keeps_the_other_receipt() {
                 .join(receipts::file_name(page, message.priority));
             let before = scene.state().0.counts.receipts.entries;
             fs::write(&file, b"{").unwrap();
-            start(&scene);
+            start(&scene, messages.len());
             assert_eq!(fs::read(&file).unwrap(), b"{");
             assert_eq!(moved_body(&scene, message.id), message);
             assert!(
@@ -585,7 +588,9 @@ fn check_move_at_each_flush(
     let now = delivery_tests::due();
     let two_pages = messages.len() == 2;
     let snapshots = fixture::folder();
-    let flushes = copies(fixture.root(), snapshots.path(), || start(scene));
+    let flushes = copies(fixture.root(), snapshots.path(), || {
+        start(scene, messages.len());
+    });
     for moved in messages {
         assert!(matches!(repeat(scene, moved), Err(AdmitRefusal::IdReused)));
     }
@@ -620,7 +625,7 @@ fn check_move_at_each_flush(
             }
         }
         assert_eq!(copy.state().1, index);
-        start(&copy);
+        start(&copy, index.entries.len());
         for moved in messages {
             assert_eq!(moved_body(&copy, moved.id), *moved);
             assert_eq!(copy.receipt(moved.id), None);
@@ -683,7 +688,7 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
         Err(KeepError::NoRecord(MailboxError::Stopped))
     ));
     let after = fixture::folder();
-    let starts = copies(fixture.root(), after.path(), || start(&scene));
+    let starts = copies(fixture.root(), after.path(), || start(&scene, 1));
     let mut recovered_move = false;
     for (folder, count, repeat_stop) in [(before, stops, true), (after, starts, false)] {
         for flush in 1..=count {
@@ -704,7 +709,7 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
                     .unwrap();
                 assert_eq!(copy.claims().as_slice(), std::slice::from_ref(&record));
             }
-            start(&copy);
+            start(&copy, index.entries.len());
             recovery_tests::recover(&copy, delivery_tests::due(), cleanup_tests::limit(&copy))
                 .unwrap();
             assert_eq!(moved_body(&copy, message.id), message);

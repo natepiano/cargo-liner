@@ -22,6 +22,8 @@ use crate::mailbox::constants::MOVE_START;
 use crate::mailbox::constants::MOVE_START_COMMAND;
 use crate::mailbox::constants::MOVE_STOP;
 use crate::mailbox::constants::MOVE_STOP_COMMAND;
+use crate::mailbox::constants::MOVED_MESSAGE;
+use crate::mailbox::constants::MOVED_MESSAGES;
 use crate::mailbox::constants::TAKING_MAIL;
 use crate::message::Timestamp;
 use crate::outcome::Outcome;
@@ -80,7 +82,15 @@ fn run_start(arguments: Arguments, settings: &Settings) -> ExitCode {
         Err(error) => return arguments.usage_error(error),
     };
     match start(&mailbox, settings) {
-        Ok(Started::TakingMail) => cli::print_text(TAKING_MAIL),
+        Ok(Started::TakingMail { moved: 0 }) => cli::print_text(TAKING_MAIL),
+        Ok(Started::TakingMail { moved }) => {
+            let notice = if moved == 1 {
+                MOVED_MESSAGE
+            } else {
+                MOVED_MESSAGES
+            };
+            cli::print_text(format_args!("{TAKING_MAIL}\n{moved} {notice}"))
+        },
         Ok(Started::Attempt(delivery)) => cli::print(&still_runs(delivery)),
         Err(error) => arguments.failure(format!("{:#}", anyhow::Error::from(error))),
     }
