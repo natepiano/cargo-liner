@@ -7402,13 +7402,7 @@ mod merge_extent {
                 &release_sibling,
             ],
         );
-        assert_eq!(
-            repo.git_stdout(
-                repo.root(),
-                &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            tip
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), tip);
 
         let claim = ["--head", &tip, "--path", "phase.rs"];
         let later = session_claim_with(&holder, &claim, "unit.phase-3");
@@ -7609,6 +7603,14 @@ mod merge_extent {
         assert_message_names(&open_release(holder, id), &[file, &command]);
     }
 
+    /// The commit that the retention ref of `id` protects.
+    fn retention_ref_tip(repo: &IntegrationRepository, id: &str) -> String {
+        repo.git_stdout(
+            repo.root(),
+            &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")],
+        )
+    }
+
     /// Assert that a second release of `id` protects the last commit of the holder and names
     /// `file`.
     #[track_caller]
@@ -7624,10 +7626,7 @@ mod merge_extent {
             "{response}"
         );
         assert_eq!(
-            repo.git_stdout(
-                repo.root(),
-                &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
+            retention_ref_tip(repo, id),
             repo.git_stdout(holder, &["rev-parse", "HEAD"])
         );
         assert_message_names(&response, &[file]);
@@ -7970,7 +7969,7 @@ mod merge_extent {
             let expected = format!(
                 "{} {}",
                 ambiguous_release_message(id, &[]),
-                open_reservation_checkpoint_message(id, &foreign_tip, foreign),
+                open_reservation_checkpoint_message(id, &foreign_tip, foreign, None),
             );
             let response = first_release_ownership_response(&repo, id, &expected);
             assert_eq!(
@@ -8090,7 +8089,7 @@ mod merge_extent {
             "{}{} {}",
             ambiguous_release_message(&id, &paths),
             open_claim_text(&open),
-            open_reservation_checkpoint_message(&id, &foreign_commit, &foreign_id),
+            open_reservation_checkpoint_message(&id, &foreign_commit, &foreign_id, None),
         );
         let mut response = first_release_ownership_response(&repo, &id, &expected);
         let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
@@ -8249,10 +8248,16 @@ mod merge_extent {
         expected
     }
 
-    fn open_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
+    fn open_reservation_checkpoint_message(
+        id: &str,
+        commit: &str,
+        owner: &str,
+        owner_unit: Option<&str>,
+    ) -> String {
+        let unit = owner_unit.map_or_else(String::new, |unit| format!("unit {unit}, "));
         format!(
             "The checkpoint range shares unlanded commit {commit} with open reservation {owner} \
-             (tip {commit}). Create a new branch from `main` with only your own commits. \
+             ({unit}tip {commit}). Create a new branch from `main` with only your own commits. \
              Abandon the old claims. For this claim, run \
              `cargo-berth release {id} --abandon --why 'Rebuilt on a new branch'`."
         )
@@ -9132,24 +9137,39 @@ mod merge_extent {
         let root = repo.root();
         let trunk = repo.git_stdout(root, &["rev-parse", "main"]);
         let later_start = repo.git_stdout(root, &["rev-parse", &format!("{kept_tip}^")]);
-        let events_before = events(root).len();
-        let release = checkpoint_release_with_git_fixture(
+        assert_failed_shared_commit_read_refuses(
             &repo,
             &id,
-            "*' rev-list --max-count=1 '*",
+            &format!("{kept_tip} ^{trunk} ^{later_start} ^{trunk}"),
+        );
+    }
+
+    /// Assert that the first release of `id` refuses when Git cannot read `revisions`, the
+    /// arguments of the search for a shared unlanded commit.
+    #[track_caller]
+    fn assert_failed_shared_commit_read_refuses(
+        repo: &IntegrationRepository,
+        id: &str,
+        revisions: &str,
+    ) {
+        let events_before = events(repo.root()).len();
+        let release = checkpoint_release_with_git_fixture(
+            repo,
+            id,
+            &format!("*' rev-list --max-count=1 {revisions} '*"),
             "printf '%s\\n' 'fatal: fixture revision walk failed' >&2; exit 128",
         );
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
+                "Cannot read a shared unlanded commit in {revisions} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
                     .display()
             ),
         );
-        assert_no_checkpoint_or_release_after(root, events_before);
+        assert_no_checkpoint_or_release_after(repo.root(), events_before);
     }
 
     #[test]
@@ -9578,12 +9598,134 @@ mod merge_extent {
     }
 
     #[test]
-    fn first_release_refuses_a_foreign_checkpoint_unlanded_on_its_target() {
+    fn first_release_checkpoints_beside_a_foreign_checkpoint_that_is_on_its_target() {
+        let (repo, id, checkpoint) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    #[test]
+    fn first_release_refuses_a_foreign_checkpoint_that_is_not_on_its_target() {
         let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        assert_release_refuses_foreign_work_that_left_main(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_checkpoints_beside_a_foreign_checkpoint_with_an_unknown_target() {
+        let (repo, id, checkpoint) = foreign_checkpoint_with_an_unknown_target();
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    #[test]
+    fn first_release_refuses_a_foreign_checkpoint_when_neither_target_proves_it() {
+        let (repo, id, _) = foreign_checkpoint_with_an_unknown_target();
+        assert_release_refuses_foreign_work_that_left_main(&repo, &id);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// Make `integration` follow a branch that does not exist, so Git cannot judge the foreign
+    /// claim.
+    ///
+    /// If `integration` itself is missing, `main` judges the foreign claim and ends it.
+    fn foreign_checkpoint_with_an_unknown_target() -> (IntegrationRepository, String, String) {
+        let (repo, id, checkpoint) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let root = repo.root();
+        repo.git(root, &["config", "branch.integration.remote", "."]);
+        repo.git(
+            root,
+            &["config", "branch.integration.merge", "refs/heads/deleted"],
+        );
         let foreign = recorded_id(&repo, SIBLING_PHASE_RESERVATION_ID);
-        let tip = repo.git_stdout(repo.root(), &["rev-parse", "refs/heads/foreign-checkpoint"]);
-        let expected = closed_reservation_checkpoint_message(&id, &tip, &foreign);
-        assert_ambiguous_first_release(&repo, &id, &expected);
+        let observed = repo.board();
+        assert_eq!(
+            snapshot(&observed, &foreign)["integration_evidence"]["status"]["status"],
+            "object_unknown",
+            "{observed}"
+        );
+        (repo, id, checkpoint)
+    }
+
+    /// Remove the merge of the foreign commit from `main`, and assert that the release of `id`
+    /// refuses that commit.
+    #[track_caller]
+    fn assert_release_refuses_foreign_work_that_left_main(repo: &IntegrationRepository, id: &str) {
+        repo.git(repo.root(), &["reset", "--quiet", "--hard", "HEAD^"]);
+        let foreign = recorded_id(repo, SIBLING_PHASE_RESERVATION_ID);
+        let tip = earlier_outstanding_checkpoint(repo);
+        let expected = format!(
+            "{} {}",
+            ambiguous_release_message(id, &[]),
+            open_reservation_checkpoint_message(id, &tip, &foreign, Some("foreign")),
+        );
+        assert_ambiguous_first_release(repo, id, &expected);
+    }
+
+    /// Both claims start at the tip of `integration`. The last revision is the target of the
+    /// release.
+    #[test]
+    fn first_release_refuses_when_git_cannot_compare_a_foreign_checkpoint_with_its_target() {
+        let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let tip = earlier_outstanding_checkpoint(&repo);
+        let start = repo.git_stdout(repo.root(), &["rev-parse", "integration"]);
+        let target = repo.git_stdout(repo.root(), &["rev-parse", "main"]);
+        assert_failed_shared_commit_read_refuses(
+            &repo,
+            &id,
+            &format!("{tip} ^{start} ^{start} ^{start} ^{target}"),
+        );
+        assert_stage(&repo, &id, "active");
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// The unreserved file makes the second release compare its commits with each foreign claim.
+    #[test]
+    fn second_release_moves_past_a_foreign_checkpoint_that_is_on_its_target() {
+        let (repo, holder, id) = phase_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        repo.git(&holder, &["reset", "--quiet", "--hard", "HEAD^"]);
+        let _ = open_release(&holder, &id);
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+        commit(&holder, "late.rs", "work without a reservation\n");
+        assert_second_release_protects(&repo, &holder, &id, "late.rs");
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// The commit before the claim gives the two claims of the worktree different starts.
+    #[test]
+    fn first_release_checkpoints_after_a_checkpoint_of_its_worktree_that_is_on_its_target() {
+        let (repo, _, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let lane = repo.recorded_lane("foreign-checkpoint");
+        repo.git(
+            &lane,
+            &["switch", "--quiet", "--create", "next-unit", "main~1"],
+        );
+        repo.git(
+            &lane,
+            &["config", "branch.next-unit.cargoBerthTarget", "main"],
+        );
+        commit(&lane, "start.rs", "work before the claim\n");
+        let id = claim_for_second_unit(&lane);
+        commit(&lane, "second-unit.rs", "work of the second unit\n");
+        repo.git(&lane, &["merge", "--quiet", "--no-ff", "--no-edit", "main"]);
+        let checkpoint = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+
+        let release = berth(&lane, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// Assert that the claim with the target `integration` still protects its commit.
+    #[track_caller]
+    fn assert_foreign_checkpoint_stays_protected(repo: &IntegrationRepository) {
+        let foreign = recorded_id(repo, SIBLING_PHASE_RESERVATION_ID);
+        assert_stage(repo, &foreign, "outstanding");
+        assert_eq!(
+            retention_ref_tip(repo, &foreign),
+            earlier_outstanding_checkpoint(repo)
+        );
     }
 
     #[test]
@@ -9947,13 +10089,7 @@ mod merge_extent {
             scope_paths(&extent["scopes"]),
             BTreeSet::from(["phase.rs".to_owned()])
         );
-        assert_eq!(
-            GIT.stdout(
-                repo.root(),
-                ["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            checkpoint
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), checkpoint);
     }
 
     #[test]
@@ -10086,13 +10222,7 @@ mod merge_extent {
         let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
         assert_reservation_open(&released);
         assert_eq!(json(&released)["payload"]["data"]["status"], "outstanding");
-        assert_eq!(
-            GIT.stdout(
-                repo.root(),
-                ["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            checkpoint
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), checkpoint);
     }
 
     #[test]
