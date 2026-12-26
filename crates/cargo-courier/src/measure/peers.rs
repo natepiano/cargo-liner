@@ -13,6 +13,8 @@ mod request;
 #[path = "../../tests/support/running_command.rs"]
 mod running_command;
 
+use std::io;
+
 pub(super) use claude_peers::ClaudePeers;
 pub(super) use claude_peers::Scene;
 pub(super) use claude_recording::Recording;
@@ -20,7 +22,24 @@ pub(super) use live_process::poll;
 pub(super) use machine::BUILDER;
 pub(super) use machine::Folders;
 pub(super) use machine::Machine;
+use machine::SYSTEMCTL;
+use machine::SYSTEMD_RUN;
 pub(super) use machine::THERE;
 pub(super) use request::Request;
 pub(super) use request::reply;
 pub(super) use running_command::output_during;
+
+use crate::constants::MEASURE_FILE;
+
+/// Makes each timer program of `machine` add a line to the count file of the command that starts
+/// it, as a command of the program does. So the lines give the number of processes.
+pub(super) fn count_timer_programs(machine: &Machine) -> io::Result<()> {
+    for name in [SYSTEMCTL, SYSTEMD_RUN] {
+        let answers = machine::answers(name, "");
+        machine.add_program(
+            name,
+            &format!("echo \"$$ 0\" >> \"${MEASURE_FILE}\"\n{answers}"),
+        )?;
+    }
+    Ok(())
+}

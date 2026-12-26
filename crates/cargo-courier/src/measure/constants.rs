@@ -24,6 +24,7 @@ pub(super) const HOOK_CHECK: &str = Command::HookCheck.word();
 pub(super) const LISTEN: &str = Command::Listen.word();
 pub(super) const MEASURE: &str = Command::Measure.word();
 pub(super) const PROMPT_RECORD: [&str; 2] = [Command::Prompt.word(), RECORD];
+pub(super) const RESTORE: &str = Command::Restore.word();
 pub(super) const SEND: &str = Command::Send.word();
 pub(super) const STAFF_INDEX_BUILD: [&str; 2] = [Command::StaffIndex.word(), BUILD];
 pub(super) const STATUS: &str = Command::Status.word();
@@ -49,6 +50,10 @@ pub(super) const PLANNER_NAME: &str = "planner";
 pub(super) const PLANNER_NATIVE_ID: &str = "session:00000000-0000-4000-8000-000000000004";
 /// The conversation of builder, which gets the messages of the Claude route.
 pub(super) const RECIPIENT_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+/// The mailbox of sleeper, which is paused.
+pub(super) const SLEEPER: &str = "staff-s00000000008";
+/// The staff name of sleeper.
+pub(super) const SLEEPER_NAME: &str = "sleeper";
 /// The staff name of the sender of the mail to planner.
 pub(super) const TESTER_NAME: &str = "tester";
 
@@ -127,6 +132,9 @@ socket.
 `Counted` is the count of the readers of the program, which has the bytes from a socket too. The \
 text of `--text` is in it, although the system reads nothing for it. The header of `receive` \
 counts at its reader and not at the pipe.
+`Started` is the number of processes that the command started. The timer programs of a private \
+machine are small fixtures that start no timer, so the times and the memory of the real ones are \
+not in the report.
 The `Floor` is the peak of the helper process before it starts the command. On Linux, the `Peak` \
 starts at about the `Floor`, so a `Peak` near it does not show how much less the command used. It \
 can be a little below the `Floor`. On macOS, the `Peak` does not include the `Floor`.
@@ -138,8 +146,8 @@ the recipient.
 ";
 pub(super) const REPORT_TABLE: &str = "report.md";
 pub(super) const TABLE_HEAD: &str = "\
-| Command | End | Elapsed | User CPU | System CPU | Peak | Floor | Read | Written | Counted |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Command | End | Elapsed | User CPU | System CPU | Peak | Floor | Read | Written | Counted | Started |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 ";
 
 // settings
@@ -151,6 +159,8 @@ pub(super) const SHORT_URGENT: &str = "courier.route.claude=on\ncourier.urgent.t
 
 // steps
 pub(super) const COLD_START: &str = "cold start";
+/// The names of two passes over a mailbox whose recipient is not live.
+pub(super) const EACH_WAKE: [&str; 2] = ["the first wake", "the second wake"];
 pub(super) const EXHAUSTED_CHECK: &str = "the check with too few bytes left";
 pub(super) const FIRST_CHECK: &str = "the first check";
 pub(super) const LAST_CHECK: &str = "the last check";

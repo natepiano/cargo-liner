@@ -20,7 +20,7 @@ use super::constants::REPORT_TABLE;
 use super::constants::TABLE_HEAD;
 use super::microseconds;
 use super::step::StepError;
-use super::usage::ByteCount;
+use super::usage::Count;
 use super::usage::MissingReason;
 use super::usage::ResourceUsage;
 use crate::constants::PROGRAM;
@@ -48,7 +48,7 @@ pub(super) struct MemoryPoint {
     /// The memory that the process adds to the machine.
     pub(super) added_bytes:    u64,
     /// The memory of the process in swap, where the system gives it apart from `added_bytes`.
-    pub(super) swapped_bytes:  ByteCount,
+    pub(super) swapped_bytes:  Count,
 }
 
 /// When the recipient recorded the message.
@@ -332,14 +332,15 @@ fn write_usage(
 ) {
     let _ = writeln!(
         text,
-        "| {name} | {status} | {} | {} | {} | {} | {floor} | {} | {} | {} |",
+        "| {name} | {status} | {} | {} | {} | {} | {floor} | {} | {} | {} | {} |",
         microseconds::of(elapsed),
         microseconds::of(usage.user_cpu),
         microseconds::of(usage.system_cpu),
         usage.peak_resident_bytes,
         usage.bytes.read,
         usage.bytes.written,
-        usage.counted_read_bytes,
+        usage.own_counts.read,
+        usage.own_counts.started_processes,
     );
 }
 

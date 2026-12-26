@@ -259,6 +259,22 @@ pub(super) fn admit(
     }
 }
 
+/// Checks the time of a new message. No receipt can protect a message with a refused time.
+pub(crate) fn check_time(
+    sent_at: Timestamp,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), AdmitRefusal> {
+    // The receipt can be gone at the end of this time, so the end is too late.
+    if now.since(sent_at) >= settings.receipts.keep {
+        return Err(AdmitRefusal::Expired);
+    }
+    if sent_at.since(now) > settings.clock_skew {
+        return Err(AdmitRefusal::ClockSkew);
+    }
+    Ok(())
+}
+
 /// Checks the message and adds its reservation, all with one lock.
 pub(super) fn reserve(
     mailbox: &Mailbox,
@@ -284,13 +300,7 @@ pub(super) fn reserve(
     if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
         return Ok(Reserved::AlreadyStored(result));
     }
-    // The receipt can be gone at the end of this time, so the end is too late.
-    if now.since(message.sent_at) >= settings.receipts.keep {
-        return Err(AdmitRefusal::Expired);
-    }
-    if message.sent_at.since(now) > settings.clock_skew {
-        return Err(AdmitRefusal::ClockSkew);
-    }
+    check_time(message.sent_at, now, settings)?;
     match earlier_writer(mailbox, &schedule, message.id, budget)? {
         EarlierWriter::Absent => {},
         EarlierWriter::Stopped => {
