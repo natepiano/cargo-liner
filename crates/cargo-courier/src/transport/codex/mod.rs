@@ -24,5 +24,11 @@ mod route;
 mod websocket;
 
 pub(super) use codex_transport::CodexTransport;
+pub(crate) use history::Content;
+pub(crate) use history::Event;
+pub(crate) use history::HistoryRecord;
+pub(crate) use history::Item;
+pub(crate) use history::TurnTrigger;
+pub(crate) use history::history_file;
 pub(super) use receipt::proves_read;
 pub(super) use route::CodexRoute;

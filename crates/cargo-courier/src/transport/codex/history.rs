@@ -1,4 +1,4 @@
-//! The most recent history file of a Codex thread.
+//! The history records of a Codex thread and the search for its most recent file.
 
 use std::fs;
 use std::io::Error;
@@ -9,6 +9,7 @@ use std::time::SystemTime;
 
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use serde::Deserialize;
 use uuid::Version;
 
 use super::constants::ARCHIVE;
@@ -20,8 +21,58 @@ use crate::budget::Budget;
 use crate::identity;
 use crate::transport::RouteError;
 
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum HistoryRecord {
+    EventMsg { payload: Event },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Event {
+    TaskStarted {
+        thread_id:        Option<String>,
+        turn_id:          String,
+        turn_attribution: Attribution,
+    },
+    ItemCompleted {
+        thread_id: String,
+        turn_id:   Option<String>,
+        item:      Item,
+    },
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Attribution {
+    pub(crate) turn_trigger: TurnTrigger,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TurnTrigger {
+    User,
+    Queue,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+pub(crate) enum Item {
+    UserMessage {
+        client_id: String,
+        content:   [Content; 1],
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Content {
+    Text { text: String },
+}
+
 /// The server uses its local date. A change of time zone can put the file on either adjacent day.
-pub(super) fn history_file(
+pub(crate) fn history_file(
     home: &Path,
     thread: &str,
     budget: &Budget,
@@ -106,8 +157,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::RouteError;
-    use super::history_file;
-    use super::search;
     use crate::budget::tests;
     use crate::transport::codex::fixture::THREAD;
 
@@ -131,7 +180,7 @@ mod tests {
             let home = TempDir::new().unwrap();
             let expected = history(home.path(), folder, THREAD);
             assert_eq!(
-                history_file(home.path(), THREAD, &tests::ample()).unwrap(),
+                super::history_file(home.path(), THREAD, &tests::ample()).unwrap(),
                 expected
             );
         }
@@ -147,11 +196,11 @@ mod tests {
             .unwrap();
         let new = history(home.path(), "archived_sessions", THREAD);
         assert_eq!(
-            search(home.path(), THREAD, &tests::ample(), 2).unwrap(),
+            super::search(home.path(), THREAD, &tests::ample(), 2).unwrap(),
             new
         );
         assert!(matches!(
-            search(home.path(), THREAD, &tests::ample(), 1),
+            super::search(home.path(), THREAD, &tests::ample(), 1),
             Err(RouteError::Read(_))
         ));
     }
@@ -165,7 +214,7 @@ mod tests {
         history(home.path(), "archived_sessions", other);
         for thread in [THREAD, other] {
             assert!(matches!(
-                history_file(home.path(), thread, &tests::ample()),
+                super::history_file(home.path(), thread, &tests::ample()),
                 Err(RouteError::NoTranscript)
             ));
         }

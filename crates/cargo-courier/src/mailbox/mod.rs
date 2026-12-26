@@ -134,6 +134,7 @@ pub(crate) use constants::ROUTINE_RECEIPTS_FOLDER;
 pub(crate) use constants::SCHEDULE_FILE;
 pub(crate) use constants::TEMPORARY_FOLDER;
 pub(crate) use constants::TEMPORARY_SUFFIX;
+pub(crate) use constants::TURN_BYTES;
 #[cfg(test)]
 pub(crate) use constants::WRITE_BYTES;
 pub(crate) use immediate::deliver_now;

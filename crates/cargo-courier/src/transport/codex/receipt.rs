@@ -1,7 +1,9 @@
 //! Proof that a Codex thread completed the submitted input.
 
-use serde::Deserialize;
-
+use super::history::Content;
+use super::history::Event;
+use super::history::HistoryRecord;
+use super::history::Item;
 use crate::budget::Budget;
 use crate::message::notice;
 use crate::transport::ExpectedText;
@@ -12,33 +14,6 @@ use crate::transport::claude;
 use crate::transport::constants::JSON_QUOTES;
 use crate::transport::receipt;
 use crate::transport::receipt::Trace;
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum HistoryRecord {
-    EventMsg { payload: Event },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Event {
-    ItemCompleted { thread_id: String, item: Item },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum Item {
-    UserMessage {
-        client_id: String,
-        content:   [Content; 1],
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum Content {
-    Text { text: String },
-}
 
 /// A review has the complete text. A check also verifies the ID that the queue received.
 #[derive(Clone, Copy)]
@@ -51,7 +26,12 @@ fn matches_input(record: &[u8], thread: &str, expected: &ExpectedText, proof: Pr
     let Ok(HistoryRecord::EventMsg { payload }) = serde_json::from_slice(record) else {
         return false;
     };
-    let Event::ItemCompleted { thread_id, item } = payload;
+    let Event::ItemCompleted {
+        thread_id, item, ..
+    } = payload
+    else {
+        return false;
+    };
     let Item::UserMessage {
         client_id,
         content: [Content::Text { text }],

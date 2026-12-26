@@ -3,7 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `review`, `prompt record`, `listen`, `hook-check`, `measure` and `move` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `review`, `prompt`, `listen`, `hook-check`, `measure` and `move` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -541,6 +541,39 @@ It returns 3 when it cannot confirm this, and stderr names each cause. These are
 - Another process holds a mailbox for one second, or a mailbox is damaged, for example when it holds mail and has no schedule. The other mailbox still gets the time.
 
 After the repair of the cause, the same call is safe.
+
+## `prompt hold` and `prompt settle`
+
+Use these commands for Codex. They control the quiet period for routine mail and retries. Neither command confirms delivery.
+
+1. Run `prompt hold --thread <id> --turn <id> --at <time> --digest <sha256>` when the `UserPromptSubmit` hook starts.
+2. Run `prompt settle --thread <id> --turn <id>` after the hook returns.
+
+Use the bare UUID of the thread and a nonempty turn ID of at most 64 bytes.
+Use the time rules of `prompt record`.
+Give the SHA-256 digest of the exact prompt text as 64 lowercase hexadecimal digits without a prefix.
+Both commands leave stdout empty. A thread without a mailbox needs no action.
+Both commands return 2 for invalid options. They return 3 if the search of the staff member or a mailbox update fails.
+If an earlier timer fails to start, `settle` reports the error on stderr and keeps the later timer.
+
+`hold` checks the same mailboxes as `prompt record`. It stores a hold only for routine mail and reads no history.
+The latest prompt or hold sets the quiet period. Each mailbox keeps up to 64 holds.
+When another hold arrives, the mailbox counts the oldest as a user prompt.
+
+`settle` checks the last 64 KiB of the thread history.
+A user turn counts as a prompt, even when the user pastes a copy of a delivery.
+For a queue turn, the completed input must match the thread, turn and digest.
+Its client ID must name a claim or a direct delivery record in that mailbox.
+Only then does the mailbox remove the hold without counting a user prompt.
+If this makes routine mail due earlier, the command can start an earlier timer.
+
+Each wake pass also checks holds before it selects due work.
+A pass does not check them if the staff member is not in the staff record or if its recovery has more work.
+`settle` keeps the hold of a thread without a staff entry.
+A retry that the mailbox postponed during a hold keeps its later time.
+Without proof, the hold lasts one quiet period. The next pass removes expired holds.
+This can happen when delivery ends before `settle` or when a direct send confirms delivery immediately.
+The commands do not search receipt pages. A receipt page needs the message ID, and the input gives only the delivery ID.
 
 ## Routing index
 

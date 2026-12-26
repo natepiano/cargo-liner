@@ -1,14 +1,22 @@
 //! The time of a user prompt in the schedule.
 
 use std::path::Path;
+use std::time::Duration;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::claim::StoredClaim;
+use super::schedule::HoldEnd;
+use super::schedule::PromptHold;
 use super::schedule::Schedule;
 use super::schedule::StoredSchedule;
+use super::schedule::TurnProof;
+use super::schedule::WakeChange;
 use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::identity::Checksum;
 use crate::identity::MailboxId;
+use crate::identity::NativeId;
 use crate::message::Timestamp;
 
 /// Records the time of a user prompt for the routine mail of the mailboxes `ids` in the folder
@@ -57,6 +65,151 @@ fn with_prompt(mut schedule: Schedule, at: Timestamp) -> Option<Schedule> {
     schedule.record_prompt(at);
     let is_change = schedule.counts.routine.messages > 0 && schedule.last_user_prompt != before;
     is_change.then_some(schedule)
+}
+
+impl Mailbox {
+    /// Stores a hold under the lock when the mailbox has routine mail.
+    pub(crate) fn hold_prompt(
+        &self,
+        thread: &str,
+        turn: &str,
+        at: Timestamp,
+        digest: &Checksum,
+        budget: &mut Budget,
+    ) -> Result<(), MailboxError> {
+        let StoredSchedule::Present(snapshot) = self.stored_schedule(budget)? else {
+            return Ok(());
+        };
+        if snapshot.counts.routine.messages == 0 {
+            return Ok(());
+        }
+        let lock = self.lock(budget)?;
+        let (mut schedule, _) = Self::read(&lock, budget)?;
+        let hold = PromptHold {
+            thread: thread.to_owned(),
+            turn: turn.to_owned(),
+            at,
+            digest: digest.clone(),
+        };
+        if schedule.counts.routine.messages > 0 && !schedule.prompt_holds.contains(&hold) {
+            let version = schedule.version;
+            schedule.add_hold(hold);
+            schedule.commit(&lock, version, budget)?;
+        }
+        Ok(())
+    }
+
+    /// Settles one turn and reports whether the caller must arm an earlier wake.
+    pub(crate) fn settle_turn(
+        &self,
+        snapshot: Schedule,
+        thread: &str,
+        turn: &str,
+        quiet: Duration,
+        proof: impl FnMut(&str, &str, &Checksum) -> TurnProof,
+        budget: &mut Budget,
+    ) -> Result<WakeChange, MailboxError> {
+        self.apply_proofs(
+            snapshot,
+            HoldScope::Turn { thread, turn },
+            quiet,
+            proof,
+            budget,
+        )
+    }
+
+    /// Settles the holds of a pass and removes expired holds in the same commit.
+    pub(crate) fn settle_holds(
+        &self,
+        now: Timestamp,
+        quiet: Duration,
+        proof: impl FnMut(&str, &str, &Checksum) -> TurnProof,
+        budget: &mut Budget,
+    ) -> Result<(), MailboxError> {
+        let StoredSchedule::Present(snapshot) = self.stored_schedule(budget)? else {
+            return Ok(());
+        };
+        self.apply_proofs(*snapshot, HoldScope::Pass(now), quiet, proof, budget)?;
+        Ok(())
+    }
+
+    fn apply_proofs(
+        &self,
+        mut snapshot: Schedule,
+        scope: HoldScope<'_>,
+        quiet: Duration,
+        mut proof_for: impl FnMut(&str, &str, &Checksum) -> TurnProof,
+        budget: &mut Budget,
+    ) -> Result<WakeChange, MailboxError> {
+        let count = snapshot.prompt_holds.len();
+        if let HoldScope::Pass(now) = scope {
+            snapshot.remove_expired_holds(now, quiet);
+        }
+        let expired = count != snapshot.prompt_holds.len();
+        let mut proofs = Vec::new();
+        for hold in snapshot.prompt_holds {
+            if budget.deadline.remaining().is_err() {
+                break;
+            }
+            if let HoldScope::Turn { thread, turn } = scope
+                && (hold.thread != thread || hold.turn != turn)
+            {
+                continue;
+            }
+            let proof = proof_for(&hold.thread, &hold.turn, &hold.digest);
+            if !matches!(proof, TurnProof::Unknown) {
+                proofs.push((hold, proof));
+            }
+        }
+        if proofs.is_empty() && !expired {
+            return Ok(WakeChange::Keep);
+        }
+
+        // A concurrent writer can change both the holds and the claims during the history read.
+        let lock = self.lock(budget)?;
+        let (mut schedule, index) = Self::read(&lock, budget)?;
+        let before = schedule.delivery_due(quiet);
+        let count = schedule.prompt_holds.len();
+        if let HoldScope::Pass(now) = scope {
+            schedule.remove_expired_holds(now, quiet);
+        }
+        for (hold, proof) in proofs {
+            let end = match proof {
+                TurnProof::User => HoldEnd::UserPrompt,
+                TurnProof::Queue(deliveries)
+                    if deliveries.iter().any(|delivery| {
+                        StoredClaim::read(self, *delivery, budget).is_ok_and(|claim| {
+                            let native = claim.facts().destination.native_id();
+                            matches!(native, NativeId::Codex(id) if id == &hold.thread)
+                        })
+                    }) =>
+                {
+                    HoldEnd::QueueTurn
+                },
+                TurnProof::Queue(_) | TurnProof::Unknown => HoldEnd::NotProved,
+            };
+            schedule.end_hold(&hold, end);
+        }
+        if schedule.prompt_holds.len() == count {
+            return Ok(WakeChange::Keep);
+        }
+        schedule.restore_delivery(&index, quiet);
+        let after = schedule.delivery_due(quiet);
+        let version = schedule.version;
+        let stored = schedule.commit(&lock, version, budget)?.wake;
+        Ok(match (before, after, stored) {
+            (Some(old), Some(due), Some(wake)) if due < old && due < wake.armed_for => {
+                WakeChange::ArmEarlier(wake)
+            },
+            _ => WakeChange::Keep,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HoldScope<'a> {
+    Turn { thread: &'a str, turn: &'a str },
+    Pass(Timestamp),
 }
 
 #[cfg(test)]
