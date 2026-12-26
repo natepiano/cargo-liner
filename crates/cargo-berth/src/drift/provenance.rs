@@ -1,7 +1,7 @@
 //! The commits behind the paths a phase committed into a foreign holder's scope.
 //!
-//! Read once, before the ledger lock; classification asks the batch when each path was
-//! committed, and the report is named from it after the lock without a further git read.
+//! Drift reads history before the ledger lock. Classification checks commit times for each
+//! holder. The report uses the same history after the lock without another Git read.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -37,7 +37,6 @@ use crate::git::FirstParentChain;
 use crate::git::LocalTargetUpstream;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::ScopedPatchTargetHistory;
-use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -45,6 +44,7 @@ use crate::ledger::ClaimSource;
 use crate::ledger::EnteringCommitSet;
 use crate::ledger::IncursionPathSet;
 use crate::ledger::IntegrationTarget;
+use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
@@ -695,24 +695,27 @@ fn origin_for_commit(
         })
 }
 
-/// Return the latest commit time for a write to this path in the phase range.
-/// Return `None` if Git cannot prove the range or no commit changes the path.
-/// Also return `None` if every change is received work, finished work or already on the trunk.
-pub(super) fn latest_commit(
+/// Drop a holder only when `claimed_at` follows every possible write to its scope.
+/// A commit cannot enter a claim that did not exist at the time of the commit.
+/// A commit that the phase received from one holder can still enter another holder's scope.
+/// If the holder added the path later, `claimed_at` predates that addition.
+/// Drift keeps and reports the holder for writes between those times.
+pub(super) fn retain_claims_at_write(
     batch: &IncursionAttributionBatch,
     reservation_id: ReservationId,
     phase_start: &GitObjectId,
     path: &ReservationScopePath,
-    holders: &[ReservationId],
-) -> Option<CommitterTime> {
-    if batch.unnamed_merge_paths.contains(path) {
-        return None;
+    conflicts: &mut Vec<ReservationConflict>,
+) {
+    let Some(anchor) = batch.anchors.get(phase_start) else {
+        return;
+    };
+    if anchor.state != IncursionAttributionAnchorState::UsableAncestor
+        || batch.unnamed_merge_paths.contains(path)
+    {
+        return;
     }
-    let anchor = batch.anchors.get(phase_start)?;
-    if anchor.state != IncursionAttributionAnchorState::UsableAncestor {
-        return None;
-    }
-    batch
+    let writes = batch
         .commits
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
@@ -722,18 +725,22 @@ pub(super) fn latest_commit(
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
         })
-        .filter(|commit| {
-            holders.iter().any(|&holder_id| {
+        .collect::<Vec<_>>();
+    conflicts.retain(|conflict| {
+        let latest = writes
+            .iter()
+            .filter(|commit| {
                 !batch.authorship.received_from(
                     &anchor.phase_chain,
-                    holder_id,
+                    conflict.reservation_id,
                     &commit.commit,
                     path,
                 )
             })
-        })
-        .map(|commit| commit.committed_at)
-        .max()
+            .map(|commit| commit.committed_at)
+            .max();
+        latest.is_none_or(|time| !conflict.claimed_at().follows(time))
+    });
 }
 
 /// Name the commits behind every entered path an incursion took from the phase range.
