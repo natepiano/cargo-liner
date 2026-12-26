@@ -114,6 +114,20 @@ impl BindingScan {
             .unwrap_or(end)
     }
 
+    pub(super) fn in_macro(&self, index: usize) -> bool {
+        self.macros
+            .iter()
+            .any(|&(start, end)| (start..end).contains(&index))
+    }
+
+    /// Each closing delimiter with its opening delimiter.
+    pub(super) fn openers(&self) -> BTreeMap<usize, usize> {
+        self.ends
+            .iter()
+            .map(|(&open, &close)| (close, open))
+            .collect()
+    }
+
     pub(super) fn block_end(&self, index: usize) -> usize {
         let mut cursor = index;
         while let Some(&parent) = self.parents.get(&cursor) {

@@ -1,8 +1,17 @@
 # cargo-inspect
 
 Check, test, lint, document and build a Cargo workspace.
-Set `CARGO_INSPECT_SETTINGS` to a TOML file with the key `verify_script`.
-See `config.toml` for an example.
+
+## Install
+
+1. Run `cargo install --path crates/cargo-inspect --locked` in this workspace.
+2. Copy `config.toml` and set each key to the value of your machine.
+3. Set `CARGO_INSPECT_SETTINGS` to the path of that copy.
+
+If a key is missing, the program names the key and exits with status 2.
+The key `verify_script` is temporary. It goes away when the program runs each step itself.
+
+## Use
 
 Use `cargo-inspect --help` for the command list.
 Use `cargo-inspect help test` for test options.

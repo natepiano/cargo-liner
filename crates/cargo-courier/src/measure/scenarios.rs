@@ -14,8 +14,11 @@ use super::constants::LARGE_TEXT_BYTES;
 use super::constants::PLANNER_NAME;
 use super::constants::PLANNER_NATIVE_ID;
 use super::constants::PROMPT_RECORD;
+use super::constants::RESTORE;
 use super::constants::SEND;
 use super::constants::SHORT_TEXT;
+use super::constants::SLEEPER;
+use super::constants::SLEEPER_NAME;
 use super::constants::SMALL_TEXT_BYTES;
 use super::constants::STATUS;
 use super::constants::TESTER_NAME;
@@ -53,11 +56,13 @@ pub(super) enum Scenario {
     Status,
     PromptRecord,
     UrgentDeadline,
+    WakeNotLive,
+    RestorePaused,
     Limits,
 }
 
 impl Scenario {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 13] = [
         Self::Startup,
         Self::SendStored,
         Self::SendDirectClaude,
@@ -68,6 +73,8 @@ impl Scenario {
         Self::Status,
         Self::PromptRecord,
         Self::UrgentDeadline,
+        Self::WakeNotLive,
+        Self::RestorePaused,
         Self::Limits,
     ];
 
@@ -89,6 +96,8 @@ impl Scenario {
             Self::Status => "status",
             Self::PromptRecord => "prompt-record",
             Self::UrgentDeadline => "urgent-deadline",
+            Self::WakeNotLive => "wake-not-live",
+            Self::RestorePaused => "restore-paused",
             Self::Limits => "limits",
         }
     }
@@ -110,6 +119,8 @@ impl Scenario {
             Self::Status => status(workspace),
             Self::PromptRecord => prompt_record(workspace),
             Self::UrgentDeadline => claude_scenarios::urgent_deadline(workspace),
+            Self::WakeNotLive => claude_scenarios::wake_not_live(workspace),
+            Self::RestorePaused => restore_paused(workspace),
             Self::Limits => Ok(limits::run(workspace, report)),
         }?;
         report.runs.push(run);
@@ -148,7 +159,17 @@ pub(super) fn send_to_planner(
     name: &str,
     text: &str,
 ) -> Result<String, StepError> {
-    let words = [SEND, FROM, TESTER_NAME, TO, PLANNER_NAME, TEXT, text];
+    send_stored_to(attempt, name, PLANNER_NAME, text)
+}
+
+/// Sends `text` to the mailbox of `recipient` and gives the ID of the message.
+fn send_stored_to(
+    attempt: &Attempt,
+    name: &str,
+    recipient: &str,
+    text: &str,
+) -> Result<String, StepError> {
+    let words = [SEND, FROM, TESTER_NAME, TO, recipient, TEXT, text];
     let output = attempt.run(name, &words, b"")?;
     step::require_result(name, &output, Outcome::Kept, DeliveryState::Saved)
 }
@@ -207,5 +228,15 @@ fn prompt_record(workspace: &Workspace) -> Result<Run, StepError> {
     let words = [prompt, record, NATIVE, PLANNER_NATIVE_ID, AT, &now];
     let output = attempt.run(&name, &words, b"")?;
     step::require_success(&name, &output)?;
+    attempt.finish()
+}
+
+/// The check of a mailbox whose mail waits for the end of a pause.
+fn restore_paused(workspace: &Workspace) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, "")?;
+    send_stored_to(&attempt, SEND, SLEEPER_NAME, SHORT_TEXT)?;
+    let output = attempt.run(RESTORE, &[RESTORE], b"")?;
+    step::require_success(RESTORE, &output)?;
+    attempt.require_one_pending(RESTORE, SLEEPER)?;
     attempt.finish()
 }

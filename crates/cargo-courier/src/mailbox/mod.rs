@@ -105,6 +105,7 @@ pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
 pub(crate) use admission::admit_with;
+pub(crate) use admission::check_time;
 pub(crate) use constants::DELAY_MINUTES;
 pub(crate) use constants::DELIVERY_FOLDER;
 pub(crate) use constants::MAILBOX_MESSAGES;

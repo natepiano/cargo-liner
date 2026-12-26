@@ -131,7 +131,9 @@ fn assert_usage(usage: &Value) {
         0,
         "{usage}"
     );
-    assert_complete(&usage["counted_read_bytes"]);
+    for field in ["counted_read_bytes", "started_processes"] {
+        assert_complete(&usage[field]);
+    }
     for field in ["read_bytes", "written_bytes"] {
         let count = &usage[field];
         if cfg!(target_os = "macos") {
@@ -203,6 +205,49 @@ fn each_limit_stops_its_command() -> io::Result<()> {
     assert_eq!(results, BTreeMap::from(passed), "{report}");
     // These cases send, store and deliver messages, and the caller has mail too.
     assert_eq!(caller.tree()?, before);
+    Ok(())
+}
+
+/// The processes that each command of the only run of `report` started.
+fn started_processes(report: &Value) -> io::Result<Vec<(&str, u64)>> {
+    let [run] = list(report, "runs")? else {
+        return Err(io::Error::other(format!("not one run: {report}")));
+    };
+    list(run, "children")?
+        .iter()
+        .map(|child| {
+            let count = &child["started_processes"];
+            assert_complete(count);
+            child["name"].as_str().zip(count["value"].as_u64())
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| io::Error::other(report.to_string()))
+}
+
+#[test]
+fn each_wake_for_an_absent_recipient_starts_the_same_programs() -> io::Result<()> {
+    let report = Caller::new()?.measure("wake-not-live", &[])?;
+    let started = started_processes(&report)?;
+    let [
+        ("send", _),
+        ("the first wake", first),
+        ("the second wake", second),
+    ] = started[..]
+    else {
+        return Err(io::Error::other(format!("{started:?}")));
+    };
+    // Each pass starts the timer of the next one.
+    assert_ne!(first, 0);
+    assert_eq!(first, second);
+    Ok(())
+}
+
+#[test]
+fn restore_starts_no_timer_for_a_paused_recipient() -> io::Result<()> {
+    let report = Caller::new()?.measure("restore-paused", &[])?;
+    // `send` asks for the failure unit and starts the timer. The one process of `restore` asks for
+    // the states of the timers.
+    assert_eq!(started_processes(&report)?, [("send", 2), ("restore", 1)]);
     Ok(())
 }
 

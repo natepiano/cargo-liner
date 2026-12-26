@@ -52,6 +52,7 @@ impl Attempt {
     pub(super) fn new(workspace: &Workspace, settings: &str) -> Result<Self, StepError> {
         let folders = workspace.run_folders()?;
         let machine = Machine::new(THERE, &workspace.helper, folders.paths())?;
+        peers::count_timer_programs(&machine)?;
         fs::create_dir(folders.root().join(RECORDS_FOLDER))?;
         OpenOptions::new()
             .append(true)
@@ -144,6 +145,12 @@ impl Attempt {
                 })
             })
             .collect()
+    }
+
+    /// Requires that `mailbox` has one message after `step`.
+    pub(super) fn require_one_pending(&self, step: &str, mailbox: &str) -> Result<(), StepError> {
+        let pending = self.machine.pending(mailbox)?;
+        step::require(pending.len() == 1, step, format_args!("{pending:?}"))
     }
 
     /// The run of the commands with the present size of the state.

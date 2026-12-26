@@ -109,9 +109,11 @@ pub(crate) fn scan_selection(
     let mut callers = loop {
         let callers =
             validated_plan::rewrite_subtree_imports_for_plans(&supported_plans, parsed_sources)?;
-        let rejected = OwnedFix::generated_owners(&callers, source_ownership)?;
+        let mut rejected = OwnedFix::generated_owners(&callers.fixes, source_ownership)?;
+        rejected.extend(callers.declined);
         if rejected.is_empty() {
             break callers
+                .fixes
                 .into_iter()
                 .map(|mut owned| {
                     owned.fix.finding = owned
@@ -432,6 +434,56 @@ mod tests {
     const PARENT_FILE: &str = "src/parent/mod.rs";
     const CHILD_FILE: &str = "src/parent/child.rs";
 
+    /// The files that the fix for the re-export of `child::Item` edits, and the number of skipped
+    /// re-exports. Line 2 of `PARENT_FILE` is the re-export.
+    struct ItemReexportScan {
+        edited_files: BTreeSet<PathBuf>,
+        skipped:      usize,
+    }
+
+    fn scan_item_reexport(files: &[(&str, &str)]) -> anyhow::Result<ItemReexportScan> {
+        let temp = tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        support::write_fixture_files(&root, files)?;
+        let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
+        let sources = Rc::new(ParsedSources::for_selection(&selection));
+        let source_ownership = SourceOwnershipClassifier::for_selection(
+            Rc::clone(&sources),
+            &GeneratedSourcesConfig::default(),
+            &selection,
+        );
+        let report = Report {
+            facts: ReportFacts {
+                pub_use_fix_facts: vec![PubUseFixFact {
+                    child_path:      CHILD_FILE.to_string(),
+                    child_line:      1,
+                    child_item_name: "Item".to_string(),
+                    parent_path:     PARENT_FILE.to_string(),
+                    parent_line:     2,
+                    child_module:    "child".to_string(),
+                }]
+                .into(),
+                ..ReportFacts::default()
+            },
+            ..Report::default()
+        };
+        let scan = scan_selection(&selection, &report, &sources, &source_ownership)?;
+        let plan = imports::plan_module_imports(
+            scan.fixes.tagged().cloned().collect(),
+            &sources,
+            &selection.package_roots,
+        )?;
+        let edited_files = plan
+            .fixes
+            .iter()
+            .map(|tagged| tagged.fix.path.strip_prefix(&root).map(Path::to_path_buf))
+            .collect::<Result<_, _>>()?;
+        Ok(ItemReexportScan {
+            edited_files,
+            skipped: scan.skipped,
+        })
+    }
+
     /// The planner declined only the parent edit. The child item then had `pub(super)`
     /// visibility below its re-export (E0364).
     #[test]
@@ -449,58 +501,42 @@ mod tests {
                 1,
             ),
         ] {
-            let temp = tempdir()?;
-            let root = fs::canonicalize(temp.path())?;
             let parent = format!("mod child;\npub use child::Item;\n{include}");
-            support::write_fixture_files(
-                &root,
-                &[
-                    ("src/lib.rs", "mod parent;\n"),
-                    (PARENT_FILE, parent.as_str()),
-                    (CHILD_FILE, "pub struct Item;\n"),
-                    ("src/parent/unrelated.rs", "const OTHER: u8 = 0;\n"),
-                    ("src/parent/comment.rs", "// Item\n"),
-                ],
-            )?;
-            let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
-            let sources = Rc::new(ParsedSources::for_selection(&selection));
-            let source_ownership = SourceOwnershipClassifier::for_selection(
-                Rc::clone(&sources),
-                &GeneratedSourcesConfig::default(),
-                &selection,
-            );
-            let report = Report {
-                facts: ReportFacts {
-                    pub_use_fix_facts: vec![PubUseFixFact {
-                        child_path:      CHILD_FILE.to_string(),
-                        child_line:      1,
-                        child_item_name: "Item".to_string(),
-                        parent_path:     PARENT_FILE.to_string(),
-                        parent_line:     2,
-                        child_module:    "child".to_string(),
-                    }]
-                    .into(),
-                    ..ReportFacts::default()
-                },
-                ..Report::default()
-            };
-            let scan = scan_selection(&selection, &report, &sources, &source_ownership)?;
+            let scan = scan_item_reexport(&[
+                ("src/lib.rs", "mod parent;\n"),
+                (PARENT_FILE, parent.as_str()),
+                (CHILD_FILE, "pub struct Item;\n"),
+                ("src/parent/unrelated.rs", "const OTHER: u8 = 0;\n"),
+                ("src/parent/comment.rs", "// Item\n"),
+            ])?;
             assert_eq!(scan.skipped, skipped, "{include}");
-            let plan = imports::plan_module_imports(
-                scan.fixes.tagged().cloned().collect(),
-                &sources,
-                &selection.package_roots,
-            )?;
-            let edited_files = plan
-                .fixes
-                .iter()
-                .map(|tagged| tagged.fix.path.strip_prefix(&root))
-                .collect::<Result<BTreeSet<_>, _>>()?;
             assert_eq!(
-                edited_files,
-                expected_files.into_iter().map(Path::new).collect(),
+                scan.edited_files,
+                expected_files.into_iter().map(PathBuf::from).collect(),
                 "{include}"
             );
+        }
+        Ok(())
+    }
+
+    /// The path `parent::Item` can name the item of the block or the re-export.
+    #[test]
+    fn a_caller_that_a_block_can_hide_keeps_the_reexport() -> anyhow::Result<()> {
+        for caller in [
+            "use crate::parent;\nfn f() { mod parent { pub struct Item; } let _ = parent::Item; }\n",
+            "use crate::parent;\nfn f() { make_parent!(); let _ = parent::Item; }\n",
+        ] {
+            let scan = scan_item_reexport(&[
+                ("src/lib.rs", "mod parent;\n"),
+                (
+                    PARENT_FILE,
+                    "mod child;\npub use child::Item;\nmod caller;\n",
+                ),
+                (CHILD_FILE, "pub struct Item;\n"),
+                ("src/parent/caller.rs", caller),
+            ])?;
+            assert_eq!(scan.skipped, 1, "{caller}");
+            assert_eq!(scan.edited_files, BTreeSet::new(), "{caller}");
         }
         Ok(())
     }

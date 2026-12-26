@@ -1030,3 +1030,31 @@ fn a_confirmed_delivery_removes_only_its_own_marks() -> io::Result<()> {
     assert!(others.iter().all(|mark| mark.exists()));
     assert_all_kept(&planted)
 }
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
+    let sandbox = Sandbox::new("", Writable::StateAndTemporary)?;
+    // These are the names of the folders of other runs.
+    let other = Names {
+        file_link:   "courier-1-0",
+        folder_link: "courier-1-1",
+        file:        "courier-1-2",
+        folder:      "courier-1-3",
+    };
+    let temporary = sandbox.temporary_folder();
+    let planted = [
+        sandbox.plant(&temporary, &other)?,
+        sandbox.plant(&state(&sandbox, ""), &other)?,
+    ];
+    let before = names(&temporary)?;
+    let out = state(&sandbox, "measurement");
+    let text = out.display().to_string();
+    run(&sandbox, &["measure", "wake-not-live", "--out", &text])?;
+    assert_eq!(names(&temporary)?, before);
+    assert_eq!(
+        names(&out)?,
+        BTreeSet::from(["report.json", "report.md"].map(str::to_owned))
+    );
+    assert_all_kept(&planted)
+}

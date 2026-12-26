@@ -53,6 +53,7 @@ printf '%s\n' '{
         &script,
         r#"printf 'verify\n' >> calls
 printf '%s\0' "$@"
+printf '%s' "${CARGO_INSPECT_SETTINGS+the settings variable is set}" >&2
 exit 37
 "#,
     )?;

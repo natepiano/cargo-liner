@@ -41,16 +41,16 @@ impl Display for MissingReason {
     }
 }
 
-/// A number of bytes, or the reason why it is not known. A sum with an incomplete part is
+/// A number, or the reason why it is not known. A sum with an incomplete part is
 /// incomplete.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub(super) enum ByteCount {
+pub(super) enum Count {
     Complete { value: u64 },
     Incomplete { reason: MissingReason },
 }
 
-impl ByteCount {
+impl Count {
     const fn plus(self, other: Self) -> Self {
         match (self, other) {
             (Self::Complete { value: first }, Self::Complete { value: second }) => Self::Complete {
@@ -64,11 +64,11 @@ impl ByteCount {
 }
 
 /// The sum of no parts.
-impl Default for ByteCount {
+impl Default for Count {
     fn default() -> Self { Self::Complete { value: 0 } }
 }
 
-impl Display for ByteCount {
+impl Display for Count {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Complete { value } => value.fmt(formatter),
@@ -81,12 +81,31 @@ impl Display for ByteCount {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ByteCounts {
     #[serde(rename = "read_bytes")]
-    pub(super) read:    ByteCount,
+    pub(super) read:    Count,
     #[serde(rename = "written_bytes")]
-    pub(super) written: ByteCount,
+    pub(super) written: Count,
 }
 
-/// The processor time, the memory and the bytes of one process with its ended children, or of all
+/// The counts that the processes of one command wrote in one file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct OwnCounts {
+    /// The bytes that the readers of the program counted, also those from a socket.
+    #[serde(rename = "counted_read_bytes")]
+    pub(super) read:              Count,
+    /// The processes that the command started, without the command itself.
+    pub(super) started_processes: Count,
+}
+
+impl OwnCounts {
+    pub(super) const fn missing(reason: MissingReason) -> Self {
+        Self {
+            read:              Count::Incomplete { reason },
+            started_processes: Count::Incomplete { reason },
+        }
+    }
+}
+
+/// The processor time, the memory and the counts of one process with its ended children, or of all
 /// processes of a run.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ResourceUsage {
@@ -98,8 +117,8 @@ pub(super) struct ResourceUsage {
     pub(super) peak_resident_bytes: u64,
     #[serde(flatten)]
     pub(super) bytes:               ByteCounts,
-    /// The bytes that the readers of the program counted, also those from a socket.
-    pub(super) counted_read_bytes:  ByteCount,
+    #[serde(flatten)]
+    pub(super) own_counts:          OwnCounts,
 }
 
 impl ResourceUsage {
@@ -113,7 +132,13 @@ impl ResourceUsage {
                 read:    self.bytes.read.plus(other.bytes.read),
                 written: self.bytes.written.plus(other.bytes.written),
             },
-            counted_read_bytes:  self.counted_read_bytes.plus(other.counted_read_bytes),
+            own_counts:          OwnCounts {
+                read:              self.own_counts.read.plus(other.own_counts.read),
+                started_processes: self
+                    .own_counts
+                    .started_processes
+                    .plus(other.own_counts.started_processes),
+            },
         }
     }
 }
@@ -138,38 +163,35 @@ pub(crate) fn write_count() {
     }
 }
 
-/// The sum of the counts in the file `path`. The process `pid` must have a line, because a child
-/// that it started can have one when it has none.
-pub(super) fn counted_reads(path: &Path, pid: u32) -> ByteCount {
+/// The counts in the file `path`, where each process has one line. The process `pid` must have a
+/// line, because a child that it started can have one when it has none.
+pub(super) fn own_counts(path: &Path, pid: u32) -> OwnCounts {
     match fs::read_to_string(path) {
-        Ok(text) => sum_of_lines(&text, pid),
-        Err(error) if error.kind() == ErrorKind::NotFound => ByteCount::Incomplete {
-            reason: MissingReason::NoCountLine,
+        Ok(text) => counts_of_lines(&text, pid),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            OwnCounts::missing(MissingReason::NoCountLine)
         },
-        Err(_) => ByteCount::Incomplete {
-            reason: MissingReason::NotReadable,
-        },
+        Err(_) => OwnCounts::missing(MissingReason::NotReadable),
     }
 }
 
-fn sum_of_lines(text: &str, pid: u32) -> ByteCount {
+fn counts_of_lines(text: &str, pid: u32) -> OwnCounts {
     let lines: io::Result<Vec<(u32, u64)>> = text.lines().map(count_line).collect();
-    lines.map_or(
-        ByteCount::Incomplete {
-            reason: MissingReason::NotReadable,
+    let Ok(lines) = lines else {
+        return OwnCounts::missing(MissingReason::NotReadable);
+    };
+    let started = lines.iter().filter(|(writer, _)| *writer != pid).count();
+    if started == lines.len() {
+        return OwnCounts::missing(MissingReason::NoCountLine);
+    }
+    OwnCounts {
+        read:              Count::Complete {
+            value: lines.iter().map(|(_, count)| count).sum(),
         },
-        |lines| {
-            if lines.iter().any(|(writer, _)| *writer == pid) {
-                ByteCount::Complete {
-                    value: lines.iter().map(|(_, count)| count).sum(),
-                }
-            } else {
-                ByteCount::Incomplete {
-                    reason: MissingReason::NoCountLine,
-                }
-            }
+        started_processes: Count::Complete {
+            value: started as u64,
         },
-    )
+    }
 }
 
 /// The process and the count of one line of `write_count`.
@@ -181,25 +203,29 @@ fn count_line(line: &str) -> io::Result<(u32, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::ByteCount;
     use super::ByteCounts;
+    use super::Count;
     use super::MissingReason;
+    use super::OwnCounts;
     use super::ResourceUsage;
 
-    const NO_LINE: ByteCount = ByteCount::Incomplete {
+    const NO_LINE: Count = Count::Incomplete {
         reason: MissingReason::NoCountLine,
     };
 
-    const fn complete(value: u64) -> ByteCount { ByteCount::Complete { value } }
+    const fn complete(value: u64) -> Count { Count::Complete { value } }
 
     #[test]
     fn an_incomplete_part_makes_the_sum_incomplete() {
-        let part = |counted_read_bytes| ResourceUsage {
+        let part = |read| ResourceUsage {
             bytes: ByteCounts {
                 read:    complete(2),
                 written: complete(3),
             },
-            counted_read_bytes,
+            own_counts: OwnCounts {
+                read,
+                started_processes: complete(1),
+            },
             ..ResourceUsage::default()
         };
         for (parts, counted) in [
@@ -211,28 +237,28 @@ mod tests {
                 .into_iter()
                 .map(part)
                 .fold(ResourceUsage::default(), |sum, usage| sum.plus(&usage));
-            assert_eq!(sum.counted_read_bytes, counted, "{parts:?}");
+            assert_eq!(sum.own_counts.read, counted, "{parts:?}");
             // The other counts stay complete.
             assert_eq!(sum.bytes.read, complete(4), "{parts:?}");
             assert_eq!(sum.bytes.written, complete(6), "{parts:?}");
+            assert_eq!(sum.own_counts.started_processes, complete(2), "{parts:?}");
         }
     }
 
     #[test]
-    fn a_count_needs_the_line_of_its_own_process() {
-        for (text, count) in [
-            ("7 10\n", complete(10)),
-            ("8 5\n7 10\n", complete(15)),
-            ("8 5\n", NO_LINE),
-            ("", NO_LINE),
-            (
-                "7 10\n8\n",
-                ByteCount::Incomplete {
-                    reason: MissingReason::NotReadable,
-                },
-            ),
+    fn the_counts_need_the_line_of_the_command() {
+        let counts = |read, started_processes| OwnCounts {
+            read:              complete(read),
+            started_processes: complete(started_processes),
+        };
+        for (text, expected) in [
+            ("7 10\n", counts(10, 0)),
+            ("8 5\n7 10\n9 0\n", counts(15, 2)),
+            ("8 5\n", OwnCounts::missing(MissingReason::NoCountLine)),
+            ("", OwnCounts::missing(MissingReason::NoCountLine)),
+            ("7 10\n8\n", OwnCounts::missing(MissingReason::NotReadable)),
         ] {
-            assert_eq!(super::sum_of_lines(text, 7), count, "{text:?}");
+            assert_eq!(super::counts_of_lines(text, 7), expected, "{text:?}");
         }
     }
 

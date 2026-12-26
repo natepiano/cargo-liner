@@ -153,10 +153,7 @@ impl From<Result<Report, Error>> for Attempt {
 /// its ID, so a repeat with the same ID is the same message.
 pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decision {
     let id_source = draft.id_source;
-    let id = match id_source {
-        IdSource::New => MessageId::new(),
-        IdSource::Given(id) => id,
-    };
+    let (id, now) = id_and_time(id_source, now);
     let routine_time = match draft.timeout {
         Timeout::FromSettings => settings.delivery.timeout,
         Timeout::Given(time) => time,
@@ -219,7 +216,11 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         result,
         alert_facts,
     } = match route {
-        MessageRoute::Direct => send_direct(&request.message, &recipient, budget, settings),
+        // No mailbox checks the time of direct mail.
+        MessageRoute::Direct => match mailbox::check_time(request.message.sent_at, now, settings) {
+            Ok(()) => send_direct(&request.message, &recipient, budget, settings),
+            Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+        },
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
         },
@@ -237,6 +238,18 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
             .unwrap_or_else(|error| failed_report(error, id_source))
             .with_id(id),
         alert_facts,
+    }
+}
+
+/// The ID of the message, and the time of the decision. A new ID can have a later time than `now`,
+/// and its message is not from the future, so the time of the decision is then that of the ID.
+fn id_and_time(id_source: IdSource, now: Timestamp) -> (MessageId, Timestamp) {
+    match id_source {
+        IdSource::New => {
+            let id = MessageId::new();
+            (id, now.max(id.into()))
+        },
+        IdSource::Given(id) => (id, now),
     }
 }
 
@@ -669,6 +682,15 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_new_id_is_never_later_than_its_decision() {
+        let early = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
+        let (id, now) = super::id_and_time(IdSource::New, early);
+        assert_eq!(now, Timestamp::from(id));
+        // The caller chose the time of a given ID, so this ID can be from the future.
+        assert_eq!(super::id_and_time(IdSource::Given(id), early), (id, early));
     }
 
     #[test]

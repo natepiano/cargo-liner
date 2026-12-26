@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
@@ -54,10 +55,19 @@ pub(super) struct ValidatedPubUsePlan {
     pub(super) child_narrowing:    UseFix,
 }
 
+/// The caller edits of a set of plans.
+#[derive(Default)]
+pub(super) struct SubtreeImportRewrite {
+    pub(super) fixes:    Vec<OwnedFix>,
+    /// Indexes of the plans that a caller path in a block can name. That caller stays, so the
+    /// re-export must stay.
+    pub(super) declined: BTreeSet<usize>,
+}
+
 pub(super) fn rewrite_subtree_imports_for_plans(
     plans: &[ValidatedPubUsePlan],
     parsed_sources: &ParsedSources,
-) -> Result<Vec<OwnedFix>> {
+) -> Result<SubtreeImportRewrite> {
     let mut plan_groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (index, plan) in plans.iter().enumerate() {
         plan_groups
@@ -69,7 +79,7 @@ pub(super) fn rewrite_subtree_imports_for_plans(
             .push((index, plan));
     }
 
-    let mut fixes = Vec::new();
+    let mut rewrite = SubtreeImportRewrite::default();
     for ((parent_module, parent_dir), parent_plans) in plan_groups {
         let source_root = facade_redirect::find_source_root(parent_module).with_context(|| {
             format!(
@@ -92,27 +102,28 @@ pub(super) fn rewrite_subtree_imports_for_plans(
             let Some(module_path) = module_map.scannable_module_path(&source_root, &file)? else {
                 continue;
             };
-            fixes.extend(
-                facade_redirect::redirect_callers_in_file(
-                    &file,
-                    parsed_sources,
-                    module_path,
-                    &facade_redirects,
-                    &ModuleAliases::default(),
-                )?
+            let callers = facade_redirect::redirect_callers_in_file(
+                &file,
+                parsed_sources,
+                module_path,
+                &facade_redirects,
+                &ModuleAliases::default(),
+            )?;
+            rewrite
+                .declined
+                .extend(callers.declined.iter().map(|&index| parent_plans[index].0));
+            rewrite
                 .fixes
-                .into_iter()
-                .map(|mut owned| {
+                .extend(callers.fixes.into_iter().map(|mut owned| {
                     for index in &mut owned.facts {
                         *index = parent_plans[*index].0;
                     }
                     owned
-                }),
-            );
+                }));
         }
     }
 
-    Ok(fixes)
+    Ok(rewrite)
 }
 
 /// Callers inside the parent's subtree stop reaching the item through the

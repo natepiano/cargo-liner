@@ -13,6 +13,7 @@ use super::scope::EnclosingModule;
 use super::scope::ScopeInfo;
 use super::visitor::InlinePathOccurrence;
 use crate::config::DiagnosticCode;
+use crate::fixes::imports;
 use crate::fixes::imports::ConditionalAttributes;
 use crate::fixes::imports::ImportGroup;
 use crate::fixes::imports::ImportSource;
@@ -514,9 +515,7 @@ fn absolutize_import_path(
         PathAnchor::SelfType | PathAnchor::Name => {},
     }
     // A use binding can share an extern prelude name without binding it in the type namespace.
-    let name = leading.trim_start_matches("r#");
-    if (matches!(name, "core" | "std") || dependency_names.contains(name))
-        && scope.has_import_binding(leading)
+    if imports::names_external_crate(leading, dependency_names) && scope.has_import_binding(leading)
     {
         return ImportResolution::Ambiguous;
     }

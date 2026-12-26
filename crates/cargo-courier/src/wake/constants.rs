@@ -31,7 +31,7 @@ pub(super) const REPAIR_OPTIONS: [(&str, OptionForm); 4] = [
 pub(super) const RESTORE_COMMAND: &str = "restore";
 pub(super) const RESTORE_OPTIONS: [(&str, OptionForm); 1] = [(MAILBOX_OPTION, OptionForm::Value)];
 /// The option that gives the version of the schedule.
-pub(super) const SCHEDULE_VERSION_OPTION: &str = "--version";
+pub(crate) const SCHEDULE_VERSION_OPTION: &str = "--version";
 pub(super) const WAKE_COMMAND: &str = "wake";
 pub(super) const WAKE_OPTIONS: [(&str, OptionForm); 2] = [
     (MAILBOX_OPTION, OptionForm::Value),

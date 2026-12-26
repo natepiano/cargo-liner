@@ -630,6 +630,8 @@ When `--out` has a file or a link with the name of a report file at the end, it 
 | `status` | `status` of a stored message |
 | `prompt-record` | `prompt record` for a conversation with a stored message |
 | `urgent-deadline` | `send --urgent` to a conversation that does not read the message before the deadline |
+| `wake-not-live` | Two `wake` passes over a mailbox with mail whose recipient has no process |
+| `restore-paused` | `restore` with stored mail for a paused recipient |
 | `limits` | Commands that reach a limit. Each case passes only when the command stops there and gives the correct result. |
 
 ### Report of `measure`
@@ -644,13 +646,27 @@ Each run has one row for each command and one row for the sum. The processor tim
 - The peak memory of a sum is the largest peak of one process.
 - `Read` and `Written` are the counts of the system. They include the line with which the command gives its own count to `measure`, but not the bytes that it took from a socket.
 - `Counted` is the count of the program itself. It also has the bytes from a socket and the text of `--text`. The bytes that no reader counts are the unused input of `listen`, the error text of a timer program that failed, and the data that macOS gives about a process.
+- `Started` is the number of processes that the command started. The timer programs of the machine are small fixtures that start no timer, so the report has no time and no memory of the real programs. Each fixture writes one line for this count, and `Written` includes it.
 
 `measure` gives each of its commands the variable `COURIER_MEASURE_FILE`. When it is set, each command adds one line to that file at its end: its process ID and its count of the bytes that it read.
 A count can be incomplete. The report then gives the reason and no number, and each sum with that count is incomplete too.
 
 - On macOS, `Read` and `Written` are always incomplete, because the system does not give them.
-- `Counted` is incomplete when a signal stopped the command, or when the command could not write its count.
+- `Counted` and `Started` are incomplete when a signal stopped the command, or when the command could not write its counts.
 - The first start of `startup` is absent on macOS, and also when `--out` is on a file system in memory. The program cannot be removed from the file cache there.
+
+## Check of the encoder
+
+This command compares the installed Claude Code with the recorded texts of the message encoder:
+
+```text
+python3 crates/cargo-courier/tests/fixtures/claude_frame/check.py
+```
+
+It needs Python 3.12 and Linux. When `source.claude_code` in `cases.json` is the installed version, it ends at once and starts no session.
+For another version, it starts a test session of Claude Code with the present account, which must trust the folder of the check. The session sends each text to a private socket and gets one message. Then the check stops it. The transcript of the session stays in the account.
+The check leaves out the empty text, because Claude Code does not send it, and prints its name.
+The check returns 0 when each other text and the form of the transcript are the same. It returns 1 for a difference, with both versions and the names of the texts. It changes no file of the repository: write the new version to `cases.json` after a pass.
 
 ## Check of the removals
 
@@ -661,7 +677,7 @@ cargo nextest run -p cargo-courier --test removal --run-ignored only
 ```
 
 It needs `bwrap` (bubblewrap) in `PATH` and user namespaces that the system permits. Without them, the tests fail and name `bwrap`.
-In the sandbox, the program can write only in the folders of the test: the state, the sockets, the log files of the fixtures and an outside folder. It has no network and no session bus.
+In the sandbox, the program can write only in the folders of the test: the state, the sockets, the log files of the fixtures, an outside folder and a private folder in the place of `/tmp`. It has no network and no session bus.
 Links, unknown files, unknown folders and stored names lead to the outside folder or are not of the program. The tests prove for these cases that a command removes or replaces its own files, and that the outside folder and the unknown files stay the same.
 The normal test run ignores these tests.
 

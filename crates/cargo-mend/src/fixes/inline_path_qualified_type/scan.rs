@@ -42,9 +42,7 @@ pub(crate) fn scan_selection(
             continue;
         }
         let dependency_names = selection
-            .packages
-            .iter()
-            .find(|package| &package.root == package_root)
+            .package_at(package_root)
             .map_or(&empty_dependency_names, |package| &package.dependency_names);
         let module_map = parsed_sources.module_map(&source_root);
         for entry in WalkDir::new(&source_root)

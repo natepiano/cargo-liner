@@ -672,6 +672,28 @@ fn an_id_of_another_text_or_of_a_wrong_time_is_refused() -> io::Result<()> {
 }
 
 #[test]
+fn a_direct_message_with_an_id_of_a_wrong_time_is_refused() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let day = Duration::from_hours(24);
+    for (id, detail) in [
+        (
+            id_of(now()?.saturating_sub(30 * day))?,
+            "the message is older than its receipt can be",
+        ),
+        (id_of(now()? + day)?, "the message has a time in the future"),
+    ] {
+        let mut command = urgent(&machine, "text");
+        command.args(["--id", &id]);
+        let refused = SendResult::read(&command.output()?)?;
+        refused.assert((["REFUSED", detail], [None; 3]));
+        assert_eq!(refused.id, Some(id));
+    }
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
 fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()> {
     let machine = machine("")?;
     let output = urgent_from_codex(&machine, "text").output()?;

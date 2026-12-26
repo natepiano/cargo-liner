@@ -270,7 +270,14 @@
     ],
     "expectation": "parity",
     "name": "build-turn-merged-predecessor",
-    "notes": [],
+    "notes": [
+      {
+        "family": "names",
+        "higher_family": "types",
+        "kind": "rank_wait",
+        "path": "crates/beta/src/lib.rs"
+      }
+    ],
     "observed": {
       "ledger_revision": "absent",
       "main_tip": "099a005118c572c81bb072a3f2e2ba33d9adb9e6",
