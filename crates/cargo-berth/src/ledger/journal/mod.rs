@@ -114,6 +114,7 @@ use crate::reservation::ReservationRunStatus;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::ScopedPatchEquivalenceVerdict;
 use crate::reservation::ScopedPatchEvaluatorVersion;
+use crate::reservation::ScopedPatchPositionRules;
 use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::WorktreeRecoveryReason;
 use crate::session;
@@ -687,8 +688,11 @@ pub(crate) enum JournalOperation {
         #[serde(default)]
         witness:        IntegrationWitness,
         /// The proof rules; absent on legacy records and omitted when legacy.
-        #[serde(default, skip_serializing_if = "ScopedPatchEvaluatorVersion::is_legacy")]
+        #[serde(default, skip_serializing_if = "crate::reservation::is_default")]
         evaluator_version: ScopedPatchEvaluatorVersion,
+        /// The position rules for this verdict.
+        #[serde(default, skip_serializing_if = "crate::reservation::is_default")]
+        position_rules: ScopedPatchPositionRules,
     },
     /// Record a scoped comparison that produced no durable cache verdict.
     ScopedPatchComparisonAttempted {
@@ -711,8 +715,11 @@ pub(crate) enum JournalOperation {
         /// The definitive successor-incorporation verdict produced by the check.
         verdict:                    SuccessorScopedPatchEquivalenceVerdict,
         /// The proof rules; absent on legacy records and omitted when legacy.
-        #[serde(default, skip_serializing_if = "ScopedPatchEvaluatorVersion::is_legacy")]
+        #[serde(default, skip_serializing_if = "crate::reservation::is_default")]
         evaluator_version: ScopedPatchEvaluatorVersion,
+        /// The position rules for this verdict.
+        #[serde(default, skip_serializing_if = "crate::reservation::is_default")]
+        position_rules: ScopedPatchPositionRules,
     },
     /// Record a successor comparison that produced no durable cache verdict.
     SuccessorScopedPatchComparisonAttempted {

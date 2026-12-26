@@ -26,6 +26,7 @@ use super::constants::GIT_EQUIVALENT_COMMIT_MARK;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ANCESTOR_INFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
+use super::constants::GIT_FULL_HISTORY_ARG;
 use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
 use super::constants::GIT_LEFT_RIGHT_ARG;
@@ -360,6 +361,11 @@ impl UnmatchedCommits {
     }
 }
 
+enum ReplayCoverage {
+    CanFilterSharedHistory,
+    NeedsFullHistory,
+}
+
 struct ScopedSymmetricDifference {
     unmatched:          UnmatchedCommits,
     protected_merges:   Vec<GitObjectId>,
@@ -370,11 +376,13 @@ struct ScopedSymmetricDifference {
 impl ScopedSymmetricDifference {
     /// A shared commit or a merge of shared work cannot separate two copies.
     /// Update `unmatched` and `protected_merges` for the comparison.
+    /// Exclude shared commits only if every replay leaves all reserved files unchanged.
     fn ignored_target_commits(
         &mut self,
         history: &TargetFirstParentHistory,
         introductions: &TargetIntroductions,
-    ) -> HashSet<GitObjectId> {
+        coverage: impl FnOnce() -> Result<ReplayCoverage, ScopedPatchComparisonError>,
+    ) -> Result<HashSet<GitObjectId>, ScopedPatchComparisonError> {
         let mut ignored = history
             .scoped_commits
             .iter()
@@ -395,7 +403,11 @@ impl ScopedSymmetricDifference {
                 self.unmatched.protected_unmatched_commit,
                 ProtectedUnmatchedCommit::Absent
             );
-        if ignored.len() == history.scoped_commits.len() || no_copy_to_find {
+        let would_filter = !ignored.is_empty() || !self.protected_merges.is_empty();
+        if ignored.len() == history.scoped_commits.len()
+            || no_copy_to_find
+            || (would_filter && matches!(coverage()?, ReplayCoverage::NeedsFullHistory))
+        {
             ignored.clear();
             if !self.protected_merges.is_empty() {
                 self.unmatched.protected_unmatched_commit = ProtectedUnmatchedCommit::Present;
@@ -411,7 +423,7 @@ impl ScopedSymmetricDifference {
                 self.unmatched.target_unmatched_commits.remove(merge);
             }
         }
-        ignored
+        Ok(ignored)
     }
 }
 
@@ -670,6 +682,8 @@ fn compare_scoped_patch(
             protected_tip,
             target,
             &affected_paths,
+            scopes,
+            scoped_replay_rename_detection,
         )
     };
     let (complete_change_search, protected_scoped_change) = match (
@@ -839,6 +853,85 @@ fn history_relationship(
     }
 }
 
+/// The real merge base reveals lines that main removed and the holder restored.
+/// Main can keep a copy even when it merges the holder's revert.
+/// Replay from the original commit reveals the removal.
+fn shared_history_coverage(
+    repository_root: &Path,
+    phase_start_head: &GitObjectId,
+    protected_tip: &GitObjectId,
+    target: &GitObjectId,
+    target_history: &TargetFirstParentHistory,
+    scopes: &ReservationScopeSet,
+    rename_detection: ScopedReplayRenameDetection,
+) -> Result<ReplayCoverage, ScopedPatchComparisonError> {
+    if matches!(
+        rename_detection,
+        ScopedReplayRenameDetection::RequiredForProtectedRename
+    ) {
+        return Ok(ReplayCoverage::NeedsFullHistory);
+    }
+    let replay = |base: ScopedReplayBase<'_>| {
+        replay_protected_change(
+            repository_root,
+            base,
+            protected_tip,
+            target,
+            scopes,
+            rename_detection,
+            ScopedReplayConflicts::Reported,
+        )
+    };
+    if !matches!(
+        replay(ScopedReplayBase::RealMergeBase)?,
+        ProtectedChangeReplay::Contained
+    ) {
+        return Ok(ReplayCoverage::NeedsFullHistory);
+    }
+    let Ok(commits) = scoped_commits_off_target_first_parent(
+        repository_root,
+        phase_start_head,
+        protected_tip,
+        target_history,
+        scopes,
+    ) else {
+        return Ok(ReplayCoverage::NeedsFullHistory);
+    };
+    for commit in &commits {
+        if !matches!(
+            replay(ScopedReplayBase::Commit(commit))?,
+            ProtectedChangeReplay::Contained
+        ) {
+            return Ok(ReplayCoverage::NeedsFullHistory);
+        }
+    }
+    Ok(ReplayCoverage::CanFilterSharedHistory)
+}
+
+/// List scoped phase commits outside the target's first-parent line.
+/// Keep commits from merged branches because main can retain a copy after a revert.
+fn scoped_commits_off_target_first_parent(
+    repository_root: &Path,
+    phase_start_head: &GitObjectId,
+    protected_tip: &GitObjectId,
+    target_history: &TargetFirstParentHistory,
+    scopes: &ReservationScopeSet,
+) -> Result<Vec<GitObjectId>, GitError> {
+    let mut arguments = vec![
+        GIT_REV_LIST_COMMAND.to_owned(),
+        GIT_FULL_HISTORY_ARG.to_owned(),
+        protected_tip.to_string(),
+        format!("{GIT_EXCLUDE_REVISION_PREFIX}{phase_start_head}"),
+        GIT_PATHSPEC_SEPARATOR.to_owned(),
+    ];
+    arguments.extend(scope_pathspecs(scopes));
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let mut commits = GitOutputSource::Child(&reply.source).commits(reply.output.stdout)?;
+    let first_parent_commits = target_history.commits.iter().collect::<HashSet<_>>();
+    commits.retain(|commit| !first_parent_commits.contains(commit));
+    Ok(commits)
+}
+
 fn target_contains_protected_scoped_change(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
@@ -849,7 +942,7 @@ fn target_contains_protected_scoped_change(
 ) -> Result<ScopedPatchComparison, ScopedPatchComparisonError> {
     let replay = replay_protected_change(
         repository_root,
-        phase_start_head,
+        ScopedReplayBase::Commit(phase_start_head),
         protected_tip,
         target,
         scopes,
@@ -867,7 +960,7 @@ fn target_contains_protected_scoped_change(
 
 /// The result of a replay of the protected scoped change on a target.
 pub(super) enum ProtectedChangeReplay {
-    /// The replay changes no scoped file, because the target has the change.
+    /// The replay changes no scoped file.
     Contained,
     /// The change conflicts with the target in a scoped file.
     Conflict,
@@ -886,9 +979,16 @@ pub(super) enum ScopedReplayConflicts {
     KeepTargetLines,
 }
 
+/// The base that Git uses to compare the protected tip and the target.
+#[derive(Clone, Copy)]
+pub(super) enum ScopedReplayBase<'commit> {
+    Commit(&'commit GitObjectId),
+    RealMergeBase,
+}
+
 pub(super) fn replay_protected_change(
     repository_root: &Path,
-    phase_start_head: &GitObjectId,
+    base: ScopedReplayBase<'_>,
     protected_tip: &GitObjectId,
     target: &GitObjectId,
     scopes: &ReservationScopeSet,
@@ -912,11 +1012,10 @@ pub(super) fn replay_protected_change(
         },
         ScopedReplayConflicts::Reported => {},
     }
-    replay_arguments.extend([
-        format!("{GIT_MERGE_BASE_ARG_PREFIX}{phase_start_head}"),
-        target.to_string(),
-        protected_tip.to_string(),
-    ]);
+    if let ScopedReplayBase::Commit(commit) = base {
+        replay_arguments.push(format!("{GIT_MERGE_BASE_ARG_PREFIX}{commit}"));
+    }
+    replay_arguments.extend([target.to_string(), protected_tip.to_string()]);
     let replay_output = scoped_patch_command_output(
         command::git_output_dynamic(repository_root, &replay_arguments).into(),
     )?;
@@ -988,6 +1087,8 @@ fn target_scoped_change_position(
     protected_tip: &GitObjectId,
     target: &GitObjectId,
     affected_paths: &[String],
+    scopes: &ReservationScopeSet,
+    rename_detection: ScopedReplayRenameDetection,
 ) -> Result<CompleteChangeSearch, ScopedPatchComparisonError> {
     let (log, symmetric_difference) = concurrent_scoped_patch_reads(
         repository_root,
@@ -1031,7 +1132,18 @@ fn target_scoped_change_position(
                 &target_history.commits,
             )?
         };
-    let ignored = symmetric_difference.ignored_target_commits(&target_history, &introductions);
+    let ignored =
+        symmetric_difference.ignored_target_commits(&target_history, &introductions, || {
+            shared_history_coverage(
+                repository_root,
+                phase_start_head,
+                protected_tip,
+                target,
+                &target_history,
+                scopes,
+                rename_detection,
+            )
+        })?;
     target_history.remove_scoped_commits(&ignored);
     Ok(
         match classify_target_phase_integration_commits(

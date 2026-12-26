@@ -4142,6 +4142,41 @@ fn retained_scoped_patch_verdicts_reuse_both_results_after_process_restart() {
     assert_legacy_negative_is_replaced_once();
 }
 
+#[test]
+fn old_position_refusal_retries_once_after_restart() {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    let root = fixture.repository.path();
+    append_journal_operation(
+        root,
+        &serde_json::json!({
+            "op": "scoped_patch_equivalence_checked",
+            "reservation_id": fixture.reservation_id,
+            "subject": 1,
+            "target": fixture.target,
+            "verdict": "trunk_rewritten",
+            "evaluator_version": "historical_candidate",
+        }),
+    );
+    for expected in [1, 0] {
+        let pass = run_board_with_git_trace(root);
+        assert!(
+            pass.output.status.success(),
+            "{}",
+            json_output(&pass.output)
+        );
+        assert_eq!(
+            scoped_patch_comparison_attempts(&pass, &fixture.phase_start_head, &fixture.target),
+            expected
+        );
+        let verdicts = reservation_verdicts(root, &fixture.reservation_id);
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[1]["verdict"], "trunk_rewritten");
+        assert_eq!(verdicts[1]["position_rules"], "shared_history");
+        invalidate_projection(root);
+    }
+}
+
 /// An absent evaluator version retries once, then the replacement survives process restarts.
 fn assert_legacy_negative_is_replaced_once() {
     let fixture =
