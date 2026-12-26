@@ -1,9 +1,11 @@
 //! Parent links read from commit objects without a revision-walk child.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use gix::ObjectId;
+use gix::Repository;
 
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::error::GitError;
@@ -90,10 +92,9 @@ fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
         .map_err(|error| read::failure(root, "read history object id", error))
 }
 
-fn walk_parents(
-    reader: &CommitRepositoryReader<'_>,
-    object_ids: Vec<ObjectId>,
-) -> Result<RepositoryRead<ParentLinks>, GitError> {
+fn history_repository<'a>(
+    reader: &'a CommitRepositoryReader<'_>,
+) -> Result<RepositoryRead<&'a Repository>, GitError> {
     let repository = match reader.repository()? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(*reason)),
@@ -101,6 +102,17 @@ fn walk_parents(
     if let RepositoryRead::GitRequired(reason) = read::history_overrides(repository)? {
         return Ok(RepositoryRead::GitRequired(reason));
     }
+    Ok(RepositoryRead::InProcess(repository))
+}
+
+fn walk_parents(
+    reader: &CommitRepositoryReader<'_>,
+    object_ids: Vec<ObjectId>,
+) -> Result<RepositoryRead<ParentLinks>, GitError> {
+    let repository = match history_repository(reader)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
     let walk = repository
         .rev_walk(object_ids)
         .all()
@@ -125,18 +137,141 @@ fn walk_parents(
     Ok(RepositoryRead::InProcess(parents))
 }
 
+/// `RewriteJudgmentHistory::read` supplies one checkpoint tip per phase.
+/// `RewritePhase::read_all` supplies the unread tips of each phase.
+pub(super) struct PhaseTips<'a> {
+    pub(super) start: &'a GitObjectId,
+    pub(super) tips:  &'a [&'a GitObjectId],
+}
+
+/// An empty range rules out a match. Missing history cannot rule one out.
+pub(crate) enum RewritePhaseRange {
+    Known(HashSet<GitObjectId>),
+    Unavailable,
+}
+
+enum PhaseEndpoint {
+    Resolved(ObjectId),
+    Missing,
+    Unreadable,
+    GitRequired(GitReadRequirement),
+}
+
+fn phase_endpoint(
+    root: &Path,
+    reader: &CommitRepositoryReader<'_>,
+    endpoint: &GitObjectId,
+) -> Result<PhaseEndpoint, GitError> {
+    Ok(match reader.commit(&endpoint.to_string()) {
+        Ok(RepositoryRead::InProcess(CommitObjectResolution::Resolved(commit))) => {
+            PhaseEndpoint::Resolved(object_id(root, &commit)?)
+        },
+        Ok(RepositoryRead::InProcess(CommitObjectResolution::Missing)) => PhaseEndpoint::Missing,
+        Ok(RepositoryRead::InProcess(_)) => {
+            PhaseEndpoint::GitRequired(GitReadRequirement::RevisionExpression)
+        },
+        Ok(RepositoryRead::GitRequired(reason)) => PhaseEndpoint::GitRequired(reason),
+        Err(_) => PhaseEndpoint::Unreadable,
+    })
+}
+
+/// Open the repository once. Hide the start and its ancestors in each phase walk.
+///
+/// If a parent is not older than its child, gix can include commits that the start reaches.
+/// If Git lost an ancestor of the start, a merge from below the gap can also include old history.
+/// `PendingRewrite::candidate` then asks Git for the exact range.
+/// Extra commits from `RewritePhase::read_all` can cause extra refs. No commit loses its ref.
+pub(super) fn rewrite_ranges(
+    root: &Path,
+    phases: &[PhaseTips<'_>],
+) -> Result<RepositoryRead<Vec<RewritePhaseRange>>, GitError> {
+    #[cfg(test)]
+    test_work::record(Work::HistoryRead);
+    let reader = CommitRepositoryReader::new(root);
+    let repository = match history_repository(&reader)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    // gix takes ownership of each graph. Only reopen it if the repository has one.
+    let mut graph = repository.commit_graph_if_enabled().ok().flatten();
+    let has_graph = graph.is_some();
+    let source = GitOutputSource::InProcess(GIT_REV_LIST_COMMAND, root);
+    let mut ranges = Vec::with_capacity(phases.len());
+    'phase: for phase in phases {
+        let start = match phase_endpoint(root, &reader, phase.start)? {
+            PhaseEndpoint::Resolved(start) => start,
+            PhaseEndpoint::Missing | PhaseEndpoint::Unreadable => {
+                ranges.push(RewritePhaseRange::Unavailable);
+                continue;
+            },
+            PhaseEndpoint::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        };
+        let mut tips = Vec::with_capacity(phase.tips.len());
+        for tip in phase.tips {
+            match phase_endpoint(root, &reader, tip)? {
+                PhaseEndpoint::Resolved(tip) => tips.push(tip),
+                PhaseEndpoint::Missing => {},
+                PhaseEndpoint::Unreadable => {
+                    ranges.push(RewritePhaseRange::Unavailable);
+                    continue 'phase;
+                },
+                PhaseEndpoint::GitRequired(reason) => {
+                    return Ok(RepositoryRead::GitRequired(reason));
+                },
+            }
+        }
+        if tips.is_empty() {
+            ranges.push(RewritePhaseRange::Unavailable);
+            continue;
+        }
+        let walk = repository
+            .rev_walk(tips)
+            .with_hidden([start])
+            .use_commit_graph(has_graph && graph.is_none())
+            .with_commit_graph(graph.take())
+            .all();
+        let commits = walk
+            .map_err(|error| read::failure(root, "prepare phase walk", error))
+            .and_then(|walk| {
+                walk.map(|commit| {
+                    let commit =
+                        commit.map_err(|error| read::failure(root, "read phase", error))?;
+                    #[cfg(test)]
+                    if commit.generation.is_none() {
+                        test_work::record(Work::HistoryObjectDecode);
+                    }
+                    source.object_id(&commit.id.to_string())
+                })
+                .collect()
+            });
+        ranges.push(commits.map_or(RewritePhaseRange::Unavailable, RewritePhaseRange::Known));
+    }
+    Ok(RepositoryRead::InProcess(ranges))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::fs;
+
+    use tempfile::tempdir;
+
     use super::ParentLinks;
+    use super::PhaseTips;
+    use super::RewritePhaseRange;
     use super::read;
     use super::read_tips;
+    use super::rewrite_ranges;
     use crate::git::command;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
+    use crate::git::fixture::HistoryCommit;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
     use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
     use crate::ids::GitObjectId;
+    use crate::test_work::WorkCounter;
 
     #[test]
     fn history_walk_uses_existing_commit_graph_parent_links() -> FixtureResult {
@@ -154,7 +289,144 @@ mod tests {
             counts.history_object_decodes, 0,
             "a stored commit graph already contains every parent link"
         );
+        let tips = [&history.target];
+        let phase = PhaseTips {
+            start: &fixture.phase_start_head,
+            tips:  &tips,
+        };
+        let work = WorkCounter::start();
+        let RepositoryRead::InProcess(ranges) = rewrite_ranges(fixture.root(), &[phase])? else {
+            return Err("the phase should use the stored commit graph".into());
+        };
+        assert_eq!(work.finish().history_object_decodes, 0);
+        assert!(matches!(
+            ranges.as_slice(),
+            [RewritePhaseRange::Known(commits)] if commits.contains(&history.target)
+        ));
         assert_git_history(&fixture)?;
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_ranges_match_git_for_overlapping_phases_and_merges() -> FixtureResult {
+        // Merge 6 joins two paths from 3. Merges 8 and 9 add work from 1 in both parent orders.
+        let history: [HistoryCommit<'_>; 9] = [
+            (&[], &[]),
+            (&[1], &[]),
+            (&[2], &[]),
+            (&[3], &[]),
+            (&[3], &[]),
+            (&[4, 5], &[]),
+            (&[1], &[]),
+            (&[6, 7], &[]),
+            (&[7, 6], &[]),
+        ];
+        let checkout = tempdir()?;
+        let root = checkout.path();
+        let commits = fixture::import_commits(root, &history)?;
+        let marks: [(usize, usize); 7] = [(3, 3), (3, 4), (3, 6), (3, 8), (3, 9), (3, 2), (2, 6)];
+        let tips = marks.map(|(_, tip)| [&commits[tip - 1]]);
+        let phases = marks
+            .iter()
+            .zip(&tips)
+            .map(|(&(start, _), tips)| PhaseTips {
+                start: &commits[start - 1],
+                tips,
+            })
+            .collect::<Vec<_>>();
+        let RepositoryRead::InProcess(ranges) = rewrite_ranges(root, &phases)? else {
+            return Err("ordinary phases should need no Git child".into());
+        };
+        assert_eq!(ranges.len(), phases.len());
+        for (phase, range) in phases.iter().zip(ranges) {
+            let revision = format!("{}..{}", phase.start, phase.tips[0]);
+            let output = command::git_output(root, ["rev-list", &revision])?;
+            assert!(output.status.success(), "{output:?}");
+            let expected = String::from_utf8(output.stdout)?
+                .lines()
+                .map(str::parse)
+                .collect::<Result<HashSet<GitObjectId>, _>>()?;
+            let RewritePhaseRange::Known(actual) = range else {
+                return Err(format!("missing range {revision}").into());
+            };
+            assert_eq!(actual, expected, "{revision}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_ranges_stop_near_the_start_even_after_a_target_merge() -> FixtureResult {
+        for depth in [8, 256] {
+            let checkout = tempdir()?;
+            let root = checkout.path();
+            let mut parents = vec![vec![]];
+            parents.extend((1..depth).map(|parent| vec![parent]));
+            // The target and the phase start share a parent. Only the second tip merges the target.
+            parents.extend([
+                vec![depth],
+                vec![depth + 1],
+                vec![depth],
+                vec![depth + 2, depth + 3],
+            ]);
+            let history = parents
+                .iter()
+                .map(|links| (links.as_slice(), &[][..]))
+                .collect::<Vec<HistoryCommit<'_>>>();
+            let commits = fixture::import_commits(root, &history)?;
+
+            // gix skips missing ancestors of the hidden start. Damage the oldest commit
+            // so a full search for ancestors fails and returns Unavailable.
+            let objects = root.join(".git/objects");
+            for entry in fs::read_dir(objects.join("pack"))? {
+                let pack = entry?.path();
+                if pack
+                    .extension()
+                    .is_some_and(|extension| extension == "pack")
+                {
+                    let data = fs::read(&pack)?;
+                    fs::remove_file(pack.with_extension("idx"))?;
+                    fs::remove_file(pack)?;
+                    let output = command::git_output_dynamic_with_input(
+                        root,
+                        &["unpack-objects".to_owned()],
+                        &data,
+                    )?;
+                    assert!(output.status.success(), "{output:?}");
+                }
+            }
+            let old = commits[0].to_string();
+            let oldest = objects.join(&old[..2]).join(&old[2..]);
+            fs::remove_file(&oldest)?;
+            fs::write(oldest, b"damaged commit")?;
+            let start = &commits[depth];
+            let linear = &commits[depth + 1];
+            let target = &commits[depth + 2];
+            let merge = &commits[depth + 3];
+            let phases = [
+                PhaseTips {
+                    start,
+                    tips: &[linear],
+                },
+                PhaseTips {
+                    start,
+                    tips: &[merge],
+                },
+            ];
+            let RepositoryRead::InProcess(ranges) = rewrite_ranges(root, &phases)? else {
+                return Err("the phase walks should run in the process".into());
+            };
+            let expected = [
+                HashSet::from([linear.clone()]),
+                HashSet::from([linear.clone(), target.clone(), merge.clone()]),
+            ];
+            assert_eq!(ranges.len(), expected.len());
+            for (range, expected) in ranges.into_iter().zip(expected) {
+                let RewritePhaseRange::Known(actual) = range else {
+                    return Err(format!("failed range at depth {depth}").into());
+                };
+                assert_eq!(actual, expected);
+            }
+        }
         Ok(())
     }
 

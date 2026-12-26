@@ -20,11 +20,30 @@ Git object <oid> is missing. Restore the missing Git objects.
 For other Git failures, Berth gives the error or names the check that failed.
 The message adds “No Git object is known to be missing.”
 
-An `integrate` refusal and the trunk gate record only that Berth cannot verify the predecessor, not why.
-Their recovery text thus names no missing object. It gives the command that reads the cause.
+An `integrate` refusal and the trunk gate name the check that failed for an order (List 6282).
+For the predecessor, they record only that Berth cannot verify it, not why. That text names no missing object. It gives the command that reads the cause.
 
 ```text
 Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
+```
+
+An order between two targets also needs the `HEAD` of the successor's worktree. Four texts name a fault of that comparison:
+
+```text
+Berth cannot compare reservation <predecessor> with the `HEAD` of the worktree that holds reservation <id>. Make sure that `git log -1` works in that worktree. Then run `cargo-berth integrate <id>`.
+Berth finds no worktree that holds reservation <id>. First, land <predecessor target> on <trunk>. Then make a worktree for the branch of reservation <id>, and run `cargo-berth resolve <id> --recovered` in it. Then run `cargo-berth integrate <id>` there.
+Git lists a worktree at the recorded folder of reservation <id>, but Berth cannot verify that it holds the reservation. First, restore access to that folder. Then run `cargo-berth integrate <id>` in it. If a different worktree uses that folder, land <predecessor target> on <trunk>. Then run `cargo-berth resolve <id> --recovered` in a worktree for the branch of reservation <id>.
+Git could not compare reservation <predecessor> with the work of reservation <id>. Run `cargo-berth integrate <id>` again. If the comparison fails again, land <predecessor target> on <trunk>.
+```
+
+The last text also applies when the gate cannot find out if the proposed tip has the two reservations.
+
+If the predecessor's target is the trunk, the landing step is `run cargo-berth integrate <predecessor>`.
+
+When Git cannot read a branch that orders the two reservations, the text names that branch:
+
+```text
+Berth cannot read branch <branch>, which orders these reservations. Run `git log -1 refs/heads/<branch>` to read the cause. Repair that branch, then run `cargo-berth integrate <id>`.
 ```
 
 ## Release after the worktree is removed (List 6218)

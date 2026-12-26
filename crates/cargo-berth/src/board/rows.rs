@@ -26,8 +26,10 @@ use super::overview;
 use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
+use crate::answer;
 use crate::answer::OverlapAuthorizationReason;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
+use crate::constants::KEEP_HEAD_STEP;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
 use crate::edge::EdgeHold;
@@ -582,7 +584,7 @@ impl BoardModel {
 
     fn actionable_notice_blocks(&self, alert_routing: &AlertRouting) -> Vec<RenderedOutputBlock> {
         let mut immediate_stop_details = Vec::new();
-        let mut ownerless_incursion_details = Vec::new();
+        let mut incursion_notice_details = Vec::new();
         for incursion in &self.outstanding_incursions.entries {
             let AlertDelivery::Delivered(incursion_statement) =
                 alert_routing.delivery(&[incursion.straying_reservation_id()])
@@ -592,7 +594,9 @@ impl BoardModel {
             let detail = alerts::outstanding_incursion_detail(incursion, incursion_statement);
             match incursion_statement {
                 IncursionStatement::Stop => immediate_stop_details.push(detail),
-                IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
+                IncursionStatement::LockedOwnerNotice | IncursionStatement::OwnerlessNotice => {
+                    incursion_notice_details.push(detail);
+                },
             }
         }
         let actionable_notice_details = self
@@ -601,7 +605,7 @@ impl BoardModel {
             .iter()
             .map(PendingBypassMarkerId::file_name)
             .map(presentation::recovered_bypass_block)
-            .chain(ownerless_incursion_details)
+            .chain(incursion_notice_details)
             .chain(
                 self.alerts
                     .entries
@@ -1055,8 +1059,12 @@ fn overlap_hold(overlap: &UnresolvedOverlap) -> WaitingHold {
         blocker:              overlap.blocker,
         action:               OverlapWaitingAction::OverlapNotSequenced {
             instruction: format!(
-                "order this pair: cargo berth sequence <first> <then> --why '<reason>', naming {} and {} in the order they must integrate",
-                overlap.deferred, overlap.blocker
+                "order this pair: cargo berth {}",
+                answer::unordered_sequence_instruction(
+                    overlap.deferred,
+                    overlap.blocker,
+                    "'<reason>'",
+                ),
             ),
         },
     }
@@ -1288,11 +1296,19 @@ pub(super) fn waiting_action(
         },
         EdgeHold::PredecessorNotOnOrderingTarget {
             evidence: UnintegratedPredecessorEvidence::NotIntegrated,
-        } => WaitingAction::PredecessorNotIntegrated {
-            instruction: format!(
+        } => {
+            let wait = format!(
                 "wait for the predecessor to reach {}",
                 ordering_target.wait_name()
-            ),
+            );
+            WaitingAction::PredecessorNotIntegrated {
+                instruction: match ordering_target
+                    .new_commits_step("the predecessor", "the successor")
+                {
+                    Some(step) => format!("{wait}. {step}"),
+                    None => wait,
+                },
+            }
         },
         EdgeHold::PredecessorNotOnOrderingTarget {
             evidence: UnintegratedPredecessorEvidence::TrunkRewritten,
@@ -1304,14 +1320,48 @@ pub(super) fn waiting_action(
             resolve_flag: "resolve --integrated-as <target-oid>".to_owned(),
         },
         EdgeHold::PredecessorNotOnOrderingTarget {
-            evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
+            evidence: UnintegratedPredecessorEvidence::PredecessorUnknown,
         } => WaitingAction::PredecessorObjectUnknown {
             instruction: "repair the predecessor object that does not resolve".to_owned(),
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget {
+            evidence: UnintegratedPredecessorEvidence::SuccessorUnknown,
+        } => WaitingAction::PredecessorObjectUnknown {
+            instruction: "make `git log -1` work in the worktree that holds the successor"
+                .to_owned(),
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget {
+            evidence: UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+        } => WaitingAction::PredecessorObjectUnknown {
+            instruction: "make a worktree for the branch of the successor, and run `cargo-berth resolve <successor> --recovered` in it"
+                .to_owned(),
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget {
+            evidence: UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+        } => WaitingAction::PredecessorObjectUnknown {
+            instruction: "restore access to the recorded folder of the successor first. If a different worktree uses that folder, run `cargo-berth resolve <successor> --recovered` in a worktree for the branch of the successor"
+                .to_owned(),
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget {
+            evidence: UnintegratedPredecessorEvidence::ComparisonFailed,
+        } => WaitingAction::PredecessorObjectUnknown {
+            instruction: "run `cargo-berth board` again, because Git could not compare the predecessor with the work of the successor"
+                .to_owned(),
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget {
+            evidence: UnintegratedPredecessorEvidence::TargetUnknown,
+        } => {
+            let branch = ordering_target.branch_name();
+            WaitingAction::PredecessorObjectUnknown {
+                instruction: format!(
+                    "run `git log -1 refs/heads/{branch}` to read why Git cannot read branch {branch}, and repair it"
+                ),
+            }
         },
         EdgeHold::AwaitingSuccessorIncorporation => {
             WaitingAction::SuccessorMustIncorporatePredecessor {
                 instruction: format!(
-                    "rebase this worktree onto current {}; only the reader's own rebase clears this hold",
+                    "{KEEP_HEAD_STEP} Then rebase this worktree onto current {}; only the reader's own rebase clears this hold",
                     ordering_target.branch_name()
                 ),
             }
@@ -1345,12 +1395,17 @@ mod tests {
     use crate::board::test_support::OverlapAnswerFixture;
     use crate::board::test_support::TestActor;
     use crate::config::Enrollment;
+    use crate::constants::KEEP_HEAD_STEP;
     use crate::edge::DeferralOrigin;
+    use crate::edge::EdgeHold;
+    use crate::edge::EdgeOrderingTarget;
     use crate::edge::RepositoryReservationEvidence;
     use crate::edge::RepositoryReservationSnapshot;
     use crate::edge::TargetObservation;
+    use crate::edge::UnintegratedPredecessorEvidence;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalOperation;
     use crate::ledger::ReservationScope;
     use crate::ledger::ReservationScopeSet;
@@ -1927,6 +1982,7 @@ mod tests {
             )
             .into());
         };
+        assert!(instruction.starts_with(KEEP_HEAD_STEP));
         assert!(instruction.contains("reader's own rebase"));
         assert!(matches!(
             &test_support::board_reservation_snapshot(
@@ -2031,6 +2087,45 @@ mod tests {
                 status: IntegrationEvidenceStatus::ObjectUnknown,
             }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_check_states_its_own_action() -> FixtureResult<()> {
+        let ordering_target =
+            EdgeOrderingTarget::Unreadable(IntegrationTarget::from_branch_argument("main")?);
+        for (evidence, expected) in [
+            (
+                UnintegratedPredecessorEvidence::SuccessorUnknown,
+                "make `git log -1` work in the worktree that holds the successor",
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+                "make a worktree for the branch of the successor, and run `cargo-berth resolve <successor> --recovered` in it",
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+                "restore access to the recorded folder of the successor first. If a different worktree uses that folder, run `cargo-berth resolve <successor> --recovered` in a worktree for the branch of the successor",
+            ),
+            (
+                UnintegratedPredecessorEvidence::ComparisonFailed,
+                "run `cargo-berth board` again, because Git could not compare the predecessor with the work of the successor",
+            ),
+            (
+                UnintegratedPredecessorEvidence::TargetUnknown,
+                "run `git log -1 refs/heads/main` to read why Git cannot read branch main, and repair it",
+            ),
+        ] {
+            assert_eq!(
+                super::waiting_action(
+                    EdgeHold::PredecessorNotOnOrderingTarget { evidence },
+                    &ordering_target,
+                ),
+                WaitingAction::PredecessorObjectUnknown {
+                    instruction: expected.to_owned(),
+                }
+            );
+        }
         Ok(())
     }
 

@@ -54,6 +54,7 @@ pub use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 pub use cargo_berth_test_support::board_reservation_ids;
 pub use cargo_berth_test_support::is_merge_extent_observation;
+use cargo_berth_test_support::read_journal;
 pub use cargo_berth_test_support::reservation_row;
 use overlap_refusal::assert_one_refusal_appended;
 
@@ -194,7 +195,7 @@ fn claim_overlapping_reservations(
 
 /// Seed retained declarations for missing checkouts without starting one process per holder.
 fn seed_unavailable_tree_holders(root: &Path, holder_id: &str) -> String {
-    let mut events = journal_events(root);
+    let mut events = events_without_extent_observations(root);
     let prototype = events
         .iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == holder_id)
@@ -299,7 +300,7 @@ fn assert_unmapped_session_opens_its_own_reservation(session: HarnessSession) {
     let siblings = claim_overlapping_reservations(repository.path(), "existing-phase-session");
     let mapping_before = fs::read(repository.path().join(SESSION_MAPPING_PATH))
         .expect("existing session mapping should read");
-    let events_before = journal_events(repository.path());
+    let events_before = events_without_extent_observations(repository.path());
     let covered = session
         .bind(
             berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
@@ -319,7 +320,10 @@ fn assert_unmapped_session_opens_its_own_reservation(session: HarnessSession) {
         covered["payload"]["data"]["acquisition"]["reservation_id"],
         siblings.older
     );
-    assert_eq!(journal_events(repository.path()), events_before);
+    assert_eq!(
+        events_without_extent_observations(repository.path()),
+        events_before
+    );
     assert_eq!(
         fs::read(repository.path().join(SESSION_MAPPING_PATH)).expect("mapping should reread"),
         mapping_before
@@ -345,7 +349,7 @@ fn assert_unmapped_session_opens_its_own_reservation(session: HarnessSession) {
     assert_ne!(id, siblings.newer);
     assert_eq!(acquisition["coordination_run_id"], FIRST_RUN);
     assert_session_mapping(repository.path(), session.session_id(), FIRST_RUN, id);
-    let events = journal_events(repository.path());
+    let events = events_without_extent_observations(repository.path());
     let claim = events.last().expect("new phase claim");
     assert_eq!(claim["op"], "claim");
     assert_eq!(claim["actor"]["run"], FIRST_RUN);
@@ -401,12 +405,10 @@ fn wait_for_lock_contenders(ready_paths: &[&Path]) {
 
 /// Compare claim and authorization mutations independently of automatic extent observations.
 /// The `lifecycle::merge_extent` tests assert transitions against the full journal.
-fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .filter(|event: &serde_json::Value| !is_merge_extent_observation(event))
+fn events_without_extent_observations(repository_root: &Path) -> Vec<serde_json::Value> {
+    read_journal(repository_root)
+        .into_iter()
+        .filter(|event| !is_merge_extent_observation(event))
         .collect()
 }
 
@@ -463,11 +465,13 @@ fn a_tree_claim_records_many_holder_answers_without_a_size_refusal() {
     );
     assert_success(&claimed);
     let after = fs::read_to_string(root.join(JOURNAL_PATH)).expect("answers should read");
-    let answer: serde_json::Value = after
-        .strip_prefix(&journal)
-        .expect("existing records remain unchanged")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("appended fact"))
+    assert!(
+        after.starts_with(&journal),
+        "existing records remain unchanged"
+    );
+    let answer = read_journal(root)
+        .into_iter()
+        .skip(journal.lines().count())
         .find(|event| event["op"] == "answer")
         .expect("one answer record");
     assert_eq!(
@@ -734,7 +738,7 @@ fn a_refused_claim_journals_its_requester_paths_and_holders() {
     );
     assert_success(&holder);
     let holder_id = json_output(&holder)["payload"]["data"]["reservation_id"].clone();
-    let holder_record = journal_events(repository.path())
+    let holder_record = events_without_extent_observations(repository.path())
         .into_iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == holder_id)
         .expect("holder claim record");
@@ -966,7 +970,7 @@ fn clear_check_without_session_creates_then_widens_one_exact_file_reservation() 
             .trim(),
         coordination_run_id
     );
-    let first_events = journal_events(repository.path());
+    let first_events = events_without_extent_observations(repository.path());
     assert_eq!(first_events.len(), 1);
     assert_first_touch_claim_event(&first_events[0], coordination_run_id);
 
@@ -994,7 +998,10 @@ fn clear_check_without_session_creates_then_widens_one_exact_file_reservation() 
         "left_unmapped"
     );
     assert!(!repository.path().join(SESSION_MAPPING_PATH).exists());
-    assert_eq!(journal_events(repository.path()), first_events);
+    assert_eq!(
+        events_without_extent_observations(repository.path()),
+        first_events
+    );
 
     let widened = run_berth(repository.path(), &["check", "file:later.rs", "--json"]);
     let widened_envelope = json_output(&widened);
@@ -1012,7 +1019,7 @@ fn clear_check_without_session_creates_then_widens_one_exact_file_reservation() 
         widened_acquisition["session_mapping_publication"]["status"],
         "published"
     );
-    let widened_events = journal_events(repository.path());
+    let widened_events = events_without_extent_observations(repository.path());
     assert_eq!(widened_events.len(), 2);
     assert_first_touch_widen_event(&widened_events[1], reservation_id);
     assert!(!repository.path().join(SESSION_MAPPING_PATH).exists());
@@ -1033,7 +1040,7 @@ fn session_mapped_reservation_survives_first_touch_and_receives_widen() {
         FIRST_RUN,
         &reservations.newer,
     );
-    let events_after_claims = journal_events(repository.path());
+    let events_after_claims = events_without_extent_observations(repository.path());
     assert_eq!(events_after_claims.len(), 2);
     assert_eq!(events_after_claims[0]["reservation_id"], reservations.older);
     assert_eq!(events_after_claims[1]["reservation_id"], reservations.newer);
@@ -1052,7 +1059,10 @@ fn session_mapped_reservation_survives_first_touch_and_receives_widen() {
         already_held_acquisition["reservation_id"],
         reservations.newer
     );
-    assert_eq!(journal_events(repository.path()), events_after_claims);
+    assert_eq!(
+        events_without_extent_observations(repository.path()),
+        events_after_claims
+    );
     assert_session_mapping(
         repository.path(),
         session_id,
@@ -1070,7 +1080,7 @@ fn session_mapped_reservation_survives_first_touch_and_receives_widen() {
     assert!(widened.status.success());
     assert_eq!(widened_acquisition["kind"], "widened");
     assert_eq!(widened_acquisition["reservation_id"], reservations.newer);
-    let widened_events = journal_events(repository.path());
+    let widened_events = events_without_extent_observations(repository.path());
     assert_eq!(widened_events.len(), 3);
     assert_first_touch_widen_event(&widened_events[2], &reservations.newer);
     assert!(
@@ -1097,7 +1107,7 @@ fn first_touch_does_not_widen_onto_a_path_a_sibling_declares() {
     let session_id = "sibling-declared-session";
     let reservations = claim_overlapping_reservations(repository.path(), session_id);
     reconcile_fixture(repository.path());
-    let events_before = journal_events(repository.path());
+    let events_before = events_without_extent_observations(repository.path());
 
     let covered = run_berth_with_session(
         repository.path(),
@@ -1115,7 +1125,7 @@ fn first_touch_does_not_widen_onto_a_path_a_sibling_declares() {
     );
     assert_eq!(acquisition["reservation_id"], reservations.newer);
     assert_eq!(
-        journal_events(repository.path()),
+        events_without_extent_observations(repository.path()),
         events_before,
         "no reservation widens onto a path its run already declares"
     );
@@ -1692,7 +1702,7 @@ fn concurrent_first_touch_checks_admit_both_clean_worktrees_under_the_mutation_l
         2,
         "separate clean branches have no conflicting merge surface: {status_codes:?}"
     );
-    let events = journal_events(repository.path());
+    let events = events_without_extent_observations(repository.path());
     let claims: Vec<_> = events
         .iter()
         .filter(|event| event["op"] == "claim")
@@ -2022,13 +2032,10 @@ fn future_paths_succeed_invalid_paths_do_not_append_and_missing_why_is_typed() {
         ],
     );
     assert!(future_claim.status.success());
-    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))
+    let events = read_journal(repository.path());
+    assert_eq!(events[0]["purpose"]["kind"], "not_provided_by_caller");
+    let journal_before_rejections = fs::read(repository.path().join(JOURNAL_PATH))
         .expect("journal should read after future claim");
-    let journal_event: serde_json::Value =
-        serde_json::from_str(journal.lines().next().expect("claim record should exist"))
-            .expect("claim record should decode");
-    assert_eq!(journal_event["purpose"]["kind"], "not_provided_by_caller");
-    let journal_before_rejections = journal.into_bytes();
 
     for invalid_path in ["file:../outside.rs", "file:/absolute.rs"] {
         let rejected = run_berth(

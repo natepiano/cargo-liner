@@ -6,7 +6,6 @@ use super::DeclarationFile;
 use super::NormalizedSlice;
 use crate::declarations::DeclaredItem;
 use crate::declarations::ItemBody;
-use crate::name_sites::BodyTokenState;
 use crate::name_sites::BodyTokens;
 use crate::source_lines;
 use crate::source_sites;
@@ -48,9 +47,9 @@ impl DeclarationFile {
         };
         let facts = self.body_facts();
         let tokens = match &facts.tokens {
-            BodyTokens::State(BodyTokenState::Unreadable) => return ReadableBody::Unreadable,
-            BodyTokens::State(BodyTokenState::Original) => self.tokens(),
-            BodyTokens::Tokens(tokens) => tokens,
+            BodyTokens::Unreadable => return ReadableBody::Unreadable,
+            BodyTokens::Original => self.tokens(),
+            BodyTokens::Normalized(tokens) => tokens,
         };
         let (Some(open), Some(close)) = (tokens.get(body.open), tokens.get(body.close)) else {
             return ReadableBody::Unreadable;

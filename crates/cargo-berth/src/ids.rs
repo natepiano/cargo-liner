@@ -414,12 +414,11 @@ pub(crate) struct RecordedAt(#[schemars(length(min = 1))] String);
 
 impl RecordedAt {
     /// Capture the current UTC time in the journal's stable wire representation.
-    pub(crate) fn now() -> Self {
-        Self::at_unix_elapsed(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or(Duration::ZERO),
-        )
+    pub(crate) fn now() -> Self { Self::at(SystemTime::now()) }
+
+    /// Give `time` in the same representation. A time before 1970 gives 1970.
+    pub(crate) fn at(time: SystemTime) -> Self {
+        Self::at_unix_elapsed(time.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO))
     }
 
     /// Return the time that is `interval` after this one.
@@ -702,6 +701,11 @@ impl std::error::Error for InvalidGitObjectId {}
 /// An error returned when text cannot identify a path inside the repository.
 #[derive(Debug)]
 pub(crate) struct InvalidReservationScopePath(String);
+
+impl InvalidReservationScopePath {
+    /// Borrow the refused text.
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
 
 impl Display for InvalidReservationScopePath {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {

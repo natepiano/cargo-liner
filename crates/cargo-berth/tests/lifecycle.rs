@@ -70,6 +70,9 @@ mod target_rebase_templates;
 #[path = "support/integration_templates.rs"]
 mod integration_templates;
 
+#[path = "support/gate_mode.rs"]
+mod gate_mode;
+
 #[path = "support/reanchoring.rs"]
 mod reanchoring;
 
@@ -98,7 +101,10 @@ use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
+use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::last_journal_event;
+use cargo_berth_test_support::read_journal;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
 pub use edges_templates::CROSS_TARGET_PAIR;
@@ -140,6 +146,8 @@ use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 
+/// A run that is not one of the two that hold the first reservations of a fixture.
+const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 /// The Git arguments that disable the hooks of a fixture repository.
 const DISABLE_HOOKS: [&str; 3] = ["config", "core.hooksPath", "/dev/null"];
 const EXECUTABLE_PERMISSIONS: u32 = 0o755;
@@ -676,12 +684,7 @@ fn released_reservation_stays_clear_after_trunk_rewrite_without_git_on_check() {
     assert_eq!(json_output(&rewritten)["status"], "trunk_rewritten");
     fs::remove_file(repository.path().join(PROJECTION_PATH)).expect("projection should delete");
     assert!(run_berth(repository.path(), &["init"]).status.success());
-    let claim_count = fs::read_to_string(repository.path().join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .filter(|event| event["op"] == "claim")
-        .count();
+    let claim_count = journal_events(repository.path(), "claim").len();
     assert_eq!(
         claim_count, 1,
         "fixture must contain only the released holder"
@@ -726,7 +729,7 @@ fn stored_integrated_evidence_is_revalidated_before_release() {
         repository.path(),
         &["reset", "--hard", "--quiet", INITIAL_COMMIT_TAG],
     );
-    let releases_before_revalidation = journal_events(repository.path())
+    let releases_before_revalidation = read_journal(repository.path())
         .iter()
         .filter(|event| event["op"] == "release" && event["reservation_id"] == reservation_id)
         .count();
@@ -735,7 +738,7 @@ fn stored_integrated_evidence_is_revalidated_before_release() {
 
     assert_eq!(rewritten_json["status"], "trunk_rewritten");
     assert_eq!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["op"] == "release" && event["reservation_id"] == reservation_id)
             .count(),
@@ -995,6 +998,161 @@ fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
 }
 
 #[test]
+fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+    reanchoring::a_release_between_two_rewrites_asks_for_the_same_command_again();
+}
+
+#[test]
+fn a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation() {
+    reanchoring::a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation();
+}
+
+#[test]
+fn a_release_with_an_unreadable_rewrite_names_the_protected_tip() {
+    reanchoring::a_release_with_an_unreadable_rewrite_names_the_protected_tip();
+}
+
+#[test]
+fn a_release_keeps_an_amended_commit_that_it_cannot_judge() {
+    reanchoring::a_release_keeps_an_amended_commit_that_it_cannot_judge();
+}
+
+#[test]
+fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
+    reanchoring::a_reservation_stays_open_until_a_ref_holds_its_amended_commit();
+}
+
+#[test]
+fn a_refused_ref_stops_no_command_of_another_reservation() {
+    reanchoring::a_refused_ref_stops_no_command_of_another_reservation();
+}
+
+#[test]
+fn an_edit_of_a_free_file_continues_beside_a_refused_ref() {
+    reanchoring::an_edit_of_a_free_file_continues_beside_a_refused_ref();
+}
+
+#[test]
+fn an_old_unchanged_reservation_stays_open_beside_a_refused_ref() {
+    reanchoring::an_old_unchanged_reservation_stays_open_beside_a_refused_ref();
+}
+
+#[test]
+fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
+    reanchoring::a_refused_ref_puts_no_end_of_its_reservation_in_the_journal();
+}
+
+#[test]
+fn a_refused_ref_keeps_the_marker_of_a_refused_rewrite() {
+    reanchoring::a_refused_ref_keeps_the_marker_of_a_refused_rewrite();
+}
+
+#[test]
+fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
+    reanchoring::a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit();
+}
+
+#[test]
+fn pending_rewrite_history_cost_during_rebase() {
+    reanchoring::pending_rewrite_history_cost_during_rebase();
+}
+
+#[test]
+fn pending_rewrite_history_cost_after_a_refused_ref() {
+    reanchoring::pending_rewrite_history_cost_after_a_refused_ref();
+}
+
+#[test]
+fn a_rebase_in_progress_does_not_lose_an_amended_commit() {
+    reanchoring::a_rebase_in_progress_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn an_unreadable_history_does_not_lose_an_amended_commit() {
+    reanchoring::an_unreadable_history_does_not_lose_an_amended_commit();
+}
+
+#[test]
+fn a_second_amend_of_the_protected_commit_does_not_lose_its_commit() {
+    reanchoring::a_second_amend_of_the_protected_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend() {
+    reanchoring::a_moved_checkpoint_does_not_lose_the_commit_of_a_second_amend();
+}
+
+#[test]
+fn a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit() {
+    reanchoring::a_rewrite_that_drops_the_last_commit_does_not_lose_its_new_commit();
+}
+
+#[test]
+fn an_amend_of_a_rebased_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_rebased_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_commit_that_a_rebase_added_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_amend_of_a_refused_commit_does_not_lose_its_commit() {
+    reanchoring::an_amend_of_a_refused_commit_does_not_lose_its_commit();
+}
+
+#[test]
+fn an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref() {
+    reanchoring::an_order_does_not_refuse_the_integration_of_a_reservation_with_a_refused_ref();
+}
+
+#[test]
+fn an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_overlap_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn the_audit_of_a_committed_update_names_a_refused_ref() {
+    reanchoring::the_audit_of_a_committed_update_names_a_refused_ref();
+}
+
+#[test]
+fn a_gate_that_ends_a_reservation_keeps_its_amended_commit() {
+    reanchoring::a_gate_that_ends_a_reservation_keeps_its_amended_commit();
+}
+
+#[test]
+fn a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later() {
+    reanchoring::a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later();
+}
+
+#[test]
+fn a_refused_ref_in_the_gate_does_not_keep_another_reservation_open() {
+    reanchoring::a_refused_ref_in_the_gate_does_not_keep_another_reservation_open();
+}
+
+#[test]
+fn an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
+    reanchoring::a_used_force_permit_is_recorded_beside_a_refused_ref();
+}
+
+#[test]
+fn an_order_still_refuses_unlanded_work_when_git_refuses_its_ref() {
+    reanchoring::an_order_still_refuses_unlanded_work_when_git_refuses_its_ref();
+}
+
+#[test]
+fn a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation() {
+    reanchoring::a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation();
+}
+
+#[test]
 fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint() {
     reanchoring::a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint();
 }
@@ -1234,7 +1392,7 @@ fn failed_reference_query_is_not_reported_as_a_missing_trunk() {
     );
     assert!(rev_parse_query_count(&traced.commands, failed_reference) > 0);
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .all(|event| event["op"] != "claim"),
         "the failed reference query must not take the absent-trunk claim path"
@@ -1371,15 +1529,7 @@ fn released_reservation_remains_clear_after_git_confirms_an_unresolvable_trunk()
         check_json["payload"]["data"]["acquisition"]["kind"],
         "appended"
     );
-    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))
-        .expect("journal should contain the first-touch claim");
-    let first_touch_event: serde_json::Value = serde_json::from_str(
-        journal
-            .lines()
-            .next_back()
-            .expect("journal should contain a final event"),
-    )
-    .expect("final journal event should be valid JSON");
+    let first_touch_event = last_journal_event(repository.path());
     assert_eq!(
         first_touch_event["trunk_at_claim"]["reference"],
         "refs/heads/main"
@@ -1429,14 +1579,9 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         !newer_run_repository.path().join(MARKER_PATH).exists(),
         "reconciliation should sweep a marker with no matching active reservation"
     );
-    let checkpoint_event = fs::read_to_string(newer_run_repository.path().join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .rev()
-        .find(|event| {
-            event["op"] == "checkpoint" && event["reservation_id"] == newer_run_reservation_id
-        })
+    let checkpoint_event = journal_events(newer_run_repository.path(), "checkpoint")
+        .into_iter()
+        .rfind(|event| event["reservation_id"] == newer_run_reservation_id)
         .expect("release should append a checkpoint event");
     assert_ne!(
         checkpoint_event["actor"]["run"], SECOND_RUN,
@@ -1601,7 +1746,7 @@ fn fast_path_answers_sibling_coverage_as_the_locked_path_does() {
     let mapped = run_berth_with_session(root, &["claim", "file:mapped.rs", "--json"], "newer");
     assert_success(&mapped);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    let journal = journal_events(root);
+    let journal = read_journal(root);
     let fast = check_at_held_mutation_lock(
         root,
         &["check", "file:sibling.rs", "--json"],
@@ -1618,7 +1763,7 @@ fn fast_path_answers_sibling_coverage_as_the_locked_path_does() {
         acquisition["session_mapping_publication"]["status"],
         "published"
     );
-    assert_eq!(journal_events(root), journal);
+    assert_eq!(read_journal(root), journal);
     assert_eq!(
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings"),
         mappings
@@ -1734,7 +1879,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
     assert_success(&second);
     let second_id = reservation_id(&second);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    let events = journal_events(root);
+    let events = read_journal(root);
     let held = check_at_held_mutation_lock(
         root,
         &[
@@ -1769,7 +1914,7 @@ fn fast_path_explicit_selection_reuses_its_mapping_but_locks_before_remapping() 
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings"),
         mappings
     );
-    assert_eq!(journal_events(root), events);
+    assert_eq!(read_journal(root), events);
     let remapped = run_berth_with_session(
         root,
         &[
@@ -1845,7 +1990,7 @@ fn fast_path_envelope_equals_the_locked_already_held_answer() {
     let locked = run_berth_with_session(root, &arguments, "comparison-session");
     assert_success(&locked);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    let journal = journal_events(root);
+    let journal = read_journal(root);
     let fast = check_at_held_mutation_lock(
         root,
         &arguments,
@@ -1865,7 +2010,7 @@ fn fast_path_envelope_equals_the_locked_already_held_answer() {
     }
     assert_eq!(fast_json, locked_json, "no extra fields may appear");
     assert_eq!(fast.status.code(), locked.status.code());
-    assert_eq!(journal_events(root), journal);
+    assert_eq!(read_journal(root), journal);
     assert_eq!(
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings"),
         mappings
@@ -1932,7 +2077,7 @@ fn claim_refuses_a_second_coordination_run_in_the_incumbents_worktree() {
         },
     );
     assert_eq!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["op"] == "claim")
             .count(),
@@ -1964,7 +2109,7 @@ fn check_refuses_a_second_coordination_run_in_the_incumbents_worktree() {
         },
     );
     assert_eq!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["op"] == "claim")
             .count(),
@@ -2057,7 +2202,7 @@ fn an_outstanding_holder_from_another_run_refuses_nothing() {
     );
 
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .all(|event| event["op"] != "incursion"),
         "an outstanding holder should raise no incursion against its own worktree"
@@ -2105,7 +2250,7 @@ fn a_second_harness_session_opens_its_own_reservation_in_the_incumbent_run() {
         FIRST_RUN
     );
     assert_eq!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["op"] == "claim")
             .count(),
@@ -2145,7 +2290,7 @@ fn a_check_without_a_session_joins_one_reservation_but_refuses_to_choose_between
         .expect("second phase reservation")
         .to_owned();
     assert_ne!(first_id, second_id);
-    let events_before = journal_events(root);
+    let events_before = read_journal(root);
     let mappings_before = fs::read(root.join(SESSION_MAPPING_PATH)).expect("session mappings");
 
     let ambiguous = run_berth(root, &["check", "file:unselected.rs", "--json"]);
@@ -2172,7 +2317,7 @@ fn a_check_without_a_session_joins_one_reservation_but_refuses_to_choose_between
         ambiguous["message"],
         identity_refusals::ambiguous_first_touch_message(root, &candidates)
     );
-    assert_eq!(journal_events(root), events_before);
+    assert_eq!(read_journal(root), events_before);
     assert_eq!(
         fs::read(root.join(SESSION_MAPPING_PATH)).expect("session mappings"),
         mappings_before
@@ -2436,16 +2581,29 @@ fn rev_parse_query_count(commands: &[String], reference: &str) -> usize {
         .count()
 }
 
-fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .collect()
+/// Model old owner activity without sleeping or changing production clocks.
+fn age_claims(root: &Path) {
+    let rewritten = read_journal(root)
+        .into_iter()
+        .map(|mut event| {
+            if event["op"] == "claim" || event["op"] == "checkpoint" {
+                event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
+            }
+            serde_json::to_string(&event).expect("event should serialize")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join(JOURNAL_PATH), format!("{rewritten}\n")).expect("journal should rewrite");
+    for name in ["reservations.json", "replay-checkpoint.json"] {
+        let path = root.join(".git/cargo-berth").join(name);
+        if path.exists() {
+            fs::remove_file(path).expect("derived replay cache should clear");
+        }
+    }
 }
 
 fn last_claim_event(repository_root: &Path) -> serde_json::Value {
-    journal_events(repository_root)
+    read_journal(repository_root)
         .into_iter()
         .rev()
         .find(|event| event["op"] == "claim")
@@ -2540,7 +2698,9 @@ mod merge_extent {
     use cargo_berth_test_support::berth_command;
     use cargo_berth_test_support::claim_id;
     use cargo_berth_test_support::is_merge_extent_observation;
+    use cargo_berth_test_support::lock_reference;
     use cargo_berth_test_support::observes_merge_extent_of;
+    use cargo_berth_test_support::read_journal;
     use cargo_berth_test_support::spawn_hook_verb;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -2554,6 +2714,8 @@ mod merge_extent {
     use super::RELEASE_LANE_READY;
     use super::RETENTION_REF_PREFIX;
     use super::SESSION_MAPPING_PATH;
+    use super::THIRD_RUN;
+    use super::age_claims;
     use super::integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX;
@@ -2611,6 +2773,7 @@ mod merge_extent {
     use super::integration_templates::SAVED_HOLDER;
     use super::integration_templates::SAVED_ON_CLAIM_BRANCH;
     use super::integration_templates::SAVED_ON_DETACHED_HEAD;
+    use super::integration_templates::SECOND_UNIT_ABANDONED;
     use super::integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING;
     use super::integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT;
     use super::integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH;
@@ -2635,9 +2798,6 @@ mod merge_extent {
             "CARGO_BERTH_BYPASS",
         ],
     };
-    /// Distinct runs allow a shared checkout race to be tested without a second account.
-    /// The independent branch making edit requests.
-    const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
     /// Each command and option that ends a reservation without integrated work.
     const RESERVATION_ENDINGS: [(&str, &str); 3] = [
         ("release", "--abandon"),
@@ -3111,7 +3271,7 @@ mod merge_extent {
         assert_eq!(ended["lifecycle"]["stage"], "released");
         assert_eq!(ended["lifecycle"]["disposition"]["kind"], "integrated");
         assert!(
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == id),
             "the board read itself should append the release"
@@ -3224,7 +3384,7 @@ mod merge_extent {
         // This writer owns the descriptor. Its new file and widening fact land after the
         // reconciler observed a clean, integrated holder but before it can acquire.
         write(&fixture.holder, "new-uncommitted.rs", "new work\n");
-        let events = super::journal_events(fixture.trunk());
+        let events = read_journal(fixture.trunk());
         let claim = events
             .iter()
             .find(|event| event["op"] == "claim" && event["reservation_id"] == id)
@@ -3263,7 +3423,7 @@ mod merge_extent {
             BTreeSet::from(["new-uncommitted.rs".to_owned()])
         );
         assert!(
-            !super::journal_events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| event["reservation_id"] == id
                     && matches!(event["op"].as_str(), Some("checkpoint" | "release"))),
@@ -3452,10 +3612,10 @@ mod merge_extent {
             ("branch.rs", "unmerged work\n"),
             ("later.rs", "more unmerged work\n"),
         ] {
-            let before = events(fixture.trunk()).len();
+            let before = read_journal(fixture.trunk()).len();
             commit(&fixture.holder, path, contents);
             board(fixture.trunk());
-            let appended = events(fixture.trunk()).split_off(before);
+            let appended = read_journal(fixture.trunk()).split_off(before);
             let observations = appended
                 .iter()
                 .filter(|event| is_merge_extent_observation(event))
@@ -3485,7 +3645,7 @@ mod merge_extent {
         let first = board(fixture.trunk());
         let journal = fs::read(fixture.trunk().join(JOURNAL)).expect("journal should read");
         assert_eq!(
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .iter()
                 .filter(|event| is_merge_extent_observation(event)
                     && event["extent"]["status"] == "protected")
@@ -3852,7 +4012,7 @@ mod merge_extent {
                 "a refused widening must invalidate the cache"
             );
         }
-        let widened_contested_path = events(fixture.trunk()).iter().any(|event| {
+        let widened_contested_path = read_journal(fixture.trunk()).iter().any(|event| {
             event["op"] == "widen"
                 && event["reservation_id"] == subject
                 && event["added_scopes"].to_string().contains("contested.rs")
@@ -3868,7 +4028,7 @@ mod merge_extent {
         let fixture = Repository::new();
         let id = claim(&fixture.holder, "file:declared.rs", FIRST_RUN);
         assert!(
-            !events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| observes_merge_extent_of(event, &id)),
             "the fixture must fail before its first derived answer"
@@ -3894,7 +4054,7 @@ mod merge_extent {
     fn a_legacy_journal_without_derived_evidence_replays_to_initial_protection() {
         let fixture = Repository::new();
         let id = claim(&fixture.holder, "file:declared.rs", FIRST_RUN);
-        let mut legacy_claim = events(fixture.trunk())
+        let mut legacy_claim = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["op"] == "claim")
             .expect("fixture should record a claim");
@@ -3937,7 +4097,7 @@ mod merge_extent {
                 .contains("first-touched.rs")
         );
         assert_eq!(
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .iter()
                 .filter(|event| observes_merge_extent_of(event, &id))
                 .count(),
@@ -3992,7 +4152,7 @@ mod merge_extent {
             journal
         );
         let observed = board(fixture.trunk());
-        let id = events(fixture.trunk())
+        let id = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["op"] == "claim")
             .expect("replayed claim should exist")["reservation_id"]
@@ -4064,7 +4224,7 @@ mod merge_extent {
             FIRST_RUN,
         );
         assert_eq!(json(&refused)["status"], "incursion");
-        let incident = events(fixture.trunk())
+        let incident = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["op"] == "incursion")
             .expect("incursion should be durable")["incident_id"]
@@ -4080,7 +4240,7 @@ mod merge_extent {
             "empty"
         );
         assert!(
-        events(fixture.trunk())
+        read_journal(fixture.trunk())
             .iter()
             .any(|event| event["op"] == "resolve_incursion" && event["incident_id"] == incident),
         "the original incident must receive a separate durable disposition"
@@ -4381,7 +4541,7 @@ mod merge_extent {
             .as_str()
             .expect("accepted override should return the younger holder id");
         assert!(
-            !events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| observes_merge_extent_of(event, newer)),
             "the second holder must become unavailable before its first derivation"
@@ -4515,7 +4675,7 @@ mod merge_extent {
             "not_integrated"
         );
         assert!(
-            !events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == id)
         );
@@ -4549,7 +4709,7 @@ mod merge_extent {
             &["release", &id, "--json"],
             FIRST_RUN,
         ));
-        let checkpoint = events(fixture.trunk())
+        let checkpoint = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
             .expect("checkpoint event");
@@ -4635,7 +4795,7 @@ mod merge_extent {
         }
 
         fn is_released(&self) -> bool {
-            events(self.fixture.trunk())
+            read_journal(self.fixture.trunk())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == self.id)
         }
@@ -4675,7 +4835,7 @@ mod merge_extent {
         let observed = board(trunk);
         merged.assert_stage(&observed, "outstanding");
         let open = format!(
-            "{UNREAD_MAIN} Merged reservations on it stay open for now. Cause: git fetch at"
+            "{UNREAD_MAIN} Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: git fetch at"
         );
         assert_message_line(&observed, &open);
 
@@ -4727,7 +4887,7 @@ mod merge_extent {
             .to_owned();
         assert!(
             message.starts_with(&format!(
-                "{UNREAD_MAIN} Reservation {id} stays open. Run `cargo-berth release {id}` again when the network works. Cause: ",
+                "{UNREAD_MAIN} Reservation {id} stays open. When Git can read the remote, run `cargo-berth release {id}` again. Cause: ",
                 id = merged.id
             )),
             "{message}"
@@ -5522,7 +5682,7 @@ mod merge_extent {
         let merge = merge_and_push(trunk, "next");
         let resolved = integrate_as(trunk, &id, &merge);
         assert!(resolved.status.success(), "{}", json(&resolved));
-        let record = events(trunk)
+        let record = read_journal(trunk)
             .into_iter()
             .find(|event| event["op"] == "integrate_absent_holder")
             .expect("the integration record");
@@ -5718,7 +5878,7 @@ mod merge_extent {
             }),
         );
         succeed(&edit);
-        let id = events(trunk)
+        let id = read_journal(trunk)
             .iter()
             .find(|event| event["source"]["kind"] == "plan_shrink")
             .and_then(|event| event["reservation_id"].as_str())
@@ -6069,7 +6229,7 @@ mod merge_extent {
             reservation["lifecycle"]["disposition"]["kind"],
             "integrated"
         );
-        let release = events(fixture.trunk())
+        let release = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["reservation_id"] == id && event["op"] == "release")
             .expect("reconciliation should release the integrated checkpoint");
@@ -6135,7 +6295,7 @@ mod merge_extent {
         let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
         let oversized = "x".repeat(16_384);
         for reason in [oversized.as_str(), "   "] {
-            let before = events(fixture.trunk());
+            let before = read_journal(fixture.trunk());
             let refused = berth(
                 &fixture.holder,
                 &["release", &id, "--keep-work", "--why", reason, "--json"],
@@ -6144,11 +6304,11 @@ mod merge_extent {
             assert!(!refused.status.success());
             assert_eq!(json(&refused)["status"], "invalid_input");
             assert!(
-                events(fixture.trunk())
+                read_journal(fixture.trunk())
                     .iter()
                     .all(|event| event["op"] != "release" || event["reservation_id"] != id)
             );
-            assert!(events(fixture.trunk()).starts_with(&before));
+            assert!(read_journal(fixture.trunk()).starts_with(&before));
             assert!(
                 !GIT.output(
                     fixture.trunk(),
@@ -6178,7 +6338,7 @@ mod merge_extent {
             serde_json::json!({"kind":"kept_on_branch", "evidence":"next phase"})
         );
         assert!(
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .iter()
                 .all(|event| event["op"] != "checkpoint" || event["reservation_id"] != id)
         );
@@ -6284,7 +6444,7 @@ mod merge_extent {
             );
         }
 
-        let journal = events(root);
+        let journal = read_journal(root);
         let operations = journal.iter().filter(|event| event["reservation_id"] == id);
         let checkpoint_event = operations
             .clone()
@@ -6314,7 +6474,7 @@ mod merge_extent {
         let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
         succeed(&released);
         assert_eq!(json(&released)["payload"]["data"]["status"], "released");
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let kept = journal
             .iter()
             .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
@@ -6370,7 +6530,7 @@ mod merge_extent {
     #[track_caller]
     fn assert_ended_without_evidence(trunk: &Path, checkout: &Path, id: &str, disposition: &str) {
         let records = || {
-            events(trunk)
+            read_journal(trunk)
                 .into_iter()
                 .filter(|event| event.to_string().contains(id))
                 .collect::<Vec<_>>()
@@ -6448,7 +6608,7 @@ mod merge_extent {
         let observed = repo.board();
         assert_eq!(snapshot(&observed, &id)["lifecycle"]["stage"], "active");
         assert!(
-            events(repo.root())
+            read_journal(repo.root())
                 .iter()
                 .all(|event| event["op"] != "checkpoint" || event["reservation_id"] != id)
         );
@@ -6498,7 +6658,7 @@ mod merge_extent {
     }
 
     fn later_phase_id(repo: &IntegrationRepository) -> String {
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let claim = journal
             .iter()
             .rev()
@@ -6850,9 +7010,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
-                    let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+                    let (ended, commit) = second_unit_work(&repo, &holder);
                     let end = [command, &ended, ending, "--why", "ended", "--json"];
                     succeed(&berth(&holder, &end, FIRST_RUN));
                     assert_first_release_refuses_ended_work(&repo, &id, &ended, &commit);
@@ -6888,14 +7046,12 @@ mod merge_extent {
     fn keep_work_records_the_tip_of_the_left_claim_branch() {
         let (repo, _, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
-        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let (kept, tip) = second_unit_work(&repo, &holder);
         repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
 
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let release = journal
             .iter()
             .find(|event| event["op"] == "release" && event["reservation_id"] == kept.as_str())
@@ -6930,8 +7086,7 @@ mod merge_extent {
     fn first_release_accepts_its_own_commit_in_the_last_head_of_a_finished_reservation() {
         let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let finished = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (finished, _) = second_unit_work(&repo, &holder);
         assert_reservation_open(&berth(
             &holder,
             &["release", &finished, "--json"],
@@ -7071,7 +7226,7 @@ mod merge_extent {
     fn a_release_ends_after_each_file_of_one_commit_landed_in_its_own_commit() {
         let (repo, holder, id) = phase_fixture(LONE_UNIT_WITH_ONE_FILE_LANDED);
         let has_ended = || {
-            events(repo.root())
+            read_journal(repo.root())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == id)
         };
@@ -7189,8 +7344,7 @@ mod merge_extent {
             &holder,
             &["switch", "--quiet", "--create", "kept-branch", "main"],
         );
-        let kept = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-        commit(&holder, "other.rs", "work of the second unit\n");
+        let (kept, _) = second_unit_work(&repo, &holder);
         let keep = ["release", &kept, "--keep-work", "--why", "later", "--json"];
         succeed(&berth(&holder, &keep, FIRST_RUN));
         repo.git(&holder, &["switch", "--quiet", CHECKPOINT_LANE]);
@@ -7226,13 +7380,7 @@ mod merge_extent {
                 &release_sibling,
             ],
         );
-        assert_eq!(
-            repo.git_stdout(
-                repo.root(),
-                &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            tip
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), tip);
 
         let claim = ["--head", &tip, "--path", "phase.rs"];
         let later = session_claim_with(&holder, &claim, "unit.phase-3");
@@ -7275,7 +7423,9 @@ mod merge_extent {
             &response,
             &[
                 &format!("HEAD {head} does not contain protected tip {tip}"),
-                &format!("put them directly on {tip}. Then run `cargo-berth release {id}`"),
+                &format!(
+                    "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put them directly on {tip}. Run `cargo-berth release {id}`"
+                ),
             ],
         );
     }
@@ -7300,6 +7450,7 @@ mod merge_extent {
             &[
                 &format!("commit {foreign} does not continue from the start commit"),
                 "early.rs",
+                "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then put your own commits directly on the start commit",
                 &format!("run `cargo-berth release {id} --keep-work --why <why>`"),
                 &format!("run `cargo-berth release {id} --abandon --why <why>`"),
             ],
@@ -7402,7 +7553,7 @@ mod merge_extent {
 
     #[track_caller]
     fn assert_not_widened(repo: &IntegrationRepository, id: &str) {
-        let widened = events(repo.root())
+        let widened = read_journal(repo.root())
             .iter()
             .any(|event| event["op"] == "widen" && event["reservation_id"] == id);
         assert!(!widened);
@@ -7430,6 +7581,14 @@ mod merge_extent {
         assert_message_names(&open_release(holder, id), &[file, &command]);
     }
 
+    /// The commit that the retention ref of `id` protects.
+    fn retention_ref_tip(repo: &IntegrationRepository, id: &str) -> String {
+        repo.git_stdout(
+            repo.root(),
+            &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")],
+        )
+    }
+
     /// Assert that a second release of `id` protects the last commit of the holder and names
     /// `file`.
     #[track_caller]
@@ -7445,10 +7604,7 @@ mod merge_extent {
             "{response}"
         );
         assert_eq!(
-            repo.git_stdout(
-                repo.root(),
-                &["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
+            retention_ref_tip(repo, id),
             repo.git_stdout(holder, &["rev-parse", "HEAD"])
         );
         assert_message_names(&response, &[file]);
@@ -7461,8 +7617,7 @@ mod merge_extent {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
-                    let ended = session_claim(&holder, "file:other.rs", SECOND_UNIT_SESSION);
-                    commit(&holder, "other.rs", "work of the second unit\n");
+                    let (ended, _) = second_unit_work(&repo, &holder);
                     repo.git(
                         repo.root(),
                         &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
@@ -7494,11 +7649,77 @@ mod merge_extent {
         );
 
         let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
-            + &ended_claim_text(&ended);
+            + &ended_claim_text(&id, &ended);
         assert_ambiguous_first_release(&repo, &id, &expected);
         repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
         commit(&holder, "late.rs", "work without a reservation\n");
         assert_first_release_names_unreserved_files(&holder, &id, &["late.rs"]);
+    }
+
+    /// The journal of this claim has no commit, so no landing can prove its work.
+    #[test]
+    fn first_release_names_an_ended_claim_without_a_recorded_commit() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        drop_merge_extent_observations(&repo, &ended);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                "berth recorded no commit of it. It can own this work.",
+            );
+        let response = first_release_ownership_response(&repo, &id, &expected);
+        let command = response["payload"]["checkpoint_ownership"][0]["command"]
+            .as_str()
+            .expect("the command of the path");
+        let arguments = command.split_whitespace().skip(1).collect::<Vec<_>>();
+        succeed(&berth(&holder, &arguments, FIRST_RUN));
+        let _ = open_release(&holder, &id);
+    }
+
+    #[test]
+    fn first_release_names_the_missing_commit_of_an_ended_claim() {
+        let (repo, holder, id) = phase_fixture(SECOND_UNIT_ABANDONED);
+        let ended = recorded_id(&repo, SECOND_UNIT_RESERVATION_ID);
+        let missing = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        GIT.run_without_hooks(&holder, ["reset", "--quiet", "--hard", "HEAD~1"]);
+        commit(&holder, "other.rs", "second version of the work\n");
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        let _ = repo.board();
+        prune_commit(repo.root(), &missing);
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)])
+            + &ended_claim_refusal(
+                &id,
+                &ended,
+                &format!(
+                    "Git does not have its commit {missing}. It can own this work. To get the commit from a remote, run `git fetch --all`. Then run `cargo-berth release {id}`."
+                ),
+            );
+        let _ = first_release_ownership_response(&repo, &id, &expected);
+    }
+
+    /// Commit `other.rs` under a claim of a second unit. Return the claim and the commit.
+    fn second_unit_work(repo: &IntegrationRepository, holder: &Path) -> (String, String) {
+        let id = session_claim(holder, "file:other.rs", SECOND_UNIT_SESSION);
+        commit(holder, "other.rs", "work of the second unit\n");
+        (id, repo.git_stdout(holder, &["rev-parse", "HEAD"]))
+    }
+
+    /// Delete each ref and reflog entry of `commit`, then remove its object.
+    fn prune_commit(root: &Path, commit: &str) {
+        let refs = GIT.stdout(
+            root,
+            ["for-each-ref", "--format=%(refname)", "--points-at", commit],
+        );
+        for name in refs.lines() {
+            GIT.run_without_hooks(root, ["update-ref", "-d", name]);
+        }
+        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
+        GIT.run(root, ["prune", "--expire=now"]);
+        assert!(!GIT.succeeds(root, &["cat-file", "-e", commit]));
     }
 
     /// The other branch is the first parent of the merge, so its commits are on the first-parent
@@ -7529,9 +7750,21 @@ mod merge_extent {
         )
     }
 
-    fn ended_claim_text(ended: &str) -> String {
+    /// The refusal of `id` for a claim whose work is not on `main`.
+    fn ended_claim_text(id: &str, ended: &str) -> String {
+        ended_claim_refusal(
+            id,
+            ended,
+            &format!(
+                "its work is not on `main`. It can own this work. When that work is on `main`, run `cargo-berth release {id}`."
+            ),
+        )
+    }
+
+    /// The refusal of `id` for an ended claim. `cause` tells why the claim blocks.
+    fn ended_claim_refusal(id: &str, ended: &str, cause: &str) -> String {
         format!(
-            " Reservation {ended} of another unit ended, but its work is not on `main`. It can own this work."
+            " Reservation {ended} of another unit ended, but {cause} If your unit made this work, run the `cargo-berth check` command of each path. Then run `cargo-berth release {id}`."
         )
     }
 
@@ -7561,7 +7794,7 @@ mod merge_extent {
             "{response}"
         );
         let message = response["message"].as_str().expect("release message");
-        assert!(message.contains(&ended_claim_text(ended)), "{message}");
+        assert!(message.contains(&ended_claim_text(id, ended)), "{message}");
         assert_stage(repo, id, "active");
     }
 
@@ -7673,7 +7906,7 @@ mod merge_extent {
         let merge = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         commit(&holder, "src/phase.rs", "later phase work\n");
 
-        let event_count = events(repo.root()).len();
+        let event_count = read_journal(repo.root()).len();
         let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
         let expected = ambiguous_release_message(&id, &[("README.md", &merge, None)])
             + &open_claim_text(&recorded_id(&repo, SIBLING_PHASE_RESERVATION_ID));
@@ -7707,14 +7940,14 @@ mod merge_extent {
             .expect("the fixture should record the foreign reservation ID");
         let foreign = foreign.trim();
         let foreign_tip = repo.git_stdout(repo.root(), &["rev-parse", "unlanded-cables"]);
-        let event_count = events(repo.root()).len();
+        let event_count = read_journal(repo.root()).len();
 
         let claims = [landing.as_str(), director.as_str()];
         for id in claims {
             let expected = format!(
                 "{} {}",
                 ambiguous_release_message(id, &[]),
-                open_reservation_checkpoint_message(id, &foreign_tip, foreign),
+                open_reservation_checkpoint_message(id, &foreign_tip, foreign, None),
             );
             let response = first_release_ownership_response(&repo, id, &expected);
             assert_eq!(
@@ -7834,7 +8067,7 @@ mod merge_extent {
             "{}{} {}",
             ambiguous_release_message(&id, &paths),
             open_claim_text(&open),
-            open_reservation_checkpoint_message(&id, &foreign_commit, &foreign_id),
+            open_reservation_checkpoint_message(&id, &foreign_commit, &foreign_id, None),
         );
         let mut response = first_release_ownership_response(&repo, &id, &expected);
         let Value::Array(ownership) = response["payload"]["checkpoint_ownership"].take() else {
@@ -7883,7 +8116,7 @@ mod merge_extent {
         expected: &str,
     ) -> Value {
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let event_count = events(repo.root()).len();
+        let event_count = read_journal(repo.root()).len();
 
         let release = berth(&holder, &["release", id, "--json"], FIRST_RUN);
         let response = assert_release_preserves_claim(&release, repo.root(), id, expected);
@@ -7968,7 +8201,7 @@ mod merge_extent {
         }
         assert_eq!(response["message"], message);
         assert!(!findings.is_empty(), "{response}");
-        assert!(events(root).iter().all(|event| {
+        assert!(read_journal(root).iter().all(|event| {
             event["reservation_id"] != id
                 || !matches!(event["op"].as_str(), Some("checkpoint" | "release"))
         }));
@@ -7993,10 +8226,16 @@ mod merge_extent {
         expected
     }
 
-    fn open_reservation_checkpoint_message(id: &str, commit: &str, owner: &str) -> String {
+    fn open_reservation_checkpoint_message(
+        id: &str,
+        commit: &str,
+        owner: &str,
+        owner_unit: Option<&str>,
+    ) -> String {
+        let unit = owner_unit.map_or_else(String::new, |unit| format!("unit {unit}, "));
         format!(
             "The checkpoint range shares unlanded commit {commit} with open reservation {owner} \
-             (tip {commit}). Create a new branch from `main` with only your own commits. \
+             ({unit}tip {commit}). Create a new branch from `main` with only your own commits. \
              Abandon the old claims. For this claim, run \
              `cargo-berth release {id} --abandon --why 'Rebuilt on a new branch'`."
         )
@@ -8012,7 +8251,7 @@ mod merge_extent {
     #[track_caller]
     fn assert_no_checkpoint_or_release_after(root: &Path, event_count: usize) {
         assert!(
-            events(root)
+            read_journal(root)
                 .iter()
                 .skip(event_count)
                 .all(|event| { !matches!(event["op"].as_str(), Some("checkpoint" | "release")) }),
@@ -8207,7 +8446,7 @@ mod merge_extent {
                 let extra = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
                 repo.git(&holder, &["cherry-pick", &checkpoint]);
 
-                let event_count = events(repo.root()).len();
+                let event_count = read_journal(repo.root()).len();
                 let release = berth(&holder, &["release", &id, "--json"], SECOND_RUN);
                 let expected = ambiguous_release_message(&id, &[("src/extra.rs", &extra, None)])
                     + &open_claim_text(&recorded_id(&repo, SIBLING_PHASE_RESERVATION_ID));
@@ -8241,7 +8480,7 @@ mod merge_extent {
             ],
             "director",
         ));
-        assert!(events(repo.root()).iter().any(|event| {
+        assert!(read_journal(repo.root()).iter().any(|event| {
             event["op"] == "select_session_reservation"
                 && event["reservation_id"] == director
                 && event["session_id"] == "director"
@@ -8670,7 +8909,7 @@ mod merge_extent {
     }
 
     fn recorded_checkpoint_tip(root: &Path, id: &str) -> Value {
-        events(root)
+        read_journal(root)
             .into_iter()
             .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
             .map(|mut event| event["protected_tip"].take())
@@ -8812,7 +9051,7 @@ mod merge_extent {
         let earlier_id = recorded_id(repo, SIBLING_PHASE_RESERVATION_ID);
         let earlier_tip = recorded_checkpoint_tip(repo.root(), &earlier_id);
         assert!(
-            events(repo.root())
+            read_journal(repo.root())
                 .iter()
                 .all(|event| event["reservation_id"] != earlier_id || event["op"] != "release"),
             "the earlier checkpoint should still be outstanding"
@@ -8826,7 +9065,7 @@ mod merge_extent {
     #[test]
     fn first_release_excludes_an_older_phases_kept_checkpoint() {
         let (repo, id, earlier_tip) = checkpoint_fixture(ACTIVE_AFTER_OUTSTANDING_PHASE);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let earlier = journal
             .iter()
             .find(|event| event["op"] == "resnapshot")
@@ -8855,7 +9094,7 @@ mod merge_extent {
     #[test]
     fn first_release_reports_a_shared_unlanded_kept_checkpoint() {
         let (repo, id, kept_tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let later = journal[kept_release_index(&journal)]["reservation_id"]
             .as_str()
             .expect("kept release should name its reservation");
@@ -8876,24 +9115,39 @@ mod merge_extent {
         let root = repo.root();
         let trunk = repo.git_stdout(root, &["rev-parse", "main"]);
         let later_start = repo.git_stdout(root, &["rev-parse", &format!("{kept_tip}^")]);
-        let events_before = events(root).len();
-        let release = checkpoint_release_with_git_fixture(
+        assert_failed_shared_commit_read_refuses(
             &repo,
             &id,
-            "*' rev-list --max-count=1 '*",
+            &format!("{kept_tip} ^{trunk} ^{later_start} ^{trunk}"),
+        );
+    }
+
+    /// Assert that the first release of `id` refuses when Git cannot read `revisions`, the
+    /// arguments of the search for a shared unlanded commit.
+    #[track_caller]
+    fn assert_failed_shared_commit_read_refuses(
+        repo: &IntegrationRepository,
+        id: &str,
+        revisions: &str,
+    ) {
+        let events_before = read_journal(repo.root()).len();
+        let release = checkpoint_release_with_git_fixture(
+            repo,
+            id,
+            &format!("*' rev-list --max-count=1 {revisions} '*"),
             "printf '%s\\n' 'fatal: fixture revision walk failed' >&2; exit 128",
         );
         assert_unavailable_checkpoint_evidence(
             &release,
             &format!(
-                "Cannot read a shared unlanded commit in {kept_tip} ^{trunk} ^{later_start} ^{trunk} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
+                "Cannot read a shared unlanded commit in {revisions} for reservation {id}: git rev-list at {} exited 128: fatal: fixture revision walk failed. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.",
                 repo.recorded_lane(CHECKPOINT_LANE)
                     .canonicalize()
                     .expect("checkout root")
                     .display()
             ),
         );
-        assert_no_checkpoint_or_release_after(root, events_before);
+        assert_no_checkpoint_or_release_after(repo.root(), events_before);
     }
 
     #[test]
@@ -8902,7 +9156,7 @@ mod merge_extent {
         let root = repo.root();
         let start = repo.git_stdout(root, &["rev-parse", &format!("{tip}^")]);
         let trunk = repo.git_stdout(root, &["rev-parse", "main"]);
-        let events_before = events(root).len();
+        let events_before = read_journal(root).len();
         let release = checkpoint_release_with_git_fixture(
             &repo,
             &id,
@@ -8948,29 +9202,7 @@ mod merge_extent {
             ],
         );
         GIT.run(root, ["branch", "-D", "holder"]);
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("{RETENTION_REF_PREFIX}{holder}"),
-            ],
-        );
-        GIT.run(
-            root,
-            [
-                "update-ref",
-                "-d",
-                &format!("refs/cargo-berth/heads/{holder}/{missing}"),
-            ],
-        );
-        GIT.run(root, ["reflog", "expire", "--expire=now", "--all"]);
-        GIT.run(root, ["prune", "--expire=now"]);
-        assert!(
-            !GIT.output(root, ["cat-file", "-e", &missing])
-                .status
-                .success()
-        );
+        prune_commit(root, &missing);
         // Advance the target so the board evaluates the missing checkpoint again.
         commit(root, "trunk.rs", "independent trunk work\n");
         assert_eq!(
@@ -8978,7 +9210,7 @@ mod merge_extent {
             "object_unknown"
         );
 
-        let events_before = events(root).len();
+        let events_before = read_journal(root).len();
         let release = berth(
             &fixture.outsider,
             &["release", &requester, "--json"],
@@ -9013,7 +9245,7 @@ mod merge_extent {
         let (repo, id, tip) = checkpoint_fixture(ACTIVE_WITH_SHARED_PHASE_START);
         let root = repo.root();
         let parent = repo.git_stdout(root, &["rev-parse", &format!("{tip}^")]);
-        let events_before = events(root).len();
+        let events_before = read_journal(root).len();
         let encoding = String::from_utf8(b"bad\xff.rs".to_vec())
             .expect_err("the Git path contains an invalid byte")
             .to_string();
@@ -9022,13 +9254,13 @@ mod merge_extent {
                 r"bad\377.rs",
                 r"bad\xff.rs",
                 encoding.as_str(),
-                "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
+                "Then give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
             ),
             (
                 r"bad\\name.rs",
                 r"bad\\name.rs",
                 r"invalid repository-relative reservation scope path: bad\name.rs",
-                "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
+                "Then rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
             ),
         ] {
             let release = checkpoint_release_with_git_fixture(
@@ -9042,7 +9274,7 @@ mod merge_extent {
             assert_unavailable_checkpoint_evidence(
                 &release,
                 &format!(
-                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. {advice} Run `cargo-berth release {id}`."
+                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. {advice} Run `cargo-berth release {id}`."
                 ),
             );
         }
@@ -9055,12 +9287,27 @@ mod merge_extent {
         pattern: &str,
         script: &str,
     ) -> Output {
+        berth_with_git_fixture(
+            &repo.recorded_lane(CHECKPOINT_LANE),
+            &["release", id, "--json"],
+            pattern,
+            script,
+        )
+    }
+
+    /// Run `cargo-berth` in `root`. A Git command that fits `pattern` runs `script` instead.
+    fn berth_with_git_fixture(
+        root: &Path,
+        arguments: &[&str],
+        pattern: &str,
+        script: &str,
+    ) -> Output {
         let (_wrapper, path) = super::git_wrapper(&format!(
             "#!/bin/sh\ncase \" $* \" in {pattern}) {script} ;; esac\nexec \"$CARGO_BERTH_TEST_REAL_GIT\" \"$@\"\n"
         ));
         berth_command(BERTH)
-            .args(["release", id, "--json"])
-            .current_dir(repo.recorded_lane(CHECKPOINT_LANE))
+            .args(arguments)
+            .current_dir(root)
             .env("PATH", path)
             .env("CARGO_BERTH_TEST_REAL_GIT", real_git())
             .env("CARGO_BERTH_RUN", FIRST_RUN)
@@ -9089,7 +9336,7 @@ mod merge_extent {
     fn first_release_excludes_later_kept_work_after_the_checkpoint_lands() {
         let (repo, id, kept_tip) = checkpoint_fixture(ACTIVE_BEFORE_LATER_KEPT_SUFFIX);
         assert_first_release_stays_active(&repo, &id);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let release = journal
             .iter()
             .find(|event| {
@@ -9111,19 +9358,37 @@ mod merge_extent {
 
     /// Rewrite the journal as a release written before kept releases recorded their tip.
     fn drop_kept_work_records(repo: &IntegrationRepository) {
-        let legacy_journal = events(repo.root())
+        rewrite_journal(repo, |mut event| {
+            event
+                .as_object_mut()
+                .expect("journal event should be an object")
+                .remove("kept_work");
+            Some(event)
+        });
+    }
+
+    /// Remove each merge extent observation of `id`, which records the commits of its holder.
+    fn drop_merge_extent_observations(repo: &IntegrationRepository, id: &str) {
+        rewrite_journal(repo, |mut event| {
+            if !observes_merge_extent_of(&event, id) {
+                return Some(event);
+            }
+            let observed = event["reservations"].as_array_mut()?;
+            observed.retain(|reservation| reservation["reservation_id"] != id);
+            (!observed.is_empty()).then_some(event)
+        });
+    }
+
+    /// Replace each journal event with the result of `rewrite`, and remove the derived projection.
+    fn rewrite_journal(repo: &IntegrationRepository, rewrite: impl FnMut(Value) -> Option<Value>) {
+        let journal = read_journal(repo.root())
             .into_iter()
-            .map(|mut event| {
-                event
-                    .as_object_mut()
-                    .expect("journal event should be an object")
-                    .remove("kept_work");
-                serde_json::to_string(&event).expect("event should serialize")
-            })
+            .filter_map(rewrite)
+            .map(|event| serde_json::to_string(&event).expect("event should serialize"))
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(repo.root().join(JOURNAL), format!("{legacy_journal}\n"))
-            .expect("legacy journal should write");
+        fs::write(repo.root().join(JOURNAL), format!("{journal}\n"))
+            .expect("the journal should write");
         let projection = repo.root().join(PROJECTION);
         if projection.exists() {
             fs::remove_file(projection).expect("discard derived projection");
@@ -9155,7 +9420,7 @@ mod merge_extent {
                 .status
                 .success()
         );
-        let events_before = events(repo.root()).len();
+        let events_before = read_journal(repo.root()).len();
         let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
         assert_unavailable_checkpoint_evidence(
             &release,
@@ -9311,12 +9576,134 @@ mod merge_extent {
     }
 
     #[test]
-    fn first_release_refuses_a_foreign_checkpoint_unlanded_on_its_target() {
+    fn first_release_checkpoints_beside_a_foreign_checkpoint_that_is_on_its_target() {
+        let (repo, id, checkpoint) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    #[test]
+    fn first_release_refuses_a_foreign_checkpoint_that_is_not_on_its_target() {
         let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        assert_release_refuses_foreign_work_that_left_main(&repo, &id);
+    }
+
+    #[test]
+    fn first_release_checkpoints_beside_a_foreign_checkpoint_with_an_unknown_target() {
+        let (repo, id, checkpoint) = foreign_checkpoint_with_an_unknown_target();
+        assert_first_release_tip(&repo, &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    #[test]
+    fn first_release_refuses_a_foreign_checkpoint_when_neither_target_proves_it() {
+        let (repo, id, _) = foreign_checkpoint_with_an_unknown_target();
+        assert_release_refuses_foreign_work_that_left_main(&repo, &id);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// Make `integration` follow a branch that does not exist, so Git cannot judge the foreign
+    /// claim.
+    ///
+    /// If `integration` itself is missing, `main` judges the foreign claim and ends it.
+    fn foreign_checkpoint_with_an_unknown_target() -> (IntegrationRepository, String, String) {
+        let (repo, id, checkpoint) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let root = repo.root();
+        repo.git(root, &["config", "branch.integration.remote", "."]);
+        repo.git(
+            root,
+            &["config", "branch.integration.merge", "refs/heads/deleted"],
+        );
         let foreign = recorded_id(&repo, SIBLING_PHASE_RESERVATION_ID);
-        let tip = repo.git_stdout(repo.root(), &["rev-parse", "refs/heads/foreign-checkpoint"]);
-        let expected = closed_reservation_checkpoint_message(&id, &tip, &foreign);
-        assert_ambiguous_first_release(&repo, &id, &expected);
+        let observed = repo.board();
+        assert_eq!(
+            snapshot(&observed, &foreign)["integration_evidence"]["status"]["status"],
+            "object_unknown",
+            "{observed}"
+        );
+        (repo, id, checkpoint)
+    }
+
+    /// Remove the merge of the foreign commit from `main`, and assert that the release of `id`
+    /// refuses that commit.
+    #[track_caller]
+    fn assert_release_refuses_foreign_work_that_left_main(repo: &IntegrationRepository, id: &str) {
+        repo.git(repo.root(), &["reset", "--quiet", "--hard", "HEAD^"]);
+        let foreign = recorded_id(repo, SIBLING_PHASE_RESERVATION_ID);
+        let tip = earlier_outstanding_checkpoint(repo);
+        let expected = format!(
+            "{} {}",
+            ambiguous_release_message(id, &[]),
+            open_reservation_checkpoint_message(id, &tip, &foreign, Some("foreign")),
+        );
+        assert_ambiguous_first_release(repo, id, &expected);
+    }
+
+    /// Both claims start at the tip of `integration`. The last revision is the target of the
+    /// release.
+    #[test]
+    fn first_release_refuses_when_git_cannot_compare_a_foreign_checkpoint_with_its_target() {
+        let (repo, id, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let tip = earlier_outstanding_checkpoint(&repo);
+        let start = repo.git_stdout(repo.root(), &["rev-parse", "integration"]);
+        let target = repo.git_stdout(repo.root(), &["rev-parse", "main"]);
+        assert_failed_shared_commit_read_refuses(
+            &repo,
+            &id,
+            &format!("{tip} ^{start} ^{start} ^{start} ^{target}"),
+        );
+        assert_stage(&repo, &id, "active");
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// The unreserved file makes the second release compare its commits with each foreign claim.
+    #[test]
+    fn second_release_moves_past_a_foreign_checkpoint_that_is_on_its_target() {
+        let (repo, holder, id) = phase_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        repo.git(&holder, &["reset", "--quiet", "--hard", "HEAD^"]);
+        let _ = open_release(&holder, &id);
+        repo.git(
+            &holder,
+            &["merge", "--quiet", "--no-ff", "--no-edit", "main"],
+        );
+        commit(&holder, "late.rs", "work without a reservation\n");
+        assert_second_release_protects(&repo, &holder, &id, "late.rs");
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// The commit before the claim gives the two claims of the worktree different starts.
+    #[test]
+    fn first_release_checkpoints_after_a_checkpoint_of_its_worktree_that_is_on_its_target() {
+        let (repo, _, _) = checkpoint_fixture(FOREIGN_CHECKPOINT_ON_TRUNK_ONLY);
+        let lane = repo.recorded_lane("foreign-checkpoint");
+        repo.git(
+            &lane,
+            &["switch", "--quiet", "--create", "next-unit", "main~1"],
+        );
+        repo.git(
+            &lane,
+            &["config", "branch.next-unit.cargoBerthTarget", "main"],
+        );
+        commit(&lane, "start.rs", "work before the claim\n");
+        let id = claim_for_second_unit(&lane);
+        commit(&lane, "second-unit.rs", "work of the second unit\n");
+        repo.git(&lane, &["merge", "--quiet", "--no-ff", "--no-edit", "main"]);
+        let checkpoint = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+
+        let release = berth(&lane, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &checkpoint);
+        assert_foreign_checkpoint_stays_protected(&repo);
+    }
+
+    /// Assert that the claim with the target `integration` still protects its commit.
+    #[track_caller]
+    fn assert_foreign_checkpoint_stays_protected(repo: &IntegrationRepository) {
+        let foreign = recorded_id(repo, SIBLING_PHASE_RESERVATION_ID);
+        assert_stage(repo, &foreign, "outstanding");
+        assert_eq!(
+            retention_ref_tip(repo, &foreign),
+            earlier_outstanding_checkpoint(repo)
+        );
     }
 
     #[test]
@@ -9475,7 +9862,7 @@ mod merge_extent {
             json(&release)
         );
         assert!(
-            events(repo.root())
+            read_journal(repo.root())
                 .iter()
                 .filter(|event| event["reservation_id"] == id)
                 .all(|event| event["op"] != "checkpoint" && event["op"] != "release")
@@ -9501,7 +9888,7 @@ mod merge_extent {
         assert_eq!(repo.git_stdout(root, &["rev-parse", &reference]), kept_tip);
         assert_success(&repo.run(root, &["init", "--compact-journal", "--json"]));
         assert!(
-            events(root).contains(&kept_release),
+            read_journal(root).contains(&kept_release),
             "compaction dropped the unlanded release"
         );
         assert_eq!(repo.git_stdout(root, &["rev-parse", &reference]), kept_tip);
@@ -9515,7 +9902,7 @@ mod merge_extent {
         );
         assert_success(&repo.run(root, &["init", "--compact-journal", "--json"]));
         assert!(
-            !events(root).contains(&kept_release),
+            !read_journal(root).contains(&kept_release),
             "landed release should expire"
         );
     }
@@ -9529,7 +9916,7 @@ mod merge_extent {
             &holder,
             &["retarget", &holder_id, "--target", "integration", "--json"],
         ));
-        let journal = events(root);
+        let journal = read_journal(root);
         let foreign_id = journal[kept_release_index(&journal)]["reservation_id"]
             .as_str()
             .expect("release should name its reservation");
@@ -9552,14 +9939,14 @@ mod merge_extent {
         let kept_release = age_kept_release(root);
         assert_success(&repo.run(root, &["init", "--compact-journal", "--json"]));
         assert!(
-            events(root).contains(&kept_release),
+            read_journal(root).contains(&kept_release),
             "compaction dropped kept work that integration still lacks"
         );
         assert_first_release_stays_active(&repo, &holder_id);
     }
 
     fn age_kept_release(root: &Path) -> Value {
-        let mut journal = events(root);
+        let mut journal = read_journal(root);
         let index = kept_release_index(&journal);
         let release = &mut journal[index];
         release["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
@@ -9596,7 +9983,7 @@ mod merge_extent {
         assert!(!release.status.success(), "{}", json(&release));
         assert_eq!(snapshot(&repo.board(), id)["lifecycle"]["stage"], "active");
         assert!(
-            events(repo.root())
+            read_journal(repo.root())
                 .iter()
                 .all(|event| event["op"] != "checkpoint" || event["reservation_id"] != id)
         );
@@ -9656,7 +10043,7 @@ mod merge_extent {
     fn assert_pending_edit_keeps_checkpoint(command: FirstObservation) {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_WITH_EDIT_BEFORE_OVERLAP);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
@@ -9680,20 +10067,14 @@ mod merge_extent {
             scope_paths(&extent["scopes"]),
             BTreeSet::from(["phase.rs".to_owned()])
         );
-        assert_eq!(
-            GIT.stdout(
-                repo.root(),
-                ["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            checkpoint
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), checkpoint);
     }
 
     #[test]
     fn a_backdated_claim_does_not_settle_a_checkpoint_with_unmerged_work() {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_BEFORE_BACKDATED_CLAIM);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let later_claim = journal
             .iter()
             .rev()
@@ -9764,13 +10145,13 @@ mod merge_extent {
     fn assert_later_disjoint_work_stays_with_its_holder(command: FirstObservation) {
         let (repo, id, checkpoint) = checkpoint_fixture(CHECKPOINT_BEFORE_DISJOINT_PHASE);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        let journal = events(repo.root());
+        let journal = read_journal(repo.root());
         let later = claim_at_checkpoint(&journal, &checkpoint);
         if matches!(command, FirstObservation::Release) {
             let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
             succeed(&released);
             assert_eq!(json(&released)["payload"]["data"]["status"], "released");
-            let journal_after_release = events(repo.root());
+            let journal_after_release = read_journal(repo.root());
             let appended = &journal_after_release[journal.len()..];
             assert!(
                 appended
@@ -9793,7 +10174,7 @@ mod merge_extent {
             "active",
             "first observation: {command:?}"
         );
-        let journal_after_observation = events(repo.root());
+        let journal_after_observation = read_journal(repo.root());
         assert!(
             journal_after_observation.iter().any(|event| {
                 event["op"] == "holder_merge_extent_observed"
@@ -9819,13 +10200,7 @@ mod merge_extent {
         let released = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
         assert_reservation_open(&released);
         assert_eq!(json(&released)["payload"]["data"]["status"], "outstanding");
-        assert_eq!(
-            GIT.stdout(
-                repo.root(),
-                ["rev-parse", &format!("{RETENTION_REF_PREFIX}{id}")]
-            ),
-            checkpoint
-        );
+        assert_eq!(retention_ref_tip(&repo, &id), checkpoint);
     }
 
     #[test]
@@ -9927,7 +10302,7 @@ mod merge_extent {
         );
         assert!(scope_paths(&reservation["merge_extent"]["scopes"]).contains("b.rs"));
         assert!(
-            !events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == id)
         );
@@ -9988,7 +10363,7 @@ mod merge_extent {
             "object_unknown"
         );
         assert_eq!(
-            latest_evidence(&events(fixture.trunk()), &id)["status"]["status"],
+            latest_evidence(&read_journal(fixture.trunk()), &id)["status"]["status"],
             "object_unknown"
         );
     }
@@ -10025,7 +10400,7 @@ mod merge_extent {
             json(&repeated)["payload"]["data"]["status"],
             "already_settled"
         );
-        let journal = events(fixture.trunk());
+        let journal = read_journal(fixture.trunk());
         assert_eq!(
             journal
                 .iter()
@@ -10184,7 +10559,7 @@ mod merge_extent {
             GIT.stdout(fixture.trunk(), ["rev-parse", "main"]).trim()
         );
         let ending_count = || {
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .into_iter()
                 .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
                 .count()
@@ -10231,7 +10606,7 @@ mod merge_extent {
                 .count(),
             1
         );
-        let release = events(fixture.trunk())
+        let release = read_journal(fixture.trunk())
             .into_iter()
             .find(|event| event["op"] == "release" && event["reservation_id"] == id)
             .expect("capacity recovery should append a release before the claim");
@@ -10273,7 +10648,7 @@ mod merge_extent {
             "unchanged_scopes"
         );
         assert_eq!(
-            events(fixture.trunk())
+            read_journal(fixture.trunk())
                 .iter()
                 .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
                 .count(),
@@ -10295,7 +10670,7 @@ mod merge_extent {
             assert_eq!(json(&refused)["status"], "reservation_limit_reached");
         }
         assert!(
-            !events(fixture.trunk())
+            !read_journal(fixture.trunk())
                 .iter()
                 .any(|event| event["op"] == "release" && event["reservation_id"] == id)
         );
@@ -10592,6 +10967,250 @@ mod merge_extent {
                 });
             }
         });
+    }
+
+    /// A reservation cannot hold a file name with a backslash. The commit still gets a ref, and the
+    /// message comes after its branch goes. The board and the message name the file and the ref.
+    #[test]
+    fn a_later_commit_with_a_name_that_no_reservation_holds_keeps_a_ref() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let saved = head_of(&fixture.holder);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let observed = board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+        let recorded_ref = format!("refs/cargo-berth/heads/{id}/{later}");
+        assert!(
+            observed["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("board should list alerts")
+                .iter()
+                .any(|alert| alert["kind"] == "merge_extent_unavailable"
+                    && alert["reservation_id"] == id
+                    && alert["failure"].as_str().is_some_and(
+                        |failure| failure.contains(file) && failure.contains(&recorded_ref)
+                    )),
+            "{observed}"
+        );
+
+        squash_into_trunk(&fixture, &saved);
+        delete_claim_branch(&fixture.holder);
+        let ended = assert_board_stage(&fixture, &id, "released");
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([later.clone()]));
+        assert_message_names(
+            &ended,
+            &[
+                &format!("no proof of commit {later}"),
+                r#""bad\\name.rs""#,
+                &format!("{}/{later}", kept_work_ref(&id)),
+            ],
+        );
+        // The commit gets no new proof for the same target.
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(
+            record.contains("Unproved") && !record.contains("Unavailable"),
+            "{record}"
+        );
+    }
+
+    /// No record names the new HEAD, because no reservation can hold its file. A lock stops its
+    /// ref, but the board continues and names the lock. After the lock goes, the next board writes
+    /// the ref.
+    #[test]
+    fn a_refused_ref_of_an_unrecorded_head_does_not_stop_the_board() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run_without_hooks(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run_without_hooks(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let reference = format!("refs/cargo-berth/heads/{id}/{later}");
+        let lock = lock_reference(fixture.trunk(), &reference);
+
+        let observed = board(fixture.trunk());
+        assert_message_names(
+            &observed,
+            &[
+                &format!("{reference}.lock"),
+                &format!("Reservation {id} stays open"),
+            ],
+        );
+        assert!(!kept_commits(&fixture, &id).contains(&later));
+
+        fs::remove_file(lock).expect("fixture removes its own lock");
+        board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+    }
+
+    /// The answer has the same status and holder as for each other overlap. Its message names the
+    /// command that gives the proof.
+    #[test]
+    fn a_claim_beside_a_saved_checkpoint_gives_no_proof() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, _, refused) = claim_beside_a_replaced_commit(&fixture);
+
+        assert_eq!(refused["status"], "blocked_by_overlap", "{refused}");
+        assert_eq!(refused["exit_code"], 1, "{refused}");
+        assert_eq!(refused["blocked_by"], serde_json::json!([id]), "{refused}");
+        assert_message_names(
+            &refused,
+            &[&format!(
+                "The proof of reservation {id} waits. When the integration target has its work, run `cargo-berth release {id}`."
+            )],
+        );
+    }
+
+    /// The requester runs the command that the refused claim named. The holder left its branch
+    /// before, because a file in its checkout that the target does not have keeps the reservation
+    /// open.
+    #[test]
+    fn a_release_after_a_refused_claim_gives_the_proof_and_ends_the_reservation() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, replaced, _) = claim_beside_a_replaced_commit(&fixture);
+        let unlanded = head_of(&fixture.holder);
+        squash_into_trunk(&fixture, &replaced);
+        delete_claim_branch(&fixture.holder);
+
+        let release = berth(fixture.trunk(), &["release", &id, "--json"], THIRD_RUN);
+        assert_release_answer(&release, 0, "ended_now");
+        // The target has the replaced commit, but not the last commit.
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([unlanded]));
+    }
+
+    /// Save a checkpoint, record one later commit, and replace it with a commit of another file.
+    /// Then claim the reserved file from `main`. The claim keeps the ref of the replaced commit and
+    /// records no result of a proof. Return the reservation, the replaced commit and the answer.
+    fn claim_beside_a_replaced_commit(fixture: &Repository) -> (String, String, Value) {
+        let claim_saved_file = || {
+            let output = berth(
+                fixture.trunk(),
+                &["claim", "file:branch.rs", "--run", THIRD_RUN, "--json"],
+                THIRD_RUN,
+            );
+            json(&output)
+        };
+        let id = save_checkpoint(fixture);
+        let saved = head_of(&fixture.holder);
+        commit(&fixture.holder, "later.rs", "later work\n");
+        let replaced = head_of(&fixture.holder);
+        claim_saved_file();
+        GIT.run(&fixture.holder, ["reset", "--quiet", "--hard", &saved]);
+        commit(&fixture.holder, "other.rs", "other work\n");
+        let before = proof_results(fixture);
+
+        let refused = claim_saved_file();
+        assert!(kept_commits(fixture, &id).contains(&replaced), "{refused}");
+        assert_eq!(proof_results(fixture), before, "{refused}");
+        (id, replaced, refused)
+    }
+
+    /// Git gives no answer about the branches after the proof. The record keeps the proof, and the
+    /// next board gives the message.
+    #[test]
+    fn a_failed_read_of_the_branches_keeps_the_results_of_the_proofs() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, [later]) = record_unlanded_commits(&fixture, ["later work\n"]);
+        delete_claim_branch(&fixture.holder);
+        let failed = berth_with_git_fixture(
+            fixture.trunk(),
+            &["board", "--json"],
+            "*' --ignore-missing '*' --not --branches'*",
+            "exit 128",
+        );
+        succeed(&failed);
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(record.contains(&later), "{record}");
+
+        let told = assert_board_stage(&fixture, &id, "released");
+        assert_message_names(&told, &[&format!("no proof of commit {later}")]);
+    }
+
+    /// Read the file with the results of the proofs, if a pass saved it.
+    fn proof_results(fixture: &Repository) -> Option<String> {
+        fs::read_to_string(fixture.trunk().join(".git/cargo-berth/kept-work.json")).ok()
+    }
+
+    /// A person changed the ref of a kept tip. The landing of that tip proves nothing about the
+    /// new value, so the ref and the branch stay. The ref of another landed tip goes in the same
+    /// pass.
+    #[test]
+    fn a_landing_keeps_a_kept_ref_that_a_person_changed() {
+        std::thread::scope(|scope| {
+            for change in [KeptRefChange::OtherCommit, KeptRefChange::SymbolicRef] {
+                scope.spawn(move || assert_landing_keeps_the_changed_ref(change));
+            }
+        });
+    }
+
+    /// How a person changed `kept-work/<id>`. After each change, the ref gives the last commit of
+    /// `holder`.
+    #[derive(Clone, Copy, Debug)]
+    enum KeptRefChange {
+        OtherCommit,
+        SymbolicRef,
+    }
+
+    #[track_caller]
+    fn assert_landing_keeps_the_changed_ref(change: KeptRefChange) {
+        let fixture = Repository::with_trunk_requester();
+        let [changed, unchanged] = ["first.rs", "second.rs"].map(|file| {
+            let id = save_checkpoint_of(&fixture, &format!("file:{file}"), &[file]);
+            succeed(&keep_work(&fixture, &id));
+            kept_work_ref(&id)
+        });
+        let landed = head_of(&fixture.holder);
+        commit(&fixture.holder, "own.rs", "work of a person\n");
+        let own = head_of(&fixture.holder);
+        match change {
+            KeptRefChange::OtherCommit => {
+                GIT.run(fixture.trunk(), ["update-ref", &changed, &own]);
+            },
+            KeptRefChange::SymbolicRef => {
+                GIT.run(
+                    fixture.trunk(),
+                    ["symbolic-ref", &changed, "refs/heads/holder"],
+                );
+            },
+        }
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        let held = |reference: &str| ref_commit(&fixture, reference);
+        assert_eq!(held(&changed), own, "{change:?}");
+        assert_eq!(held("refs/heads/holder"), own, "{change:?}");
+        assert_eq!(held(&unchanged), "", "{change:?}");
+    }
+
+    /// The commit of `reference`, or no text when the ref does not exist.
+    fn ref_commit(fixture: &Repository, reference: &str) -> String {
+        GIT.stdout(
+            fixture.trunk(),
+            ["for-each-ref", "--format=%(objectname)", reference],
+        )
+    }
+
+    /// The target has the commit that the symbolic ref gives, so the ref can go. The branch that it
+    /// names stays.
+    #[test]
+    fn a_landing_keeps_the_branch_that_a_kept_ref_names() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint_of(&fixture, "file:first.rs", &["first.rs"]);
+        succeed(&keep_work(&fixture, &id));
+        let kept = kept_work_ref(&id);
+        let landed = head_of(&fixture.holder);
+        GIT.run(
+            fixture.trunk(),
+            ["symbolic-ref", &kept, "refs/heads/holder"],
+        );
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        assert_eq!(ref_commit(&fixture, "refs/heads/holder"), landed);
     }
 
     /// The second reservation starts on the commit of the first one and removes a part of it. The
@@ -11139,27 +11758,6 @@ mod merge_extent {
             "{observed}"
         );
         observed
-    }
-
-    /// Model old owner activity without sleeping or changing production clocks.
-    fn age_claims(root: &Path) {
-        let rewritten = events(root)
-            .into_iter()
-            .map(|mut event| {
-                if event["op"] == "claim" || event["op"] == "checkpoint" {
-                    event["at"] = serde_json::json!("2020-01-01T00:00:00.000Z");
-                }
-                serde_json::to_string(&event).expect("event should serialize")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        fs::write(root.join(JOURNAL), format!("{rewritten}\n")).expect("journal should rewrite");
-        for name in ["reservations.json", "replay-checkpoint.json"] {
-            let path = root.join(".git/cargo-berth").join(name);
-            if path.exists() {
-                fs::remove_file(path).expect("derived replay cache should clear");
-            }
-        }
     }
 
     /// A completed observation that proved emptiness stays proof after a later observation fails,
@@ -11896,7 +12494,7 @@ mod merge_extent {
             );
             let newer = claim(&self.holder, "file:b.rs", FIRST_RUN);
             assert!(
-                !events(self.trunk())
+                !read_journal(self.trunk())
                     .iter()
                     .any(|event| observes_merge_extent_of(event, &newer)),
                 "the second holder must become unavailable before its first derivation"
@@ -11959,14 +12557,6 @@ mod merge_extent {
         json(&output)
     }
 
-    fn events(root: &Path) -> Vec<Value> {
-        fs::read_to_string(root.join(JOURNAL))
-            .expect("journal should read")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-            .collect()
-    }
-
     fn release_outstanding_with_unreadable_trunk(
         fixture: &Repository,
         id: &str,
@@ -11992,7 +12582,7 @@ mod merge_extent {
             retained["integration_evidence"]["status"]["status"],
             "object_unknown"
         );
-        let before_release = events(fixture.trunk()).len();
+        let before_release = read_journal(fixture.trunk()).len();
 
         let released = berth(&fixture.outsider, &["release", id, "--json"], THIRD_RUN);
         let released = assert_release_answer(&released, RESERVATION_UNJUDGED_EXIT_CODE, "open");
@@ -12002,7 +12592,7 @@ mod merge_extent {
             released["payload"]["data"]["status"],
             "evidence_revalidated"
         );
-        let journal = events(fixture.trunk());
+        let journal = read_journal(fixture.trunk());
         assert_eq!(journal.len(), before_release + 1);
         let evidence = journal
             .last()
@@ -12025,7 +12615,7 @@ mod merge_extent {
 
     #[track_caller]
     fn assert_evidence_matches_snapshot(root: &Path, id: &str, reservation: &Value) {
-        let journal = events(root);
+        let journal = read_journal(root);
         let Some(evidence) = journal
             .iter()
             .rev()

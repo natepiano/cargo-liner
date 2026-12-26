@@ -17,8 +17,7 @@ use serde_json::json;
 use super::build;
 use super::build::Decision;
 use super::build_marks::BuildInputs;
-use super::bulk::Person;
-use super::bulk::Release;
+use super::bulk::TicketRefusal;
 use super::candidates::Candidates;
 use super::fold::Member;
 use super::proof_rows;
@@ -56,6 +55,7 @@ use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
 use crate::rename_admission;
+use crate::rename_admission::PolicyInput;
 use crate::rename_applied;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
@@ -116,8 +116,7 @@ enum Request {
         paths:  Vec<String>,
         commit: String,
     },
-    BulkRelease(Release),
-    TicketRefuse(Person),
+    TicketRefuse(TicketRefusal),
     Withdrawal,
     Fold {
         id: Option<String>,
@@ -431,7 +430,10 @@ fn read_inputs(
                 commit,
                 ..
             },
-        ) => rename_proofs(&tx, repo, applied_only, ids, policy, commit)?,
+        ) => {
+            let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
+            rename_proofs(&tx, repo, applied_only, ids, &policy, commit)?
+        },
         ("checkpoint", Request::WidenOverlap { id, paths }) => {
             ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
         },
@@ -447,10 +449,7 @@ fn read_inputs(
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
-        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, false)?,
-        ("checkpoint", Request::TicketRefuse(request)) => {
-            request.release()?.read(&tx, repo, true)?
-        },
+        ("checkpoint", Request::TicketRefuse(request)) => request.release()?.read(&tx, repo)?,
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
@@ -506,7 +505,7 @@ fn rename_proofs(
     repo: &Path,
     applied_only: Option<AppliedEdit>,
     ids: Vec<String>,
-    policy: Option<PathBuf>,
+    policy: &PolicyInput,
     commit: Option<String>,
 ) -> Result<Value, Box<dyn Error>> {
     let mut source = FindingSource::open(repo)?;

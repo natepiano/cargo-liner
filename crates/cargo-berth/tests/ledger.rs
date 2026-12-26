@@ -19,11 +19,14 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::read_journal;
+use cargo_berth_test_support::read_journal_file;
 use ledger_templates::PROJECTION_HISTORY;
 use ledger_templates::PROJECTION_HISTORY_STATE;
 use ledger_templates::RELEASE_ENROLLMENT;
@@ -307,7 +310,7 @@ fn init_never_reenrolls_a_released_worktree() {
     let released = run_berth(&checkout, ["release", &reservation_id, "--json"]);
     assert_reservation_open(&released);
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .any(|event| event["op"] == "checkpoint" && event["reservation_id"] == reservation_id)
     );
@@ -323,7 +326,7 @@ fn init_never_reenrolls_a_released_worktree() {
     );
     let _board = enrollment_board(repository.path());
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == reservation_id)
     );
@@ -472,7 +475,7 @@ fn discarded_trunk_enrollment_ends_but_its_unresolved_overlap_survives_init() {
     git(root, &["restore", "README.md"]);
     let _board = enrollment_board(root);
     assert!(
-        journal_events(root)
+        read_journal(root)
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == trunk_id)
     );
@@ -548,7 +551,7 @@ fn init_preserves_session_mapping_and_an_unmapped_session_opens_work_beside_enro
     );
     let enrollment = &json_output(&initialized)["payload"]["data"]["enrollment"];
     let reservation_id = enrolled_reservation(enrollment, &checkout);
-    let before = journal_events(root);
+    let before = read_journal(root);
     let checked = run_berth_with_session(
         &checkout,
         &["check", "file:README.md", "--json"],
@@ -569,7 +572,7 @@ fn init_preserves_session_mapping_and_an_unmapped_session_opens_work_beside_enro
             .collect::<Vec<_>>()
     };
     assert_eq!(
-        acquisition_events(journal_events(root)),
+        acquisition_events(read_journal(root)),
         acquisition_events(before)
     );
     fs::write(
@@ -588,7 +591,7 @@ fn init_preserves_session_mapping_and_an_unmapped_session_opens_work_beside_enro
     let acquired = &json_output(&opened)["payload"]["data"]["acquisition"];
     assert_eq!(acquired["kind"], "appended");
     assert_ne!(acquired["reservation_id"], reservation_id);
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert_eq!(
         events.iter().filter(|event| event["op"] == "claim").count(),
         3
@@ -869,7 +872,7 @@ fn projection_size_does_not_grow_with_journal_event_count() -> Result<(), Box<dy
         "projection-size",
     );
     assert!(renewed.status.success());
-    let short_journal_events = journal_events(repository.path());
+    let short_journal_events = read_journal(repository.path());
     let short_projection_size = projection_size_with_replay_metadata_normalized(&fs::read(
         repository.path().join(PROJECTION_PATH),
     )?)?;
@@ -882,7 +885,7 @@ fn projection_size_does_not_grow_with_journal_event_count() -> Result<(), Box<dy
         );
         assert!(renewed.status.success());
     }
-    let long_journal_events = journal_events(repository.path());
+    let long_journal_events = read_journal(repository.path());
     let long_projection_size = projection_size_with_replay_metadata_normalized(&fs::read(
         repository.path().join(PROJECTION_PATH),
     )?)?;
@@ -931,7 +934,7 @@ fn a_projection_with_a_different_schema_version_rebuilds_without_changing_the_jo
     let projection_path = repository.path().join(PROJECTION_PATH);
     let journal_path = repository.path().join(JOURNAL_PATH);
     let journal_before = fs::read(&journal_path)?;
-    let events_before = journal_events(repository.path());
+    let events_before = read_journal(repository.path());
     assert!(
         events_before
             .iter()
@@ -965,7 +968,7 @@ fn a_projection_with_a_different_schema_version_rebuilds_without_changing_the_jo
         5
     );
     assert_eq!(fs::read(journal_path)?, journal_before);
-    assert_eq!(journal_events(repository.path()), events_before);
+    assert_eq!(read_journal(repository.path()), events_before);
     Ok(())
 }
 
@@ -1138,7 +1141,7 @@ fn recorded_linked_worktree_resolve_incident_uses_the_invoking_actor() {
         "favorites-phase-1",
     );
     assert_eq!(incursion.status.code(), Some(1));
-    let incursion_event = journal_events(repository.path())
+    let incursion_event = read_journal(repository.path())
         .into_iter()
         .find(|event| event["op"] == "incursion")
         .expect("drift should append an incursion");
@@ -1175,7 +1178,7 @@ fn recorded_linked_worktree_resolve_incident_uses_the_invoking_actor() {
         "resolve failed: {}",
         String::from_utf8_lossy(&resolved.stdout)
     );
-    let resolution_event = journal_events(repository.path())
+    let resolution_event = read_journal(repository.path())
         .into_iter()
         .find(|event| event["op"] == "resolve_incursion")
         .expect("resolve should append its decision");
@@ -1368,7 +1371,7 @@ fn separate_git_directory_claim_records_the_invoking_actor() {
         MAIN_COORDINATION_RUN_ID,
         "separate-git-directory",
     );
-    let claim_event = journal_events_at(&fixture.journal_path)
+    let claim_event = read_journal_file(&fixture.journal_path)
         .into_iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == claimed)
         .expect("claim should append to the separate Git directory");
@@ -1434,7 +1437,7 @@ fn submodule_claim_records_the_submodule_actor() {
     let journal_path = administrative_directory
         .join("cargo-berth")
         .join("journal.ndjson");
-    let claim_event = journal_events_at(&journal_path)
+    let claim_event = read_journal_file(&journal_path)
         .into_iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == claimed)
         .expect("submodule claim should append to its administrative directory");
@@ -1525,7 +1528,7 @@ fn assert_linked_replacement_operator(linked_root: &Path, repository_root: &Path
         RECORDED_INCIDENT_COORDINATION_RUN_ID,
         "replacement-operator",
     );
-    let operator_claim = journal_events(repository_root)
+    let operator_claim = read_journal(repository_root)
         .into_iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == reservation_id)
         .expect("operator claim should append");
@@ -1815,18 +1818,6 @@ fn write_identity_markers(
     .expect("coordination run marker should write");
 }
 
-fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
-    journal_events_at(&repository_root.join(JOURNAL_PATH))
-}
-
-fn journal_events_at(journal_path: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(journal_path)
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .collect()
-}
-
 fn projection_size_with_replay_metadata_normalized(
     serialized_projection: &[u8],
 ) -> Result<usize, Box<dyn std::error::Error>> {
@@ -1845,7 +1836,7 @@ fn projection_size_with_replay_metadata_normalized(
 }
 
 fn last_journal_operation(repository_root: &Path, operation: &str) -> serde_json::Value {
-    journal_events(repository_root)
+    read_journal(repository_root)
         .into_iter()
         .rfind(|event| event["op"] == operation)
         .expect("journal operation should exist")
@@ -1971,7 +1962,7 @@ fn enrollment_board(root: &Path) -> serde_json::Value {
 }
 
 fn enrollment_claims(root: &Path) -> Vec<serde_json::Value> {
-    journal_events(root)
+    read_journal(root)
         .into_iter()
         .filter(|event| event["op"] == "claim" && event["source"]["kind"] == "enrolled")
         .collect()
@@ -2080,7 +2071,7 @@ fn successor_with_packed_predecessor() -> (IntegrationRepository, String) {
 fn pending_retention_bypass(repo: &IntegrationRepository) -> PathBuf {
     let marker = repo
         .root()
-        .join(".git/cargo-berth-pending-bypass-retention-lock.json");
+        .join(format!(".git/{PENDING_PREFIX}retention-lock.json"));
     fs::write(&marker, r#"{"cause":{"kind":"environment_override","bypassed_merge":"retention-lock-test"},"occurrence_time":{"status":"unavailable"}}"#).expect("pending bypass writes");
     marker
 }
@@ -2096,7 +2087,7 @@ fn assert_deferred_retention(output: &Output) {
         1,
         "{envelope}"
     );
-    assert!(message.contains("age:"), "{message}");
+    assert!(message.contains("(written: "), "{message}");
     assert_no_lock_holder(message);
 }
 
@@ -2198,8 +2189,8 @@ fn explicit_retention_deletion_reports_the_stale_lock_and_preserves_its_durable_
     fs::write(&lock, "").expect("stale packed refs lock writes");
     fs::File::open(&lock)
         .expect("lock opens for timestamp")
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
-        .expect("fixture ages lock");
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(120))
+        .expect("fixture sets the lock time");
     let output = repo.run(
         repo.root(),
         &[
@@ -2224,18 +2215,9 @@ fn explicit_retention_deletion_reports_the_stale_lock_and_preserves_its_durable_
         message.contains(lock.to_str().expect("lock path")),
         "{message}"
     );
-    let age = message
-        .split("age: ")
-        .nth(1)
-        .expect("age is reported")
-        .split_whitespace()
-        .next()
-        .expect("age value")
-        .parse::<f64>()
-        .expect("age is seconds");
     assert!(
-        age >= 120.0,
-        "mtime-derived age must be reported: {message}"
+        message.contains("(written: 1970-01-01T00:02:00.000Z; "),
+        "{message}"
     );
     assert_no_lock_holder(&message);
     assert_eq!(fs::read(lock).expect("lock remains"), b"");
@@ -2313,7 +2295,7 @@ fn committed_hook_defers_a_retention_repair_without_abandoning_rewrite_marker_ma
     repo.git_without_hooks(root, &["commit", "--quiet", "-m", "advance target"]);
     let target = repo.git_stdout(root, &["rev-parse", "HEAD"]);
     repo.git_without_hooks(root, &["switch", "--quiet", "retention-lock"]);
-    let marker = root.join(".git/cargo-berth-pending-bypass-retention-rewrite.json");
+    let marker = root.join(format!(".git/{PENDING_PREFIX}retention-rewrite.json"));
     fs::write(
         &marker,
         serde_json::to_vec(&serde_json::json!({
@@ -2427,7 +2409,7 @@ fn explicit_retention_write_reports_its_lock_and_keeps_the_appended_checkpoint()
         message.contains(lock.to_str().expect("lock path")),
         "{message}"
     );
-    assert!(message.contains("age:"), "{message}");
+    assert!(message.contains("(written: "), "{message}");
     assert_no_lock_holder(&message);
     assert!(lock.exists());
     assert_eq!(

@@ -399,7 +399,11 @@ The sections mean:
   `predecessor_object_unknown`, or `successor_must_incorporate_predecessor`.
   The actions respectively tell the user to wait for a checkpoint, wait for the
   checkpoint to reach the edge's ordering branch, record rewritten evidence with the supplied
-  `resolve_flag`, restore the missing Git object, or incorporate the predecessor.
+  `resolve_flag`, make a failed check possible, or incorporate the predecessor.
+  `predecessor_object_unknown` covers each failed check. Its `instruction` names
+  the failed one: the predecessor object, the `HEAD` of the successor's worktree,
+  a successor worktree that is missing or that Berth cannot verify, a comparison
+  that Git did not complete, or the branch that Git cannot read (List 6282).
   Edge readiness keeps the wire reason `predecessor_not_on_trunk` with
   `evidence = not_integrated | trunk_rewritten | object_unknown`. It means the
   predecessor has not reached the edge's ordering target: the shared branch
@@ -528,7 +532,7 @@ branch of a merged reservation:
 
 - `Branch <name> has no upstream. cargo-berth compared with the local branch only.`
   The command ended a reservation on a branch that has no upstream.
-- `Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>`
+- ``Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: <Git error>``
   The fetch of the upstream failed. The `status` and `exit_code` do not change.
 - `No branch <name> exists on <remote>. Merged reservations on it stay open for now.`
   The remote deleted the branch. The line also gives the `retarget` and
@@ -611,7 +615,8 @@ blocks, those alerts and also alerts no live worktree holds (every holder is `un
 by the reservation that entered the paths (`AlertRouting::delivery`): the worktree that
 holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
 that worktree is live, and when no live worktree holds it each opening session gets a notice without
-`STOP`. After its notice blocks it states an
+`STOP`. The notice says that the worktree that holds the reservation is locked when that is its
+state, and otherwise that no live worktree holds the reservation. After its notice blocks it states an
 overview of the integration-order sections. A `board --json` response read by hand
 states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
@@ -719,11 +724,14 @@ When a new claim records only answers, its message says that this worktree may
 edit those paths. The message gives the command form that acquires a reservation.
 
 ```text
-cargo-berth claim --head <phase start> --after <holder-id> --overlap-why "<reason>" --path <file> ... --json
+cargo-berth claim --head <phase start> --before-or-after <holder-id> --overlap-why "<reason>" --path <file> ... --json
 ```
 
-The message fills in one `--after` argument for each holder ID.
-Use `--before` for each holder this work must precede.
+The message fills in one order argument for each holder ID.
+The argument is `--before` or `--after` when this work already has that order with the holder.
+In each other case the message prints `--before-or-after`. This includes a holder with recorded orders in both directions.
+`--before-or-after` is a place for a choice, and `cargo-berth` refuses it as an unknown flag.
+Replace it with `--before` if this work must precede the holder, or `--after` if it must follow.
 Supply the phase-start commit, the overlap reason, and the paths.
 
 ## Initialization enrollment report
@@ -1086,6 +1094,8 @@ Exactly one such claim lets drift use that reservation without changing the sess
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
 The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
+When Berth cannot read or compare the changed files, the line is `Berth could not check the changed files in <folder>. They can be files that no active claim covers.`
+When no file is dirty and Berth cannot find where the commits of `HEAD` are recorded, the line is `Berth could not check the commits in <folder>. They can be work that no checkpoint records.`
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
 When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
 A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.
@@ -1114,8 +1124,10 @@ and does not publish a fingerprint cache entry.
 The `PostToolUse` hook states each such reservation and its phase start as a
 notice, also beside other drift results. The notice is no stop cause.
 When a result has an incursion, `presentation` does not state the incursion.
-It then has one block for the collisions and one block for the unreadable phase
-starts, if the report has them.
+It then has one block for the collisions and the ambiguous attribution, and one
+block for the unreadable phase starts, if the report has them. The line of the
+ambiguous attribution starts with `DRIFT ATTRIBUTION REQUIRED`. The `status`
+and the `message` state the incursion.
 
 A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
 "removed_scopes": [...] }` names files that drift added before and that hold no
@@ -1290,7 +1302,7 @@ reservation, it returns `outstanding` with exit code `8` and the status
 `open`. For `remote_failed`, the `message` is:
 
 ```text
-Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <Git error>
 ```
 
 With `--keep-work` or `--abandon`, the release does not read the upstream.

@@ -2,8 +2,6 @@
 
 use std::borrow::Cow;
 
-use serde::Serialize;
-
 use crate::declarations::DeclaredFile;
 use crate::declarations::ItemBody;
 use crate::declarations::ItemSpan;
@@ -13,18 +11,10 @@ use crate::tokenizer::TokenKind;
 use crate::unicode_tables::LINE_BOUNDARIES;
 use crate::unicode_tables::SPACE;
 
-/// The item has no readable body or its source has unknown tokens.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum UnreadableBody {
-    Unreadable,
-}
-
 /// A body's name offsets, or the unreadable-body result.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum NameSiteReading {
-    Unreadable(UnreadableBody),
+    Unreadable,
     Sites { sites: Vec<[usize; 2]> },
 }
 
@@ -35,18 +25,9 @@ pub(crate) struct BodyFacts {
 }
 
 /// Reuse original offsets, retain changed tokens, or report an unreadable body.
-#[derive(Serialize)]
-#[serde(untagged)]
 pub(crate) enum BodyTokens {
-    State(BodyTokenState),
-    Tokens(Vec<Token>),
-}
-
-/// The normalized body needs no new token list, or cannot supply offsets.
-#[derive(Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum BodyTokenState {
     Original,
+    Normalized(Vec<Token>),
     Unreadable,
 }
 
@@ -83,22 +64,20 @@ fn joined_lines<'a>(lines: impl IntoIterator<Item = &'a [char]>) -> Vec<char> {
     result
 }
 
-const fn unreadable() -> NameSiteReading { NameSiteReading::Unreadable(UnreadableBody::Unreadable) }
-
 /// Read one body after the file's line normalization.
 fn body_sites(source: &[char], tokens: &[Token], span: &ItemSpan, name: &str) -> NameSiteReading {
     let ItemBody::Braced(body) = &span.body else {
-        return unreadable();
+        return NameSiteReading::Unreadable;
     };
     let Some(closing) = tokens.get(body.close) else {
-        return unreadable();
+        return NameSiteReading::Unreadable;
     };
     let Some(opening) = tokens.get(body.open) else {
-        return unreadable();
+        return NameSiteReading::Unreadable;
     };
     let start = opening.start + opening.value.chars().count();
     let Some(body_source) = source.get(start..closing.start) else {
-        return unreadable();
+        return NameSiteReading::Unreadable;
     };
     let mut source_offset = start;
     let mut body_offset = 0;
@@ -146,8 +125,12 @@ pub(crate) fn read_facts(text: &[char], file: &DeclaredFile, tokens: &[Token]) -
     let tokens = normalized_tokens(text, &normalized, tokens);
     if tokens.iter().any(|token| token.kind == TokenKind::Unknown) {
         return BodyFacts {
-            tokens: BodyTokens::State(BodyTokenState::Unreadable),
-            sites:  file.items.iter().map(|_| unreadable()).collect(),
+            tokens: BodyTokens::Unreadable,
+            sites:  file
+                .items
+                .iter()
+                .map(|_| NameSiteReading::Unreadable)
+                .collect(),
         };
     }
     let sites = file
@@ -157,7 +140,7 @@ pub(crate) fn read_facts(text: &[char], file: &DeclaredFile, tokens: &[Token]) -
             let first = file.items.iter().position(|candidate| candidate == item);
             first
                 .and_then(|index| file.spans.get(index))
-                .map_or_else(unreadable, |span| {
+                .map_or(NameSiteReading::Unreadable, |span| {
                     body_sites(&normalized, &tokens, span, &item.name)
                 })
         })
@@ -165,8 +148,8 @@ pub(crate) fn read_facts(text: &[char], file: &DeclaredFile, tokens: &[Token]) -
     BodyFacts {
         sites,
         tokens: match tokens {
-            Cow::Borrowed(_) => BodyTokens::State(BodyTokenState::Original),
-            Cow::Owned(tokens) => BodyTokens::Tokens(tokens),
+            Cow::Borrowed(_) => BodyTokens::Original,
+            Cow::Owned(tokens) => BodyTokens::Normalized(tokens),
         },
     }
 }
@@ -183,7 +166,6 @@ mod tests {
 
     use super::NameSiteReading;
     use super::read;
-    use super::unreadable;
     use crate::declarations;
 
     #[test]
@@ -217,9 +199,9 @@ mod tests {
                 "fn work() { // work\n /* work */\n}",
                 NameSiteReading::Sites { sites: Vec::new() },
             ),
-            ("fn work();", unreadable()),
-            ("fn work() { work();", unreadable()),
-            ("fn work() { ` }", unreadable()),
+            ("fn work();", NameSiteReading::Unreadable),
+            ("fn work() { work();", NameSiteReading::Unreadable),
+            ("fn work() { ` }", NameSiteReading::Unreadable),
         ] {
             let text: Vec<char> = source.chars().collect();
             assert_eq!(

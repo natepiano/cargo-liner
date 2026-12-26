@@ -19,69 +19,41 @@ pub(super) struct Publication {
     pub(super) edges:    Vec<[String; 3]>,
 }
 
-/// How a saved row takes the place of the stored row with the same key.
-enum RowWrite {
-    /// Replace the whole row, so that no UPDATE trigger runs.
-    ReplaceRow,
-    /// Keep the stored row and update only the columns that changed.
-    UpdateChanged,
-}
-
-/// The columns of a refill table and the way to save one of its rows.
-struct RowFormat {
-    columns: &'static [&'static str],
-    write:   RowWrite,
-}
-
-impl RowFormat {
-    fn select(table: &str, view: Option<&Value>) -> Result<Self, WriteError> {
-        match table {
-            "refill_cells" => Ok(Self {
-                columns: &[
-                    "consumer_key",
-                    "catalog",
-                    "rule",
-                    "path",
-                    "view",
-                    "input_identity",
-                    "state",
-                    "verdict",
-                    "dirty_version",
-                    "objects",
-                    "crate",
-                    "family",
-                    "tier",
-                    "tip_reads",
-                ],
-                write:   RowWrite::UpdateChanged,
-            }),
-            "refill_findings" => Ok(Self {
-                columns: &[
-                    "consumer_key",
-                    "catalog",
-                    "finding_id",
-                    "view",
-                    "input_identity",
-                    "dirty_version",
-                    "result",
-                    "objects",
-                    "approvals",
-                    "crate",
-                    "old_name",
-                    "new_name",
-                    "owner",
-                    "footprint",
-                ],
-                // An UPDATE of dirty_version fires refill_built_endpoint_dirty and marks other
-                // views dirty.
-                write:   if view.is_some_and(|view| view == "built") {
-                    RowWrite::ReplaceRow
-                } else {
-                    RowWrite::UpdateChanged
-                },
-            }),
-            _ => Err(WriteError::Refused("unknown refill table".into())),
-        }
+fn columns(table: &str) -> Result<&'static [&'static str], WriteError> {
+    match table {
+        "refill_cells" => Ok(&[
+            "consumer_key",
+            "catalog",
+            "rule",
+            "path",
+            "view",
+            "input_identity",
+            "state",
+            "verdict",
+            "dirty_version",
+            "objects",
+            "crate",
+            "family",
+            "tier",
+            "tip_reads",
+        ]),
+        "refill_findings" => Ok(&[
+            "consumer_key",
+            "catalog",
+            "finding_id",
+            "view",
+            "input_identity",
+            "dirty_version",
+            "result",
+            "objects",
+            "approvals",
+            "crate",
+            "old_name",
+            "new_name",
+            "owner",
+            "footprint",
+        ]),
+        _ => Err(WriteError::Refused("unknown refill table".into())),
     }
 }
 
@@ -98,7 +70,7 @@ pub(super) fn replace(
     table: &str,
     publication: &Publication,
 ) -> Result<(), WriteError> {
-    let RowFormat { columns, write } = RowFormat::select(table, publication.values.get("view"))?;
+    let columns = columns(table)?;
     let mut values = Vec::new();
     for &column in columns {
         values.push(match publication.values.get(column) {
@@ -116,22 +88,17 @@ pub(super) fn replace(
     }
     let key = &values[0];
     let names = columns.join(",");
-    let (insert, old) = match write {
-        RowWrite::ReplaceRow => ("INSERT OR REPLACE", None),
-        RowWrite::UpdateChanged => (
-            "INSERT",
-            db.query_row(
-                &format!("SELECT {names} FROM {table} WHERE consumer_key=?"),
-                [key],
-                |row| {
-                    (0..columns.len())
-                        .map(|index| row.get::<_, SqlValue>(index))
-                        .collect::<Result<Vec<_>, _>>()
-                },
-            )
-            .optional()?,
-        ),
-    };
+    let old = db
+        .query_row(
+            &format!("SELECT {names} FROM {table} WHERE consumer_key=?"),
+            [key],
+            |row| {
+                (0..columns.len())
+                    .map(|index| row.get::<_, SqlValue>(index))
+                    .collect::<Result<Vec<_>, _>>()
+            },
+        )
+        .optional()?;
     if let Some(previous) = old {
         let mut changes = Vec::new();
         let mut arguments = Vec::new();
@@ -153,7 +120,7 @@ pub(super) fn replace(
         }
     } else {
         db.execute(
-            &format!("{insert} INTO {table} ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+            &format!("INSERT INTO {table} ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
             params_from_iter(&values),
         )?;
     }

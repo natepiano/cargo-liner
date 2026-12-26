@@ -201,8 +201,9 @@ pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
                 .unwrap_or_else(|reason| json!({"refusal":reason})),
         };
         serde_json::to_writer(&mut output, &answer).map_err(RequestError::Encode)?;
-        writeln!(output)?;
-        output.flush()?;
+        writeln!(output)
+            .and_then(|()| output.flush())
+            .map_err(RequestError::Write)?;
     }
     Ok(())
 }

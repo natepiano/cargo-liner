@@ -313,10 +313,9 @@ impl FindingRequest {
         source: &mut FindingSource<'_>,
         db: &Connection,
         ids: Vec<String>,
-        policy: Option<PathBuf>,
+        policy: &PolicyInput,
         commit: Option<String>,
     ) -> Result<impl Serialize + use<>, FindingFailure> {
-        let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
         let target = match commit {
             Some(revision) => {
                 RequestedRenameTarget::Revision(revision_argument(Some(revision.into()))?)
@@ -327,7 +326,7 @@ impl FindingRequest {
         let snapshot = stage_times::proof("snapshot", || {
             LedgerSnapshot::read_renames_in(db, &ids, &target)
         })?;
-        rename_reply(source, ids, snapshot, &target, &policy)
+        rename_reply(source, ids, snapshot, &target, policy)
     }
 
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {

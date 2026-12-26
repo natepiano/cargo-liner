@@ -731,6 +731,19 @@ impl IntegrationRepository {
         berth_output(self.executable, checkout, arguments)
     }
 
+    /// Order reservation `before` ahead of reservation `after`, from the main worktree.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `cargo-berth` cannot be started.
+    #[must_use]
+    pub fn sequence(&self, before: &str, after: &str, why: &str) -> Output {
+        self.run(
+            self.root(),
+            &["sequence", before, after, "--why", why, "--json"],
+        )
+    }
+
     /// The `board --json` envelope, read from the main worktree.
     ///
     /// # Panics
@@ -944,12 +957,43 @@ pub fn journal_events(root: &Path, operation: &str) -> Vec<Value> {
 ///
 /// Panics when the journal cannot be read or an entry is not JSON.
 #[must_use]
-pub fn read_journal(root: &Path) -> Vec<Value> {
+pub fn read_journal(root: &Path) -> Vec<Value> { read_journal_file(&root.join(JOURNAL_PATH)) }
+
+/// Every event in the journal file at `path`, in recorded order.
+///
+/// A repository with a separate Git directory has its journal outside the working tree.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read or an entry is not JSON.
+#[must_use]
+pub fn read_journal_file(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("journal reads")
+        .lines()
+        .map(decode_journal_entry)
+        .collect()
+}
+
+/// The last event in the journal of the repository at `root`.
+///
+/// Only the last line is decoded, so a fixture can append many events and read each one back.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read, has no entry, or its last entry is not JSON.
+#[must_use]
+pub fn last_journal_event(root: &Path) -> Value {
     fs::read_to_string(root.join(JOURNAL_PATH))
         .expect("journal reads")
         .lines()
-        .map(|line| serde_json::from_str(line).expect("journal entry decodes"))
-        .collect()
+        .next_back()
+        .map(decode_journal_entry)
+        .expect("journal has an entry")
+}
+
+fn decode_journal_entry(line: &str) -> Value {
+    serde_json::from_str(line).expect("journal entry decodes")
 }
 
 /// Each rewrite or bypass marker of the repository at `root` that no `cargo-berth` command settled.
@@ -971,6 +1015,18 @@ pub fn pending_markers(root: &Path) -> Vec<PathBuf> {
                 .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .collect()
+}
+
+/// Make Git refuse each write of `reference` until the test removes the returned lock.
+///
+/// # Panics
+///
+/// Panics when the lock cannot be written.
+#[must_use]
+pub fn lock_reference(root: &Path, reference: &str) -> PathBuf {
+    let lock = format!(".git/{reference}.lock");
+    write_file(root, &lock, "");
+    root.join(lock)
 }
 
 /// Parse `output`'s standard output as JSON.

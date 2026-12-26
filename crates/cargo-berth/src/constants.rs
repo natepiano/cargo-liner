@@ -19,12 +19,16 @@ pub(crate) const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 
 // immediate stop
-/// The summary of `post_tool_use_feedback` for each stop, of the collision block in
-/// `drift_non_incursion_presentation`, and of the board block for outstanding incursions.
+/// The summary of `post_tool_use_feedback` for each stop, of the block for collisions and an
+/// ambiguous attribution in `drift_non_incursion_presentation`, and of the board block for
+/// outstanding incursions.
 pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
     "cargo-berth detected drift that requires an immediate stop.";
 
 // kept work
+/// The first step of each message that asks for a rewrite of commits that can have no kept ref.
+pub(crate) const KEEP_HEAD_STEP: &str =
+    "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit.";
 /// The `--why` value of each `release --keep-work` command that a refusal proposes.
 pub(crate) const KEEP_WORK_REASON: &str = "Keep the saved work";
 /// File in the ledger directory with the judgments and the messages of the kept commits.
@@ -45,7 +49,9 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
      observation proved the branch level with its integration target and nothing uncommitted, so the \
      reservation protected nothing and no later observation could change that";
 
-/// Summary shared by all renderers of deferred retention maintenance.
+/// Summary of a maintenance notice that names a reservation kept open by a refused commit ref.
+pub(crate) const COMMIT_REF_REFUSED_SUMMARY: &str = "Git refused the ref of a reservation commit.";
+/// Summary of each other notice about deferred retention maintenance.
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
 

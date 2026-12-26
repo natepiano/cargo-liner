@@ -24,6 +24,8 @@ pub(crate) use recorded_heads::held_commits;
 pub(crate) use recorded_heads::keep_commits_of_earlier_ends;
 pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
+pub(crate) use recorded_heads::protect_unrecorded_commits;
+pub(crate) use recorded_heads::remove_landed_kept_work;
 pub(crate) use recorded_heads::remove_references;
 pub(crate) use remote_branch_copy::RemoteBranchCopy;
 
@@ -59,9 +61,12 @@ use super::reachability::ResolvedBatchCommitCandidates;
 use super::read;
 use super::read::RepositoryRead;
 use super::read::RetentionRefReader;
+use crate::constants::COMMIT_REF_REFUSED_SUMMARY;
+use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::FullRefName;
+use crate::ledger::LedgerError;
 
 const GIT_MISSING_REFERENCE_EXIT_CODE: i32 = 2;
 pub(super) const GIT_SHOW_REF_COMMAND: &str = "show-ref";
@@ -379,7 +384,7 @@ pub(crate) enum RetentionMaintenance {
     Deferred(Box<DeferredMaintenance>),
 }
 
-/// Keep both refusals until the caller can inspect holders outside the ledger lock.
+/// Keep each refusal until the caller can inspect holders outside the ledger lock.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum DeferredMaintenance {
     Retention(Box<GitLockRefusal>),
@@ -387,18 +392,41 @@ pub(crate) enum DeferredMaintenance {
         references: Vec<String>,
         lock:       Box<GitLockRefusal>,
     },
+    /// One message for each reservation that stays open because Git refused the ref of a commit.
+    CommitRefs(Vec<String>),
     Both {
-        retention: Box<GitLockRefusal>,
-        deletion:  Box<Self>,
+        first: Box<Self>,
+        rest:  Box<Self>,
     },
 }
 
 impl DeferredMaintenance {
-    fn deletion_references(&self) -> &[String] {
+    fn deletion_references(&self) -> Vec<&String> {
         match self {
-            Self::Retention(_) => &[],
-            Self::HeadDeletion { references, .. } => references,
-            Self::Both { deletion, .. } => deletion.deletion_references(),
+            Self::Retention(_) | Self::CommitRefs(_) => Vec::new(),
+            Self::HeadDeletion { references, .. } => references.iter().collect(),
+            Self::Both { first, rest } => {
+                [first.deletion_references(), rest.deletion_references()].concat()
+            },
+        }
+    }
+
+    /// One sentence that names the most important refusal.
+    pub(crate) fn summary(&self) -> &'static str {
+        if self.keeps_a_reservation_open() {
+            COMMIT_REF_REFUSED_SUMMARY
+        } else {
+            RETENTION_MAINTENANCE_DEFERRED_SUMMARY
+        }
+    }
+
+    fn keeps_a_reservation_open(&self) -> bool {
+        match self {
+            Self::Retention(_) | Self::HeadDeletion { .. } => false,
+            Self::CommitRefs(_) => true,
+            Self::Both { first, rest } => {
+                first.keeps_a_reservation_open() || rest.keeps_a_reservation_open()
+            },
         }
     }
 
@@ -410,14 +438,14 @@ impl DeferredMaintenance {
                 "Git refused deletion of the {}: {lock}. The next reconciliation will retry the deletion.",
                 recorded_heads::described(references)
             ),
-            Self::Both {
-                retention,
-                deletion,
-            } => format!(
-                "{}\n{}",
-                retention.maintenance_notice(),
-                deletion.maintenance_notice()
-            ),
+            Self::CommitRefs(messages) => messages.join("\n"),
+            Self::Both { first, rest } => {
+                format!(
+                    "{}\n{}",
+                    first.maintenance_notice(),
+                    rest.maintenance_notice()
+                )
+            },
         }
     }
 }
@@ -433,6 +461,37 @@ impl RetentionMaintenance {
             references,
             lock,
         }))
+    }
+
+    /// Report `first` before the maintenance that this value already has.
+    fn after(self, first: Self) -> Self {
+        match (first, self) {
+            (Self::Completed, only) | (only, Self::Completed) => only,
+            (Self::Deferred(first), Self::Deferred(rest)) => {
+                Self::Deferred(Box::new(DeferredMaintenance::Both { first, rest }))
+            },
+        }
+    }
+
+    /// Add the refused ref of each reservation that thus stays open. This looks for the holders of
+    /// the Git locks, so the caller must not have the ledger lock.
+    pub(crate) fn with_refused_commit_refs(self, refused: &[(ReservationId, LedgerError)]) -> Self {
+        if refused.is_empty() {
+            return self;
+        }
+        let messages = refused
+            .iter()
+            .map(|(reservation_id, error)| {
+                let error = error.to_string();
+                format!(
+                    "{}. Reservation {reservation_id} stays open. The next reconciliation tries again only if a HEAD or a pending rewrite still names the commit. Until then, keep a branch on the commit.",
+                    error.trim_end_matches('.')
+                )
+            })
+            .collect();
+        self.after(Self::Deferred(Box::new(DeferredMaintenance::CommitRefs(
+            messages,
+        ))))
     }
 
     /// Skip a retry when the response already names the same references.
@@ -473,14 +532,17 @@ pub(crate) fn write_kept_work_ref(
     write_retention_ref(repository_root, kept_work_ref_name(reservation_id), tip)
 }
 
-/// Remove the ref written for a failed kept release.
+/// Remove the ref written for a failed kept release. A branch that a symbolic ref names stays.
 pub(crate) fn delete_kept_work_ref(
     repository_root: &Path,
     reservation_id: ReservationId,
     tip: &GitObjectId,
 ) -> Result<(), GitError> {
     let reference = kept_work_ref_name(reservation_id);
-    apply_transaction(repository_root, &format!("delete {reference} {tip}\n"))
+    apply_transaction(
+        repository_root,
+        &format!("option no-deref\ndelete {reference} {tip}\n"),
+    )
 }
 
 /// Create or update a reservation's retention ref.
@@ -585,7 +647,6 @@ impl PreparedRetentionRefTransaction {
         objects: &OperationObjectReader,
         repairs: &[ReservationRetentionRefRepair],
         deletions: &[ReservationId],
-        kept_work_deletions: &[ReservationId],
         resolved_candidates: &ResolvedBatchCommitCandidates,
     ) -> Result<Self, GitError> {
         let mut writes = Vec::new();
@@ -601,13 +662,6 @@ impl PreparedRetentionRefTransaction {
             }
         }
         writes.extend(Self::writes(objects, &unresolved, deletions)?);
-        writes.extend(
-            kept_work_deletions
-                .iter()
-                .map(|id| RetentionRefMutation::Retire {
-                    reference: kept_work_ref_name(*id),
-                }),
-        );
         Self::start(repository_root, writes)
     }
 
@@ -732,15 +786,9 @@ impl PreparedRetentionRefTransaction {
     ) -> Result<RetentionMaintenance, GitError> {
         match self.commit() {
             Ok(()) => Ok(heads.clone()),
-            Err(GitError::LockRefused(lock)) => Ok(match heads {
-                RetentionMaintenance::Completed => RetentionMaintenance::defer_retention(lock),
-                RetentionMaintenance::Deferred(deletion) => {
-                    RetentionMaintenance::Deferred(Box::new(DeferredMaintenance::Both {
-                        retention: lock,
-                        deletion:  deletion.clone(),
-                    }))
-                },
-            }),
+            Err(GitError::LockRefused(lock)) => Ok(heads
+                .clone()
+                .after(RetentionMaintenance::defer_retention(lock))),
             Err(error) => Err(error),
         }
     }
@@ -1105,6 +1153,27 @@ mod tests {
         assert_eq!(
             super::reference_lookup(fixture.root(), &reference)?,
             super::ReferenceLookup::Present(fixture.phase_start_head)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_removal_of_a_kept_ref_keeps_the_branch_that_the_ref_names() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let id = ReservationId::new();
+        let reference = super::kept_work_ref_name(id);
+        let branch = "refs/heads/kept";
+        let tip = &fixture.phase_start_head;
+        fixture.git(&["update-ref", branch, &tip.to_string()])?;
+        fixture.git(&["symbolic-ref", &reference, branch])?;
+
+        super::delete_kept_work_ref(fixture.root(), id, tip)?;
+
+        let git_directory = fixture.root().join(".git");
+        assert!(!git_directory.join(reference).exists());
+        assert_eq!(
+            fs::read_to_string(git_directory.join(branch))?.trim(),
+            tip.to_string()
         );
         Ok(())
     }

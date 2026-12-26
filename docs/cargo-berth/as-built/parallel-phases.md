@@ -74,7 +74,7 @@ Callers:
 
 ### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/verb/release/removed_holder.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
 
-`execute` reconciles first. A bare `release` calls `reconcile_for_release`, which can read the upstream. A `--keep-work` or `--abandon` release calls `reconcile::reconcile`, which reads no remote. If the upstream read for the requested reservation fails, a bare `release` returns `release_target_unread` (exit 8, `reservation_state` `open`), and the reservation stays open. Otherwise `release_reconciled_request` checks in this order:
+`execute` reconciles first. A bare `release` calls `reconcile_for_release`, which can read the upstream. A `--keep-work` or `--abandon` release calls `reconcile::reconcile`, which reads no remote. If the upstream read for the requested reservation fails, a bare `release` returns `release_target_unread` (exit 8, `reservation_state` `open`), and the reservation stays open. Git can refuse the ref of a commit of a reservation that this reconcile did not settle. The command then stops with an error after step 1. Otherwise `release_reconciled_request` checks in this order:
 
 1. If this reconcile settled the id, it answers `Released` with that disposition.
 2. A `--keep-work` or `--abandon` request goes straight to `execute_release` with `AnyRetainedLifecycle` and judges no integration ([rebase-settlement.md](rebase-settlement.md)).

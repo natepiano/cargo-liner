@@ -476,6 +476,19 @@ impl OperationObjectReader {
         )
     }
 
+    /// The first of `commits` that the repository does not have. A failed read names no commit.
+    pub(crate) fn first_missing_commit<'commit>(
+        &self,
+        commits: &[&'commit GitObjectId],
+    ) -> Option<&'commit GitObjectId> {
+        commits.iter().copied().find(|commit| {
+            matches!(
+                self.commit(&commit.to_string()),
+                Err(GitError::MissingCommitExpression { .. })
+            )
+        })
+    }
+
     pub(super) fn commit_availability(
         &self,
         object_ids: &[GitObjectId],

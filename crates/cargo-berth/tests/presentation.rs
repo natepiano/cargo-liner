@@ -6,6 +6,7 @@ use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::deferring_run_scope;
+use cargo_berth_test_support::read_journal;
 
 #[path = "support/presentation_templates.rs"]
 mod presentation_templates;
@@ -370,7 +371,7 @@ fn integration_denial_has_a_one_line_summary_and_complete_detail() -> TestResult
     assert!(integration_hold_line.contains("covered paths: file:src/lib.rs;"));
     assert!(integration_hold_line.contains(&format!("recorded reason: {holder_id};")));
     assert!(integration_hold_line.ends_with(&format!(
-        "recovery: cargo-berth sequence {holder_id} {blocked_id} --why \"{holder_id}\"."
+        "recovery: cargo-berth sequence <first> <then> --why \"{holder_id}\", naming {holder_id} and {blocked_id} in the order they must integrate."
     )));
     let emergency_recovery_line = required_detail_line(
         rendered_block.detail,
@@ -649,12 +650,7 @@ fn holder_section<'detail>(detail: &'detail str, reservation_id: &str) -> TestRe
 }
 
 fn age_only_journal_event(repository_root: &Path) -> TestResult {
-    let journal_path = repository_root.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&journal_path)?;
-    let mut events = journal
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut events = read_journal(repository_root);
     let [event] = events.as_mut_slice() else {
         return Err(failure(format!(
             "expected one first-touch journal event, found {}",
@@ -664,7 +660,7 @@ fn age_only_journal_event(repository_root: &Path) -> TestResult {
     event["at"] = Value::String(STALE_CLAIM_TIME.to_owned());
     let mut serialized = serde_json::to_vec(event)?;
     serialized.push(b'\n');
-    fs::write(journal_path, serialized)?;
+    fs::write(repository_root.join(JOURNAL_PATH), serialized)?;
     let projection_path = repository_root.join(PROJECTION_PATH);
     if projection_path.exists() {
         fs::remove_file(projection_path)?;

@@ -11,6 +11,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Output;
 
+pub use history::remove_loose_object;
+
 use crate::CommandDeadlineExt as _;
 use crate::FixtureCommand as Command;
 use crate::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;

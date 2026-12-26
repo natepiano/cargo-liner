@@ -94,15 +94,44 @@ pub(super) const PARTLY_HELD_COMMIT_BELOW_CLAIM: LedgerTemplate =
 /// commit of `main`. `main` has the file of the second claim.
 pub(super) const REBASED_CLAIMS_WITH_ONE_START: LedgerTemplate =
     template("rebased-claims-with-one-start", |root| {
-        build_phase_repository(root);
-        let [first_claim, second_claim, _] = SEPARATE_CLAIMS;
-        let [first, second] = [first_claim, second_claim].map(|selected| claim(root, selected));
-        let commits = [FIRST_FILE, SECOND_FILE].map(|file| commit_file(root, file));
-        assert_protected_tip(root, &first, CLAIM_SESSION, &commits[0]);
-        assert_protected_tip(root, &second, BUILDER_SESSION, &commits[1]);
+        build_released_claims_with_one_start(root);
         rebase_after_target_commit(root, THIRD_FILE);
         land_file(root, SECOND_FILE);
     });
+
+/// The same claims and commits, but the rebase also added `FOURTH_FILE` to the commit of the second
+/// claim. No claim holds `FOURTH_FILE`. `main` has the file of the second claim.
+pub(super) const REBASED_CLAIMS_WITH_ADDED_FILE: LedgerTemplate =
+    template("rebased-claims-with-added-file", |root| {
+        build_released_claims_with_one_start(root);
+        fs::write(root.join(FOURTH_FILE), "// Work of no claim.\n").expect("write the file");
+        GIT.run(root, ["add", FOURTH_FILE]);
+        GIT.run_without_hooks(root, ["commit", "--quiet", "--fixup", "HEAD"]);
+        rebase_with(
+            root,
+            THIRD_FILE,
+            &[
+                "-c",
+                "sequence.editor=:",
+                "rebase",
+                "--quiet",
+                "-i",
+                "--autosquash",
+                "main",
+            ],
+        );
+        land_file(root, SECOND_FILE);
+    });
+
+/// Two claims with one start released their commits, then two rebases moved both commits, each onto
+/// a new commit of `main`. Each rebase left one marker.
+pub(super) const CLAIMS_REBASED_TWICE: LedgerTemplate = template("claims-rebased-twice", |root| {
+    build_released_claims_with_one_start(root);
+    for file in [THIRD_FILE, FOURTH_FILE] {
+        rebase_after_target_commit(root, file);
+    }
+    assert_eq!(pending_markers(root).len(), 2);
+});
 
 /// One claim started above a commit of `THIRD_FILE` and released its own commit, then a rebase
 /// moved both commits onto a new commit of `main`. `main` has the file of the claim.
@@ -148,6 +177,16 @@ pub(super) fn build_phase_repository(root: &Path) {
     GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
 }
 
+/// Release one commit for each of two claims that have the same start.
+fn build_released_claims_with_one_start(root: &Path) {
+    build_phase_repository(root);
+    let [first_claim, second_claim, _] = SEPARATE_CLAIMS;
+    let [first, second] = [first_claim, second_claim].map(|selected| claim(root, selected));
+    let commits = [FIRST_FILE, SECOND_FILE].map(|file| commit_file(root, file));
+    assert_protected_tip(root, &first, CLAIM_SESSION, &commits[0]);
+    assert_protected_tip(root, &second, BUILDER_SESSION, &commits[1]);
+}
+
 /// Restore `STACKED_CLAIMS`, then release the commit of the second claim.
 fn build_released_stacked_claims(root: &Path) {
     STACKED_CLAIMS.restore_into(root);
@@ -158,13 +197,7 @@ fn build_released_stacked_claims(root: &Path) {
 /// Rebase the `phase` branch with its commits in the opposite order, then check out `main`. The
 /// hooks record the rewrite.
 fn reverse_the_phase_commits(root: &Path) {
-    let rebase = GIT.output_with_environment(
-        root,
-        &["rebase", "--quiet", "-i", "main"],
-        "GIT_SEQUENCE_EDITOR",
-        r#"reverse() { sed '1!G;h;$!d' "$1" > "$1.new" && mv "$1.new" "$1"; }; reverse"#,
-    );
-    assert_success(&rebase);
+    GIT.rebase_in_reverse_order(root, "main");
     let changed = GIT.stdout(root, ["diff", "--name-only", "HEAD~1", "HEAD"]);
     assert_eq!(changed, FIRST_FILE);
     assert_rewrite_is_pending(root);
@@ -174,10 +207,15 @@ fn reverse_the_phase_commits(root: &Path) {
 /// Commit `file` on `main`, rebase the `phase` branch onto it, then check out `main`. The hooks
 /// record the rewrite.
 fn rebase_after_target_commit(root: &Path, file: &str) {
+    rebase_with(root, file, &["rebase", "--quiet", "main"]);
+}
+
+/// Do the steps of [`rebase_after_target_commit`] with the Git `arguments` of the rebase.
+fn rebase_with(root: &Path, file: &str, arguments: &[&str]) {
     GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
     commit_file(root, file);
     GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
-    GIT.run(root, ["rebase", "--quiet", "main"]);
+    GIT.run(root, arguments);
     assert_rewrite_is_pending(root);
     GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
 }
