@@ -1048,18 +1048,38 @@ fn a_refused_ref_keeps_the_marker_of_a_refused_rewrite() {
 }
 
 #[test]
+fn a_refused_ref_leaves_the_next_comparison_for_another_rewrite() {
+    reanchoring::a_refused_ref_leaves_the_next_comparison_for_another_rewrite();
+}
+
+#[test]
+fn a_refused_ref_keeps_the_split_tip_above_the_last_pair() {
+    reanchoring::a_refused_ref_keeps_the_split_tip_above_the_last_pair();
+}
+
+#[test]
 fn a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit() {
     reanchoring::a_rewrite_that_waits_for_its_comparison_keeps_its_new_commit();
 }
 
 #[test]
-fn pending_rewrite_history_cost_during_rebase() {
-    reanchoring::pending_rewrite_history_cost_during_rebase();
+fn a_rebase_skips_rev_list_with_another_active_reservation() {
+    reanchoring::a_rebase_skips_rev_list_with_another_active_reservation();
 }
 
 #[test]
-fn pending_rewrite_history_cost_after_a_refused_ref() {
-    reanchoring::pending_rewrite_history_cost_after_a_refused_ref();
+fn a_rebase_skips_rev_list_with_another_outstanding_reservation() {
+    reanchoring::a_rebase_skips_rev_list_with_another_outstanding_reservation();
+}
+
+#[test]
+fn a_refused_ref_costs_one_rev_list_per_board_with_another_active_reservation() {
+    reanchoring::a_refused_ref_costs_one_rev_list_per_board_with_another_active_reservation();
+}
+
+#[test]
+fn a_refused_ref_costs_one_rev_list_per_board_with_another_outstanding_reservation() {
+    reanchoring::a_refused_ref_costs_one_rev_list_per_board_with_another_outstanding_reservation();
 }
 
 #[test]

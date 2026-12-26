@@ -103,11 +103,8 @@ fn execute_for_target(
             );
         },
         Err(error) => {
-            return gate_error(
-                integrate_request.reservation_id,
-                &repository.context().journal_path(),
-                error,
-            );
+            let journal = repository.context().journal_path();
+            return gate_error(integrate_request.reservation_id, &journal, error);
         },
     };
     let (generation, gate) = match result.decision {
@@ -289,14 +286,18 @@ fn gate_error(reservation_id: ReservationId, path: &Path, error: GateError) -> O
         GateError::CoordinationIdentity(rejection) => {
             OutputEnvelope::integration_rejected(reservation_id, rejection)
         },
-        GateError::ReservationNotEntering(_) | GateError::NoHoldToForce(_) => {
-            OutputEnvelope::invalid_with_recovery(
+        GateError::ReservationNotEntering(..) | GateError::NoHoldToForce(_) => {
+            let output = OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Integrate,
                 &format!(
                     "Integration with journal {}: {error}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the target and holds.",
                     path.display()
                 ),
-            )
+            );
+            if let GateError::ReservationNotEntering(_, maintenance) = error {
+                return output.with_retention_maintenance(&maintenance);
+            }
+            output
         },
         GateError::HookReportedNoIssuingDirectory(_) => OutputEnvelope::invalid_with_recovery(
             CommandVerb::Integrate,
@@ -342,6 +343,7 @@ mod tests {
     use super::ReservationId;
     use super::gate_error;
     use crate::gate::permit::ForcedIntegrationPermitReplayError;
+    use crate::git::RetentionMaintenance;
     use crate::ids::ForcedIntegrationPermitId;
     use crate::reservation::ReservationReplayError;
 
@@ -370,7 +372,7 @@ mod tests {
         let id = ReservationId::new();
         for (error, reason) in [
             (
-                GateError::ReservationNotEntering(id),
+                GateError::ReservationNotEntering(id, RetentionMaintenance::Completed),
                 "is not newly reachable in the proposed target update",
             ),
             (

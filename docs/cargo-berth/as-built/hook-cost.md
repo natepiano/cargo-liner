@@ -299,6 +299,23 @@ Measured for List 6407 and List 6510: a debug build on natedev, one `board` comm
 - Refused ref: on main, the first pass deletes the marker, and the record of the new commit is lost. Now the marker stays, so each later pass judges it again. The programs in turn in one repository gave 336 ms for main and 531 ms now. Without the marker, both programs need the same time. The kept marker thus costs about 200 ms in each pass, until a person removes the lock of the ref.
 - On the second pass of the stopped rebase, the amended commit gets a ref for 8 more reservations in its worktree. `kept_work` compares at most 8 refs per pass. Each comparison starts about 6 Git processes. `KeptCommit::is_due` reuses an `Unproved` result only while the target commit and holder tip stay the same. Each move of either tip makes the comparison due again. A moving target can therefore cause the higher process count to return. In this measurement, the second and third passes used more processes than main. From the fourth pass, the counts matched main.
 
+### The object cache of the rewrite read
+
+`rewrite_ranges` in `git/history.rs` walks the range of each phase separately. After a merge of the target, many ranges have the same commits. Without a cache, the walk decodes each shared commit again for each range, if no commit-graph file has it. The read therefore uses an object cache of 8 MiB (`REWRITE_OBJECT_CACHE_BYTES`), which holds about 10,000 commits. Only this read has the cache, and it ends with the read.
+
+Measured for List 6407 and List 6510: a release build on natedev, one `board` command in a test repository with about 7,000 commits and 100 outstanding reservations. Each cell has the median time of 9 passes and the most memory. Each program ran its 9 passes together, so a change of the machine load can change one program only. In the merged layout, each range has about 350 commits of the target. In the plain layout, each range has only its own commits. "Git only" is the time of the program with the cache when the repository needs Git for its reads.
+
+| Case | Without the cache | With the cache | Git only | Git processes: in process, Git only |
+| --- | --- | --- | --- | --- |
+| Merged, stopped rebase | 636 ms, 38 MiB | 240 ms, 39 MiB | 142 ms | 3, 229 |
+| Merged, refused ref | 756 ms, 36 MiB | 401 ms, 38 MiB | 270 ms | 11, 218 |
+| Plain, stopped rebase | 91 ms, 22 MiB | 88 ms, 22 MiB | 225 ms | 4, 231 |
+| Plain, refused ref | 218 ms, 20 MiB | 225 ms, 21 MiB | 189 ms | 11, 218 |
+
+- The cache helps only when the ranges share commits. The plain layout has no gain.
+- Without a marker, the pass does not call this read. The cache has no effect there.
+- With many merged commits, the route with only Git is still faster, but it starts more than 200 processes. The test repository is a hard case. No real repository was measured.
+
 ## How it works
 
 ### Keyed scope reduction

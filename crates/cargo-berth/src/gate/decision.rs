@@ -280,6 +280,11 @@ pub(crate) fn evaluate_integration(
 pub(super) enum GatePreparationRejection<StandAside> {
     NoGatedUpdate(StandAside),
     Failed(GateError),
+    NotEntering(ReservationId, Box<GateReconciliation>),
+}
+
+impl<StandAside> From<GateTransactionRejection> for GatePreparationRejection<StandAside> {
+    fn from(error: GateTransactionRejection) -> Self { Self::Failed(error.into()) }
 }
 
 /// Select and decide against the same replay before the ledger validates it under lock.
@@ -331,11 +336,7 @@ pub(super) fn evaluate_updates<StandAside>(
                     );
                     let (prepared, operations, decision) = match result {
                         Ok(result) => result,
-                        Err(error) => {
-                            return ReconciliationValidation::Reject(
-                                GatePreparationRejection::Failed(error),
-                            );
-                        },
+                        Err(rejection) => return ReconciliationValidation::Reject(rejection),
                     };
                     let (operations, cover_actors, action) =
                         prepared.into_action(operations, (update.target, decision));
@@ -370,6 +371,10 @@ pub(super) fn evaluate_updates<StandAside>(
             LedgerReconciliationOutcome::Rejected(GatePreparationRejection::NoGatedUpdate(
                 reason,
             )) => Ok(Err(reason)),
+            LedgerReconciliationOutcome::Rejected(GatePreparationRejection::NotEntering(
+                id,
+                prepared,
+            )) => Err(GateError::ReservationNotEntering(id, (*prepared).into())),
             LedgerReconciliationOutcome::Rejected(GatePreparationRejection::Failed(error)) => {
                 Err(error)
             },
@@ -383,14 +388,17 @@ struct GateDecisionContext<'a> {
     identity_validation: &'a CoordinationIdentityValidationContext,
 }
 
-fn prepare_selected_update(
+fn prepare_selected_update<StandAside>(
     observation: &GenerationBoundReconciliation<'_>,
     ledger: &Ledger,
     ledger_repository: RepoInstanceId,
     berth_config: &BerthConfig,
     update: &ProposedTargetMove,
     context: &GateDecisionContext<'_>,
-) -> Result<(GateReconciliation, Vec<JournalOperation>, GateDecision), GateError> {
+) -> Result<
+    (GateReconciliation, Vec<JournalOperation>, GateDecision),
+    GatePreparationRejection<StandAside>,
+> {
     let repository = observation.repository();
     let integration = hook_move_integration(
         repository,
@@ -398,7 +406,7 @@ fn prepare_selected_update(
         context.repository_trunk,
         context.purpose,
     )
-    .map_err(GateError::Git)?;
+    .map_err(GateTransactionRejection::Git)?;
     let prepared = prepare_gate_reconciliation(
         observation,
         ledger,
@@ -415,7 +423,7 @@ fn prepare_selected_update(
         Vec::new()
     } else {
         let newly_reachable = newly_reachable_commits(repository.repository_root(), update)
-            .map_err(GateError::Git)?;
+            .map_err(GateTransactionRejection::Git)?;
         entering_for_purpose(
             &prepared,
             &newly_reachable,
@@ -424,7 +432,7 @@ fn prepare_selected_update(
             context.repository_trunk,
         )
     };
-    let (decision, operations) = decide(
+    let (outcome, operations) = decide(
         repository.repository_root(),
         observation.state().coordination_events(),
         prepared.constraints(),
@@ -433,7 +441,13 @@ fn prepare_selected_update(
         berth_config.gate_mode,
         integration,
     )?;
-    Ok((prepared, operations, decision))
+    match outcome {
+        GateDecisionOutcome::Decided(decision) => Ok((prepared, operations, decision)),
+        GateDecisionOutcome::NotEntering(id) => Err(GatePreparationRejection::NotEntering(
+            id,
+            Box::new(prepared),
+        )),
+    }
 }
 
 /// An empty hold set in the `IntegrationConstraintProjection` cannot cause an ordering violation.
@@ -614,6 +628,11 @@ fn contains_reservation(entering: &[EnteringReservation], reservation_id: Reserv
         .any(|entering_reservation| entering_reservation.reservation_id == reservation_id)
 }
 
+pub(super) enum GateDecisionOutcome {
+    Decided(GateDecision),
+    NotEntering(ReservationId),
+}
+
 pub(super) fn decide(
     repository_root: &Path,
     events: &[JournalEvent],
@@ -622,7 +641,7 @@ pub(super) fn decide(
     gate_purpose: &GatePurpose,
     gate_mode: GateMode,
     integration: HookMoveIntegration,
-) -> Result<(GateDecision, Vec<JournalOperation>), GateTransactionRejection> {
+) -> Result<(GateDecisionOutcome, Vec<JournalOperation>), GateTransactionRejection> {
     let mut violations = Vec::new();
     for entering_reservation in entering {
         let holds = integration_constraint_projection
@@ -655,7 +674,7 @@ pub(super) fn decide(
             entering_work: entering_reservation.entering_work.clone(),
         });
     }
-    match gate_purpose {
+    let (decision, operations) = match gate_purpose {
         GatePurpose::Hook { phase, .. } => decide_hook(
             events,
             integration_constraint_projection.generation,
@@ -664,6 +683,14 @@ pub(super) fn decide(
             *phase,
             integration,
         ),
+        GatePurpose::Integrate { reservation_id, .. }
+            if !contains_reservation(entering, *reservation_id) =>
+        {
+            return Ok((
+                GateDecisionOutcome::NotEntering(*reservation_id),
+                Vec::new(),
+            ));
+        },
         GatePurpose::Integrate {
             reservation_id,
             request,
@@ -672,11 +699,11 @@ pub(super) fn decide(
             integration_constraint_projection.generation,
             *reservation_id,
             request,
-            entering,
             violations,
             gate_mode,
         ),
-    }
+    }?;
+    Ok((GateDecisionOutcome::Decided(decision), operations))
 }
 
 pub(super) fn newly_reachable_commits(
@@ -819,15 +846,9 @@ fn decide_integration(
     generation: ProjectionGeneration,
     reservation_id: ReservationId,
     request: &IntegrationRequest,
-    entering: &[EnteringReservation],
     violations: Vec<IntegrationViolation>,
     gate_mode: GateMode,
 ) -> Result<(GateDecision, Vec<JournalOperation>), GateTransactionRejection> {
-    if !contains_reservation(entering, reservation_id) {
-        return Err(GateTransactionRejection::ReservationNotEntering(
-            reservation_id,
-        ));
-    }
     match request {
         IntegrationRequest::ForceOnce(reason) => {
             let Some(integration_violation) = violations

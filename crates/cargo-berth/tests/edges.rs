@@ -68,6 +68,7 @@ mod edges_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::deferring_run_path;
@@ -965,9 +966,7 @@ fn retain_protected_tip_release(fixture: &RewrittenSuccessorFixture) {
     edges_templates::retain_release(fixture.repository.path(), &fixture.predecessor_id);
 }
 
-fn successor_scale_fixture(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> SuccessorScaleFixture {
+fn successor_scale_fixture(template: LedgerTemplate) -> SuccessorScaleFixture {
     let repository = template.instantiate();
     let successor_heads = serde_json::from_slice(
         &fs::read(repository.path().join(".git/successor-heads.json"))
@@ -980,9 +979,7 @@ fn successor_scale_fixture(
     }
 }
 
-fn predecessor_scale_fixture(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> PredecessorScaleFixture {
+fn predecessor_scale_fixture(template: LedgerTemplate) -> PredecessorScaleFixture {
     let worktrees = tempdir().expect("worktree parent should exist");
     let repository = template.instantiate_with_external_worktrees(worktrees.path());
     PredecessorScaleFixture {
@@ -1557,28 +1554,41 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
     );
 }
 
-/// The merge extent of the predecessor comes from its current branch, so a later commit keeps the
-/// reservation open.
+/// The target lacks the protected tip.
 #[test]
 fn a_release_from_another_worktree_keeps_a_predecessor_with_unlanded_work() {
-    let repo = IntegrationRepository::from_recorded_template(RELEASED_PREDECESSOR);
-    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+    let (repo, predecessor) = predecessor_fixture(RELEASED_PREDECESSOR);
     assert_release_from_successor_keeps(&repo, &predecessor);
+}
 
+/// The predecessor added a commit after its first release attempt. Its merge extent comes from its
+/// current branch, so that commit also keeps the reservation open.
+#[test]
+fn a_release_from_another_worktree_keeps_a_predecessor_with_more_unlanded_work() {
+    let (repo, predecessor) = predecessor_fixture(RELEASED_PREDECESSOR);
     commit_later_predecessor_work(&repo);
     assert_release_from_successor_keeps(&repo, &predecessor);
 }
 
-/// The target has only the protected tip, so the later commit keeps the reservation open until it
-/// lands too.
+/// The target has the protected tip but lacks the later commit, which keeps the reservation open.
 #[test]
-fn a_release_from_another_worktree_keeps_a_predecessor_until_its_later_commit_lands() {
-    let repo = IntegrationRepository::from_recorded_template(PARTLY_LANDED_PREDECESSOR);
-    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+fn a_release_from_another_worktree_keeps_a_predecessor_when_only_the_protected_tip_lands() {
+    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
     assert_release_from_successor_keeps(&repo, &predecessor);
+}
 
+/// The target now has both commits.
+#[test]
+fn a_release_from_another_worktree_succeeds_after_the_later_commit_lands() {
+    let (repo, predecessor) = predecessor_fixture(PARTLY_LANDED_PREDECESSOR);
     repo.merge_by_commit("early-a");
     assert_success(&release_from_successor(&repo, &predecessor));
+}
+
+fn predecessor_fixture(template: LedgerTemplate) -> (IntegrationRepository, ReleasedPredecessor) {
+    let repo = IntegrationRepository::from_recorded_template(template);
+    let predecessor = recorded_history::read(repo.root());
+    (repo, predecessor)
 }
 
 fn release_from_successor(

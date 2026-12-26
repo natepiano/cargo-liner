@@ -450,6 +450,7 @@ pub(crate) fn update_branch_rewrite_markers(
                     std::io::Error::other(error),
                 )
             })?;
+        let previous_count = pending_branch_rewrite.completed_subjects.len();
         for completed_rewrite_subject in &marker.rewrite.completed_subjects {
             if !pending_branch_rewrite
                 .completed_subjects
@@ -459,6 +460,9 @@ pub(crate) fn update_branch_rewrite_markers(
                     .completed_subjects
                     .push(completed_rewrite_subject.clone());
             }
+        }
+        if pending_branch_rewrite.completed_subjects.len() == previous_count {
+            continue;
         }
         let directory = marker.path.parent().ok_or_else(|| {
             LedgerError::io(
@@ -786,6 +790,7 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
     use std::process::Command;
+    use std::time::UNIX_EPOCH;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use tempfile::tempdir;
@@ -991,6 +996,19 @@ mod tests {
             super::update_branch_rewrite_markers(markers)
                 .expect("completed subject should persist");
         }
+        let path = &first_pending_branch_rewrite_markers[0].path;
+        fs::File::open(path)
+            .expect("open the marker")
+            .set_modified(UNIX_EPOCH)
+            .expect("set the marker time");
+        super::update_branch_rewrite_markers(&first_pending_branch_rewrite_markers)
+            .expect("save the same subject again");
+        assert_eq!(
+            fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .expect("read the marker time"),
+            UNIX_EPOCH
+        );
         let merged_pending_branch_rewrite_markers =
             super::pending_branch_rewrite_markers(temp_dir.path())
                 .expect("updated marker should decode");

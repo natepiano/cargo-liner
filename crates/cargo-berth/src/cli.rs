@@ -2650,7 +2650,7 @@ fn reference_transaction_error(directory: &Path, error: &GateError) -> ExitCode 
         },
         GateError::CoordinationIdentity(_)
         | GateError::MultipleGatedReferences(_)
-        | GateError::ReservationNotEntering(_)
+        | GateError::ReservationNotEntering(..)
         | GateError::NoHoldToForce(_)
         | GateError::Transaction(LedgerTransactionError::CorrectableInput(_)) => {
             write_reference_transaction_diagnostic(format_args!(
@@ -2842,6 +2842,7 @@ mod tests {
     use crate::exit::BerthExit;
     use crate::gate::GateError;
     use crate::gate::install::ManagedHookInactivity;
+    use crate::git::RetentionMaintenance;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::LedgerError;
@@ -3137,7 +3138,7 @@ mod tests {
         let root = Path::new("/repo");
         let id = ReservationId::new();
         for (error, reason) in [
-            (GateError::ReservationNotEntering(id), format!("reservation {id} is not newly reachable in the proposed target update")),
+            (GateError::ReservationNotEntering(id, RetentionMaintenance::Completed), format!("reservation {id} is not newly reachable in the proposed target update")),
             (GateError::NoHoldToForce(id), format!("reservation {id} has no integration hold to force")),
             (GateError::MultipleGatedReferences(vec!["refs/heads/main".parse()?, "refs/heads/next".parse()?]), "one transaction would move multiple gated refs (refs/heads/main, refs/heads/next); move them one at a time".to_owned()),
         ] {

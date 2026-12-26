@@ -573,6 +573,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second `release` says the same when HEAD does not contain the protected commit. The
   messages for a file name that is not valid, and for a rebase onto the target of a
   predecessor, also say it (List 6407).
+- If Git refuses the ref of a new commit, `cargo-berth` now saves the finished comparisons.
+  The next command can then compare another reservation for the same target. Before, each
+  command could repeat the same comparison until a person removed the lock. If `integrate`
+  rejects a reservation that does not enter the target update, the message now also names
+  the lock file (List 6407).
+- A command is faster while a rebase is stopped or Git refuses a ref, if many reservations
+  merged the target. In a test repository with 100 reservations, `board` took 240 ms in
+  place of 636 ms (List 6510).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

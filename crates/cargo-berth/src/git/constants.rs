@@ -87,6 +87,9 @@ pub(super) const COMMITS_PER_WORD: usize = 64;
 /// The most commits that one path log names with `^`. The system limits the length of a command
 /// line, so a longer list could stop the log with an error.
 pub(super) const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
+/// Many phases share a merged target. At about 0.8 KiB per commit, 8 MiB holds about 10,000
+/// commits.
+pub(super) const REWRITE_OBJECT_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 // Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SSH_COMMAND_CONFIG_KEY`.
 /// File with the attributes of the user.
