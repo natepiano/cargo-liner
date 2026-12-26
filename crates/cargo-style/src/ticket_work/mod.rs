@@ -1,22 +1,20 @@
 //! Prepare operations on a ticket from inputs supplied by the ticket owner.
 
 mod admin;
-mod checkpoint;
-mod dispatch;
-mod formatting;
 mod gate;
 mod lint_cleanup;
 mod lint_records;
 mod lint_supervision;
 mod migration;
 mod paths;
-mod phase;
 mod pipeline;
 mod proofs;
 mod proposals;
+mod recovery;
 mod renames;
 mod setup;
 mod verify;
+mod widen;
 
 use std::ffi::OsString;
 use std::io;
@@ -26,16 +24,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use self::admin::RuleChange;
-use self::checkpoint::Checkpoint;
-use self::checkpoint::Recovery;
-use self::dispatch::Dispatch;
-use self::dispatch::Widen;
-use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::migration::Duplicates;
 use self::migration::Migration;
 use self::paths::TicketPaths;
-use self::phase::Phase;
 use self::pipeline::Pipeline;
 use self::proposals::Candidates;
 use self::proposals::Completion;
@@ -47,9 +39,10 @@ use self::proposals::Priority;
 use self::proposals::ProposalSites;
 use self::proposals::Ranking;
 use self::proposals::Reopen;
-use self::setup::LineCounts;
+use self::recovery::Recovery;
 use self::verify::VerifyInput;
 use self::verify::VerifyPlan;
+use self::widen::Widen;
 use crate::coverage::TicketCoverage;
 use crate::error_chain;
 use crate::finding_source::FindingSourceFailure;
@@ -70,18 +63,14 @@ pub(crate) const SUBCOMMAND: &str = "ticket-work";
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Request {
     Candidates(Candidates),
-    Checkpoint(Checkpoint),
     Completion(Completion),
     Decisions(Decisions),
-    Dispatch(Dispatch),
     Destinations(Destinations),
     Duplicates(Duplicates),
     Filing(Filing),
     Follow(Follow),
-    Format(FormatCheck),
     GatePlan(Box<GateInput>),
     Migration(Box<Migration>),
-    Phase(Box<Phase>),
     Pipeline(Pipeline),
     ProposalSites(ProposalSites),
     Priority(Priority),
@@ -93,7 +82,6 @@ enum Request {
     RuleChange(Box<RuleChange>),
     TicketCoverage(Box<TicketCoverage>),
     TicketPaths(TicketPaths),
-    LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     VerifyPlan(VerifyInput),
@@ -118,10 +106,10 @@ enum RequestError {
     Status,
     #[error(transparent)]
     Reader(#[from] ReaderRefusal),
-    #[error("{0}")]
-    Format(String),
-    #[error("cannot read formatting inputs")]
-    Read(#[from] io::Error),
+    #[error("cannot write the ticket-work reply")]
+    Write(#[source] io::Error),
+    #[error("cannot start git")]
+    Git(#[source] io::Error),
     #[error("cannot decode the ticket-work request")]
     Decode(#[source] serde_json::Error),
     #[error("cannot write the ticket-work reply")]
@@ -163,18 +151,14 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     }
     match request {
         Request::Candidates(input) => reply(&input.read()?),
-        Request::Checkpoint(input) => reply(&input.next()?),
         Request::Completion(input) => reply(&input.read()?),
         Request::Decisions(input) => reply(&input.approved()),
-        Request::Dispatch(input) => reply(&input.paths()),
         Request::Destinations(input) => reply(&input.locate()?),
         Request::Duplicates(input) => reply(&input.matches()),
         Request::Filing(input) => reply(&input.decisions()),
         Request::Follow(input) => reply(&input.plan()),
-        Request::Format(input) => reply(&input.next()?),
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Migration(input) => reply(&input.plan()),
-        Request::Phase(input) => reply(&input.prepare()),
         Request::Pipeline(input) => reply(&input.check()?),
         Request::ProposalSites(input) => reply(&input.read()?),
         Request::Priority(input) => reply(&input.line()),
@@ -194,7 +178,6 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::RuleChange(input) => reply(&input.plan()),
         Request::TicketCoverage(input) => reply(&input.read()),
         Request::TicketPaths(input) => reply(&input.read()),
-        Request::LineCounts(input) => reply(&input.read()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
         Request::VerifyPlan(input) => reply(&VerifyPlan::read(&input)?),

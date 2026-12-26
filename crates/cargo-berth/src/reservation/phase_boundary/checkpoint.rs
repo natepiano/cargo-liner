@@ -17,14 +17,19 @@ use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRangeIntersection;
 use crate::git::CheckpointRefusal;
+use crate::git::CommitPaths;
 use crate::git::ForeignCheckpointWork;
+use crate::git::GitError;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
 use crate::git::LocalTargetUpstream;
 use crate::git::OpenCheckpointOwner;
+use crate::git::PathDifferences;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
+use crate::git::ReplayedChange;
 use crate::git::RepositorySnapshot;
 use crate::git::UnownedCheckpointPath;
+use crate::git::UnprovedEndedWork;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -33,6 +38,7 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
+use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::reservation;
@@ -68,11 +74,30 @@ pub(crate) struct ProvedCheckpoint {
     pub(super) path_case:        PathCase,
 }
 
+/// The commits that a second release examines.
+#[derive(Clone, Copy)]
+pub(crate) struct LaterCommits<'commit> {
+    pub(crate) protected_tip: &'commit GitObjectId,
+    pub(crate) head:          &'commit GitObjectId,
+    pub(crate) target:        &'commit GitObjectId,
+    pub(crate) tip_state:     ProtectedTipState,
+}
+
+/// Whether a second release can move the protected tip to later commits.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ProtectedTipState {
+    /// The target does not have the work of the tip, or the tip protects no work.
+    Movable,
+    /// The target has the work of the tip, so the tip stays.
+    Landed,
+}
+
 /// What a second release does with the commits after the protected checkpoint.
 pub(crate) enum LaterCheckpoint {
     /// The new checkpoint protects these commits.
     Moves(ProvedCheckpoint),
-    /// Another reservation can own one of these commits, or none of them changes a file.
+    /// The tip is `ProtectedTipState::Landed`, another reservation can own one of these commits,
+    /// or none of them changes a file.
     Stays {
         unprotected_files: UnprotectedLaterFiles,
     },
@@ -359,8 +384,13 @@ impl<'claim> OutsideClaimWork<'claim> {
                     .collect(),
                 Self::Ended(claims) => claims
                     .iter()
-                    .filter(|ended_claim| !ended_work_is_on(repository, ended_claim, target))
-                    .map(|ended_claim| BlockingCheckpointClaim::Ended(ended_claim.reservation.id()))
+                    .filter_map(|ended_claim| {
+                        let unproved = prove_ended_work(repository, ended_claim, target).err()?;
+                        Some(BlockingCheckpointClaim::Ended(
+                            ended_claim.reservation.id(),
+                            unproved,
+                        ))
+                    })
                     .collect(),
             };
         }
@@ -368,22 +398,22 @@ impl<'claim> OutsideClaimWork<'claim> {
     }
 }
 
-/// Whether the work of `ended_claim` is on `target`, the target of another reservation.
+/// Prove that the work of `ended_claim` is on `target`, the target of another reservation.
 ///
 /// The claim can have a different target, so its `release_disposition` alone does not prove this.
 /// The commit that recorded the landing is the proof when there is one. If not, the saved commit of
-/// the claim is the proof, and `saved_work_is_on` accepts its squash or rebase. A claim without a
+/// the claim is the proof, and `prove_saved_work` accepts its squash or rebase. A claim without a
 /// saved commit has no proof.
 ///
 /// Each other commit that berth recorded for the claim must have no more work. These commits are
 /// the protected checkpoint, the last HEAD and the tip of the left claim branch. The last HEAD can
 /// also hold later commits of another unit. Thus only the files of the claim count, and
 /// `Reservation::paths_after_saved_commit` accepts a squash or a rebase.
-pub(super) fn ended_work_is_on(
+pub(super) fn prove_ended_work(
     repository: &RepositorySnapshot,
     ended_claim: &EndedClaim<'_>,
     target: &GitObjectId,
-) -> bool {
+) -> Result<(), UnprovedEndedWork> {
     let reservation = ended_claim.reservation;
     let checkpoint = match reservation.protected_checkpoint() {
         RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
@@ -407,65 +437,122 @@ pub(super) fn ended_work_is_on(
         | ReleaseDisposition::Abandoned(_)
         | ReleaseDisposition::RetiredOrphan(_) => (None, recorded),
     };
-    let repository_root = repository.repository_root();
-    let landed = match (landing, saved) {
-        (Some(landing), _) => matches!(
-            git::reachability(repository_root, landing, target),
-            Ok(Reachability::Ancestor)
-        ),
-        (None, Some(saved)) => saved_work_is_on(repository_root, reservation, saved, target),
-        (None, None) => false,
+    match (landing, saved) {
+        (Some(landing), _) => prove_landing(repository, landing, target)?,
+        (None, Some(saved)) => prove_saved_work(
+            repository,
+            reservation.phase_start_head(),
+            &reservation.landing_scopes(),
+            saved,
+            target,
+        )?,
+        (None, None) => return Err(UnprovedEndedWork::NoRecordedCommit),
+    }
+    let Some(saved) = saved else {
+        return Ok(());
     };
-    landed
-        && saved.is_none_or(|saved| {
-            [checkpoint, last_head, left_tip]
-                .into_iter()
-                .flatten()
-                .filter(|commit| *commit != saved)
-                .all(|commit| {
-                    reservation
-                        .paths_after_saved_commit(repository, saved, target, commit)
-                        .is_ok_and(|paths| paths.is_empty())
-                })
+    [checkpoint, last_head, left_tip]
+        .into_iter()
+        .flatten()
+        .filter(|commit| *commit != saved)
+        .try_for_each(|commit| {
+            match reservation.paths_after_saved_commit(repository, saved, target, commit) {
+                Ok(paths) if paths.is_empty() => Ok(()),
+                Ok(_) => Err(UnprovedEndedWork::NotOnTarget),
+                Err(diagnostic) => Err(unread_ended_work(repository, &[commit, saved], diagnostic)),
+            }
         })
 }
 
-/// Whether `target` has the work of `saved`, or had it in an earlier commit.
+/// Prove that `target` reaches `landing`, the commit that recorded the landing of a claim.
+fn prove_landing(
+    repository: &RepositorySnapshot,
+    landing: &GitObjectId,
+    target: &GitObjectId,
+) -> Result<(), UnprovedEndedWork> {
+    let diagnostic = match git::reachability(repository.repository_root(), landing, target) {
+        Ok(Reachability::Ancestor) => return Ok(()),
+        Ok(Reachability::NotAncestor) => return Err(UnprovedEndedWork::NotOnTarget),
+        Ok(Reachability::ObjectUnknown) => no_comparison_result(landing, target),
+        Err(error) => error.to_string(),
+    };
+    Err(unread_ended_work(repository, &[landing], diagnostic))
+}
+
+/// Prove that `target` has the work of `saved`, or had it in an earlier commit.
 ///
 /// A later edit on the target can change the same lines, so the earlier commit is also a proof.
-fn saved_work_is_on(
-    repository_root: &Path,
-    reservation: &Reservation,
+fn prove_saved_work(
+    repository: &RepositorySnapshot,
+    phase_start_head: &ProtectedPhaseStartHead,
+    landing_scopes: &ReservationScopeSet,
     saved: &GitObjectId,
     target: &GitObjectId,
-) -> bool {
-    let phase_start_head = reservation.phase_start_head();
-    let landing_scopes = reservation.landing_scopes();
+) -> Result<(), UnprovedEndedWork> {
+    let repository_root = repository.repository_root();
     let protected_tip = ProtectedReservationTip::from(saved.clone());
-    let is_on = |trunk: &GitObjectId| {
-        matches!(
-            reservation::integration_status(
-                repository_root,
-                phase_start_head,
-                &landing_scopes,
-                &protected_tip,
-                trunk,
-                PriorIntegrationStatus::Unproven,
-            ),
-            Ok(IntegrationEvidenceStatus::Integrated { .. })
-        )
+    let prove_on = |trunk: &GitObjectId| {
+        let diagnostic = match reservation::integration_status(
+            repository_root,
+            phase_start_head,
+            landing_scopes,
+            &protected_tip,
+            trunk,
+            PriorIntegrationStatus::Unproven,
+        ) {
+            Ok(IntegrationEvidenceStatus::Integrated { .. }) => return Ok(()),
+            Ok(
+                IntegrationEvidenceStatus::NotIntegrated
+                | IntegrationEvidenceStatus::TrunkRewritten,
+            ) => return Err(UnprovedEndedWork::NotOnTarget),
+            Ok(IntegrationEvidenceStatus::ObjectUnknown) => no_comparison_result(saved, trunk),
+            Err(error) => error.to_string(),
+        };
+        Err(unread_ended_work(
+            repository,
+            &[saved, phase_start_head.as_ref()],
+            diagnostic,
+        ))
     };
-    is_on(target)
-        || matches!(
-            git::discover_historical_integration_candidate(
-                repository_root,
-                phase_start_head.as_ref(),
-                &landing_scopes,
-                saved,
-                target,
-                &PhaseStartTargetFirstParentHistories::default(),
-            ),
-            HistoricalIntegrationCandidateDiscovery::Nominated(commit) if is_on(&commit)
+    let Err(unproved) = prove_on(target) else {
+        return Ok(());
+    };
+    match git::discover_historical_integration_candidate(
+        repository_root,
+        phase_start_head.as_ref(),
+        landing_scopes,
+        saved,
+        target,
+        &PhaseStartTargetFirstParentHistories::default(),
+    ) {
+        HistoricalIntegrationCandidateDiscovery::Nominated(commit) => {
+            prove_on(&commit).map_err(|earlier| unproved.or(earlier))
+        },
+        HistoricalIntegrationCandidateDiscovery::NoMatch => Err(unproved),
+        HistoricalIntegrationCandidateDiscovery::Unavailable => {
+            Err(unproved.or(UnprovedEndedWork::GitFailed(format!(
+                "the search for {saved} in the earlier commits of {target} gave no result"
+            ))))
+        },
+    }
+}
+
+fn no_comparison_result(commit: &GitObjectId, target: &GitObjectId) -> String {
+    format!("the comparison of {commit} with {target} gave no result")
+}
+
+/// Why Git could not compare `commits` with a target: a missing one, or `diagnostic`.
+fn unread_ended_work(
+    repository: &RepositorySnapshot,
+    commits: &[&GitObjectId],
+    diagnostic: String,
+) -> UnprovedEndedWork {
+    repository
+        .object_reader()
+        .first_missing_commit(commits)
+        .map_or_else(
+            || UnprovedEndedWork::GitFailed(diagnostic),
+            |commit| UnprovedEndedWork::MissingCommit(commit.clone()),
         )
 }
 
@@ -589,6 +676,7 @@ fn prove_checkpoint_tip(
         later.first().copied(),
         head,
         history.target,
+        *path_case,
     )?;
     let range = PhaseCheckpointRange {
         start: &range_start,
@@ -693,7 +781,7 @@ fn shared_recorded_work(
             continue;
         }
         if let Some(shared) = work.shared_with(repository_root, claim, range, target)? {
-            findings.push(shared.finding(claim, checkpoint_range, repository_root, target));
+            findings.push(shared.finding(claim, checkpoint_range));
         }
     }
     Ok(findings)
@@ -706,6 +794,7 @@ fn select_checkout_range(
     later: Option<&Reservation>,
     head: &GitObjectId,
     target: &GitObjectId,
+    path_case: PathCase,
 ) -> Result<(GitObjectId, GitObjectId), CheckpointRefusal> {
     let start = observed_claim_head(group.reservation);
     let claim_start = group.reservation.reanchored_claim_head().unwrap_or(start);
@@ -725,7 +814,53 @@ fn select_checkout_range(
             ),
         ));
     }
-    split_shared_start(repository, group, shared_start, claim_start, head, target)
+    match split_shared_start(
+        repository,
+        group,
+        shared_start,
+        claim_start,
+        head,
+        target,
+        path_case,
+    )? {
+        SharedStartSplit::PendingWork { start, tip } => Ok((start, tip)),
+        SharedStartSplit::NoPendingWork { landed } => {
+            let tip = last_landed_work(
+                repository.repository_root(),
+                group,
+                claim_start,
+                landed,
+                path_case,
+            )?;
+            Ok((claim_start.clone(), tip))
+        },
+    }
+}
+
+/// Find the last commit of the group after `start` through `landed`, or return `start`.
+///
+/// The target reaches `landed`, so these commits need no proof of an owner. A path that no scope
+/// can hold is not a file of the group.
+fn last_landed_work(
+    repository_root: &Path,
+    group: &PhaseGroup<'_>,
+    start: &GitObjectId,
+    landed: GitObjectId,
+    path_case: PathCase,
+) -> Result<GitObjectId, CheckpointRefusal> {
+    if landed == *start {
+        return Ok(landed);
+    }
+    let commits = git::first_parent_commit_paths(repository_root, start, &landed, &[])?;
+    Ok(commits
+        .into_iter()
+        .rfind(|commit| {
+            commit
+                .paths
+                .iter()
+                .any(|path| file_scope(path).is_ok_and(|scope| group.owns_scope(&scope, path_case)))
+        })
+        .map_or_else(|| start.clone(), |commit| commit.id))
 }
 
 /// The claims of the worktree outside the group that bound a checkpoint range.
@@ -841,14 +976,31 @@ fn sibling_activity(
     }
 }
 
+/// The work of one claim in the range that it shares with claims of the same start.
+enum SharedStartSplit {
+    /// The range of the claim's commits that the target does not reach.
+    PendingWork {
+        start: GitObjectId,
+        tip:   GitObjectId,
+    },
+    /// The target reaches each commit of the claim, or the claim has no commit.
+    NoPendingWork {
+        /// The last first-parent commit that the target reaches, or the start of the range.
+        landed: GitObjectId,
+    },
+}
+
 /// Split the range of claims with one start by the scopes each commit touches.
 ///
 /// Commits that the target reaches are not phase work, and `CommitPaths::phase_work` leaves out
-/// what a merge of the target brought. Each other commit must fit the scope of one claim, and it is
-/// work of each claim that holds a file it changes. Between `reservation` and each sibling, the
-/// commits of only the earlier claim must come before those of only the later claim.
-/// With an earlier sibling, the range of `reservation` starts before its first commit. With a later
-/// sibling, the range ends at its last commit. Return the start and the tip of that range.
+/// commits without a file and what a merge of the target brought. Each other commit must fit the
+/// scope of one claim, and it is work of each claim that holds a file it changes. Between
+/// `reservation` and each sibling, the commits of only the earlier claim must come before those of
+/// only the later claim. The range of `reservation` ends at its last commit, before the next commit
+/// of only a sibling. With an earlier sibling, the range starts before its first commit.
+///
+/// A second release starts at the protected tip, so it checks the order only for the commits after
+/// that tip.
 fn split_shared_start(
     repository: &RepositorySnapshot,
     group: &PhaseGroup<'_>,
@@ -856,60 +1008,24 @@ fn split_shared_start(
     start: &GitObjectId,
     head: &GitObjectId,
     target: &GitObjectId,
-) -> Result<(GitObjectId, GitObjectId), CheckpointRefusal> {
+    path_case: PathCase,
+) -> Result<SharedStartSplit, CheckpointRefusal> {
     let reservation = group.reservation;
     let ordered_siblings = order_siblings(reservation, siblings, start)?;
-    let path_case = read_checkpoint_path_case(repository)?;
-    let commits =
-        git::first_parent_commit_paths(repository.repository_root(), start, head, &[target])?
-            .into_iter()
-            .filter_map(|commit| commit.phase_work(repository, target).transpose())
-            .collect::<Result<Vec<_>, _>>()?;
-    let mut owners = Vec::new();
-    let mut unowned_paths = Vec::new();
-    let mut unassigned = None;
-    for commit in &commits {
-        let scopes = commit
-            .paths
-            .iter()
-            .map(|path| file_scope(path))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(commit_owners) = commit_owners(group, siblings, &scopes, path_case) {
-            owners.push(commit_owners);
-            continue;
-        }
-        unassigned.get_or_insert(&commit.id);
-        unowned_paths.extend(scopes.into_iter().filter_map(|scope| {
-            let holder = siblings
-                .iter()
-                .find(|sibling| owns_scope(sibling, &scope, path_case));
-            match holder {
-                Some(sibling) => Some(UnownedCheckpointPath::protected_by(
-                    sibling.id(),
-                    &commit.id,
-                    scope.path,
-                )),
-                None if !group.owns_scope(&scope, path_case) => {
-                    Some(commit.unheld_path(scope.path))
-                },
-                None => None,
-            }
-        }));
-    }
-    CheckpointRefusal::check_ownership(unowned_paths, Vec::new())?;
-    if let Some(commit) = unassigned {
-        let siblings = siblings
-            .iter()
-            .map(|sibling| sibling.id().to_string())
-            .collect::<Vec<_>>()
-            .join(" and ");
-        return Err(CheckpointEvidenceStep::ClaimBoundary.refusal(
-            commit,
-            format_args!(
-                "the changed paths do not identify one owner between this reservation and {siblings}"
-            ),
-        ));
-    }
+    // No commit is before a root commit, so its boundary is `start`.
+    let boundary = |commit: Option<&CommitPaths>| {
+        commit
+            .map_or(head, |commit| commit.first_parent().unwrap_or(start))
+            .clone()
+    };
+    let pending =
+        git::first_parent_commit_paths(repository.repository_root(), start, head, &[target])?;
+    let landed = boundary(pending.first());
+    let commits = pending
+        .into_iter()
+        .filter_map(|commit| commit.phase_work(repository, target).transpose())
+        .collect::<Result<Vec<_>, _>>()?;
+    let owners = read_commit_owners(group, siblings, &commits, path_case)?;
     for &(sibling, sibling_claim_order) in &ordered_siblings {
         let Some(blocking) = interleaved_commit(&owners, reservation, sibling, sibling_claim_order)
         else {
@@ -930,33 +1046,75 @@ fn split_shared_start(
             }],
         )?;
     }
-    // No commit is before a root commit, so its boundary is `start`.
-    let boundary_before = |index: usize| {
-        commits
-            .get(index)
-            .map_or(head, |commit| commit.first_parent().unwrap_or(start))
-            .clone()
-    };
     let protects = |commit_owners: &CommitOwners| commit_owners.include(reservation.id());
-    let has_sibling = |expected: SiblingClaimOrder| {
-        ordered_siblings
-            .iter()
-            .any(|&(_, sibling_claim_order)| sibling_claim_order == expected)
+    let (Some(first_own), Some(last_own)) = (
+        owners.iter().position(protects),
+        owners.iter().rposition(protects),
+    ) else {
+        return Ok(SharedStartSplit::NoPendingWork { landed });
     };
-    let tip = if has_sibling(SiblingClaimOrder::Later) {
-        boundary_before(owners.iter().rposition(protects).map_or(0, |last| last + 1))
-    } else {
-        head.clone()
-    };
-    let range_start = if has_sibling(SiblingClaimOrder::Earlier) {
-        owners
-            .iter()
-            .position(protects)
-            .map_or_else(|| tip.clone(), boundary_before)
+    let has_earlier_sibling = ordered_siblings
+        .iter()
+        .any(|&(_, sibling_claim_order)| sibling_claim_order == SiblingClaimOrder::Earlier);
+    let range_start = if has_earlier_sibling {
+        boundary(commits.get(first_own))
     } else {
         start.clone()
     };
-    Ok((range_start, tip))
+    Ok(SharedStartSplit::PendingWork {
+        start: range_start,
+        tip:   boundary(commits.get(last_own + 1)),
+    })
+}
+
+/// Name the claims that protect each of `commits`.
+///
+/// The refusal has one finding for each sibling that holds a path of a commit without an owner.
+fn read_commit_owners(
+    group: &PhaseGroup<'_>,
+    siblings: &[&Reservation],
+    commits: &[CommitPaths],
+    path_case: PathCase,
+) -> Result<Vec<CommitOwners>, CheckpointRefusal> {
+    let mut owners = Vec::with_capacity(commits.len());
+    let mut unowned_paths = Vec::new();
+    for commit in commits {
+        // Only a merge with a commit that the target does not reach stays listed without a file.
+        if commit.paths.is_empty() {
+            return Err(CheckpointEvidenceStep::MergeWithoutFiles.refusal(
+                &commit.id,
+                "the merge changes no file, so its files do not show its owner",
+            ));
+        }
+        let scopes = commit
+            .paths
+            .iter()
+            .map(|path| file_scope(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(commit_owners) = commit_owners(group, siblings, &scopes, path_case) {
+            owners.push(commit_owners);
+            continue;
+        }
+        for scope in scopes {
+            let mut findings = siblings
+                .iter()
+                .filter(|sibling| owns_scope(sibling, &scope, path_case))
+                .map(|sibling| {
+                    UnownedCheckpointPath::protected_by(
+                        sibling.id(),
+                        &commit.id,
+                        scope.path.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if findings.is_empty() && !group.owns_scope(&scope, path_case) {
+                findings.push(commit.unheld_path(scope.path));
+            }
+            unowned_paths.extend(findings);
+        }
+    }
+    CheckpointRefusal::check_ownership(unowned_paths, Vec::new())?;
+    Ok(owners)
 }
 
 /// Give each sibling its `SiblingClaimOrder`.
@@ -1033,7 +1191,7 @@ fn commit_owners(
             .iter()
             .all(|scope| owns_scope(sibling, scope, path_case))
     };
-    if scopes.is_empty() || !(scopes.iter().all(ours) || siblings.iter().any(fits_sibling)) {
+    if !(scopes.iter().all(ours) || siblings.iter().any(fits_sibling)) {
         return None;
     }
     let touches_sibling = |sibling: &&&Reservation| {
@@ -1147,19 +1305,24 @@ pub(crate) fn prove_later_claim_bounds_suffix(
 
 /// Select the checkpoint of a second release, from `protected_tip` through `head`.
 ///
-/// A commit is work of `reservation` unless a boundary shows that it can be work of another claim.
-/// A claim of another worktree that only holds a changed file does not stop the move, because it
-/// did not make the commit. A file that `reservation` does not hold is accepted only when no other
-/// claim of this worktree can own it.
+/// A tip in `ProtectedTipState::Landed` stays. A commit is work of `reservation` unless a boundary
+/// shows that it can be work of another claim. A claim of another worktree that only holds a
+/// changed file does not stop the move, because it did not make the commit. A file that
+/// `reservation` does not hold is accepted only when no other claim of this worktree can own it, or
+/// when a claim with the same start holds it.
 pub(crate) fn later_checkpoint(
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
-    protected_tip: &GitObjectId,
-    head: &GitObjectId,
-    target: &GitObjectId,
+    later_commits: LaterCommits<'_>,
     repository_trunk: &IntegrationTarget,
 ) -> Result<LaterCheckpoint, CheckpointRefusal> {
+    let LaterCommits {
+        protected_tip,
+        head,
+        target,
+        tip_state,
+    } = later_commits;
     let history = CheckpointLandedHistory::read(repository, target, repository_trunk);
     let PhaseWork { off_line, files } =
         PhaseWork::read(repository, protected_tip, head, &history.tips())?;
@@ -1171,15 +1334,11 @@ pub(crate) fn later_checkpoint(
                 && sibling_activity(repository, other, reservation) == SiblingActivity::Live
         })
         .collect();
-    let sibling_holds = |scope: &ReservationScope| {
-        siblings
-            .iter()
-            .any(|sibling| overlaps_scope(sibling, scope, path_case))
+    let later_range = PhaseCheckpointRange {
+        start:        protected_tip,
+        tip:          head,
+        shared_start: &[],
     };
-    let unreserved: Vec<_> = files
-        .iter()
-        .filter(|scope| !owns_scope(reservation, scope, path_case))
-        .collect();
     let stays = || LaterCheckpoint::Stays {
         unprotected_files: UnprotectedLaterFiles::read(
             repository.repository_root(),
@@ -1188,28 +1347,35 @@ pub(crate) fn later_checkpoint(
                 other.actor().worktree != reservation.actor().worktree
                     && !matches!(other.lifecycle(), ReservationLifecycle::Released { .. })
             }),
-            PhaseCheckpointRange {
-                start:        protected_tip,
-                tip:          head,
-                shared_start: &[],
-            },
+            later_range,
             target,
             files.clone(),
             path_case,
         ),
     };
-    if files.is_empty()
-        || off_line.is_some()
-        || files.iter().any(sibling_holds)
-        || !unreserved.is_empty() && !siblings.is_empty()
-    {
+    if tip_state == ProtectedTipState::Landed || files.is_empty() || off_line.is_some() {
         return Ok(stays());
     }
+    let Some(OwnLaterWork {
+        tip,
+        unreserved_paths,
+    }) = own_later_work(
+        repository,
+        reservation,
+        &siblings,
+        later_range,
+        &files,
+        &history,
+        path_case,
+    )?
+    else {
+        return Ok(stays());
+    };
     // An unreserved file has no scope that shows its owner, so each foreign claim counts.
     let foreign = reservations.iter().filter(|other| {
         let released = matches!(other.lifecycle(), ReservationLifecycle::Released { .. });
         other.actor().worktree != reservation.actor().worktree
-            && if unreserved.is_empty() {
+            && if unreserved_paths.is_empty() {
                 !released
                     && other
                         .scopes()
@@ -1225,21 +1391,97 @@ pub(crate) fn later_checkpoint(
         reservation,
         foreign,
         protected_tip,
-        head,
+        &tip,
         &history,
         CheckpointRange::Resnapshot,
     )?;
     if !foreign_work.is_empty() {
         return Ok(stays());
     }
-    let paths = unreserved
-        .into_iter()
-        .map(|scope| scope.path.clone())
-        .collect();
     Ok(LaterCheckpoint::Moves(ProvedCheckpoint {
-        tip: head.clone(),
-        unreserved_files: with_other_holders(reservations, reservation, paths, path_case),
+        tip,
+        unreserved_files: with_other_holders(
+            reservations,
+            reservation,
+            unreserved_paths,
+            path_case,
+        ),
         path_case,
+    }))
+}
+
+/// The commits after a protected tip that are work of the reservation.
+struct OwnLaterWork {
+    tip:              GitObjectId,
+    /// The changed files that the reservation does not hold.
+    unreserved_paths: Vec<ReservationScopePath>,
+}
+
+/// Select the commits of `range` that the checkpoint of `reservation` can protect.
+///
+/// `files` are the changed files of `range`. When a claim with the same start holds one of them,
+/// `split_shared_start` gives the last commit of `reservation`. Return `None` when `range` has no
+/// such commit, or when another claim of `siblings` can own a commit.
+fn own_later_work(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+    siblings: &[&Reservation],
+    range: PhaseCheckpointRange<'_>,
+    files: &[ReservationScope],
+    history: &CheckpointLandedHistory<'_>,
+    path_case: PathCase,
+) -> Result<Option<OwnLaterWork>, CheckpointRefusal> {
+    let unreserved_paths = |files: &[ReservationScope]| {
+        files
+            .iter()
+            .filter(|scope| !owns_scope(reservation, scope, path_case))
+            .map(|scope| scope.path.clone())
+            .collect::<Vec<_>>()
+    };
+    let holders: Vec<_> = siblings
+        .iter()
+        .copied()
+        .filter(|sibling| {
+            files
+                .iter()
+                .any(|scope| overlaps_scope(sibling, scope, path_case))
+        })
+        .collect();
+    if holders.is_empty() {
+        let unreserved_paths = unreserved_paths(files);
+        return Ok(
+            (unreserved_paths.is_empty() || siblings.is_empty()).then(|| OwnLaterWork {
+                tip: range.tip.clone(),
+                unreserved_paths,
+            }),
+        );
+    }
+    let claim_head = observed_claim_head(reservation);
+    if holders.iter().any(|holder| {
+        matches!(holder.lifecycle(), ReservationLifecycle::Released { .. })
+            || observed_claim_head(holder) != claim_head
+    }) {
+        return Ok(None);
+    }
+    let (start, tip) = match split_shared_start(
+        repository,
+        &PhaseGroup::alone(reservation),
+        &holders,
+        range.start,
+        range.tip,
+        history.target,
+        path_case,
+    ) {
+        Ok(SharedStartSplit::PendingWork { start, tip }) => (start, tip),
+        Ok(SharedStartSplit::NoPendingWork { .. }) | Err(CheckpointRefusal::Ownership { .. }) => {
+            return Ok(None);
+        },
+        Err(refusal) => return Err(refusal),
+    };
+    let own_work = PhaseWork::read(repository, &start, &tip, &history.tips())?;
+    Ok(Some(OwnLaterWork {
+        tip,
+        unreserved_paths: unreserved_paths(&own_work.files),
     }))
 }
 
@@ -1465,12 +1707,7 @@ fn foreign_checkpoint_work<'claim>(
     let mut conflicts = Vec::new();
     for claim in claims {
         if let Some(shared) = comparison.intersection(claim)? {
-            conflicts.push(shared.finding(
-                claim,
-                checkpoint_range,
-                repository.repository_root(),
-                history.target,
-            ));
+            conflicts.push(shared.finding(claim, checkpoint_range));
             if matches!(checkpoint_range, CheckpointRange::Resnapshot) {
                 break;
             }
@@ -1545,20 +1782,22 @@ impl ForeignCheckpointComparison<'_> {
                     claim.worktree_root(),
                     claim.id()
                 );
-                if observed.liveness != WorktreeLiveness::Unknown {
-                    return Err(CheckpointRefusal::unresolved_holder_head(&subject));
-                }
-                if matches!(self.checkpoint_range, CheckpointRange::Resnapshot) {
-                    return Err(
-                        CheckpointEvidenceStep::HolderHead.refusal(subject, UNKNOWN_IDENTITY)
-                    );
-                }
+                let cause = match (observed.liveness, self.checkpoint_range) {
+                    (WorktreeLiveness::Live, CheckpointRange::First(_)) => UNRESOLVED_HEAD,
+                    (WorktreeLiveness::Unknown, CheckpointRange::First(_)) => UNKNOWN_IDENTITY,
+                    (WorktreeLiveness::Unknown, CheckpointRange::Resnapshot) => {
+                        return Err(
+                            CheckpointEvidenceStep::HolderHead.refusal(subject, UNKNOWN_IDENTITY)
+                        );
+                    },
+                    _ => return Err(CheckpointRefusal::unresolved_holder_head(&subject)),
+                };
                 return self
                     .prove_no_reserved_path_changed(claim)
                     .map(|()| None)
                     .map_err(|reason| {
                         CheckpointEvidenceStep::UnknownHolderPaths
-                            .refusal(subject, unknown_holder_diagnostic(&reason))
+                            .refusal(subject, unknown_holder_diagnostic(cause, &reason))
                     });
             },
         };
@@ -1610,18 +1849,18 @@ impl ForeignCheckpointComparison<'_> {
 
 impl CheckpointRefusal {
     pub(crate) fn unresolved_holder_head(subject: &str) -> Self {
-        CheckpointEvidenceStep::HolderHead
-            .refusal(subject, "the worktree registry has no resolved HEAD")
+        CheckpointEvidenceStep::HolderHead.refusal(subject, UNRESOLVED_HEAD)
     }
 }
 
+const UNRESOLVED_HEAD: &str = "the worktree registry has no resolved HEAD";
 const UNKNOWN_IDENTITY: &str = "cannot verify the worktree identity";
 
-fn unknown_holder_diagnostic(reason: &CheckpointRefusal) -> String {
-    let cause = match reason {
+fn unknown_holder_diagnostic(cause: &str, reason: &CheckpointRefusal) -> String {
+    let detail = match reason {
         CheckpointRefusal::Ownership { unowned_paths, .. } => {
             let Some(first) = unowned_paths.first() else {
-                return UNKNOWN_IDENTITY.to_owned();
+                return cause.to_owned();
             };
             format!(
                 "Commit {} changes {:?}. The holder's reservation protects this path. Restore cargo-berth access to the holder's worktree. Or, with the holder's agreement, remove changes to this path from each unlanded commit. A later commit cannot erase an earlier change",
@@ -1636,7 +1875,7 @@ fn unknown_holder_diagnostic(reason: &CheckpointRefusal) -> String {
             format!("Git {version} cannot replay merges. Install Git with merge replay support")
         },
     };
-    format!("{UNKNOWN_IDENTITY}. {cause}")
+    format!("{cause}. {detail}")
 }
 
 struct SharedCheckpointWork {
@@ -1645,20 +1884,10 @@ struct SharedCheckpointWork {
 }
 
 impl SharedCheckpointWork {
-    fn finding(
-        self,
-        claim: &Reservation,
-        range: CheckpointRange<'_>,
-        repository_root: &Path,
-        target: &GitObjectId,
-    ) -> ForeignCheckpointWork {
+    fn finding(self, claim: &Reservation, range: CheckpointRange<'_>) -> ForeignCheckpointWork {
         let open_owner = match range {
             CheckpointRange::First(events)
-                if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. })
-                    && matches!(
-                        git::reachability(repository_root, &self.commit, target),
-                        Ok(Reachability::NotAncestor)
-                    ) =>
+                if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) =>
             {
                 let unit = events
                     .iter()
@@ -1798,6 +2027,12 @@ enum RecordedWorkAtTarget<'claim> {
 }
 
 impl RecordedWorkAtTarget<'_> {
+    /// Find a commit of `range` that this work of `claim` contains and `candidate_target` does not
+    /// reach.
+    ///
+    /// For a `PendingCheckpoint` with a resolved target, that target also does not reach the
+    /// commit. A commit that `candidate_target` reaches is not work of the checkpoint. `claim`
+    /// still protects that commit until its own target reaches it.
     fn shared_with(
         &self,
         repository_root: &Path,
@@ -1807,15 +2042,21 @@ impl RecordedWorkAtTarget<'_> {
     ) -> Result<Option<SharedCheckpointWork>, CheckpointRefusal> {
         match self {
             Self::None | Self::LandedCheckpoint(_) => Ok(None),
-            Self::PendingCheckpoint { tip, target } => match target {
-                JudgedTargetTip::Resolved(target) => {
-                    claim_work_intersection(repository_root, claim, tip, range, &[target])
-                },
-                JudgedTargetTip::ObjectUnknown => {
-                    claim_work_intersection(repository_root, claim, tip, range, &[])
-                },
-            },
-            Self::Kept(tip) => {
+            Self::PendingCheckpoint {
+                tip,
+                target: JudgedTargetTip::Resolved(claim_target),
+            } => claim_work_intersection(
+                repository_root,
+                claim,
+                tip,
+                range,
+                &[claim_target, candidate_target],
+            ),
+            Self::PendingCheckpoint {
+                tip,
+                target: JudgedTargetTip::ObjectUnknown,
+            }
+            | Self::Kept(tip) => {
                 claim_work_intersection(repository_root, claim, tip, range, &[candidate_target])
             },
         }
@@ -1879,7 +2120,8 @@ pub(crate) fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
 /// an earlier commit.
 ///
 /// The same content is a proof, also when several commits of the target brought the work. When the
-/// content is different, only the target history can prove the work.
+/// content is different, only the target history can prove the work. A checkpoint that has the
+/// content of the phase start has no released work, and no target commit can prove it.
 pub(crate) fn target_has_released_work(
     repository: &RepositorySnapshot,
     reservation: &Reservation,
@@ -1887,12 +2129,146 @@ pub(crate) fn target_has_released_work(
     target: &GitObjectId,
 ) -> bool {
     let repository_root = repository.repository_root();
-    git::has_same_content(
+    let phase_start_head = reservation.phase_start_head();
+    let landing_scopes = reservation.landing_scopes();
+    [target, phase_start_head.as_ref()]
+        .into_iter()
+        .any(|commit| {
+            git::has_same_content(repository_root, protected_tip, commit, &landing_scopes)
+        })
+        || prove_saved_work(
+            repository,
+            phase_start_head,
+            &landing_scopes,
+            protected_tip,
+            target,
+        )
+        .is_ok()
+}
+
+/// What Git says about one commit and a target.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum CommitProof {
+    Proved,
+    /// The target does not have the work, or Git does not have the commit.
+    Unproved,
+    /// The commit, or an earlier one that the target does not have, changed a file with this quoted
+    /// name. No reservation can hold the name, so the proof cannot compare the file.
+    UnholdableFile(String),
+    /// Git could not read the evidence.
+    Unavailable,
+}
+
+impl From<UnprovedEndedWork> for CommitProof {
+    /// Only a Git failure starts a new attempt for the same commit and target. A missing commit
+    /// waits for a new target.
+    fn from(unproved: UnprovedEndedWork) -> Self {
+        match unproved {
+            UnprovedEndedWork::GitFailed(_) => Self::Unavailable,
+            UnprovedEndedWork::NotOnTarget
+            | UnprovedEndedWork::NoRecordedCommit
+            | UnprovedEndedWork::MissingCommit(_) => Self::Unproved,
+        }
+    }
+}
+
+/// Judge the net change of `commit` against `target`.
+///
+/// The proof compares the content of `commit`, so it does not find a part that a later commit
+/// undid. Each commit of `target..commit` thus needs its own proof before a ref to `commit` can go.
+///
+/// Each file that one of these commits changed needs a proof. A file that a later commit removed or
+/// gave back its first content has none, because `commit` has no net change there. The other files
+/// are proved when a merge of `commit` changes nothing on `target`. When the target changed the
+/// same files after the landing, its history gives the proof, but only if the target did not undo a
+/// part of the change.
+///
+/// A merge can take each file from one of its parents. Git then lists no changed file, so only the
+/// merge into `target` shows a choice that the target does not have.
+pub(crate) fn commit_proof_on(
+    repository: &RepositorySnapshot,
+    holder: ReservationId,
+    commit: &GitObjectId,
+    target: &GitObjectId,
+) -> CommitProof {
+    let repository_root = repository.repository_root();
+    let unmerged_files = || {
+        repository
+            .unmerged_branch_paths(repository_root, target, commit)
+            .map(|(files, _)| file_scopes(files))
+    };
+    let changed = match git::files_changed_since(repository_root, target, commit) {
+        Ok(changed) => changed,
+        Err(error) => return unread_files_proof(repository, commit, &error),
+    };
+    let Some(changed) = file_scopes(changed) else {
+        return match unmerged_files() {
+            Ok(None) => CommitProof::Proved,
+            Ok(Some(_)) => CommitProof::Unproved,
+            Err(_) => CommitProof::Unavailable,
+        };
+    };
+    let Ok(bases) = git::merge_bases(
         repository_root,
-        protected_tip,
-        target,
-        &reservation.landing_scopes(),
-    ) || saved_work_is_on(repository_root, reservation, protected_tip, target)
+        &target.to_string(),
+        &commit.to_string(),
+        holder,
+    ) else {
+        return CommitProof::Unavailable;
+    };
+    let mut bases = bases.lines().map(str::parse::<GitObjectId>);
+    // Unrelated commits have no common start. With several, no single start shows each change.
+    let (Some(Ok(base)), None) = (bases.next(), bases.next()) else {
+        return CommitProof::Unproved;
+    };
+    match git::path_differences(repository_root, &base, commit, &changed) {
+        PathDifferences::Complete => {},
+        PathDifferences::Partial => return CommitProof::Unproved,
+        PathDifferences::Unavailable => return CommitProof::Unavailable,
+    }
+    let unmerged = match unmerged_files() {
+        Ok(Some(unmerged)) => unmerged,
+        Ok(None) => return CommitProof::Proved,
+        Err(_) => return CommitProof::Unavailable,
+    };
+    let start = ProtectedPhaseStartHead::from(base);
+    // The target can have the change now or in its history. Both need a target that lacks no part,
+    // so a missing part starts no search of the history.
+    match git::replayed_change(repository_root, start.as_ref(), commit, target, &unmerged) {
+        ReplayedChange::Contained => {},
+        ReplayedChange::Missing => return CommitProof::Unproved,
+        ReplayedChange::Unavailable => return CommitProof::Unavailable,
+    }
+    match prove_saved_work(repository, &start, &unmerged, commit, target) {
+        Ok(()) => CommitProof::Proved,
+        Err(unproved) => unproved.into(),
+    }
+}
+
+/// Judge a `commit` whose files gave `error`.
+fn unread_files_proof(
+    repository: &RepositorySnapshot,
+    commit: &GitObjectId,
+    error: &GitError,
+) -> CommitProof {
+    if let Some(file) = error.unholdable_file() {
+        return CommitProof::UnholdableFile(file);
+    }
+    // Each attempt fails while the commit is missing, so the next one waits for a new target.
+    match repository.object_reader().commit_is_available(commit) {
+        Ok(false) => CommitProof::Unproved,
+        Ok(true) | Err(_) => CommitProof::Unavailable,
+    }
+}
+
+/// The scopes of `files`, or `None` when there is no file that needs a proof.
+fn file_scopes(files: Vec<ReservationScopePath>) -> Option<ReservationScopeSet> {
+    files
+        .into_iter()
+        .map(ReservationScope::file)
+        .collect::<Vec<_>>()
+        .try_into()
+        .ok()
 }
 
 /// Return the commit the checkout had when the claim was recorded.
@@ -1962,4 +2338,37 @@ pub(super) fn file_scope(path: &[u8]) -> Result<ReservationScope, CheckpointRefu
         CheckpointEvidenceStep::PathScope.refusal(format_args!("{path:?}"), error)
     })?;
     Ok(ReservationScope::file(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::CommitProof;
+    use crate::git::UnprovedEndedWork;
+    use crate::ids::GitObjectId;
+
+    /// A new attempt starts at once only after `Unavailable`. Each other cause stays until the
+    /// target or the recorded HEAD moves.
+    #[test]
+    fn only_a_git_failure_leaves_the_proof_of_a_commit_open() -> Result<(), Box<dyn Error>> {
+        let missing = "1111111111111111111111111111111111111111".parse::<GitObjectId>()?;
+        let git_failed = || UnprovedEndedWork::GitFailed("bad object".to_owned());
+        for (unproved, expected) in [
+            (git_failed(), CommitProof::Unavailable),
+            (
+                UnprovedEndedWork::NotOnTarget.or(git_failed()),
+                CommitProof::Unavailable,
+            ),
+            (UnprovedEndedWork::NotOnTarget, CommitProof::Unproved),
+            (UnprovedEndedWork::NoRecordedCommit, CommitProof::Unproved),
+            (
+                UnprovedEndedWork::MissingCommit(missing),
+                CommitProof::Unproved,
+            ),
+        ] {
+            assert_eq!(CommitProof::from(unproved), expected);
+        }
+        Ok(())
+    }
 }

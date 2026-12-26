@@ -13,6 +13,7 @@ use super::scope::EnclosingModule;
 use super::scope::ScopeInfo;
 use super::visitor::InlinePathOccurrence;
 use crate::config::DiagnosticCode;
+use crate::fixes::imports;
 use crate::fixes::imports::ConditionalAttributes;
 use crate::fixes::imports::ImportGroup;
 use crate::fixes::imports::ImportSource;
@@ -21,6 +22,7 @@ use crate::reporting::Finding;
 use crate::reporting::FixSupport;
 use crate::reporting::ItemVisibility;
 use crate::reporting::Severity;
+use crate::rust_syntax::IncludedText;
 use crate::rust_syntax::PathAnchor;
 
 /// Resolution needs scopes before collision analysis has resolved every import path.
@@ -38,6 +40,9 @@ pub(super) struct OccurrenceContext<'a> {
     scopes:             &'a [ScopeInfo],
     collision_names:    BTreeSet<String>,
     equivalent_imports: BTreeSet<ImportKey>,
+    included_text:      IncludedText,
+    /// The length of `ScopeInfo::module_path` for the scope of the file itself.
+    file_depth:         usize,
 }
 
 impl<'a> OccurrenceResolutionContext<'a> {
@@ -85,6 +90,14 @@ impl<'a> OccurrenceResolutionContext<'a> {
             scopes: self.scopes,
             collision_names,
             equivalent_imports,
+            included_text: macro_targets
+                .parsed_sources
+                .included_text(macro_targets.source_file),
+            // `collect_scopes` puts the scope of the file first.
+            file_depth: self
+                .scopes
+                .first()
+                .map_or(0, |scope| scope.module_path.len()),
         }
     }
 }
@@ -243,12 +256,18 @@ pub(super) fn process_occurrence(
             ) {
                 return;
             }
-            let group = record_occurrence(ctx, resolved, findings, fixes);
-            if !has_equivalent_import
+            let needs_import = !has_equivalent_import
                 && !scope.existing_imports.contains_key(import_path)
-                && !scope.existing_reexport_names.contains_key(&occ.import_name)
-                && inserted_use_paths.insert((id, import_path.clone()))
+                && !scope.existing_reexport_names.contains_key(&occ.import_name);
+            if needs_import
+                && ctx
+                    .included_text
+                    .can_have_name(&scope.module_path[ctx.file_depth..], &occ.import_name)
             {
+                return;
+            }
+            let group = record_occurrence(ctx, resolved, findings, fixes);
+            if needs_import && inserted_use_paths.insert((id, import_path.clone())) {
                 let use_path = scope::canonicalize_inserted_use_path(scope, import_path);
                 let attributes = attributes.render(&scope.indent);
                 let use_text = format!("{}{}use {use_path};\n", attributes, scope.indent);
@@ -496,9 +515,7 @@ fn absolutize_import_path(
         PathAnchor::SelfType | PathAnchor::Name => {},
     }
     // A use binding can share an extern prelude name without binding it in the type namespace.
-    let name = leading.trim_start_matches("r#");
-    if (matches!(name, "core" | "std") || dependency_names.contains(name))
-        && scope.has_import_binding(leading)
+    if imports::names_external_crate(leading, dependency_names) && scope.has_import_binding(leading)
     {
         return ImportResolution::Ambiguous;
     }

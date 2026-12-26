@@ -1,0 +1,435 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "35d7e38f29194792afa777234cd54ba5ee7e69aa",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-new-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "35d7e38f29194792afa777234cd54ba5ee7e69aa",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-new-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 0,
+    "effects": [],
+    "expectation": "parity",
+    "name": "merged-predecessor-new-reference",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "6fad336a2f891a126d81c7c1c275f9bd11ccaad9",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "35d7e38f29194792afa777234cd54ba5ee7e69aa",
+      "unit_tip": "6d4dc52be46e821ce2ecb32812d611a02db61ec4"
+    },
+    "outcome": {
+      "checkpoint": "",
+      "families": [],
+      "reason": "footprint unknown: 2: waiting for merge: 1; footprint check: overlap: crates/alpha/src/other.rs",
+      "status": "merge_wait",
+      "ticket": "2"
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  },
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "59db77ff4e6474088c4489d26e95f2062d475ced",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-worktree-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "59db77ff4e6474088c4489d26e95f2062d475ced",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-worktree-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [],
+          "id": "2",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 0,
+    "effects": [],
+    "expectation": "parity",
+    "name": "merged-predecessor-worktree-reference",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "39c01ab5c9adfa1e9c3225c9df024bc088ca71ea",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "59db77ff4e6474088c4489d26e95f2062d475ced",
+      "unit_tip": "59db77ff4e6474088c4489d26e95f2062d475ced"
+    },
+    "outcome": {
+      "checkpoint": "",
+      "families": [],
+      "reason": "footprint unknown: 2: waiting for merge: 1; footprint check: overlap: crates/alpha/src/other.rs",
+      "status": "merge_wait",
+      "ticket": "2"
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  },
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "febb7f00e096a2947d7df1b074fa37ab317b8f0a",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-expanded-worktree-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "3b38fdd53d9f0b8e"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-expanded-worktree-reference/proposals/renamed-2.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "febb7f00e096a2947d7df1b074fa37ab317b8f0a",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [
+            "6f77a7c8d07bbe83"
+          ],
+          "id": "1",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-expanded-worktree-reference/proposals/renamed-1.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "merged",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "3b38fdd53d9f0b8e"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/merged-predecessor-expanded-worktree-reference/proposals/renamed-2.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 0,
+    "effects": [],
+    "expectation": "parity",
+    "name": "merged-predecessor-expanded-worktree-reference",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "2c9909b4fcf5a01b3884c244ff095d8a1d67d69c",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "febb7f00e096a2947d7df1b074fa37ab317b8f0a",
+      "unit_tip": "985ba1655ecdbefd4a4b5595f0018cf329297329"
+    },
+    "outcome": {
+      "checkpoint": "",
+      "families": [],
+      "reason": "footprint unknown: 2: waiting for merge: 1; footprint check: overlap: crates/alpha/src/uses.rs",
+      "status": "merge_wait",
+      "ticket": "2"
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

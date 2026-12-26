@@ -1,0 +1,141 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "kind": "advance_ticket_counter",
+        "value": 1
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "id": "1",
+          "kind": "read",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+          },
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "1"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "names-judgment-outside-style",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "7949bd8fc3098aeb75968fa8579cca5a883c95e2",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+      },
+      "synced_tip": "7949bd8fc3098aeb75968fa8579cca5a883c95e2",
+      "unit_tip": "e45141f925a2d261f3d0b70fcce4784524ba76bf"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "e45141f925a2d261f3d0b70fcce4784524ba76bf",
+        "cells": [],
+        "crate": "crates/alpha",
+        "family": "names",
+        "files": [
+          "crates/alpha/src/lib.rs"
+        ],
+        "id": "1",
+        "kind": "read",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "library",
+          "finding_needs": {},
+          "held_findings": [],
+          "proposal_cells": [],
+          "read_windows": {
+            "crates/alpha/src/lib.rs": [
+              {
+                "end": 1,
+                "start": 1
+              }
+            ]
+          },
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "e98aade4fb06f6dba6a09040497650243c450c85",
+              "rule": "local:docs/style/names.md",
+              "text": "---\ntier: C\nfamily: names\ninput_scope: crate\n---\n\nUse the fixture rule names.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "rule": "",
+        "rules": [
+          "local:docs/style/names.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

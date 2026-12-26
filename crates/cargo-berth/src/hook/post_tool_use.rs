@@ -28,6 +28,7 @@ use super::quiet_answer::ObservedState;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::config::Enrollment;
+use crate::constants::KEPT_WORK_SUMMARY;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift;
 use crate::drift::DriftComparisonChoice;
@@ -37,6 +38,7 @@ use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::feedback_effect::FeedbackEffect;
 use crate::feedback_effect::StopCause;
+use crate::kept_work;
 use crate::ledger;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -448,6 +450,26 @@ impl PostToolUseAnswer {
         }
     }
 
+    /// Add the messages about kept commits, which each owner gets one time.
+    fn with_kept_work(self, messages: &[String]) -> Self {
+        if messages.is_empty() {
+            return self;
+        }
+        let messages = messages.join("\n");
+        match self {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } => Self::Stated {
+                summary,
+                detail: format!("{detail}\n{messages}"),
+                effect,
+            },
+            Self::Silent | Self::Unchecked => Self::notice(KEPT_WORK_SUMMARY, &messages),
+        }
+    }
+
     fn publish(&self, foreign_held_files: &ForeignHeldFiles) {
         match self {
             Self::Silent => context_notice::write_quiet_answer(HOOK_EVENT_NAME, foreign_held_files),
@@ -483,7 +505,9 @@ pub(crate) fn execute() -> ExitCode {
             .unwrap_or_else(|error| error.answer()),
         Err(error) => error.answer(),
     };
-    answer.publish(&foreign_held_files);
+    answer
+        .with_kept_work(&kept_work::take_messages())
+        .publish(&foreign_held_files);
     ExitCode::SUCCESS
 }
 

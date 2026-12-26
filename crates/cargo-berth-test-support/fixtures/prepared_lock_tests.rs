@@ -20,6 +20,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::last_journal_event;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
@@ -340,14 +341,7 @@ fn settle_protected_phase(
     active: ActiveProofHistory,
 ) -> FixtureResult<ReleasedProofHistory<()>> {
     let journal_path = root.join(".git/cargo-berth/journal.ndjson");
-    let text = fs::read_to_string(&journal_path)
-        .map_err(|error| format!("journal should read: {error}"))?;
-    let previous: serde_json::Value = serde_json::from_str(
-        text.lines()
-            .last()
-            .ok_or("fixture should contain a claim")?,
-    )
-    .map_err(|error| format!("claim should decode: {error}"))?;
+    let previous = last_journal_event(root);
     let checkpoint = serde_json::json!({
         "schema_version":previous["schema_version"],
         "event_id":uuid::Uuid::now_v7().to_string(),

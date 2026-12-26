@@ -207,16 +207,21 @@ pub(super) struct PhaseGroup<'claim> {
 }
 
 impl<'claim> PhaseGroup<'claim> {
+    /// A group of only `reservation`.
+    pub(super) const fn alone(reservation: &'claim Reservation) -> Self {
+        Self {
+            reservation,
+            members: Vec::new(),
+            resumed: Vec::new(),
+        }
+    }
+
     pub(super) fn from_claims(
         reservations: &'claim RetainedReservationSet,
         reservation: &'claim Reservation,
         coordination_events: &[JournalEvent],
     ) -> Self {
-        let mut group = Self {
-            reservation,
-            members: Vec::new(),
-            resumed: Vec::new(),
-        };
+        let mut group = Self::alone(reservation);
         let mut checkout_claims: HashMap<_, _> =
             checkpoint::other_checkout_claims(reservations, reservation)
                 .map(|claim| (claim.id(), claim))
@@ -395,7 +400,10 @@ impl<'claim> PhaseGroup<'claim> {
     }
 }
 
-fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
+/// The session that `event` gives to a reservation. The last event names the present owner.
+pub(crate) fn reservation_session(
+    event: &JournalEvent,
+) -> Option<(ReservationId, &HarnessSessionId)> {
     match &event.operation {
         JournalOperation::Claim { reservation_id, .. } => {
             Some((*reservation_id, event.harness_session()?))

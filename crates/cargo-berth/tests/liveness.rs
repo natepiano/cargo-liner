@@ -120,6 +120,10 @@ use cargo_berth_test_support::RESERVATION_UNJUDGED_EXIT_CODE;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::last_journal_event;
+use cargo_berth_test_support::read_journal;
+use cargo_berth_test_support::remove_loose_object;
 pub use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
@@ -295,18 +299,6 @@ fn remove_protected_tip_recovery_sources(
         ],
     );
     remove_loose_object(repository, protected_tip);
-}
-
-/// Remove the loose object of `commit`, so that Git cannot read it.
-fn remove_loose_object(repository: &Path, commit: &str) {
-    let (object_directory, object_file) = commit.split_at(2);
-    fs::remove_file(
-        repository
-            .join(".git/objects")
-            .join(object_directory)
-            .join(object_file),
-    )
-    .expect("commit object should delete");
 }
 
 fn assert_marker_claim_revalidation(repository: &TempDir) {
@@ -1501,11 +1493,9 @@ fn assert_holder_recovery_audit(
     old_id: &Value,
     response: &Value,
 ) {
-    let journal = fs::read_to_string(repository.join(JOURNAL_PATH)).expect("journal should read");
-    let event = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("event should parse"))
-        .find(|event| event["op"] == "rebind_worktree" && event["reservation_id"] == reservation)
+    let event = journal_events(repository, "rebind_worktree")
+        .into_iter()
+        .find(|event| event["reservation_id"] == reservation)
         .expect("recovery should append the holder change");
     assert_eq!(event["previous_worktree_id"], *old_id);
     assert_eq!(
@@ -1965,7 +1955,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         .strip_suffix(". The next reconciliation will retry the deletion.")
         .expect("retry");
     assert!(diagnostic.starts_with(&format!(
-        "git ref write refused by lock {} (age: ",
+        "git ref write refused by lock {} (written: ",
         lock.canonicalize().expect("lock path").display()
     )));
     assert_eq!(
@@ -2198,11 +2188,9 @@ fn unknown_kept_work_survives_branch_deletion_and_pruning() {
             ],
         );
         assert_success(&kept);
-        let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the release");
-        let release = journal
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("decode the event"))
-            .find(|event| event["op"] == "release" && event["reservation_id"] == id)
+        let release = journal_events(root, "release")
+            .into_iter()
+            .find(|event| event["reservation_id"] == id)
             .expect("find the kept release");
         assert_eq!(release["kept_work"], serde_json::json!({"kind":"unknown"}));
         let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
@@ -3350,6 +3338,24 @@ fn release_blocks_a_missing_identity_on_the_holder_branch() {
     assert!(message.contains("no cargo-berth identity"), "{message}");
     assert!(message.contains("refs/heads/absent-holder"), "{message}");
 
+    let head = linked_worktree_administrative_directory(&replacement).join("HEAD");
+    let saved = fs::read(&head).expect("read the replacement HEAD");
+    fs::write(&head, []).expect("empty the replacement HEAD");
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    fs::write(head, saved).expect("restore the replacement HEAD");
+    let envelope = json_output(&release);
+    assert_eq!(
+        release.status.code(),
+        Some(USAGE_ERROR_EXIT_CODE),
+        "{envelope}"
+    );
+    assert_eq!(envelope["status"], "invalid_input");
+    let message = envelope["message"].as_str().expect("release message");
+    assert!(
+        message.contains("no cargo-berth identity, and its HEAD cannot be read"),
+        "{message}"
+    );
+
     fs::remove_dir_all(&replacement).expect("leave the registration without a checkout");
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
     assert_eq!(release.status.code(), Some(USAGE_ERROR_EXIT_CODE));
@@ -3452,13 +3458,9 @@ fn release_uses_the_absent_holders_clean_merged_head() {
     let board = json_output(&run_berth(root, &["board", "--json"]));
     let row = reservation_row(&board, &history.reservation_id);
     assert_eq!(row["lifecycle"]["stage"], "released");
-    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the journal");
-    let checkpoint = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("decode the journal event"))
-        .find(|event| {
-            event["op"] == "checkpoint" && event["reservation_id"] == history.reservation_id
-        })
+    let checkpoint = journal_events(root, "checkpoint")
+        .into_iter()
+        .find(|event| event["reservation_id"] == history.reservation_id)
         .expect("find the release checkpoint");
     assert_eq!(checkpoint["protected_tip"], history.work_head);
 }
@@ -3598,13 +3600,8 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         ],
     );
     assert_success(&resolved);
-    let journal =
-        fs::read_to_string(repository.path().join(JOURNAL_PATH)).expect("journal should read");
-    assert!(!journal.contains("\"op\":\"checkpoint\""));
-    let events: Vec<Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .collect();
+    let events = read_journal(repository.path());
+    assert!(!events.iter().any(|event| event["op"] == "checkpoint"));
     let integrated = events
         .iter()
         .find(|event| event["op"] == "integrate_absent_holder")
@@ -3874,12 +3871,10 @@ fn checkpoint_free_replay_keeps_journaled_head_after_extent_changes() {
 fn append_changed_merge_extent(root: &Path, history: &AbsentHolderHistory) {
     let path = root.join(JOURNAL_PATH);
     let mut journal = fs::read_to_string(&path).expect("journal should read");
-    let previous: Value = serde_json::from_str(journal.lines().last().expect("journal has events"))
-        .expect("last event should decode");
-    let integrated: Value = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("event should decode"))
-        .find(|event| event["op"] == "integrate_absent_holder")
+    let previous = last_journal_event(root);
+    let integrated = journal_events(root, "integrate_absent_holder")
+        .into_iter()
+        .next()
         .expect("integration should be journaled");
     assert_eq!(integrated["evidence"]["work_head"], history.work_head);
     let mut event = serde_json::json!({
@@ -4008,11 +4003,8 @@ fn pending_holder_clean_head_still_allows_release() {
         root,
         &["release", &history.reservation_id, "--json"],
     ));
-    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the checkpoint");
-    assert!(journal.lines().any(|line| {
-        let event: Value = serde_json::from_str(line).expect("read event");
-        event["op"] == "checkpoint"
-            && event["reservation_id"] == history.reservation_id
+    assert!(journal_events(root, "checkpoint").iter().any(|event| {
+        event["reservation_id"] == history.reservation_id
             && event["protected_tip"] == history.work_head
     }));
 }
@@ -4218,11 +4210,10 @@ fn assert_live_holder_integration(
         ],
     );
     assert_success(&resolved);
-    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("journal should read");
-    assert!(!journal.contains("\"op\":\"checkpoint\""));
-    let integrated = journal
-        .lines()
-        .map(|line| serde_json::from_str::<Value>(line).expect("journal event should decode"))
+    let events = read_journal(root);
+    assert!(!events.iter().any(|event| event["op"] == "checkpoint"));
+    let integrated = events
+        .iter()
         .find(|event| event["op"] == "integrate_absent_holder")
         .expect("checkpoint-free integration should have an audit event");
     assert_eq!(integrated["reservation_id"], history.reservation_id);

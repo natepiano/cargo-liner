@@ -158,7 +158,7 @@ pub(super) fn lookup(
     budget: &mut Budget,
 ) -> Result<StoredResult, ResultError> {
     let pages = match Schedule::read(&mailbox.folder, budget) {
-        // The mailbox never had a message.
+        // The mailbox never had a message, or a cleanup removed its files.
         Err(ScheduleError::Record(RecordError::Missing)) => return Ok(StoredResult::Unknown),
         schedule => schedule?.receipt_pages,
     };

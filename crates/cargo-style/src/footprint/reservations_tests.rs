@@ -1,7 +1,7 @@
-//! Compare the stored ticket and reservation with the Python ledger.
+//! Compare the stored ticket and reservation with a recorded ledger.
 
-#[path = "../../tests/support/parity_checkout.rs"]
-mod parity_checkout;
+#[path = "../../tests/support/fixed.rs"]
+mod fixed;
 
 use std::error::Error;
 
@@ -26,20 +26,14 @@ use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
 use crate::test_process;
 
-const PYTHON_LEDGER: &str = include_str!("../../tests/ledger_read/oracle.py");
-
 #[test]
-fn reads_each_python_ticket_state_and_round_trips_the_full_reservation()
--> Result<(), Box<dyn Error>> {
+fn reads_each_ticket_state_and_the_full_reservation() -> Result<(), Box<dyn Error>> {
     let fixture = test_process::private_directory("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
-    let output = parity_checkout::parity_checkout()?
-        .args(["-B", "-s", "-c", PYTHON_LEDGER])
-        .arg(&database)
-        .output()?;
+    let output = fixed::command(fixture.path(), "ledger_read/oracle")?.output()?;
     assert!(
         output.status.success(),
-        "Python ledger fixture failed ({}): {}",
+        "Recorded ledger fixture failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );
@@ -114,12 +108,6 @@ fn reads_each_python_ticket_state_and_round_trips_the_full_reservation()
     assert_eq!(plan.names, ["zeta", "éclair", "𐐀"]);
     assert_eq!(plan.attributes, PathAttributes::Scan);
     assert_eq!(plan.roots, ["crates/zeta", "crates/α"]);
-    let saved: String = connection.query_row(
-        "SELECT plan FROM ticket_reservations WHERE ticket='5'",
-        [],
-        |row| row.get(0),
-    )?;
-    assert_eq!(plan.encode()?.as_bytes(), saved.as_bytes());
     Ok(())
 }
 

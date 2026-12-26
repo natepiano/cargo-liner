@@ -95,6 +95,7 @@ use reanchoring_templates::INTERACTIVE_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::INTERACTIVE_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::LOWER_FIRST_SPLIT;
 use reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use reanchoring_templates::REBASE_STOPPED_AFTER_SKIPPED_COMMIT;
 use reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
@@ -106,8 +107,9 @@ use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT;
 use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING;
 use reanchoring_templates::SPLIT_OUTSTANDING_PHASE;
 use reanchoring_templates::STACKED_UPPER_CHECKPOINT;
-use reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
+use reanchoring_templates::TWO_CHECKPOINTS_WITH_PENDING_AMENDS;
 use reanchoring_templates::TWO_REBASE_HISTORY;
+use reanchoring_templates::UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT;
 use reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use reanchoring_templates::UPPER_FIRST_SPLIT;
 use target_rebase_templates::ADVANCED_TARGET_CHECKPOINT;
@@ -365,6 +367,9 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
             gate_fixtures::THREE_COMMIT_REBASE,
             compaction_fixture::PREPARED_COMPACTION,
             answers_fixtures::HOLDER_LIFECYCLE_START,
+            answers_fixtures::RECORDED_ORDERS,
+            answers_fixtures::DEFAULT_ANSWERED_HOLDERS,
+            answers_fixtures::HOLDERS_ORDERED_BY_ANOTHER_RUN,
             edges_fixtures::ORPHANED_MIDDLE_START,
             SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT,
             INTERACTIVE_ACTIVE_FIRST_SPLIT,
@@ -375,6 +380,8 @@ fn templates_for_setup() -> Vec<LedgerTemplate> {
             LOWER_FIRST_SPLIT,
             gate_templates::MAIN_PREDECESSOR_INTEGRATION_SUCCESSOR,
             gate_templates::DEFAULT_ANSWERED_GATE,
+            gate_templates::SQUASHED_PREDECESSOR,
+            gate_templates::REWRITTEN_PREDECESSOR,
             gate_templates::ENROLLED_BEFORE_EDITS,
             gate_templates::ENROLLED_AFTER_FIRST_EDIT,
             drift_templates::TWO_PHASE_REBASE,
@@ -425,7 +432,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 80] {
+const fn round_two_histories() -> [LedgerTemplate; 84] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -446,8 +453,10 @@ const fn round_two_histories() -> [LedgerTemplate; 80] {
         integration_templates::SECOND_UNIT_LEFT_CLAIM_BRANCH,
         integration_templates::SECOND_UNIT_COMMIT_AFTER_CHECKPOINT,
         integration_templates::SECOND_UNIT_CHECKPOINT_FOR_LANDING,
+        integration_templates::SECOND_UNIT_ABANDONED,
         integration_templates::SAVED_ON_CLAIM_BRANCH,
         integration_templates::SAVED_ON_DETACHED_HEAD,
+        integration_templates::UNDONE_LINE_BEFORE_CLAIM,
         integration_templates::PHASES_OF_ONE_BASE_MIXED_WORK,
         integration_templates::GROUP_WITH_PRECLAIM_SIDE_MERGE,
         integration_templates::LANE_WITH_INHERITED_MERGE_CONFLICT,
@@ -499,11 +508,13 @@ const fn round_two_histories() -> [LedgerTemplate; 80] {
         APPLY_CONFLICTED_CHECKPOINT,
         APPLY_SIDE_BRANCH_CHECKPOINT,
         ACCEPTED_FILE_CHECKPOINT,
-        TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT,
+        REBASE_STOPPED_AFTER_SKIPPED_COMMIT,
         ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT,
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
+        UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
+        TWO_CHECKPOINTS_WITH_PENDING_AMENDS,
         RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT,
         RECONCILED_SOFT_ACTIVE_SPLIT,
         RECONCILED_SOFT_CHECKPOINT_SPLIT,
@@ -819,6 +830,8 @@ const EDGES_SLOW_HISTORIES: &[LedgerTemplate] = &[
     edges_fixtures::BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
     edges_fixtures::BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS,
     edges_fixtures::HISTORY_CHECKPOINT_PAIR,
+    edges_fixtures::RELEASED_PREDECESSOR,
+    edges_fixtures::PARTLY_LANDED_PREDECESSOR,
 ];
 
 const OVERLAP_SLOW_HISTORIES: &[LedgerTemplate] = &[
@@ -862,6 +875,8 @@ const STARTING_REPOSITORIES: &[LedgerTemplate] = &[
     checkpoint_group_templates::UNHELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::PARTLY_HELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::REBASED_CLAIMS_WITH_ONE_START,
+    checkpoint_group_templates::REBASED_CLAIMS_WITH_ADDED_FILE,
+    checkpoint_group_templates::CLAIMS_REBASED_TWICE,
     checkpoint_group_templates::REBASED_CLAIM_ABOVE_EARLIER_COMMIT,
 ];
 
@@ -870,6 +885,7 @@ const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
     drift_fixtures::HISTORY_RELEASED_SIBLING,
     drift_fixtures::PHASE_BEFORE_REBASE,
     drift_fixtures::INTEGRATED_MERGE,
+    drift_fixtures::DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_CHECKPOINT,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_ENGINE,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_FOREIGN,

@@ -25,6 +25,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::spawn_hook_verb;
 use parallel_templates::Phase16InitialCoverage;
@@ -109,7 +110,7 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
         .expect("Bash baseline succeeds");
     fs::write(root.join("c.rs"), "// unheld Bash write\n")
         .expect("Bash's unheld file should write");
-    let before_hook = journal_events(root);
+    let before_hook = read_journal(root);
     let hook = spawn_hook_verb(
         Path::new(BERTH_EXECUTABLE),
         root,
@@ -119,7 +120,7 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
     )
     .expect("Bash post hook finishes");
     assert_success(&hook);
-    let after_hook = journal_events(root);
+    let after_hook = read_journal(root);
     assert!(
         !after_hook[before_hook.len()..]
             .iter()
@@ -172,7 +173,7 @@ fn assert_unclaimed_work_keeps_phase_outstanding(root: &Path, r15: &str, r16: &s
         "checkpointing phase 15 must leave phase 16 active with its original declaration"
     );
     assert!(
-        !journal_events(root)
+        !read_journal(root)
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == r15),
         "unclaimed dirt must prevent phase 15 from settling"
@@ -187,7 +188,7 @@ fn a_fresh_session_reports_left_unmapped_when_siblings_hold_every_requested_path
     assert_success(&first);
     let first = json(&first);
     let reservation = &first["payload"]["data"]["acquisition"]["reservation_id"];
-    let events_before = journal_events(root);
+    let events_before = read_journal(root);
 
     let covered =
         run_berth_with_session(root, &["check", "file:a.rs", "--json"], "dir-sid.phase-16");
@@ -202,7 +203,7 @@ fn a_fresh_session_reports_left_unmapped_when_siblings_hold_every_requested_path
     );
     let mappings = session_mappings(root);
     assert!(mappings["identities"].get("dir-sid.phase-16").is_none());
-    assert_eq!(journal_events(root), events_before);
+    assert_eq!(read_journal(root), events_before);
 
     let opened =
         run_berth_with_session(root, &["check", "file:b.rs", "--json"], "dir-sid.phase-16");
@@ -223,7 +224,7 @@ fn an_explicit_check_widens_and_maps_an_unmapped_phase_session() {
     let root = repository.path();
     let r15 = open_phase(root, "file:a.rs", "dir-sid.phase-15");
     let r16 = open_phase(root, "file:b.rs", "dir-sid.phase-16");
-    let events_before = journal_events(root);
+    let events_before = read_journal(root);
 
     let selected = run_berth_with_session(
         root,
@@ -243,7 +244,7 @@ fn an_explicit_check_widens_and_maps_an_unmapped_phase_session() {
         session_mappings(root)["identities"]["dir-sid.phase-17"]["reservation_id"],
         r15
     );
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert_eq!(events.len(), events_before.len() + 1);
     assert_eq!(events.last().expect("explicit widen")["op"], "widen");
     assert_eq!(
@@ -263,7 +264,7 @@ fn a_second_check_in_a_phase_widens_its_own_reservation_without_changing_its_sib
     let root = repository.path();
     let r15 = open_phase(root, "file:a.rs", "dir-sid.phase-15");
     let r16 = open_phase(root, "file:b.rs", "dir-sid.phase-16");
-    let events_before = journal_events(root);
+    let events_before = read_journal(root);
 
     let checked = run_berth_with_session(
         root,
@@ -277,7 +278,7 @@ fn a_second_check_in_a_phase_widens_its_own_reservation_without_changing_its_sib
         checked["payload"]["data"]["acquisition"]["reservation_id"],
         r16
     );
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert_eq!(events.len(), events_before.len() + 1);
     assert_eq!(events.last().expect("phase widen")["reservation_id"], r16);
     let board = phase_board(root);
@@ -487,7 +488,7 @@ fn assert_reconciliation_retains_pending_own_path(commit_pending: bool) {
         "active"
     );
     assert!(
-        journal_events(trunk)
+        read_journal(trunk)
             .iter()
             .all(|event| event["op"] != "release" || event["reservation_id"] != first)
     );
@@ -730,7 +731,7 @@ fn a_phase_checkpoint_does_not_adopt_a_released_siblings_committed_paths() {
         "// phase 16 unclaimed work\n",
     )
     .expect("phase 16 extra file");
-    let before = journal_events(root);
+    let before = read_journal(root);
 
     let checkpoint = run_berth_with_session(
         root,
@@ -738,7 +739,7 @@ fn a_phase_checkpoint_does_not_adopt_a_released_siblings_committed_paths() {
         "dir-sid.phase-16",
     );
     assert_success(&checkpoint);
-    let events = journal_events(root);
+    let events = read_journal(root);
     let widens = events[before.len()..]
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -792,7 +793,7 @@ fn a_phase_checkpoint_does_not_adopt_an_outstanding_siblings_committed_paths() {
     );
 
     fs::write(unit.join("b-extra.rs"), "// phase B extra work\n").expect("extra phase B file");
-    let before = journal_events(trunk);
+    let before = read_journal(trunk);
     let drift = run_berth_with_session(
         &unit,
         &["drift", "--full", "--reservation", &second, "--json"],
@@ -800,7 +801,7 @@ fn a_phase_checkpoint_does_not_adopt_an_outstanding_siblings_committed_paths() {
     );
     assert_success(&drift);
     let drift = json(&drift);
-    let events = journal_events(trunk);
+    let events = read_journal(trunk);
     let widens = events[before.len()..]
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -855,7 +856,7 @@ fn a_siblings_checkpoint_keeps_only_its_own_paths() {
         checkpoint["payload"]["data"]["status"], "checkpointed",
         "phase B must retain its own checkpoint: {checkpoint}"
     );
-    assert_no_widen_adopts_file(&journal_events(trunk), &second, "a.rs");
+    assert_no_widen_adopts_file(&read_journal(trunk), &second, "a.rs");
     let board = phase_board(&unit);
     assert_eq!(
         reservation_row(&board, &second)["scopes"],
@@ -891,7 +892,7 @@ fn a_cheap_drift_for_one_phase_leaves_its_siblings_held_paths_alone() {
     fs::write(root.join("a.rs"), "// phase A work\n").expect("phase A file");
     fs::write(root.join("b.rs"), "// phase B work\n").expect("phase B file");
     fs::write(root.join("a-extra.rs"), "// phase A extra work\n").expect("extra phase A file");
-    let before = journal_events(root);
+    let before = read_journal(root);
     let drift = run_berth_with_session(
         root,
         &["drift", "--reservation", &first, "--json"],
@@ -903,7 +904,7 @@ fn a_cheap_drift_for_one_phase_leaves_its_siblings_held_paths_alone() {
         drift["payload"]["data"]["comparison"], "cheap_delta",
         "the second drift must use the published fingerprint: {drift}"
     );
-    let events = journal_events(root);
+    let events = read_journal(root);
     let widens = events[before.len()..]
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -1002,7 +1003,7 @@ fn the_reservation_limit_counts_each_parallel_phase() {
     let r15 = open_phase(root, "file:a.rs", "dir-sid.phase-15");
     let r16 = open_phase(root, "file:b.rs", "dir-sid.phase-16");
     assert_ne!(r15, r16);
-    let before = journal_events(root);
+    let before = read_journal(root);
     let mappings_before = session_mappings(root);
 
     let refused =
@@ -1018,7 +1019,7 @@ fn the_reservation_limit_counts_each_parallel_phase() {
         "reservation_limit_reached"
     );
     assert_eq!(refused["payload"]["data"]["maximum"], 2);
-    let after = journal_events(root);
+    let after = read_journal(root);
     assert_eq!(&after[..before.len()], before.as_slice());
     // Capacity recovery may record its holder observation, but these fresh phases must
     // neither be released nor admit a third claim.
@@ -1138,11 +1139,11 @@ fn named_claim_refuses_the_opposite_direction_without_adding_the_path() {
     assert_success(&fixture.answer(&fixture.r16, "--before", &[]));
     let initial = phase_board(root);
     let edge = initial["payload"]["data"]["waiting"]["entries"][0]["edge_id"].clone();
-    let before = journal_events(root);
+    let before = read_journal(root);
     let refused = fixture.claim_extra_path("--after");
     assert!(!refused.status.success());
     assert_eq!(json(&refused)["status"], "contradicts_live_ordering");
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert!(
         !events[before.len()..].iter().any(|event| {
             event["reservation_id"] == fixture.r16
@@ -1297,10 +1298,10 @@ fn named_claim_foreign_worktree_selection_is_mutation_free() {
 fn named_claim_all_held_answer_survives_replay_and_moves_the_director_mapping() {
     let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
     let root = fixture.root();
-    let before = journal_events(root);
+    let before = read_journal(root);
     let answered = fixture.answer(&fixture.r16, "--after", &[]);
     assert_success(&answered);
-    let events = journal_events(root);
+    let events = read_journal(root);
     let appended = &events[before.len()..];
     assert_eq!(appended.len(), 1);
     assert_eq!(appended[0]["op"], "answer");
@@ -1333,7 +1334,7 @@ fn named_claim_all_held_answer_survives_replay_and_moves_the_director_mapping() 
         "the answer-only ordering must survive replay: {board}"
     );
     assert_eq!(
-        journal_events(root)
+        read_journal(root)
             .iter()
             .filter(|event| event["op"] == "claim")
             .count(),
@@ -1347,14 +1348,14 @@ fn named_claim_replace_keeps_the_siblings_ordering_edge() {
     let root = fixture.root();
     assert_success(&fixture.answer(&fixture.r15, "--before", &[]));
     let before_edge =
-        journal_events(root).last().expect("R15 ordering")["authorization"]["edge_id"].clone();
+        read_journal(root).last().expect("R15 ordering")["authorization"]["edge_id"].clone();
     assert_success(&fixture.answer(&fixture.r16, "--before", &[]));
     let own_edge =
-        answer_authorization(journal_events(root).last().expect("R16 prior ordering"))["edge_id"]
+        answer_authorization(read_journal(root).last().expect("R16 prior ordering"))["edge_id"]
             .clone();
     fixture.map_director_to_r15();
     assert_success(&fixture.answer(&fixture.r16, "--after", &["--replace"]));
-    let events = journal_events(root);
+    let events = read_journal(root);
     let event = events.last().expect("R16 answer");
     let authorization = answer_authorization(event);
     let replaced = authorization["replaced"]
@@ -1390,9 +1391,9 @@ fn repeated_named_claim_keeps_the_same_selection_without_appending() {
     let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
     let root = fixture.root();
     assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
-    let before = journal_events(root);
+    let before = read_journal(root);
     assert_success(&fixture.answer(&fixture.r16, "--after", &[]));
-    assert_eq!(journal_events(root), before);
+    assert_eq!(read_journal(root), before);
     assert_director_mapping(root, &fixture.r16);
 }
 
@@ -1447,7 +1448,7 @@ fn named_claim_refuses_creation_only_arguments_without_mutation() {
         vec!["--why", "new purpose"],
         vec!["--plan", "docs/plan.md", "--phase", "16"],
     ] {
-        let before = journal_events(root);
+        let before = read_journal(root);
         let mappings = session_mappings(root);
         let mut arguments = vec![
             "claim",
@@ -1462,7 +1463,7 @@ fn named_claim_refuses_creation_only_arguments_without_mutation() {
             !refused.status.success(),
             "creation-only arguments must be refused"
         );
-        assert_eq!(journal_events(root), before);
+        assert_eq!(read_journal(root), before);
         assert_eq!(session_mappings(root), mappings);
     }
 }
@@ -1487,7 +1488,7 @@ fn named_claim_reports_sibling_coverage_and_widens_at_the_reservation_limit() {
         "reservation_limit_reached",
         "fixture must reach the actual reservation cap"
     );
-    let before = journal_events(root);
+    let before = read_journal(root);
     let selected = run_berth_with_session(
         root,
         &[
@@ -1512,7 +1513,7 @@ fn named_claim_reports_sibling_coverage_and_widens_at_the_reservation_limit() {
             {"reservation_id":fixture.r15, "scopes":[{"kind":"file", "path":"a.rs"}]}
         ])
     );
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert!(
         !events[before.len()..]
             .iter()
@@ -1536,7 +1537,7 @@ fn named_claim_reports_sibling_coverage_and_widens_at_the_reservation_limit() {
 fn ordinary_claim_still_appends_and_legacy_defer_uses_the_oldest_phase() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
-    let before = journal_events(root);
+    let before = read_journal(root);
     let claimed = run_berth_with_session(
         root,
         &[
@@ -1557,7 +1558,7 @@ fn ordinary_claim_still_appends_and_legacy_defer_uses_the_oldest_phase() {
         .expect("new ordinary claim");
     assert_ne!(id, fixture.r15);
     assert_ne!(id, fixture.r16);
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert_eq!(events[before.len()]["op"], "claim");
     assert_eq!(events[before.len()]["reservation_id"], id);
     fixture.map_director_to_r15();
@@ -1575,7 +1576,7 @@ fn ordinary_claim_still_appends_and_legacy_defer_uses_the_oldest_phase() {
         DIRECTOR_SESSION,
     );
     assert_success(&deferred);
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert_eq!(events.last().expect("legacy answer")["op"], "answer");
     assert_eq!(
         events.last().expect("legacy answer")["reservation_id"],
@@ -1596,7 +1597,7 @@ fn a_plain_claim_accepts_the_answer_another_session_recorded_in_the_worktree() {
     let root = fixture.root();
     let work_session = "style.2026-12-23.07:11:57";
     assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
-    let events = journal_events(root);
+    let events = read_journal(root);
     let answer = events.last().expect("the recorded answer");
     assert_eq!(answer["op"], "answer");
     assert_eq!(answer["reservation_id"], fixture.r16);
@@ -1606,14 +1607,14 @@ fn a_plain_claim_accepts_the_answer_another_session_recorded_in_the_worktree() {
         run_berth_with_session(root, &["check", "file:shared.rs", "--json"], work_session);
     assert_success(&checked);
 
-    let before = journal_events(root);
+    let before = read_journal(root);
     let head = GIT.stdout(root, ["rev-parse", "HEAD"]);
     let claimed = run_berth_with_session(
         root,
         &["claim", "--head", &head, "file:shared.rs", "--json"],
         work_session,
     );
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert!(
         !events[before.len()..]
             .iter()
@@ -1655,13 +1656,13 @@ fn a_named_plain_claim_accepts_a_recorded_answer() {
         json(&claimed)["status"].clone()
     };
 
-    let before = journal_events(root);
+    let before = read_journal(root);
     assert_eq!(
         claim(&fixture.r16),
         "scope_acquisition_refused",
         "phase 16 already holds the path"
     );
-    assert_eq!(journal_events(root), before);
+    assert_eq!(read_journal(root), before);
     assert_eq!(claim(&fixture.r15), "widened");
 }
 
@@ -1710,7 +1711,7 @@ fn a_widening_gives_no_answer_for_an_older_overlap() {
         DIRECTOR_SESSION,
     );
     assert_success(&widened);
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert!(
         events
             .iter()
@@ -1744,7 +1745,7 @@ fn a_widening_by_drift_gives_no_answer_for_an_older_overlap() {
         &["drift", "--full", "--reservation", &fixture.r15, "--json"],
         DIRECTOR_SESSION,
     ));
-    let events = journal_events(root);
+    let events = read_journal(root);
     let widen = events
         .iter()
         .rev()
@@ -1799,7 +1800,7 @@ fn a_plain_claim_refuses_a_path_that_the_recorded_answer_does_not_name() {
     let root = fixture.root();
     fixture.hold_extra_path();
     assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
-    let before = journal_events(root);
+    let before = read_journal(root);
 
     for paths in [
         ["file:extra.rs"].as_slice(),
@@ -1810,7 +1811,7 @@ fn a_plain_claim_refuses_a_path_that_the_recorded_answer_does_not_name() {
         let refused = run_berth_with_session(root, &arguments, "another-session");
         assert_eq!(json(&refused)["status"], "blocked_by_overlap");
     }
-    let events = journal_events(root);
+    let events = read_journal(root);
     assert!(
         !events[before.len()..]
             .iter()
@@ -1838,7 +1839,7 @@ fn named_override_covers_the_path_a_sibling_holds_when_it_widens_another() {
         "the holder must protect the sibling's path before the answer"
     );
 
-    let before = journal_events(root);
+    let before = read_journal(root);
     let answered = run_berth_with_session(
         root,
         &[
@@ -1856,7 +1857,7 @@ fn named_override_covers_the_path_a_sibling_holds_when_it_widens_another() {
         DIRECTOR_SESSION,
     );
     assert_success(&answered);
-    let events = journal_events(root);
+    let events = read_journal(root);
     let widen = events[before.len()..]
         .iter()
         .find(|event| event["op"] == "widen")
@@ -1976,7 +1977,7 @@ impl NamedPhaseOverlap {
 
     fn assert_refused_selection(&self, selected: &str) {
         let _ = phase_board(self.root());
-        let events = journal_events(self.root());
+        let events = read_journal(self.root());
         let mappings = session_mappings(self.root());
         let checked = run_berth_with_session(
             self.root(),
@@ -2003,7 +2004,7 @@ impl NamedPhaseOverlap {
             "the clear path must reach check's selection validator"
         );
         assert_eq!(claimed["status"], json(&checked)["status"]);
-        assert_eq!(journal_events(self.root()), events);
+        assert_eq!(read_journal(self.root()), events);
         assert_eq!(session_mappings(self.root()), mappings);
     }
 }
@@ -2021,7 +2022,7 @@ fn assert_repeated_named_ordering_widens_and_replays(flag: &str) {
     fixture.hold_extra_path();
     assert_success(&fixture.answer(&fixture.r16, flag, &[]));
     let edge = answer_authorization(
-        journal_events(root)
+        read_journal(root)
             .iter()
             .rev()
             .find(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r16)
@@ -2064,9 +2065,9 @@ fn assert_repeated_named_ordering_widens_and_replays(flag: &str) {
     assert_eq!(json(&replayed_check)["status"], "clear");
 
     fixture.map_director_to_r15();
-    let before = journal_events(root);
+    let before = read_journal(root);
     assert_success(&fixture.claim_extra_path(flag));
-    let after = journal_events(root);
+    let after = read_journal(root);
     assert!(after.starts_with(&before));
     assert_eq!(after.len(), before.len() + 1);
     let selection = after.last().expect("session selection");
@@ -2087,10 +2088,10 @@ fn answer_authorization(event: &Value) -> &Value {
 fn assert_named_answer(flag: &str, kind: &str, direction: &str) {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
-    let before = journal_events(root);
+    let before = read_journal(root);
     let applied = fixture.answer(&fixture.r16, flag, &[]);
     assert_success(&applied);
-    let events = journal_events(root);
+    let events = read_journal(root);
     let appended = &events[before.len()..];
     assert_eq!(
         appended.len(),
@@ -2180,14 +2181,6 @@ fn run_berth_with_session(root: &Path, arguments: &[&str], session_id: &str) -> 
         .env("CARGO_BERTH_SESSION_ID", session_id)
         .output()
         .expect("cargo-berth should run")
-}
-
-fn journal_events(root: &Path) -> Vec<Value> {
-    fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should be JSON"))
-        .collect()
 }
 
 #[path = "support/recorded_history.rs"]

@@ -1,7 +1,9 @@
 """Record texts with the encoding of the message body in Claude Code.
 
 The argument is the folder of a Git checkout that holds scripts/message/send.py.
-Its encoder is a tested copy of the encoder in Claude Code.
+Its encoder is a tested copy of the encoder in Claude Code. A new recording has no `claude_code` in
+its source, so check.py compares it with the installed Claude Code. After a pass, write the version
+there.
 
     python3 record.py <checkout> > cases.json
 """

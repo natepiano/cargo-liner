@@ -5,6 +5,8 @@ use std::time::Duration;
 // file names
 pub(super) const COORDINATION_RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 pub(super) const COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX: &str = "retiring";
+/// An empty file that exists after `git::keep_commits_of_earlier_ends` was complete.
+pub(super) const EARLIER_ENDS_CHECK_FILE_NAME: &str = "earlier-ends-checked";
 pub(crate) const GATE_TARGETS_FILE_NAME: &str = "gate-targets";
 pub(super) const GATE_TARGETS_TEMPORARY_FILE_NAME: &str = "gate-targets.tmp";
 pub(super) const HISTORY_COMPACTION_CHECK_FILE_NAME: &str = "history-compaction-checked";
@@ -65,9 +67,10 @@ pub(super) const COMPACTION_PLAN_VERSION: u32 = 1;
 /// How long an automatic compaction with a verified rewrite waits for the mutation lock. The wait
 /// is short because a command waits for the compaction.
 pub(super) const COMPACTION_PUBLICATION_LOCK_WAIT: Duration = Duration::from_millis(250);
-/// How long automatic compaction waits after a verified rewrite of a journal file that it did not
-/// publish. Each try makes a complete rewrite while a command waits, so this permits at most six
-/// of these rewrites in one hour. The removable bytes only stay on the disk for longer.
+/// How long automatic compaction of a journal file waits after the start of an attempt that was
+/// killed or could not publish its rewrite. Each try can make a complete rewrite while a command
+/// waits, so this permits about six tries in one hour. The removable bytes only stay on the disk
+/// for longer.
 pub(super) const COMPACTION_PUBLICATION_RETRY_INTERVAL: Duration = Duration::from_mins(10);
 /// Start at most one maintenance check per interval. A check removes abandoned temporary files and
 /// counts expired history toward a due compaction.

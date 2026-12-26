@@ -463,6 +463,9 @@ impl OrphanRetirementReason {
     /// [`DERIVED_ORPHAN_RETIREMENT_REASON`], so there is no empty case to report and no error for
     /// a caller to handle.
     pub(crate) fn derived() -> Self { Self(DERIVED_ORPHAN_RETIREMENT_REASON.to_owned()) }
+
+    /// Whether reconciliation, and not a person, retired the orphan.
+    pub(crate) fn is_derived(&self) -> bool { self.0 == DERIVED_ORPHAN_RETIREMENT_REASON }
 }
 
 /// The verified integration-target commit witnessing rewritten integration.

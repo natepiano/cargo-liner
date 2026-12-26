@@ -23,6 +23,7 @@ use std::path::Path;
 use cargo_metadata::TargetKind;
 pub(crate) use crates_io_release::CratesIoRelease;
 pub(crate) use crates_io_release::CratesIoReleaseState;
+pub(crate) use crates_io_release::CratesIoVersion;
 #[cfg(test)]
 pub(crate) use manifest_fingerprint::FINGERPRINT_CAPTURES;
 #[cfg(test)]
@@ -30,6 +31,7 @@ pub(crate) use manifest_fingerprint::FileStamp;
 pub(crate) use manifest_fingerprint::ManifestFingerprint;
 pub(crate) use member_group::MemberGroup;
 pub(crate) use package::Package;
+pub(crate) use package::PackageDeclaredName;
 pub(crate) use parse::CargoParseResult;
 pub(crate) use parse::ManifestTargets;
 pub(crate) use parse::from_cargo_toml;

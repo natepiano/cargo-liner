@@ -19,6 +19,7 @@ use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::read_journal;
 use serde_json::Value;
 
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -155,12 +156,7 @@ fn build_overlapping_holder(root: &Path) -> TestResult {
 }
 
 fn age_only_journal_event(root: &Path) -> TestResult {
-    let journal_path = root.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&journal_path)?;
-    let mut events = journal
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut events = read_journal(root);
     let [event] = events.as_mut_slice() else {
         return Err(std::io::Error::other(format!(
             "expected one holder claim event, found {}",
@@ -171,7 +167,7 @@ fn age_only_journal_event(root: &Path) -> TestResult {
     event["at"] = Value::String(STALE_CLAIM_TIME.to_owned());
     let mut serialized = serde_json::to_vec(event)?;
     serialized.push(b'\n');
-    fs::write(journal_path, serialized)?;
+    fs::write(root.join(JOURNAL_PATH), serialized)?;
     Ok(())
 }
 

@@ -1,0 +1,82 @@
+[
+  {
+    "exit_code": 0,
+    "name": "names-assigned-False",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "35f90962311b134d03d04886fbecf3e5993f12be",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+        },
+        "synced_tip": "35f90962311b134d03d04886fbecf3e5993f12be",
+        "unit_tip": "35f90962311b134d03d04886fbecf3e5993f12be"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "names-assigned-True",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "35f90962311b134d03d04886fbecf3e5993f12be",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+        },
+        "synced_tip": "35f90962311b134d03d04886fbecf3e5993f12be",
+        "unit_tip": "35f90962311b134d03d04886fbecf3e5993f12be"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

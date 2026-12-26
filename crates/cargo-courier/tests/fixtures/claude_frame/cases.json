@@ -2,7 +2,8 @@
  "source": {
   "file": "scripts/message/send.py",
   "commit": "9996356807d66c3d482f06a5dc7e3a4b93be13ad",
-  "encoder": "Match the message body escape in Claude Code 2.1.319."
+  "encoder": "Match the message body escape in Claude Code 2.1.319.",
+  "claude_code": "2.1.358"
  },
  "cases": [
   {

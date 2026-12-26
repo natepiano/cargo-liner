@@ -55,7 +55,10 @@ impl Mail {
                 4,
                 Some(MAIL),
                 Some(FIRST_DEADLINE),
-                Some(json!({ "armed_for": FIRST_DEADLINE, "unit": "timer", "version": 1 })),
+                Some(json!({
+                    "armed_for": FIRST_DEADLINE, "unit": "timer", "version": 1,
+                    "state": "confirmed",
+                })),
             ),
         };
         json!({
@@ -75,6 +78,7 @@ impl Mail {
                 "allocated_bytes": 0,
             },
             "cleanup_position": null,
+            "delay": { "kind": "not_delayed" },
             "notices": [],
         })
     }

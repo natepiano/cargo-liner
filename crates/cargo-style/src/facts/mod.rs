@@ -27,12 +27,9 @@ use crate::module_scan::ModuleScanReading;
 use crate::module_sites;
 use crate::module_sites::ModuleSiteReading;
 use crate::module_sites::ModuleSitesQuery;
-use crate::name_sites;
-use crate::name_sites::BodyFacts;
-use crate::name_sites::BodyTokens;
-use crate::name_sites::NameSiteReading;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
+use crate::support::digest_encoding;
 use crate::tokenizer;
 use crate::tokenizer::CommentSpan;
 use crate::tokenizer::Token;
@@ -72,8 +69,7 @@ enum FactValue<'a> {
     Names(Cow<'a, BTreeSet<String>>),
     Tokens(&'a [Token]),
     ModuleScan(&'a ModuleScan),
-    Declarations(DeclarationFacts<'a>),
-    NameSites(&'a [NameSiteReading]),
+    Declarations(&'a DeclaredFile),
     RustCode(&'a str),
 }
 
@@ -86,20 +82,11 @@ enum Unreadable {
     TokenSpans,
 }
 
-/// Declaration structure and the normalized offsets share one blob reading.
-#[derive(Serialize)]
-struct DeclarationFacts<'a> {
-    #[serde(flatten)]
-    file:        &'a DeclaredFile,
-    body_tokens: &'a BodyTokens,
-}
-
 /// The locale-independent facts of an object that Git supplied.
 pub(crate) struct FactBundle {
     text:         String,
     tokens:       Vec<Token>,
     declarations: DeclaredFile,
-    body:         BodyFacts,
     module_scan:  ModuleScanReading,
     lines:        usize,
     ascii_names:  BTreeSet<String>,
@@ -151,7 +138,6 @@ impl FactReading {
             let declarations = declarations::read_tokens(&tokens);
             FactBundle {
                 text: decoded,
-                body: name_sites::read_facts(&text, &declarations, &tokens),
                 module_scan: module_scan::read_tokens(&tokens),
                 lines: line_count(&text),
                 tokens,
@@ -250,11 +236,7 @@ impl FactBundle {
                     return Reading::Unreadable(Unreadable::TokenSpans);
                 },
             },
-            FactKind::Declarations => FactValue::Declarations(DeclarationFacts {
-                file:        &self.declarations,
-                body_tokens: &self.body.tokens,
-            }),
-            FactKind::NameSites => FactValue::NameSites(&self.body.sites),
+            FactKind::Declarations => FactValue::Declarations(&self.declarations),
         })
     }
 
@@ -287,7 +269,7 @@ fn append_line(lines: &mut String, value: &impl Serialize) -> Result<(), Error> 
     Ok(())
 }
 
-/// Port `_rust_code`: retain each token and each inner doc at its token position.
+/// Retain each token and each inner doc at its token position.
 pub(crate) fn rust_code(
     text: &[char],
     tokens: &[Token],
@@ -323,16 +305,9 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
     )?)?))
 }
 
-pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|nibble| char::from(HEX_DIGITS[usize::from(nibble)]))
-        .collect()
+pub(crate) fn source_digest(text: &str) -> String {
+    digest_encoding::hexadecimal(&Sha256::digest(text.as_bytes()))
 }
-
-pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
 
 #[allow(
     unsafe_code,
@@ -382,6 +357,10 @@ mod tests {
             ("a\r\nb", 2),
             ("\r\r\n", 2),
             ("a\u{1c}b\u{2028}", 2),
+            ("a\u{1d}b", 2),
+            ("a\u{1e}b", 2),
+            ("a\u{85}b", 2),
+            ("a\u{2029}b", 2),
             ("a\tb", 1),
         ] {
             assert_eq!(line_count(&characters(text)), expected, "{text:?}");

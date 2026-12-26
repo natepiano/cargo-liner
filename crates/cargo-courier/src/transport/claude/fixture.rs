@@ -46,7 +46,8 @@ impl Peer {
             stream,
             thread: Some(thread::spawn(move || {
                 let bytes = act(&peer_stream);
-                // The value `stream` holds the connection open, so the end of the reply needs this.
+                // The value `stream` holds the connection open, so the other end sees the end of
+                // the bytes only after this.
                 let _ = peer_stream.shutdown(Shutdown::Write);
                 bytes
             })),

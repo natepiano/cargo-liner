@@ -19,7 +19,7 @@ pub(crate) enum SliceKind {
     Structure,
 }
 
-/// The file and line caps of one ticket, as Python `BatchLimits`.
+/// The file and line caps of one ticket.
 pub(crate) struct Limits {
     pub(crate) files: usize,
     pub(crate) lines: usize,

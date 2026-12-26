@@ -3,26 +3,34 @@
 //! The message has its room and a confirmed wake before its file has the final name. A writer that
 //! stops leaves a reservation. It can also leave a temporary file, or the final file.
 
+use std::path::Path;
+
 use serde::Deserialize;
 use serde::Serialize;
 
 use super::Mailbox;
 use super::MailboxError;
 use super::arming;
+use super::arming::PreparedWake;
 use super::capacity;
 use super::capacity::Admission;
+use super::constants::MAILBOXES_FOLDER;
+use super::damaged::ItemPlace;
 use super::index::Index;
 use super::index::IndexEntry;
+use super::log;
 use super::pending;
 use super::receipts;
 use super::receipts::Room;
+use super::record::RecordError;
 use super::repeat;
 use super::repeat::RepeatDecision;
 use super::result;
 use super::result::MessageFacts;
 use super::result::Sameness;
 use super::result::StoredResult;
-use super::schedule::NoticeCondition;
+use super::schedule;
+use super::schedule::MailboxCondition;
 use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
@@ -143,6 +151,62 @@ enum Publication {
     Started,
 }
 
+/// Stores one message in its mailbox below `state_root`, and writes one line for the result in the
+/// log.
+pub(super) fn admit_in(
+    state_root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: Result<Timers, AdmitRefusal>,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let root = state_root.join(MAILBOXES_FOLDER);
+    let admitted =
+        timers.and_then(|timers| open_and_admit(&root, request, now, &timers, settings, budget));
+    log::append_admission(state_root, request, &admitted, now, settings);
+    admitted
+}
+
+/// Stores one message in its mailbox in the folder `root` with ready timers, and writes one line
+/// for the result in the log.
+pub(crate) fn admit_with(
+    root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let admitted = open_and_admit(root, request, now, timers, settings, budget);
+    let mailbox = Mailbox::at(root, &request.message.mailbox());
+    log::append_admission(mailbox.state_root(), request, &admitted, now, settings);
+    admitted
+}
+
+/// Opens the mailbox of the message in the folder `root`, and stores the message there.
+fn open_and_admit(
+    root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let id = request.message.mailbox();
+    let mut try_admit = || {
+        let mailbox = Mailbox::open_in(root, &id, settings, budget)?;
+        admit(&mailbox, request, now, timers, settings, budget)
+    };
+    match try_admit() {
+        // A cleanup removed the files of the empty mailbox before the lock of the admission.
+        Err(AdmitRefusal::Storage(MailboxError::Schedule(ScheduleError::Record(
+            RecordError::Missing,
+        )))) => try_admit(),
+        admitted => admitted,
+    }
+}
+
 /// Stores one message, or refuses it and leaves the mailbox without it. After
 /// `AdmitRefusal::Unsettled` the mailbox has the message.
 ///
@@ -195,6 +259,22 @@ pub(super) fn admit(
     }
 }
 
+/// Checks the time of a new message. No receipt can protect a message with a refused time.
+pub(crate) fn check_time(
+    sent_at: Timestamp,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), AdmitRefusal> {
+    // The receipt can be gone at the end of this time, so the end is too late.
+    if now.since(sent_at) >= settings.receipts.keep {
+        return Err(AdmitRefusal::Expired);
+    }
+    if sent_at.since(now) > settings.clock_skew {
+        return Err(AdmitRefusal::ClockSkew);
+    }
+    Ok(())
+}
+
 /// Checks the message and adds its reservation, all with one lock.
 pub(super) fn reserve(
     mailbox: &Mailbox,
@@ -216,18 +296,19 @@ pub(super) fn reserve(
     let lock = mailbox.lock(budget)?;
     let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
     let version = schedule.version;
-    if now.since(message.sent_at) > settings.receipts.keep {
-        return Err(AdmitRefusal::Expired);
-    }
-    if message.sent_at.since(now) > settings.clock_skew {
-        return Err(AdmitRefusal::ClockSkew);
-    }
+    // A stored message has its result also when its time is too old for a new message.
     if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
         return Ok(Reserved::AlreadyStored(result));
     }
+    check_time(message.sent_at, now, settings)?;
     match earlier_writer(mailbox, &schedule, message.id, budget)? {
         EarlierWriter::Absent => {},
         EarlierWriter::Stopped => {
+            // The owner of the mailbox can have removed the damaged file of the message.
+            schedule.clear_notice(MailboxCondition::Damaged {
+                message: message.id,
+                place:   ItemPlace::Pending,
+            });
             schedule.release_reservation(message.id, &index, (*quiet).into());
         },
         EarlierWriter::Published => {
@@ -247,14 +328,20 @@ pub(super) fn reserve(
         Admission::Fits => {},
         Admission::UrgentReserveFull => return Err(AdmitRefusal::UrgentReserveFull),
         Admission::RoutineFull => {
-            if schedule.request_notice(NoticeCondition::Full, now) == NoticeRequest::New {
-                let schedule = schedule.commit(&lock, version, budget)?;
+            if schedule.request_notice(MailboxCondition::Full, now) == NoticeRequest::New {
+                let covered = schedule.has_wake_for(schedule::next_version(version)?, now, now);
+                let wake = (!covered)
+                    .then(|| PreparedWake::store_in(&mut schedule, mailbox, now, settings))
+                    .transpose()?;
+                schedule.commit(&lock, version, budget)?;
                 // The commit also stores the end of an earlier reservation, so no later repair
                 // takes the copy back.
                 repeat::take_back(&lock, message.id, settings);
                 drop(lock);
-                // The refusal is the result. A later pass sends the notice after an error here.
-                let _ = wake_for_notice(mailbox, &schedule, now, timers, settings, budget);
+                if let Some(wake) = wake {
+                    // The refusal is the result. A later pass sends the notice after an error here.
+                    let _ = wake.start(mailbox, timers, settings, budget);
+                }
             }
             return Err(AdmitRefusal::RoutineFull);
         },
@@ -359,9 +446,27 @@ fn complete_publication(
     message: &StoredMessage,
     budget: &mut Budget,
 ) -> Result<Completed, AdmitRefusal> {
-    match books.complete_publication(message.id, budget) {
+    let id = message.id;
+    // The message gets its index entry or a new file, so the notice about its damaged file ends.
+    let notice = MailboxCondition::Damaged {
+        message: id,
+        place:   ItemPlace::Pending,
+    };
+    let was_counted = books.schedule.has_notice(notice);
+    books.schedule.clear_notice(notice);
+    match books.complete_publication(id, budget) {
         Ok(PublishedFile::Complete) => {},
         Ok(PublishedFile::Lost(_)) => {
+            // The new file replaces this one. The repair that left the notice also counted the disk
+            // blocks of this file.
+            let freed = pending::remove(books.lock, &[id]).map_err(|_| AdmitRefusal::Unsettled)?;
+            if was_counted {
+                let allocated = &mut books.schedule.counts.allocated_bytes;
+                *allocated = allocated.saturating_sub(freed);
+            }
+            books
+                .schedule
+                .release_reservation(id, &books.index, books.terms.quiet);
             return Ok(Completed::Lost(Box::new((books.schedule, books.index))));
         },
         Err(_) => return Err(AdmitRefusal::Unsettled),
@@ -439,31 +544,12 @@ fn arm(
     now: Timestamp,
     timers: &Timers,
     settings: &Settings,
-    budget: &Budget,
-) -> Result<ArmedWake, AdmitRefusal> {
-    let request = WakeRequest {
-        mailbox: mailbox.id.clone(),
-        version: schedule.version,
-        at:      schedule.earliest_deadline().map_or(now, |at| at.max(now)),
-    };
-    timers
-        .arm(&request, settings, &budget.deadline)
-        .map_err(AdmitRefusal::WakeFailed)
-}
-
-/// Confirms a wake for a notice that is due now.
-fn wake_for_notice(
-    mailbox: &Mailbox,
-    schedule: &Schedule,
-    now: Timestamp,
-    timers: &Timers,
-    settings: &Settings,
     budget: &mut Budget,
-) -> Result<(), MailboxError> {
-    if schedule.has_wake_for(schedule.version, now, now) {
-        return Ok(());
-    }
-    arming::start_wake(mailbox, schedule.version, now, timers, settings, budget)
+) -> Result<ArmedWake, AdmitRefusal> {
+    let at = schedule.earliest_deadline().map_or(now, |at| at.max(now));
+    WakeRequest::new(&mailbox.id, schedule.version, at, settings)
+        .and_then(|request| timers.arm(&request, settings, budget))
+        .map_err(AdmitRefusal::WakeFailed)
 }
 
 /// Whether a message that did not enter left its reservation.

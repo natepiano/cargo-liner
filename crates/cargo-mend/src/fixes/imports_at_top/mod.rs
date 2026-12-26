@@ -1,4 +1,5 @@
 mod in_body_use_finder;
+mod name_uses;
 mod scan;
 
 #[cfg(test)]

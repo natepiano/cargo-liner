@@ -1,11 +1,13 @@
 mod chain_edits;
 mod conditional_attributes;
 mod gate_tracking;
+mod import_block;
 mod import_condition;
 mod import_scan;
 mod module_imports;
 mod path;
 mod scan;
+mod scope_kind;
 mod use_binding;
 
 pub(super) use chain_edits::ChainEdits;
@@ -22,6 +24,7 @@ pub(super) use gate_tracking::item_gate_attributes;
 pub(super) use gate_tracking::pattern_attributes;
 pub(super) use gate_tracking::trait_item_attributes;
 pub(super) use gate_tracking::type_attributes;
+pub(super) use import_block::ImportBlock;
 pub(super) use import_scan::AppliedEdits;
 pub(super) use import_scan::FixSetPresence;
 pub(super) use import_scan::ImportGroup;
@@ -38,12 +41,15 @@ pub(super) use module_imports::ImportReservation;
 pub(super) use module_imports::ModuleContext;
 pub(super) use module_imports::ModuleImports;
 pub(super) use module_imports::RewrittenPaths;
+pub(super) use module_imports::names_external_crate;
 pub(super) use module_imports::plan_module_imports;
 pub(super) use path::ImportSource;
 pub(super) use scan::scan_selection;
+pub(super) use scope_kind::ScopeKind;
 use syn::UseTree;
 pub(super) use use_binding::BindingSpelling;
 pub(super) use use_binding::UseBinding;
+pub(super) use use_binding::path_segments;
 
 pub(super) fn collect_use_bindings(tree: &UseTree) -> Vec<UseBinding> {
     use_binding::collect_use_bindings(tree)

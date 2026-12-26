@@ -7,7 +7,7 @@ Paths below are relative to `crates/cargo-mend/src/`.
 
 ## Module identity and shared sources
 
-`rust_syntax/module_map.rs` follows module declarations, literal `include!` paths, and `#[path]` mounts.
+`rust_syntax/module_map.rs` follows module declarations, resolved `include!` paths, and `#[path]` mounts.
 It recognizes raw identifier spellings and declarations inside supported nested syntax.
 `ModuleMap` derives module ancestry from these mounts rather than the physical folder hierarchy.
 Plain `mod` declarations and top-level `#[path]` attributes can resolve relative to different directories.
@@ -22,9 +22,26 @@ A `cfg_attr` whose predicate is true in every build applies its `#[path]` direct
 Every other `cfg_attr` path keeps the default file and the named file as candidates.
 `compiler/cfg_excluded_references.rs` still reads a switched-off file, so an item that the file names keeps its visibility.
 
+`ParsedSources::is_included` in `rust_syntax/parsed_sources.rs` names the files that an `include!` with a resolved path mounts.
+All selected packages share this record, and it covers nested includes.
+The four import scans skip such a file, because its text shares the scope of each file that includes it.
+`SourceReachEdge` in `rust_syntax/included_text.rs` resolves a literal path and `concat!(env!("CARGO_MANIFEST_DIR"), "/path")`.
+`ParsedSources` records the manifest directory of each package whose targets compile the including file.
+`ParsedSources::with_proposed_text` keeps these directories for the later passes of a re-export chain.
+A file that several packages compile gives one path for each package.
+Each other computed path, such as one with `OUT_DIR`, stays unresolved, so mend does not know the included file.
+
+`ParsedSources::included_text` gives the text that `include!` adds to each inline module of a file, nested includes too.
+A new import must not bind a name that this text has as a word, and a fix must not remove or rename the import of such a name.
+`IncludedText::can_have_name` makes this check for the scans and for `plan_module_imports`.
+`ParsedSource` keeps one word set for each file, so all checks of one run split the text once.
+The check does not separate namespaces, and it counts a word in a comment or a literal.
+It uses the module scope also for an import in a function body.
+If the path is unresolved or the text cannot be read, each name in that inline module counts as a word of the text.
+
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
 A file with several parents cannot safely receive a rewrite that assumes one meaning for `super`.
-Unknown package reach, including an unresolved nonliteral include, prevents an unsafe shared-source edit.
+Unknown package reach, including each nonliteral include, prevents an unsafe shared-source edit.
 Renamed custom macros and attribute or derive expansion lie outside this syntax-only mount guarantee.
 
 `compiler/persistence/visibility_constraint.rs` defines `SourceModuleMount` and visibility agreement.
@@ -55,8 +72,49 @@ It reads each gate through `CfgPredicate` in `rust_syntax/cfg_predicate.rs`, as 
 A switched-off import, such as one behind `#[cfg(false)]`, supplies no configuration and stays in the source.
 A destination glob that can provide the binding or trait prevents redundant import relocation.
 
+`ModuleImports::move_import` also reads each block between the import and the scope that receives it.
+`enclosing_blocks_conflict` keeps the import in place in these cases:
+
+- The block has a glob.
+- The block binds the imported name to a different target or to an item.
+- The block binds the first name of the import path. The moved import and an import such as `use anyhow::anyhow` do not count. An alias such as `use tools::v2 as tools` counts.
+
+An import whose `cfg` condition does not overlap the moved import does not count.
+`move_import` also keeps an import of a `macro_rules!` macro of the same scope or of a block around the import. At the top of the module, that macro is not yet in scope (E0432).
+
+`TargetModule::move_conflict` in `fixes/imports_at_top/name_uses.rs` looks for each use of the imported name before `imports_at_top` moves an import.
+It follows name lookup from each use out to the module, and keeps the import in these cases:
+
+- The use finds the import now, and finds a parameter, a variable or a generic parameter after the move.
+- The use finds the import now, and a macro of a block between the import and the module can declare the name.
+- The use finds nothing in the module now, such as the prelude name `Result`, and finds the import after the move.
+- A block around the import has a macro that can declare the first name of the import path.
+
+A child module counts when a glob leads from it to the module. `move_conflict` reads the files of child modules through the module map.
+A value use counts only when `can_supply_value` cannot prove that the import supplies no value.
+A use in the tokens of a macro counts as each kind of use.
+
+The check has these limits:
+
+- It reads a pattern name with a lowercase first letter as a new variable, not as a constant.
+- It does not know the names that an item macro declares in a module.
+- It does not look at method calls. A moved trait can add a second method of the same name (E0034).
+- It does not see that a tuple struct with the name of its crate hides that crate.
+
+These correct moves do not occur:
+
+- The import is of a prelude item, such as `std::convert::TryFrom`, and other code uses the prelude name.
+- A closure in the tokens of a macro has a parameter with the name of the import.
+- A macro has the name of its crate, and its block and other code both use a path of that crate.
+- A child module has a glob of an enum from a different crate or from a block.
+- A child module has a glob, and mend cannot find the module of its path.
+
+`plan_module_imports` declines an inserted import in an included file and permits the replacement of an existing one.
+It also declines an edit that adds, removes or renames a name that the included text of the file has.
 A declined import edit returns to the subtree re-export fact-exclusion loop.
 The planner repeats without that finding and keeps the affected re-export.
+`pub_use_fixes` has no such loop, so its scan skips a parent re-export whose name the included text can have.
+The skip keeps the parent edit and the child visibility edit together.
 Independent valid fixes remain eligible.
 Filtering duplicate lines after rendering would miss these dependencies.
 
@@ -64,13 +122,78 @@ Filtering duplicate lines after rendering would miss these dependencies.
 A self-module import is therefore not a descendant with an empty path.
 This prevents an empty `use ;` edit.
 
+A binding of a block can hide the first name of a child path, but not `crate`, `super` or `self`.
+Three fixes therefore write no child path in a block when a binding can hide its first name:
+
+- `analyze_use_tree` gives no shorter path for an import of a child in a `ScopeKind::Block`.
+- `analyze_function_import` keeps the written module path when the shorter path starts with a child name.
+- `CallerRewriter::import_path` in `fixes/facade_redirect/caller_rewrite.rs` writes `crate_path` when `BlockBindings::lookup_name` returns `MayBind` for the child name.
+  `BlockBindings` comes from `fixes/inline_path_qualified_type/block_bindings.rs`.
+  A glob can bind each name. A statement macro can also bind each name, except a macro of the standard library that `MacroBindings::binds_no_name` knows.
+
+`CallerRewriter` also makes no change to a caller path whose first name a nearer block can bind.
+`CallerRewriter::decline_unproven` then records the redirect in `FileRedirects::declined`.
+`plan_file_callers` and `pub_use_fixes::scan_selection` keep each re-export that has a declined redirect.
+
+An import in a function body that depends on a name of another such import moves to the file top one pass later.
+A chain of three such imports can therefore need a second `mend --fix`.
+
 ## Protected uses and configuration gates
 
 `fixes/prefer_module_import/scan.rs` preserves imports whose uses cannot accept a qualified replacement.
 These include macro bindings, possible macro field names, field shorthand, and descendant-module access.
-Lexical scopes identify shorthand bindings.
+They also include each name in a macro of a pattern and in tokens that `syn` does not parse.
+A function with no body has such tokens when it is outside a trait and an `extern` block.
+`ReferenceCollector` in `references.rs` declares the names of each scope in `LexicalScopes` in `name_lookup.rs`.
+`LexicalScopes::resolve` looks for the binding of each reference, from its block out to its module.
+A binding that names only a module or a type does not hide a function import, so the lookup continues past it.
+`ReferenceCollector` also visits function signatures, the types of `let` and closures, patterns, and the generic arguments of a path.
+A function parameter does not hide an import in its own signature. A const parameter or a type parameter is in scope in its whole item.
+An inline module inherits no import, but a glob such as `use super::*` leads to the enclosing module.
+`RewriteBinding::collect` connects a reference to its import by the start of the `use` item.
+A reference stays when it uses a local name or an import that the fix keeps.
+All imports and references of a name stay in the file when one reference of an import can use a different binding:
+
+- A nearer binding, or a second binding in the same scope, has a `cfg` gate.
+- A block has a glob that the lookup does not follow. Only `use Choice::*` with an enum `Choice` of the same file does not count.
+- A glob of a block, such as `use super::*`, leads to an enclosing module that has such a glob. In all other lookups, the glob of a module does not count. `descendant_imports.rs` checks the globs of a module that gets a new import.
+- The crate sources do not show what a nearer import names.
+
+One import stays with its calls when the rewrite would write `tools` and `tools` can be a different module, a type or an unknown import.
+`LexicalScopes::reaches_module` makes this check, and `ReferenceCollector::kept_imports` holds the start of the `use` item.
+Other imports of the same function name can still change with all their own calls, also the calls in types and signatures.
+`reaches_module` looks outward from each call and from the import itself, through the blocks to the enclosing module.
+It also reads the modules that a glob such as `use super::*` reaches.
+An import with no call therefore also stays when its new name would hide a different module.
+A call with a full path becomes `tools::run()` only when `reaches_module` proves the module at that call and the file scope can import the module.
+`ReferenceCollector::importable_modules` holds these modules, and `ReferenceCollector::short_calls` holds these calls. The other calls keep their full path.
+
+`use super::tools;` also binds a function or other value `tools` that the parent module has.
+`ReferenceCollector::can_import_module` therefore refuses the import when both conditions are true:
+
+- The scope already has a value `tools`, other than the import that the rewrite removes.
+- `can_supply_value` in `item_search.rs` answers `true` for the parent module.
+
+`can_supply_value` answers `false` only when it proves that the module supplies no such value.
+It reads each item, import and glob in each `cfg` build. It answers `true` for an item macro and for the glob of an external crate.
+
+`ModuleImports::collides` also refuses the import when `tools` is an external crate and the file uses that name outside the rewritten paths.
+The external crates are `core`, `std`, the dependencies, and the library of the package.
+`dependency_name` in `selection/metadata.rs` reads the `[lib] name` of a workspace dependency only. Another dependency has the name of its package.
+
+A `let` in a match guard is in scope in the rest of the guard and in the body of the arm.
+
+The same scopes identify shorthand bindings.
 `descendant_imports.rs` records named imports, globs, qualified paths, and supported macro-token paths below the parent.
 A child using `super::name` therefore keeps the parent binding it needs.
+`Descendants::conflict_with_module` also refuses a module import that changes the meaning of its name in a child:
+
+- The child has a glob of the parent and a second glob. The second glob supplies a different module or value of that name, so the name is ambiguous (E0659).
+- A child file uses the name for an external crate, or for a module or a value from a glob of the parent. The new import hides that name.
+
+`supplies_other_module` in `item_search.rs` finds these modules, also through a grouped or glob `pub use`.
+An import of the same module that each build already has changes nothing, so it stops this check.
+
 The macro-token walker treats ambiguous field uses conservatively.
 
 `fixes/prefer_module_import/support.rs::function_definition` returns `FunctionDefinition::Defined` or `NotDefined`.

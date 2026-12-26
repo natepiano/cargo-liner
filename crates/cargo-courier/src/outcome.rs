@@ -9,6 +9,8 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::constants::SEND_ID;
+use crate::constants::SEND_STATE;
 use crate::identity::MessageId;
 
 /// The result of a send or a status request. Each header and exit code is a fixed contract.
@@ -30,7 +32,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const fn header(self) -> &'static str {
+    pub(crate) const fn header(self) -> &'static str {
         match self {
             Self::Sent => "SENT",
             Self::Kept => "KEPT",
@@ -41,7 +43,7 @@ impl Outcome {
         }
     }
 
-    const fn exit_code(self) -> u8 {
+    pub(crate) const fn exit_code(self) -> u8 {
         match self {
             Self::Sent | Self::Kept => 0,
             Self::Refused => 2,
@@ -154,6 +156,9 @@ impl Report {
         }
     }
 
+    /// Whether the session of the recipient has the message.
+    pub(crate) const fn is_sent(&self) -> bool { matches!(self.outcome, Outcome::Sent) }
+
     /// Writes the header line and then each known line. A reader splits the text at line ends, so
     /// each control character inside `detail` or `action` becomes a space.
     pub(crate) fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
@@ -162,10 +167,10 @@ impl Report {
             writeln!(out, "SEND_HANDOFF: {handoff}")?;
         }
         if let Some(id) = &self.id {
-            writeln!(out, "SEND_ID: {id}")?;
+            writeln!(out, "{SEND_ID}: {id}")?;
         }
         if let Some(state) = self.state {
-            writeln!(out, "SEND_STATE: {state}")?;
+            writeln!(out, "{SEND_STATE}: {state}")?;
         }
         if let Some(action) = &self.action {
             writeln!(out, "SEND_ACTION: {}", one_line(action))?;

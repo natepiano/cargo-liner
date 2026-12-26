@@ -1,0 +1,1869 @@
+{
+  "policy_required": "0000000000000001",
+  "requests": [
+    {
+      "cases": [
+        {
+          "answer": {
+            "id": "000000000000000c",
+            "reason": "no judging ticket for source anchor",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "qualified rename"
+        },
+        {
+          "answer": {
+            "id": "ffffffffffffffff",
+            "status": "unknown_finding"
+          },
+          "name": "unknown"
+        }
+      ],
+      "policy": "omitted"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000002b",
+            "line": 3,
+            "path": "src/qualified-attribute.rs",
+            "rename_admission": {
+              "line": 1,
+              "reason": "unresolved attribute macro 'module' at line 1",
+              "status": "unproved",
+              "text": "#[module::allow]"
+            },
+            "status": "anchored"
+          },
+          "name": "qualified attribute"
+        },
+        {
+          "answer": {
+            "id": "ffffffffffffffff",
+            "status": "unknown_finding"
+          },
+          "name": "unknown"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000002a",
+            "line": 4,
+            "path": "src/inherited-inner-attribute.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "unresolved attribute macro 'inject' at line 2",
+              "status": "unproved",
+              "text": "    #![inject]"
+            },
+            "status": "anchored"
+          },
+          "name": "inherited inner attribute"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000029",
+            "line": 3,
+            "path": "src/shadowed-standard-macro.rs",
+            "rename_admission": {
+              "line": 4,
+              "reason": "unresolved bang macro 'println' at line 4",
+              "status": "unproved",
+              "text": "    println!(\"{g}\");"
+            },
+            "status": "anchored"
+          },
+          "name": "shadowed standard macro"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000028",
+            "line": 2,
+            "path": "src/unknown-bang-macro.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "unresolved bang macro 'unknown' at line 3",
+              "status": "unproved",
+              "text": "    unknown!(g);"
+            },
+            "status": "anchored"
+          },
+          "name": "unknown bang macro"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000027",
+            "line": 2,
+            "path": "src/wanted-name-used.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "wanted name already used in this item: 'wanted' at line 3",
+              "status": "unproved",
+              "text": "    consume(wanted);"
+            },
+            "status": "anchored"
+          },
+          "name": "wanted name used"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000026",
+            "line": 2,
+            "path": "src/outer-binding.rs",
+            "rename_admission": {
+              "line": 1,
+              "name": "wanted",
+              "reason": "rename blocked by outer binding 'wanted' at line 1",
+              "status": "blocked",
+              "text": "fn sample(wanted: usize) {"
+            },
+            "status": "anchored"
+          },
+          "name": "outer binding"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000025",
+            "line": 2,
+            "path": "src/unread-binding-visibility.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "current rename edits have unread binding visibility",
+              "status": "unproved",
+              "text": "    let g = 1;"
+            },
+            "status": "anchored"
+          },
+          "name": "unread binding visibility"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000024",
+            "line": 3,
+            "path": "src/incomplete-alignment.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "current rename's own edits cannot be identified exactly",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "incomplete alignment"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000023",
+            "line": 3,
+            "path": "src/unread-current-tokens.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "target tokens unread",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "unread current tokens"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000022",
+            "line": 2,
+            "path": "src/unsupported-shorthand.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 2,
+                "path": "src/unsupported-shorthand.rs"
+              },
+              "current_path": "src/unsupported-shorthand.rs",
+              "declaration_position": 22,
+              "edit_mapping": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  3,
+                  3
+                ],
+                [
+                  9,
+                  9
+                ],
+                [
+                  10,
+                  10
+                ],
+                [
+                  12,
+                  12
+                ],
+                [
+                  18,
+                  18
+                ],
+                [
+                  22,
+                  22
+                ],
+                [
+                  24,
+                  29
+                ],
+                [
+                  26,
+                  31
+                ],
+                [
+                  27,
+                  32
+                ],
+                [
+                  33,
+                  38
+                ],
+                [
+                  40,
+                  45
+                ],
+                [
+                  41,
+                  46
+                ],
+                [
+                  47,
+                  52
+                ],
+                [
+                  49,
+                  57
+                ],
+                [
+                  51,
+                  64
+                ],
+                [
+                  52,
+                  65
+                ],
+                [
+                  53,
+                  66
+                ],
+                [
+                  55,
+                  68
+                ]
+              ],
+              "finding_version": "0000000000000022:b30b70144ec61f1ec4fb125d37240e62bc16b5b8a6ac66ad013ad4463e1017cc",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 2,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1;"
+              },
+              "source_fingerprint": "dee874bee01e64efc358813e97c18acc2e7e2b8350894804db58fc0f4b4d1732",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "unsupported shorthand"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000021",
+            "line": 2,
+            "path": "src/unread-item-structure.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "recorded containing item unread",
+              "status": "unproved",
+              "text": "    map(|g| g + 1);"
+            },
+            "status": "anchored"
+          },
+          "name": "unread item structure"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000020",
+            "line": 2,
+            "path": "src/unread-header.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "containing item body unread",
+              "status": "unproved",
+              "text": "    map(|g| g + 1);"
+            },
+            "status": "anchored"
+          },
+          "name": "unread header"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001f",
+            "line": 2,
+            "path": "src/unread-body.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "containing item body unread",
+              "status": "unproved",
+              "text": "    map(|g| g + 1);"
+            },
+            "status": "anchored"
+          },
+          "name": "unread body"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001e",
+            "line": 3,
+            "path": "src/repeated-item-identity.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "recorded item path is not unique in current source",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "repeated item identity"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001d",
+            "line": 3,
+            "path": "src/changed-item-identity.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "recorded item path is not unique in current source",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "changed item identity"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001c",
+            "line": 2,
+            "path": "src/ambiguous-declaration.rs",
+            "rename_admission": {
+              "line": 2,
+              "reason": "finding line has no unique declaration of 'g'",
+              "status": "unproved",
+              "text": "    let g = 1; let g = 2;"
+            },
+            "status": "anchored"
+          },
+          "name": "ambiguous declaration"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001b",
+            "line": 3,
+            "path": "src/invalid-UTF8-anchor.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "source anchor file is not UTF-8",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\ufffd"
+            },
+            "status": "anchored"
+          },
+          "name": "invalid UTF8 anchor"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000001a",
+            "line": 3,
+            "path": "src/folder-at-current-path.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "current source file is missing",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "folder at current path"
+        },
+        {
+          "answer": {
+            "commit": "6355abca223fc7a42ee4c609f71735cd4a663ddb",
+            "id": "0000000000000019",
+            "line": 3,
+            "path": "src/missing-anchor-file.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "source anchor file is missing",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "missing anchor file"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000018",
+            "line": 3,
+            "path": "src/missing-current-source.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "current source file is missing",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "anchored"
+          },
+          "name": "missing current source"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000017",
+            "line": 3,
+            "path": "src/stale-recorded-text.rs",
+            "rename_admission": {
+              "line": 3,
+              "reason": "finding text is absent",
+              "status": "unproved",
+              "text": "let g = 4;"
+            },
+            "status": "anchored"
+          },
+          "name": "stale recorded text"
+        },
+        {
+          "answer": {
+            "id": "0000000000000016",
+            "reason": "last follow commit is missing",
+            "rename_admission": {
+              "line": 3,
+              "reason": "last follow commit is missing",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "missing last follow"
+        },
+        {
+          "answer": {
+            "id": "0000000000000015",
+            "reason": "recorded anchor commit is missing",
+            "rename_admission": {
+              "line": 3,
+              "reason": "recorded anchor commit is missing",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "missing recorded anchor"
+        },
+        {
+          "answer": {
+            "id": "0000000000000014",
+            "reason": "no judging ticket for source anchor",
+            "rename_admission": {
+              "line": 3,
+              "reason": "no judging ticket for source anchor",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "no judging ticket"
+        },
+        {
+          "answer": {
+            "id": "0000000000000013",
+            "reason": "source anchor is ambiguous between base and checkpoint",
+            "rename_admission": {
+              "line": 3,
+              "reason": "source anchor is ambiguous between base and checkpoint",
+              "status": "unproved",
+              "text": "    let g = 1; // caf\u00e9"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "legacy ambiguous coordinate"
+        },
+        {
+          "answer": {
+            "id": "0000000000000012",
+            "reason": "no judging ticket for source anchor",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "invalid identifier pair"
+        },
+        {
+          "answer": {
+            "id": "0000000000000011",
+            "reason": "no judging ticket for source anchor",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "non rename operation"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000010",
+            "line": 1,
+            "path": "src/descriptive-reference.rs",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "anchored"
+          },
+          "name": "descriptive reference"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000f",
+            "line": 2,
+            "path": "src/variant-declaration.rs",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "anchored"
+          },
+          "name": "variant declaration"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000e",
+            "line": 2,
+            "path": "src/field-declaration.rs",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "anchored"
+          },
+          "name": "field declaration"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000d",
+            "line": 1,
+            "path": "src/item-declaration.rs",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "anchored"
+          },
+          "name": "item declaration"
+        },
+        {
+          "answer": {
+            "id": "000000000000000c",
+            "reason": "no judging ticket for source anchor",
+            "rename_admission": {
+              "status": "non_local_reference_companion"
+            },
+            "status": "needs_judgment"
+          },
+          "name": "qualified rename"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000b",
+            "line": 4,
+            "path": "src/attributed-local.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 4,
+                "path": "src/attributed-local.rs"
+              },
+              "current_path": "src/attributed-local.rs",
+              "declaration_position": 70,
+              "edit_mapping": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  1
+                ],
+                [
+                  2,
+                  2
+                ],
+                [
+                  7,
+                  7
+                ],
+                [
+                  8,
+                  8
+                ],
+                [
+                  17,
+                  17
+                ],
+                [
+                  18,
+                  18
+                ],
+                [
+                  48,
+                  48
+                ],
+                [
+                  51,
+                  51
+                ],
+                [
+                  57,
+                  57
+                ],
+                [
+                  58,
+                  58
+                ],
+                [
+                  60,
+                  60
+                ],
+                [
+                  66,
+                  66
+                ],
+                [
+                  70,
+                  70
+                ],
+                [
+                  72,
+                  72
+                ],
+                [
+                  74,
+                  74
+                ],
+                [
+                  75,
+                  75
+                ],
+                [
+                  89,
+                  89
+                ],
+                [
+                  96,
+                  96
+                ],
+                [
+                  97,
+                  97
+                ],
+                [
+                  98,
+                  98
+                ],
+                [
+                  99,
+                  99
+                ],
+                [
+                  101,
+                  101
+                ]
+              ],
+              "finding_version": "000000000000000b:ae28965774903a9f89aba81a9abff158a2daf835f49fc42f11cada248266a63e",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 4,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "ebbdcddb6194fd82fb60a68f79202ab2f252ff763e62acf591ad1a7781873d8a",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "attributed local"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000a",
+            "line": 3,
+            "path": "src/inert-attribute-and-standard-macro.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/inert-attribute-and-standard-macro.rs"
+              },
+              "current_path": "src/inert-attribute-and-standard-macro.rs",
+              "declaration_position": 42,
+              "edit_mapping": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  1,
+                  1
+                ],
+                [
+                  2,
+                  2
+                ],
+                [
+                  7,
+                  7
+                ],
+                [
+                  8,
+                  8
+                ],
+                [
+                  17,
+                  17
+                ],
+                [
+                  18,
+                  18
+                ],
+                [
+                  20,
+                  20
+                ],
+                [
+                  23,
+                  23
+                ],
+                [
+                  29,
+                  29
+                ],
+                [
+                  30,
+                  30
+                ],
+                [
+                  32,
+                  32
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  42,
+                  42
+                ],
+                [
+                  44,
+                  44
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  47,
+                  47
+                ],
+                [
+                  53,
+                  53
+                ],
+                [
+                  60,
+                  60
+                ],
+                [
+                  61,
+                  61
+                ],
+                [
+                  62,
+                  62
+                ],
+                [
+                  67,
+                  67
+                ],
+                [
+                  68,
+                  68
+                ],
+                [
+                  70,
+                  70
+                ]
+              ],
+              "finding_version": "000000000000000a:e32413362b6b3adec6b1b3fd773eab1473c659677b2cf2af7ea3af037558969e",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1;"
+              },
+              "source_fingerprint": "3e2f556d5b901d2dc7257422edd70e4d8c7596a94c2fbdd4e2c72c6a46e96a9f",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "inert attribute and standard macro"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000009",
+            "line": 3,
+            "path": "src/invalid-UTF8-current-source.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/invalid-UTF8-current-source.rs"
+              },
+              "current_path": "src/invalid-UTF8-current-source.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  52
+                ],
+                [
+                  54,
+                  54
+                ],
+                [
+                  55,
+                  55
+                ],
+                [
+                  69,
+                  69
+                ],
+                [
+                  76,
+                  76
+                ],
+                [
+                  77,
+                  77
+                ],
+                [
+                  78,
+                  78
+                ],
+                [
+                  79,
+                  79
+                ],
+                [
+                  81,
+                  81
+                ]
+              ],
+              "finding_version": "0000000000000009:3495ea2795d231c24ec82a13e4aed55a184b902d9f9a828c53065fbe9a1f067c",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "b0f9a1d41edb2f1eef2b8888cfc72e76afcbc7345544bd2ef984b54602e5899b",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "invalid UTF8 current source"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000008",
+            "line": 2,
+            "path": "src/changed-signature.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 2,
+                "path": "src/changed-signature.rs"
+              },
+              "current_path": "src/changed-signature.rs",
+              "declaration_position": 23,
+              "edit_mapping": [
+                [
+                  12,
+                  24
+                ],
+                [
+                  18,
+                  30
+                ],
+                [
+                  21,
+                  33
+                ],
+                [
+                  22,
+                  34
+                ],
+                [
+                  23,
+                  35
+                ],
+                [
+                  24,
+                  36
+                ],
+                [
+                  26,
+                  38
+                ],
+                [
+                  28,
+                  40
+                ],
+                [
+                  30,
+                  42
+                ],
+                [
+                  31,
+                  43
+                ],
+                [
+                  32,
+                  44
+                ],
+                [
+                  34,
+                  46
+                ]
+              ],
+              "finding_version": "0000000000000008:e0edfaad6253a81a7f1834387b5a5d9822faa3087bc9e52486579bb02a029925",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 2,
+                "new": "wanted",
+                "old": "g",
+                "text": "    map(|g| g + 1);"
+              },
+              "source_fingerprint": "b20d202779fa63a2fb7761710fc9913c83924ba7458ba52a5d95019741f8b409",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "changed signature"
+        },
+        {
+          "answer": {
+            "commit": "6355abca223fc7a42ee4c609f71735cd4a663ddb",
+            "id": "0000000000000007",
+            "line": 3,
+            "path": "src/legacy-checkpoint-only.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "6355abca223fc7a42ee4c609f71735cd4a663ddb",
+                "line": 3,
+                "path": "src/legacy-checkpoint-only.rs"
+              },
+              "current_path": "src/legacy-checkpoint-only.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  52
+                ],
+                [
+                  54,
+                  54
+                ],
+                [
+                  55,
+                  55
+                ],
+                [
+                  69,
+                  69
+                ],
+                [
+                  76,
+                  76
+                ],
+                [
+                  77,
+                  77
+                ],
+                [
+                  78,
+                  78
+                ],
+                [
+                  79,
+                  79
+                ],
+                [
+                  81,
+                  81
+                ]
+              ],
+              "finding_version": "0000000000000007:87b92f85c262e956327e88b1dba0d34c7e3975897e84fb9fd6e71b4b66aa6813",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "a1929321108cdd9f475f7aa6bb2282e1e049baa2de811e329cc7484a342ff81d",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "legacy checkpoint only"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000006",
+            "line": 3,
+            "path": "src/legacy-same-blob.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/legacy-same-blob.rs"
+              },
+              "current_path": "src/legacy-same-blob.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  52
+                ],
+                [
+                  54,
+                  54
+                ],
+                [
+                  55,
+                  55
+                ],
+                [
+                  69,
+                  69
+                ],
+                [
+                  76,
+                  76
+                ],
+                [
+                  77,
+                  77
+                ],
+                [
+                  78,
+                  78
+                ],
+                [
+                  79,
+                  79
+                ],
+                [
+                  81,
+                  81
+                ]
+              ],
+              "finding_version": "0000000000000006:d4725d7bac9479488bfff7e17b382ccc04da6f503ffcb5ac4815d977180748ae",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "a1929321108cdd9f475f7aa6bb2282e1e049baa2de811e329cc7484a342ff81d",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "legacy same blob"
+        },
+        {
+          "answer": {
+            "commit": "6355abca223fc7a42ee4c609f71735cd4a663ddb",
+            "id": "0000000000000005",
+            "line": 3,
+            "path": "src/follow-beats-recorded-anchor.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "6355abca223fc7a42ee4c609f71735cd4a663ddb",
+                "line": 3,
+                "path": "src/follow-beats-recorded-anchor.rs"
+              },
+              "current_path": "src/follow-beats-recorded-anchor.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  52
+                ],
+                [
+                  54,
+                  54
+                ],
+                [
+                  55,
+                  55
+                ],
+                [
+                  69,
+                  69
+                ],
+                [
+                  76,
+                  76
+                ],
+                [
+                  77,
+                  77
+                ],
+                [
+                  78,
+                  78
+                ],
+                [
+                  79,
+                  79
+                ],
+                [
+                  81,
+                  81
+                ]
+              ],
+              "finding_version": "0000000000000005:816ac0546a98c8209074d0bbe43971bd0967ec9f0d981b5b958af5aba204ff88",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "a1929321108cdd9f475f7aa6bb2282e1e049baa2de811e329cc7484a342ff81d",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "follow beats recorded anchor"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000004",
+            "line": 2,
+            "path": "src/format-capture.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 2,
+                "path": "src/format-capture.rs"
+              },
+              "current_path": "src/format-capture.rs",
+              "declaration_position": 22,
+              "edit_mapping": [
+                [
+                  0,
+                  0
+                ],
+                [
+                  3,
+                  3
+                ],
+                [
+                  9,
+                  9
+                ],
+                [
+                  10,
+                  10
+                ],
+                [
+                  12,
+                  12
+                ],
+                [
+                  18,
+                  18
+                ],
+                [
+                  22,
+                  22
+                ],
+                [
+                  24,
+                  29
+                ],
+                [
+                  26,
+                  31
+                ],
+                [
+                  27,
+                  32
+                ],
+                [
+                  33,
+                  38
+                ],
+                [
+                  40,
+                  45
+                ],
+                [
+                  41,
+                  46
+                ],
+                [
+                  42,
+                  47
+                ],
+                [
+                  47,
+                  57
+                ],
+                [
+                  48,
+                  58
+                ],
+                [
+                  50,
+                  60
+                ]
+              ],
+              "finding_version": "0000000000000004:dd37b236ade82f42045b17bcf10b76afeceb6499a769acc8aaa6f2d9ff995ff7",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 2,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1;"
+              },
+              "source_fingerprint": "3176cbd3e8aa16cc9fbab487bd685fd735b06e3c2acd036339a505a400312ba8",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "format capture"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000003",
+            "line": 3,
+            "path": "src/applied-local.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/applied-local.rs"
+              },
+              "current_path": "src/applied-local.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  57
+                ],
+                [
+                  54,
+                  59
+                ],
+                [
+                  55,
+                  60
+                ],
+                [
+                  69,
+                  74
+                ],
+                [
+                  76,
+                  81
+                ],
+                [
+                  77,
+                  82
+                ],
+                [
+                  78,
+                  88
+                ],
+                [
+                  79,
+                  89
+                ],
+                [
+                  81,
+                  91
+                ]
+              ],
+              "finding_version": "0000000000000003:d08b4cffffc5a904cc90d07bfc09f251099ee43298e6e78981fc88fffac99ee3",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "dd3b8c39b1402371591ed06cf5486fd54f1152d2ceb18e752fa5cc5e67159e32",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "applied local"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000002",
+            "line": 3,
+            "path": "src/line-moved.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/line-moved.rs"
+              },
+              "current_path": "src/line-moved.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  43
+                ],
+                [
+                  31,
+                  46
+                ],
+                [
+                  37,
+                  52
+                ],
+                [
+                  38,
+                  53
+                ],
+                [
+                  40,
+                  55
+                ],
+                [
+                  46,
+                  61
+                ],
+                [
+                  50,
+                  65
+                ],
+                [
+                  52,
+                  67
+                ],
+                [
+                  54,
+                  69
+                ],
+                [
+                  55,
+                  70
+                ],
+                [
+                  69,
+                  84
+                ],
+                [
+                  76,
+                  91
+                ],
+                [
+                  77,
+                  92
+                ],
+                [
+                  78,
+                  93
+                ],
+                [
+                  79,
+                  94
+                ],
+                [
+                  81,
+                  96
+                ]
+              ],
+              "finding_version": "0000000000000002:bac30348cd221bd4eb1b8a689b4b7c732b1fd8e3bab56399166d2ac15d9b5b44",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "3f7abece26c418ac49b7fba4ccf88b4f27de05b93ebea2d828dd549cae750651",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "line moved"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000001",
+            "line": 3,
+            "path": "src/unchanged-local.rs",
+            "rename_admission": {
+              "anchor": {
+                "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+                "line": 3,
+                "path": "src/unchanged-local.rs"
+              },
+              "current_path": "src/unchanged-local.rs",
+              "declaration_position": 50,
+              "edit_mapping": [
+                [
+                  28,
+                  28
+                ],
+                [
+                  31,
+                  31
+                ],
+                [
+                  37,
+                  37
+                ],
+                [
+                  38,
+                  38
+                ],
+                [
+                  40,
+                  40
+                ],
+                [
+                  46,
+                  46
+                ],
+                [
+                  50,
+                  50
+                ],
+                [
+                  52,
+                  52
+                ],
+                [
+                  54,
+                  54
+                ],
+                [
+                  55,
+                  55
+                ],
+                [
+                  69,
+                  69
+                ],
+                [
+                  76,
+                  76
+                ],
+                [
+                  77,
+                  77
+                ],
+                [
+                  78,
+                  78
+                ],
+                [
+                  79,
+                  79
+                ],
+                [
+                  81,
+                  81
+                ]
+              ],
+              "finding_version": "0000000000000001:65b4c0390ac48bcedcc300ba7b0a0f4e4d6dc127fb1c5af2a4d22b1422d2ec23",
+              "item_identity": [
+                "fn sample"
+              ],
+              "rename": {
+                "line": 3,
+                "new": "wanted",
+                "old": "g",
+                "text": "    let g = 1; // caf\u00e9"
+              },
+              "source_fingerprint": "a1929321108cdd9f475f7aa6bb2282e1e049baa2de811e329cc7484a342ff81d",
+              "status": "admitted"
+            },
+            "status": "anchored"
+          },
+          "name": "unchanged local"
+        },
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000002b",
+            "line": 3,
+            "path": "src/qualified-attribute.rs",
+            "rename_admission": {
+              "line": 1,
+              "reason": "unresolved attribute macro 'module' at line 1",
+              "status": "unproved",
+              "text": "#[module::allow]"
+            },
+            "status": "anchored"
+          },
+          "name": "qualified attribute"
+        }
+      ],
+      "policy": "valid"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000001",
+            "line": 3,
+            "path": "src/unchanged-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: inert_attributes must be a list of names",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "unchanged local"
+        }
+      ],
+      "policy": "malformed"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "0000000000000001",
+            "line": 3,
+            "path": "src/unchanged-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: [Errno 2] No such file or directory: '@FIXTURE@/absent/rename_policy.toml'",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "unchanged local"
+        }
+      ],
+      "policy": "absent"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000b",
+            "line": 4,
+            "path": "src/attributed-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: Unescaped '\\' in a string (at line 1, column 24)",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "hex escape in attribute policy"
+        }
+      ],
+      "policy": "hex_escape"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000b",
+            "line": 4,
+            "path": "src/attributed-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: Invalid initial character for a key part (at line 3, column 18)",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "trailing comma in inline policy table"
+        }
+      ],
+      "policy": "inline_table_trailing_comma"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000b",
+            "line": 4,
+            "path": "src/attributed-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: Cannot declare ('extra',) twice (at line 4, column 7)",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "duplicate policy table"
+        }
+      ],
+      "policy": "duplicate_table"
+    },
+    {
+      "cases": [
+        {
+          "answer": {
+            "commit": "75828f5bf3b87a903d7f42c22362231e4debf879",
+            "id": "000000000000000b",
+            "line": 4,
+            "path": "src/attributed-local.rs",
+            "rename_admission": {
+              "line": 0,
+              "reason": "rename presence policy unread: [Errno 2] No such file or directory: '@FIXTURE@/absent-\\u200b/rename_policy.toml'",
+              "status": "unproved",
+              "text": ""
+            },
+            "status": "anchored"
+          },
+          "name": "missing policy in folder with zero-width space"
+        }
+      ],
+      "policy": "absent_zero_width_space"
+    }
+  ],
+  "synced_tip": "6355abca223fc7a42ee4c609f71735cd4a663ddb"
+}

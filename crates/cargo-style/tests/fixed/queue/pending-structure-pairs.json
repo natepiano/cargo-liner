@@ -1,0 +1,116 @@
+[
+  {
+    "exit_code": 0,
+    "name": "pending-structure-pairs-manifest",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2",
+        "rule_pins": {
+          "local:docs/style/manifest.md": "373945f9f89a9c8b99f0cc14385790b42d149e19",
+          "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+        },
+        "synced_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2",
+        "unit_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/manifest.md",
+              "crates/alpha"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/Cargo.toml"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/manifest.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "pending-structure-pairs-busy-manifest",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha",
+          "reason": {
+            "holder": "worktree",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/manifest.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2",
+        "rule_pins": {
+          "local:docs/style/manifest.md": "373945f9f89a9c8b99f0cc14385790b42d149e19",
+          "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+        },
+        "synced_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2",
+        "unit_tip": "f9e1e2d4d03df30b2719522077c266c52ad668f2"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "pending-structure-pairs-changed-source",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "0ac06681298b292ab69e4862533b82eeea7b6389",
+        "rule_pins": {
+          "local:docs/style/manifest.md": "373945f9f89a9c8b99f0cc14385790b42d149e19",
+          "local:docs/style/structure.md": "a62d164d39b8c57df9ba0315b8fc3cc6c34296be"
+        },
+        "synced_tip": "0ac06681298b292ab69e4862533b82eeea7b6389",
+        "unit_tip": "0ac06681298b292ab69e4862533b82eeea7b6389"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/lib.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/other.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

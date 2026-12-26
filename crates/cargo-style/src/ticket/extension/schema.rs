@@ -4,12 +4,11 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
-pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
 pub(super) use self::ledger::cell_scope;
 pub(super) use self::ledger::pin_matches;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[path = "../../tree_inventory/ledger.rs"]
 mod inventory;
@@ -17,6 +16,9 @@ mod inventory;
 mod ledger;
 
 const VERSION: i64 = 54;
+/// The expanded migrations in numeric order, then the statements that run at each open.
+const LEDGER: &str = include_str!("ledger.sql");
+const EACH_OPEN: &str = "-- Each open\n";
 const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
 
 pub(super) fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError> {
@@ -93,7 +95,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             Ok(Value::Null)
         },
         name if name.starts_with("decide-rule-tree-") => inventory::decide(name, request),
-        _ => ledger::decide(db, action, request),
+        _ => ledger::decide(action, request),
     }
 }
 
@@ -109,8 +111,11 @@ pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
             "unsupported ledger schema version {version}"
         )));
     }
+    let (migrations, guards) = LEDGER
+        .split_once(EACH_OPEN)
+        .ok_or_else(|| WriteError::Refused("missing ledger guards".into()))?;
     if version < VERSION {
-        migrate(db, version)?;
+        migrate(db, migrations, version)?;
     }
     db.execute_batch(
         "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) WHERE state IN ('unfiled','filed');
@@ -120,12 +125,13 @@ pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
          CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) WHERE proposal<>'' AND state<>'withdrawn';
          CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id);",
     )?;
+    db.execute_batch(guards)?;
     Ok(Reply::Applied)
 }
 
-fn migrate(db: &Connection, mut version: i64) -> Result<(), WriteError> {
-    // ledger.sql contains the expanded MIGRATIONS in numeric order. Keep trigger bodies intact.
-    for migration in include_str!("ledger.sql").split("-- Version ").skip(1) {
+fn migrate(db: &Connection, migrations: &str, mut version: i64) -> Result<(), WriteError> {
+    // Execute each migration as one batch to keep the trigger bodies intact.
+    for migration in migrations.split("-- Version ").skip(1) {
         let (number, mut sql) = migration
             .split_once('\n')
             .ok_or_else(|| WriteError::Refused("missing migration body".into()))?;

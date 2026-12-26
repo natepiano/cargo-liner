@@ -72,7 +72,7 @@ enum MutationLockRequest {
 }
 
 /// The result of a wait for the lock of one file.
-pub(super) enum FileLock {
+pub(crate) enum FileLock {
     /// This process holds the lock until it closes the file.
     Locked(File),
     /// Another holder kept the lock for the whole wait.
@@ -207,7 +207,7 @@ fn queue_lock<Held: Send + 'static>(
 }
 
 /// Lock `file` unless another holder keeps the lock for the whole limit.
-pub(super) fn lock_file_within(file: File, limit: Duration) -> std::io::Result<FileLock> {
+pub(crate) fn lock_file_within(file: File, limit: Duration) -> std::io::Result<FileLock> {
     match file.try_lock() {
         Ok(()) => return Ok(FileLock::Locked(file)),
         Err(TryLockError::Error(error)) => return Err(error),

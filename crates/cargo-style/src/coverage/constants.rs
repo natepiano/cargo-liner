@@ -13,3 +13,7 @@ pub(super) const MEND_REPO_CONFIG: &str = ".cargo/mend.toml";
 
 // protocol
 pub(super) const COVERAGE_REPLY_SCHEMA: u32 = 1;
+
+// stored summaries
+/// Change this value when the same inputs give a different reply.
+pub(super) const CELL_SUMMARY_VERSION: &[u8] = b"2";

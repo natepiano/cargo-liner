@@ -37,7 +37,6 @@ use constants::PROGRAM_NAME;
 use constants::RECEIPT_CHECK_BYTES;
 use constants::RECEIPT_CHECK_OFFSETS;
 use constants::RECEIPT_CHECK_SECONDS;
-use constants::RECEIPT_CHECKS_IN_ATTEMPT;
 use constants::RECEIPT_KEEP_HOURS;
 use constants::RECEIPT_PAGE_BYTES;
 use constants::RECEIPT_PAGE_ENTRIES;
@@ -51,9 +50,10 @@ use constants::REPEAT_KEYS;
 use constants::REPEAT_WINDOW_SECONDS;
 use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
-use constants::SEND_FILE;
+pub(crate) use constants::SEND_FILE;
 use constants::SESSION_QUIET;
 use constants::SETTINGS_VERSION;
+pub(crate) use constants::SMALLEST_RECEIPT_CHECK;
 use constants::TEMPORARY_EXPIRE_MINUTES;
 use constants::URGENT_SLOTS;
 use constants::URGENT_TOTAL;
@@ -71,6 +71,7 @@ use setting_reader::SettingReader;
 use crate::budget::RemainingBudget;
 use crate::constants::zone_folders;
 use crate::identity::MachineName;
+use crate::mailbox::MAILBOX_MESSAGES;
 use crate::transport::RouteState;
 use crate::zone::Zone;
 
@@ -78,7 +79,7 @@ use crate::zone::Zone;
 #[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
-    alert_duty:                  String,
+    pub(crate) alert_duty:       String,
     pub(crate) batch:            Capacity,
     pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.
@@ -87,7 +88,7 @@ pub(crate) struct Settings {
     codex_daemon:                CodexDaemonSettings,
     pub(crate) delivery:         DeliverySettings,
     helper:                      HelperSettings,
-    log:                         LogSettings,
+    pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
     pub(crate) mailbox:          MailboxSettings,
     /// The program that a timer starts.
@@ -139,10 +140,10 @@ struct HelperSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LogSettings {
-    file_bytes: u64,
-    files:      u64,
-    keep:       Duration,
+pub(crate) struct LogSettings {
+    pub(crate) file_bytes: u64,
+    pub(crate) files:      u64,
+    pub(crate) keep:       Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,7 +153,7 @@ pub(crate) struct MachineSettings {
     /// The alias of this machine.
     pub(crate) this:            Option<MachineName>,
     /// The alias of the machine that holds each timer.
-    timer:                      String,
+    pub(crate) timer:           String,
 }
 
 /// The machine whose service manager has the timers.
@@ -228,7 +229,8 @@ pub(crate) struct SlotSettings {
 pub(crate) struct WakeSettings {
     pub(crate) cleanup_entries: u64,
     pub(crate) cpu_time:        Duration,
-    retry_delays:               Vec<Duration>,
+    /// The wait before each restart of a wake that failed.
+    pub(crate) retry_delays:    Vec<Duration>,
 }
 
 impl MachineSettings {
@@ -371,18 +373,18 @@ impl Settings {
             .iter()
             .chain(self.receipts.check_offsets.last())
             .fold(Duration::ZERO, |sum, delay| sum.saturating_add(*delay));
-        let check_bytes = self
-            .receipts
-            .check_bytes
-            .saturating_mul(RECEIPT_CHECKS_IN_ATTEMPT);
-        if check_bytes > self.delivery.read_bytes {
-            Some(RelatedRule::ReceiptChecksFitAttempt)
+        if self.receipts.check_bytes > self.delivery.read_bytes {
+            Some(RelatedRule::ReceiptCheckFitsAttempt)
         } else if self.batch.bytes > self.mailbox.routine.bytes {
             Some(RelatedRule::BatchFitsMailbox)
         } else if self.body_bytes > self.batch.bytes {
             Some(RelatedRule::BodyFitsBatch)
         } else if self.helper.target_bytes > self.helper.maximum_bytes {
             Some(RelatedRule::HelperTargetBelowMaximum)
+        } else if self.mailbox.routine.messages + self.mailbox.urgent.messages
+            > MAILBOX_MESSAGES as u64
+        {
+            Some(RelatedRule::MessagesFitMailbox)
         } else if self.receipts.keep < retry_end {
             Some(RelatedRule::ReceiptsOutlastRetries)
         } else {
@@ -393,7 +395,7 @@ impl Settings {
     /// Puts each setting of the rule on its default. Gives the first key of the rule.
     fn reset(&mut self, related_rule: RelatedRule) -> &'static str {
         match related_rule {
-            RelatedRule::ReceiptChecksFitAttempt => {
+            RelatedRule::ReceiptCheckFitsAttempt => {
                 self.receipts.check_bytes = RECEIPT_CHECK_BYTES.default;
                 self.delivery.read_bytes = ATTEMPT_READ_BYTES.default;
                 RECEIPT_CHECK_BYTES.key
@@ -412,6 +414,11 @@ impl Settings {
                 self.helper.target_bytes = HELPER_TARGET_BYTES.default;
                 self.helper.maximum_bytes = HELPER_MAXIMUM_BYTES.default;
                 HELPER_TARGET_BYTES.key
+            },
+            RelatedRule::MessagesFitMailbox => {
+                self.mailbox.routine.messages = MAILBOX_ROUTINE_MESSAGES.default;
+                self.mailbox.urgent.messages = MAILBOX_URGENT_MESSAGES.default;
+                MAILBOX_ROUTINE_MESSAGES.key
             },
             RelatedRule::ReceiptsOutlastRetries => {
                 self.receipts.keep = hours(RECEIPT_KEEP_HOURS.default);
@@ -501,15 +508,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::BATCH_BYTES;
+    use super::BATCH_MESSAGES;
     use super::CODEX_DAEMON_FILE;
     use super::MACHINES_FILE;
+    use super::MAILBOX_ROUTINE_MESSAGES;
+    use super::MAILBOX_URGENT_MESSAGES;
     use super::Machine;
     use super::Platform;
+    use super::RECEIPT_PAGE_ENTRIES;
     use super::REPEAT_FILE;
+    use super::REPEAT_KEYS;
+    use super::Rule;
     use super::SEND_FILE;
     use super::Settings;
     use super::ZONE_FILE;
+    use super::constants::LARGEST_BATCH_MESSAGES;
     use crate::identity::MachineName;
+    use crate::mailbox::MAILBOX_MESSAGES;
+    use crate::mailbox::RECEIPT_PAGE_ENTRIES as LARGEST_RECEIPT_PAGE_ENTRIES;
+    use crate::mailbox::REPEAT_TEXTS;
     use crate::transport::RouteState;
     use crate::transport::claude;
     use crate::zone::Zone;
@@ -525,9 +542,9 @@ courier.settings.version=1
 courier.route.claude=off
 courier.route.codex=off
 courier.urgent.total_seconds=30
-courier.attempt.read_bytes=1048576
-courier.receipt.check_offsets_seconds=0 30 90
-courier.receipt.check_bytes=262144
+courier.attempt.read_bytes=2097152
+courier.receipt.check_offsets_seconds=0 30 90 300 900
+courier.receipt.check_bytes=1048576
 courier.receipt.check_seconds=2
 courier.receipt.keep_hours=24
 courier.receipt.pages=128
@@ -678,7 +695,8 @@ max_keys=256
         let settings = load(&format!(
             "courier.route.claude=on\ncourier.urgent.total_seconds.builder=1.5\n\
              courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop\n\
-             courier.receipt.check_bytes={check_bytes}",
+             courier.receipt.check_bytes={check_bytes}\n\
+             courier.attempt.read_bytes={check_bytes}",
         ));
         assert_eq!(fault_lines(&settings), [""; 0]);
         assert_eq!(settings.routes.claude, RouteState::On);
@@ -689,7 +707,9 @@ max_keys=256
             [Duration::from_secs(60), Duration::from_secs(5)]
         );
         assert_eq!(settings.machines.timer, "laptop");
+        // `RelatedRule::ReceiptCheckFitsAttempt` permits a check of the same size as the attempt.
         assert_eq!(settings.receipts.check_bytes, check_bytes);
+        assert_eq!(settings.delivery.read_bytes, check_bytes);
     }
 
     #[test]
@@ -709,6 +729,10 @@ max_keys=256
             (
                 "courier.message.body_bytes=16385",
                 "not in the range 1..16384",
+            ),
+            (
+                "courier.attempt.read_bytes=2097153",
+                "not in the range 1..2097152",
             ),
             // The fault names the line of the host.
             (
@@ -738,6 +762,71 @@ max_keys=256
             assert!(lines[0].contains(reason), "{lines:?}");
             assert_eq!(values(settings), defaults, "{line}");
         }
+    }
+
+    #[test]
+    fn a_count_outside_its_range_takes_the_default() {
+        let defaults = values(load(""));
+        for (file, rule, last) in [
+            (SEND_FILE, BATCH_MESSAGES, LARGEST_BATCH_MESSAGES),
+            (
+                SEND_FILE,
+                RECEIPT_PAGE_ENTRIES,
+                LARGEST_RECEIPT_PAGE_ENTRIES as u64,
+            ),
+            (SEND_FILE, MAILBOX_ROUTINE_MESSAGES, MAILBOX_MESSAGES as u64),
+            (SEND_FILE, MAILBOX_URGENT_MESSAGES, MAILBOX_MESSAGES as u64),
+            (REPEAT_FILE, REPEAT_KEYS, REPEAT_TEXTS as u64),
+        ] {
+            let key = rule.key;
+            // A load is no proof here, because the largest count of one priority leaves no place
+            // for the other one.
+            assert_eq!(rule.parse(&last.to_string()).unwrap(), last, "{key}");
+
+            for refused in [0, last + 1] {
+                let folder = folder_with("", "zone=Fixed", Some(MACHINES));
+                let path = folder.path().join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, format!("{key}={refused}\n{text}")).unwrap();
+                let settings = load_from(&folder);
+                assert_eq!(
+                    fault_lines(&settings),
+                    [format!(
+                        "{file}: {key}: the value is not in the range 1..{last}"
+                    )]
+                );
+                assert_eq!(values(settings), defaults, "{key}={refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_counts_of_both_priorities_share_one_mailbox() {
+        // No count has its default, so the reset of each key shows.
+        let urgent = MAILBOX_URGENT_MESSAGES.default + 1;
+        let routine = MAILBOX_MESSAGES as u64 - urgent;
+        let load_counts = |routine: u64| {
+            load(&format!(
+                "courier.mailbox.routine_messages={routine}\n\
+                 courier.mailbox.urgent_messages={urgent}"
+            ))
+        };
+
+        let full = load_counts(routine);
+        assert_eq!(fault_lines(&full), [""; 0]);
+        assert_eq!(full.mailbox.routine.messages, routine);
+        assert_eq!(full.mailbox.urgent.messages, urgent);
+
+        let above = load_counts(routine + 1);
+        assert_eq!(
+            fault_lines(&above),
+            [format!(
+                "send.conf: courier.mailbox.routine_messages: this rule is not met: the sum of \
+                 courier.mailbox.routine_messages and courier.mailbox.urgent_messages is at most \
+                 {MAILBOX_MESSAGES}"
+            )]
+        );
+        assert_eq!(values(above), values(load("")));
     }
 
     #[test]
@@ -811,7 +900,7 @@ max_keys=256
         let defaults = values(load(""));
         for (lines, keys) in [
             (
-                "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=1000000",
+                "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=399999",
                 &["courier.receipt.check_bytes"][..],
             ),
             (

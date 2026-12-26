@@ -76,6 +76,55 @@ fn macro_import_does_not_redirect_a_crate_path() -> anyhow::Result<()> {
     Ok(())
 }
 
+const INCLUDED_FILE_MANIFEST: &str = r#"[package]
+name = "included_file"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+"#;
+const INCLUDING_CONSTANTS_SOURCE: &str = r#"use std::time::Duration;
+
+pub fn state_directory() -> std::path::PathBuf {
+    std::path::PathBuf::from("state")
+}
+
+include!("constants/child.rs");
+"#;
+const INCLUDED_CHILD_SOURCE: &str =
+    "pub const COMMAND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);\n";
+
+/// The added `use std::time::Duration;` repeated the import of `constants.rs` (E0252).
+#[test]
+fn included_file_keeps_its_path_when_the_including_module_imports_the_name() -> anyhow::Result<()> {
+    let fixture = tempdir()?;
+    let manifest = fixture.path().join("Cargo.toml");
+    let including_path = fixture.path().join("src/constants.rs");
+    let included_path = fixture.path().join("src/constants/child.rs");
+    fs::create_dir_all(fixture.path().join("src/constants"))?;
+    fs::write(&manifest, INCLUDED_FILE_MANIFEST)?;
+    fs::write(fixture.path().join("src/lib.rs"), "pub mod constants;\n")?;
+    fs::write(&including_path, INCLUDING_CONSTANTS_SOURCE)?;
+    fs::write(&included_path, INCLUDED_CHILD_SOURCE)?;
+
+    let selection = crate::selection::resolve_cargo_selection(Some(&manifest))?;
+    fixes::apply_fixture_inline_paths(&selection)?;
+
+    assert_eq!(fs::read_to_string(included_path)?, INCLUDED_CHILD_SOURCE);
+    assert_eq!(
+        fs::read_to_string(including_path)?,
+        r#"use std::time::Duration;
+use std::path::PathBuf;
+
+pub fn state_directory() -> PathBuf {
+    std::path::PathBuf::from("state")
+}
+
+include!("constants/child.rs");
+"#
+    );
+    Ok(())
+}
+
 const ABSOLUTE_PATH_PROJECT_MANIFEST: &str = r#"[package]
 name="project"
 version="0.1.0"

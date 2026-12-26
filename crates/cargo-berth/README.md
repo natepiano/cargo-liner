@@ -512,7 +512,7 @@ The meanings in this table are the executable's public contract:
 | 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. For `release`: the reservation ended before, and its target lost the integrated commit. |
 | 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 | 5 | The command line is invalid. |
-| 6 | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; retry the command. |
+| 6 | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; if the message names a cause, repair it first, then retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
 | 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. |
 | 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |

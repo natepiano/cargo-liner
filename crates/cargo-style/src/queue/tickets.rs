@@ -344,7 +344,7 @@ fn cell_file(cell: &Cell) -> String {
     }
 }
 
-pub(crate) fn name_bindings(rule: &str) -> bool {
+fn name_bindings(rule: &str) -> bool {
     rule_snapshot::base_rule(rule).rsplit('/').next()
         == Some("name-bindings-to-match-parameters.md")
 }

@@ -77,10 +77,12 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
             ));
         };
         append_worktree_root(&mut bytes, &registration.root);
-        if let RepositoryRead::GitRequired(reason) =
-            append_worktree_head(&mut bytes, &main, packed, head_name.as_bstr())?
-        {
-            return Ok(RepositoryRead::GitRequired(reason));
+        match append_worktree_head(&mut bytes, &main, packed, head_name.as_bstr()) {
+            Ok(RepositoryRead::InProcess(())) => {},
+            Ok(RepositoryRead::GitRequired(reason)) => {
+                return Ok(RepositoryRead::GitRequired(reason));
+            },
+            Err(error) => return linked_head_error(repository.git_dir(), proxy.git_dir(), error),
         }
         if proxy.is_locked() {
             bytes.extend_from_slice(b"locked");
@@ -247,6 +249,24 @@ fn linked_head_name(entry_name: &BStr) -> Option<FullName> {
     FullName::try_from(name).ok()
 }
 
+/// Keep the error for this checkout. Ask Git to list other linked worktrees.
+fn linked_head_error<T>(
+    current: &Path,
+    linked: &Path,
+    error: GitError,
+) -> Result<RepositoryRead<T>, GitError> {
+    if let (Ok(current), Ok(linked)) = (
+        std::fs::canonicalize(current),
+        std::fs::canonicalize(linked),
+    ) && current == linked
+    {
+        return Err(error);
+    }
+    Ok(RepositoryRead::GitRequired(
+        GitReadRequirement::ExtendedWorktreeRegistration,
+    ))
+}
+
 /// The HEAD that a registry read gave for one worktree.
 pub(crate) struct ObservedWorktreeHead<'registry> {
     pub(crate) administrative_directory: &'registry Path,
@@ -278,6 +298,17 @@ pub(super) fn compare_heads(
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
+    let read_head =
+        |directory: &Path, packed: Option<&Buffer>, name: &BStr| match read_worktree_head(
+            &repository,
+            packed,
+            name,
+        ) {
+            Err(error) if directory != common_directory => {
+                linked_head_error(repository.git_dir(), directory, error)
+            },
+            result => result,
+        };
     let mut heads_without_branch_file = Vec::new();
     for head in observed {
         let Some(head_name) = registered_head_name(common_directory, head.administrative_directory)
@@ -286,7 +317,7 @@ pub(super) fn compare_heads(
                 GitReadRequirement::ExtendedWorktreeRegistration,
             ));
         };
-        let current = match read_worktree_head(&repository, None, head_name.as_bstr())? {
+        let current = match read_head(head.administrative_directory, None, head_name.as_bstr())? {
             RepositoryRead::InProcess(current) => current,
             RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
         };
@@ -305,7 +336,11 @@ pub(super) fn compare_heads(
         .open_packed_buffer()
         .map_err(|error| read::failure(root, READ_PACKED_WORKTREE_REFS, error))?;
     for (head, head_name) in heads_without_branch_file {
-        let current = match read_worktree_head(&repository, packed.as_ref(), head_name.as_bstr())? {
+        let current = match read_head(
+            head.administrative_directory,
+            packed.as_ref(),
+            head_name.as_bstr(),
+        )? {
             RepositoryRead::InProcess(current) => current,
             RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
         };
@@ -540,6 +575,51 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_main_head_stops_the_worktree_list() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        std::fs::write(fixture.root().join(".git/HEAD"), [])?;
+        assert!(worktrees(fixture.root()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_linked_head_uses_git_and_keeps_the_worktree() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&fixture, parent.path())?;
+        let common = fixture.root().join(".git");
+        let registration = common.join("worktrees/linked");
+        let commit = refs::head_object_id(&linked)?;
+        std::fs::write(registration.join("HEAD"), [])?;
+
+        let observed = ObservedWorktreeHead {
+            administrative_directory: &registration,
+            commit:                   &commit,
+            attachment:               HeadAttachment::Detached,
+        };
+        assert!(matches!(
+            compare_heads(fixture.root(), &common, &[observed])?,
+            RepositoryRead::GitRequired(GitReadRequirement::ExtendedWorktreeRegistration)
+        ));
+        assert!(matches!(
+            worktrees(fixture.root())?,
+            RepositoryRead::GitRequired(GitReadRequirement::ExtendedWorktreeRegistration)
+        ));
+        let list = git_worktree_list(&fixture)?;
+        let field = format!("worktree {}", linked.display());
+        assert!(
+            list.split(|byte| *byte == 0)
+                .any(|entry| entry == field.as_bytes())
+        );
+
+        let error = worktrees(&linked)
+            .err()
+            .ok_or("the linked checkout must report its own HEAD error")?;
+        assert!(error.to_string().contains("HEAD"), "{error}");
+        Ok(())
+    }
+
+    #[test]
     fn registration_folder_with_an_invalid_reference_name_uses_git() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         let parent = tempfile::tempdir()?;
@@ -553,6 +633,7 @@ mod tests {
             RepositoryRead::GitRequired(GitReadRequirement::ExtendedWorktreeRegistration)
         ));
         assert_eq!(git_worktree_list(&fixture)?, registered);
+        parent.close()?;
         Ok(())
     }
 

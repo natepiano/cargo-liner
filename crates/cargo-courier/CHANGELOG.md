@@ -39,7 +39,7 @@
 - Refuse a staff record with an unknown `schema` or above the size limit.
 - Keep a file of another program that has the name of a temporary index when it has other content.
 - Stop the build of the index at the deadline of a `receive` request or a `wake`, and count its bytes in the read limit.
-- Return 3 from a `wake` that cannot read the staff record inside this limit at its start, and start no timer. `staff-index build` repairs the index.
+- Return 3 from a `wake` that cannot read the staff record inside this limit at its start. `staff-index build` repairs the index.
 - Find the staff member of a conversation also when many members of the other agent family have the same ID.
 - Print `assumed_machine` for a conversation that no staff member has.
 - Name the cause when the conversation of the sender is not known: a damaged session record, an unreadable process or an invalid `CODEX_THREAD_ID`.
@@ -55,14 +55,80 @@
 - Deliver or store one message with `send`, and print what is proved about it.
 - Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
-- Wake the mailbox that waits longest for an urgent slot after an urgent delivery of `send`.
+- Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
 - Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
-- Wait 10 seconds at most for the reply of a Claude session to a message.
-- Print `SENT` with the state `submitted` when the session of the recipient replied to a direct message and no proof of a record came in time.
-- Print `PENDING` with the state `unknown` when that session gave no readable reply to a direct message and no proof of a record came in time.
+- Print `SENT` with the state `submitted` when a direct message is in the input queue of the recipient and no proof came in time that the conversation read it.
+- Print `PENDING` with the state `unknown` when a direct message can be at the recipient and no proof came in time.
+- Print no cause on stderr when a direct message is `submitted` or `confirmed`.
+- Limit the messages from one sender address to one Claude conversation: 24 at once, and then one each 3 seconds. Stored mail waits in the mailbox. A direct message gives `FAILED` with the time from which the next message can go.
+- Limit one search of the Claude session records to 131,072 bytes. Above this limit, nothing goes out, stored mail stays in the mailbox, and the cause names the limit.
+- Say that nothing was sent and nothing is stored when `send` cannot give the request to the other machine.
 - Print the cause of a rejected delivery in `send` and `wake`.
 - Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
 - Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
 - Accept `--summary` in `send` and do not use it.
 - Build the index one time when `send` finds no index or an index that does not fit the staff record.
 - Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.
+- Keep a damaged file in `damaged/` of the mailbox when the sender does not know that the message was stored. The folder holds at most 64 items, and no command deletes them. Remove an item by hand to free its place.
+- Start a failed `wake` again after each wait of `courier.wake.retry_delays_seconds`, and start `repair` after the last failure. A timer now needs the template unit `cargo-courier-repair@.service` of the systemd user manager.
+- Accept for `courier.wake.retry_delays_seconds` only a geometric series that stays equal or increases. Another list takes the default.
+- Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
+- Add `restore`, which arms each timer that the service manager does not have.
+- Arm a new timer in `restore` and `repair` also when the timer of a mailbox starts too late for its work, for example after a pause of the recipient.
+- Arm a timer after a `wake` without `--version` that fails, or start a timer that runs `repair`. The alert opens when none of them can start.
+- Check the mailbox in each `repair` without `--version`, also when the repair request has no alert or is absent. Open the alert when it cannot arm the timer.
+- Start at most one timer that runs `repair` for each mailbox and each `courier.repair.interval_seconds`. The time in its name is a multiple of this interval.
+- Arm a timer in `restore` and `repair` for a mailbox with a damaged claim, so the next `wake` records its notice.
+- Start `restore` again after `courier.repair.interval_seconds` when it returns 3, until a run succeeds.
+- Store the last failure of a `restore` for all mailboxes in `restore-failure.json`. The second failure in sequence opens one alert, and a run with no error removes the file.
+- Describe the user units `cargo-courier-restore.service` and `cargo-courier-restore.timer` in the README.
+- Ask for the states of all timers of a group with one process in `restore`, and write no file when nothing is to do.
+- Return an error for a mailbox that holds mail and has no `schedule.json`.
+- Put the machine of the mailbox in the name of each timer: `cargo-courier-wake-<owner>-<mailbox>-<version>` and `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`. A name that is too long starts no timer.
+- Give each mailbox its own time limit and read limit in `restore`.
+- Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.
+- Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
+- Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
+- Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
+- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
+- Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
+- Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
+- Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
+- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file. When its folder holds an unknown entry, it keeps all its files and `wake` names the path.
+- Refuse each change of a mailbox that would follow a symbolic link out of the state folder. The state folder itself can be a link.
+- Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
+- Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
+- Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.
+- Add `send --id`, which gives a message its ID. A repeat of the same command then prints the stored result and stores no second copy. It does not protect direct mail.
+- Refuse a `session:` or `codex:` address whose ID is no lower-case UUID, in `send`, `status`, `staff-index lookup` and `receive`.
+- Give a stored result also when the message is older than its receipt can be.
+- Give `delivery_failed` with its time in the reply of `receive` for a stored message whose delivery failed. `failed` now says only that the request stored nothing.
+- Say for a `submitted` direct message that the session can end before it reads the message.
+- Show the memory of `listen` in swap in its own column of the report of `measure`.
+- Send one notice to the sender of stored mail, and one alert to the owner, when a delivery is `failed` or `uncertain`. The alert goes to the holder of the duty in `courier.alert.duty`. A part that was sent is not sent again while another part is open.
+- Send one alert to the owner for a damaged message file, a full routine mailbox, a damaged receipt page and a `wake` that used its processor time while no work moved.
+- Send one notice to each sender whose due mail waits 15 minutes. The notice names the cause, for example a recipient that is not live, a read limit or the send limit.
+- Send the open alert of `repair` and of `restore` to the owner and mark it as sent. When no timer program is available, print one line that the alert stays open.
+- End the checks of `restore` 60 seconds after its start, and return 3 when mailboxes remain. The next call begins with them. Before, the service manager could stop the command, and then no failure was stored.
+- Ask `systemctl` for at most 256 timers at one time in `restore`.
+- Return 0 from a `wake` that finds a damaged receipt page.
+- Return 0 from a `wake` for a recipient that is not in the staff record. Its mail stays.
+- Store the cause of a rejected delivery in the mailbox.
+- Keep the requests of at most 576 damaged messages in one mailbox.
+- Refuse each change through a symbolic link in the place of the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder. Before, the commands wrote and removed files behind such a link.
+- Refuse a folder of the sockets behind a symbolic link in `listen` and in a delivery. At its end, a command removes its sockets only when its own folder is still at the path.
+- Write the endpoint file of `listen` only as a new file, so a link at its temporary name changes no other file.
+- Name an unknown entry in `tmp/`, `pending/` or `delivery/` of an empty mailbox in `wake`, and return 3. Before, such an entry kept the files with no error.
+- Refuse a symbolic link in the place of `run/` of the state folder in `listen` and in a delivery. The sockets are there without `XDG_RUNTIME_DIR`.
+- Move and remove nothing in the rotation of the log while an entry that is no file has the name of a log file, and name that entry on stderr. The cleanup still removes expired log files. Before, the entry moved, and then the log lost lines.
+- Send one alert to the owner when a direct message fails because of a fault. The condition ends when a message reaches the recipient. The alert does not change the result of `send`.
+- Name the read limit of the attempt in the `FAILED` line of a direct message that stopped near this limit. Before, the line had only the first cause, which is now on stderr.
+- Send one alert to the owner when the files that a delivery must read before its write are too large, for direct mail and for stored mail.
+- Send one alert to the owner when due mail waits 15 minutes and no notice can reach some of its senders. The alert names these senders and the reasons.
+- Send one alert to the owner when a search of the Claude session records reads more than 98,304 bytes, so the alert arrives before the limit of 131,072 bytes stops each delivery.
+- Add the scenarios `wake-not-live` and `restore-paused` to `measure`, and show the number of processes that each command started.
+- Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
+- Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
+- Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
+- Give all alerts of one `send` 1.5 seconds together after the result line. An alert that has no file at the end of this time is not stored, and the next failure tries again.
+- Name the facts of the stored messages that another program can read. They stay the same in each version.

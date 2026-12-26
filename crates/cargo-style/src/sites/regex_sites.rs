@@ -37,11 +37,11 @@ use super::mask;
 use super::membership_summary;
 use super::path_match;
 use super::source_tree::SourceTree;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::outside_reads;
 use crate::source_lines;
+use crate::support::digest_encoding;
 
 pub(super) struct RegexTool {
     executable:        PathBuf,
@@ -131,7 +131,7 @@ impl RegexTool {
                         );
                         membership_summary::update_part(&mut identity, &bytes);
                     } else {
-                        // Python compares the `pathlib` form, which drops each `.` component.
+                        // Drop each `.` component, so that equal paths compare as equal.
                         let _ = tree_ignore_paths.insert(
                             ignore
                                 .components()
@@ -145,7 +145,7 @@ impl RegexTool {
         Ok(Self {
             executable,
             tree_ignore_paths,
-            identity: facts::hexadecimal(&identity.finalize()),
+            identity: digest_encoding::hexadecimal(&identity.finalize()),
         })
     }
 

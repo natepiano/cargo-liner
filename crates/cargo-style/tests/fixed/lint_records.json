@@ -1,0 +1,42 @@
+{
+  "notice": "style_sync: lint rewrote the checked tree; no successful coverage recorded",
+  "records": [
+    {
+      "diagnostics": {
+        "src/lib.rs": 1
+      },
+      "inputs": {
+        "config_hash": "2d92b38685c6e5759132472f7d4493e93caf6588b420defa6060173edf618746",
+        "rule_blobs": {
+          "local:docs/style/lint.md": "cafd1ca290b9c78b0340de5343da75c519cfd4c1"
+        }
+      },
+      "passed": false,
+      "tool": "clippy"
+    },
+    {
+      "diagnostics": {},
+      "inputs": {
+        "config_hash": "b539f19020c0d5765d6e7f6cb5d73769b11e74129adfe88e6177288c4d258832",
+        "rule_blobs": {}
+      },
+      "passed": false,
+      "tool": "mend"
+    },
+    {
+      "diagnostics": {},
+      "inputs": {
+        "config_hash": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "rule_blobs": {}
+      },
+      "passed": false,
+      "tool": "rustfmt"
+    }
+  ],
+  "status": 1,
+  "target": {
+    "scope": "workspace",
+    "tip": "@TIP@",
+    "tree": "21464acfe00c44ad4b63359235f206497ac6316d"
+  }
+}

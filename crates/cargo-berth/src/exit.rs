@@ -7,7 +7,7 @@
 //! | `2` | [`BerthExit::BlockedByOrdering`] | An ordering rule blocks the command, or a repeated `release` finds that the target lost evidence of integration. |
 //! | `4` | [`BerthExit::LedgerUnreadable`] | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 //! | `5` | [`BerthExit::UsageError`] | The command line is invalid. |
-//! | `6` | [`BerthExit::BlockedByContention`] | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; retry the command. |
+//! | `6` | [`BerthExit::BlockedByContention`] | Another mutation holds the ledger lock, or the first read of the earlier claims after an update is not complete, or a worktree with a reservation could not be read; if the message names a cause, repair it first, then retry the command. |
 //! | `7` | [`BerthExit::TerminalViewFailed`] | The board was handed a terminal and the terminal failed. |
 //! | `8` | [`BerthExit::ReservationOpen`] | `release` finished, and the reservation stays open until its work is integrated. |
 //! | `9` | [`BerthExit::ReservationUnjudged`] | `release` cannot judge the open reservation. `payload.cause` gives the reason. |

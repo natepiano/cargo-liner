@@ -5,7 +5,6 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::approvals::ApprovalSnapshot;
 use super::approvals::ReadAnswer;
@@ -20,7 +19,6 @@ use super::outcome::FilingEligibility;
 use super::outcome::FilingEvidence;
 use super::outcome::OutsideEvidence;
 use super::outcome::RemovedDeclaration;
-use super::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -113,33 +111,6 @@ impl DeclarationReader {
             rows,
             renames: OnceCell::new(),
         }
-    }
-
-    pub(crate) fn prepare_endpoints(
-        &self,
-        source: &mut FindingSource<'_>,
-        relocation: &mut RelocationReader,
-        tip: &str,
-    ) -> Result<Value, DeclarationFailure> {
-        let (declarations, _) = relocation.source_readers();
-        let mut endpoints = serde_json::Map::new();
-        let mut renames = Vec::new();
-        for row in &self.rows {
-            let (result, reads) = refill::capture(tip, || {
-                built::read_renames(std::slice::from_ref(row), source, declarations)
-            });
-            let items = result.map_err(|failure| DeclarationFailure::Built {
-                id:     failure.id,
-                path:   failure.path,
-                tip:    tip.to_owned(),
-                source: Box::new(failure.source),
-            })?;
-            endpoints.insert(row.id.clone(), refill::endpoints(&reads, &items));
-            renames.extend(items);
-        }
-        self.renames
-            .get_or_init(|| (renames, CapturedReads::Unknown));
-        Ok(Value::Object(endpoints))
     }
 
     pub(crate) fn missing_rename_source(
@@ -336,8 +307,7 @@ fn read_renames<'r>(
         return Ok(read);
     }
     let (declarations, _) = relocation.source_readers();
-    let (read, reads) =
-        tip_reads::capture(|| refill::separate(|| built::read_renames(rows, source, declarations)));
+    let (read, reads) = tip_reads::capture(|| built::read_renames(rows, source, declarations));
     let read = read.map_err(Stop::Built)?;
     Ok(&renames.get_or_init(|| (read, reads)).0)
 }

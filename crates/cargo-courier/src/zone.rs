@@ -15,6 +15,7 @@ use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::constants::ZONE_FILE_BYTES;
 use crate::constants::ZONE_RULE_LABELS;
+use crate::constants::ZONE_SECOND_FORMAT;
 use crate::constants::ZONE_TIME_FORMAT;
 use crate::constants::ZONE_TRANSITION_BYTES;
 use crate::support::regular_file;
@@ -76,14 +77,15 @@ impl Zone {
     }
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` of `time` in this zone.
-    pub(crate) fn minute(&self, time: Timestamp) -> String {
+    pub(crate) fn minute(&self, time: Timestamp) -> String { self.text(time, ZONE_TIME_FORMAT) }
+
+    /// The text `YYYY-MM-DD HH:MM:SS <zone label>` of `time` in this zone.
+    pub(crate) fn second(&self, time: Timestamp) -> String { self.text(time, ZONE_SECOND_FORMAT) }
+
+    fn text(&self, time: Timestamp, format: &str) -> String {
         let offset_info = self.0.to_offset_info(time);
         let local = offset_info.offset().to_datetime(time);
-        format!(
-            "{} {}",
-            local.strftime(ZONE_TIME_FORMAT),
-            offset_info.abbreviation()
-        )
+        format!("{} {}", local.strftime(format), offset_info.abbreviation())
     }
 }
 

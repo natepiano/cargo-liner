@@ -9,15 +9,17 @@ use syn::File;
 use syn::LitStr;
 use syn::Macro;
 use syn::MacroDelimiter;
+use syn::Pat;
+use syn::visit;
 use syn::visit::Visit;
 
 /// Every name whose import a prefer-module-import rewrite must keep.
 ///
 /// The rewrite renames only the references it can see as paths. Attribute
 /// payloads and macro bodies are opaque token streams that the attribute or the
-/// macro gives meaning to. Serde names a function with a string, as in
-/// `#[serde(default = "default_scale")]`. A macro body can use a name as a struct
-/// field, where `module::device` is not valid syntax. If the rewrite deletes the
+/// macro gives meaning to. The `Verbatim` nodes of `syn` are opaque too. Serde names a function
+/// with a string, as in `#[serde(default = "default_scale")]`. A macro body can use a name as a
+/// struct field, where `module::device` is not valid syntax. If the rewrite deletes the
 /// import, the name is no longer in scope (E0425). If it qualifies the token, the
 /// code can stop parsing. The caller keeps these imports.
 pub(super) fn collect(syntax: &File) -> BTreeSet<String> {
@@ -52,6 +54,20 @@ impl Visit<'_> for PreservedImports {
         } else {
             self.collect_braced_names(&node.tokens);
         }
+    }
+
+    /// A name in a macro of a pattern can be a binding, where `module::device` is not valid.
+    fn visit_pat(&mut self, node: &Pat) {
+        if let Pat::Macro(pat_macro) = node {
+            collect_from_tokens(&pat_macro.mac.tokens, &mut self.names);
+        }
+        visit::visit_pat(self, node);
+    }
+
+    /// Only the `Verbatim` nodes come here, because `visit_attribute` and `visit_macro` do not
+    /// visit their tokens. `syn` does not parse a call in such a node, so its import stays.
+    fn visit_token_stream(&mut self, tokens: &TokenStream) {
+        collect_from_tokens(tokens, &mut self.names);
     }
 }
 

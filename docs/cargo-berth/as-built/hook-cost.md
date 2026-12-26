@@ -233,6 +233,38 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 - In a repository that needs a Git process for this read, the hook always makes the complete pass while a holder exists. Examples are replacement references, `reftable`, SHA-256 objects, a changed Git configuration environment, and a branch that is a symbolic reference.
 - One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
 
+## The cost of a stopped rewrite
+
+A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for example because a file name is not valid. The edit hook then makes a complete pass, and that pass has more Git work until a person corrects the cause.
+
+| Work in one pass | Before List 6407 | Now |
+| --- | --- | --- |
+| Scoped comparisons for each target commit | 1 | 2: one from `budget`, and one from `stopped_budget` only for stopped rewrites |
+| Checkpoint reads (`rewritten_checkpoint`) | at most 1 for each target commit | at most 1 for each stopped reservation |
+
+- One comparison of a stopped rewrite starts at most 4 Git processes: one `merge-base`, one `diff --name-status`, one `merge-tree` and one `diff --name-only`.
+- If this comparison gives `Equivalent` and the checkpoint has accepted files, `rewritten_accepted_files` starts 2 more `diff` processes. Each accepted file that differs adds at most 4.
+- A checkpoint read reads the files of the new commits, and starts one `rev-list` for each sibling that holds such a file.
+- A pass without a stopped rewrite has no second comparison.
+- The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
+- Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
+- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work. Only a possible match or an unavailable range needs an ordered `rev-list` for that phase and marker (`protected_phase_commits`).
+- While a marker is pending, the pass reads the reservation refs once. It reuses the commits from judgments and walks the remaining tips once per phase.
+- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed Git read causes separate retries.
+- The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
+
+Measured for List 6407 and List 6510: a debug build on natedev, one `board` command in a test repository with 7000 commits, 100 outstanding reservations and 10 worktrees. Each cell has the Git processes of one counted pass and the median time of the 9 passes after it. The second pass has no time of its own. Each column is one run. The load of the machine can change a time by much more than 10 %, so the number of processes is the reliable value.
+
+| Case | main (20eacc8b5) | 5eaa4cff3 | bf344c9d4 | List 6407 now |
+| --- | --- | --- | --- | --- |
+| No marker | 2, 292 ms | 2, 300 ms | 2, 286 ms | 2, 303 ms |
+| Stopped rebase, second pass | 17 | 23 | 153 | 53 |
+| Stopped rebase, later passes | 4, 636 ms | 4, 618 ms | 104, 680 ms | 4, 657 ms |
+| Refused ref, later passes | 9, 315 ms | 100, 528 ms | 181, 578 ms | 10, 508 ms |
+
+- Refused ref: on main, the first pass deletes the marker, and the record of the new commit is lost. Now the marker stays, so each later pass judges it again. The programs in turn in one repository gave 336 ms for main and 531 ms now. Without the marker, both programs need the same time. The kept marker thus costs about 200 ms in each pass, until a person removes the lock of the ref.
+- Stopped rebase, second pass: the amended commit now gets a ref for 8 more reservations of its worktree. `kept_work` compares each new ref with the target one time, with about 6 Git processes, for at most 8 refs in one pass. Then it keeps the answer. The number of processes is thus higher than on main in the second and the third pass. From the fourth pass, it is the same as on main.
+
 ## How it works
 
 ### Keyed scope reduction
@@ -368,6 +400,7 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 
 ## Invariants
 
+- A hook or a `claim` gives no proof for a kept commit and starts no Git process for it. At each reconciliation, `ReferenceChanges::follow_head` reads one commit object in process for each live reservation that has a ref below `heads/<id>/` to a commit other than its recorded HEAD. Without a waiting message, `kept_work::take_messages` reads only `kept-work.json`. With one, it also takes the mutation lock and writes the file. See [Kept commits](worktree-coordination.md#kept-commits).
 - Every answer is unchanged: the same conflicts, the same holders in the same order, the same `overlapping_scopes`, the same scope order, the same JSON.
 - Keyed `reduce` equals the pairwise rule scope for scope and in order. The pairwise rule drops a candidate when another scope contains it and either the candidate does not contain that scope, or that scope comes first. So:
   - a scope under a strict-ancestor `Tree` goes;

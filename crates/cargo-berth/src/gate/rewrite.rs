@@ -23,6 +23,7 @@ use super::reference_transaction::ReferenceUpdate;
 use super::rewrite_map::PhaseRewriteMapping;
 use super::rewrite_map::RewriteMapPair;
 use crate::git;
+use crate::git::GIT_IGNORE_MISSING_ARG;
 use crate::git::GitError;
 use crate::git::GitOutputSource;
 use crate::git::GitReply;
@@ -402,7 +403,7 @@ pub(crate) fn capture_rewrite_created_commits(
     let mut arguments = vec![
         format!("{}{directory}", crate::git::GIT_DIR_PREFIX),
         "rev-list".to_owned(),
-        "--ignore-missing".to_owned(),
+        GIT_IGNORE_MISSING_ARG.to_owned(),
         new_tip.to_string(),
         "--not".to_owned(),
     ];

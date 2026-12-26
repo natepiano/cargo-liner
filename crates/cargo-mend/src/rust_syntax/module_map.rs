@@ -11,16 +11,10 @@ use anyhow::Result;
 use anyhow::bail;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
-use syn::Block;
-use syn::Expr;
 use syn::Item;
 use syn::ItemMod;
-use syn::Lit;
-use syn::LitStr;
-use syn::Macro;
 use syn::Meta;
 use syn::ext::IdentExt;
-use syn::visit;
 use syn::visit::Visit;
 
 use super::AttributeBuildGate;
@@ -31,6 +25,9 @@ use super::attribute_build_gate;
 use super::attribute_test_gate;
 use super::cfg_predicate::PredicateValue;
 use super::file_module_path;
+use super::included_text;
+use super::included_text::SourceReachEdge;
+use super::included_text::SourceReachEdges;
 use super::parse_cfg_attr;
 use super::source_path_key::SourcePathKeys;
 
@@ -287,7 +284,7 @@ pub(crate) struct ModuleMap {
 impl ModuleMap {
     /// Files syntax can reach from the package's targets. This owns both the
     /// module walk and possible include edges, regardless of their macro prefix.
-    /// An unresolved include or block-local module leaves reach unknown.
+    /// An include that is not a literal path, or a block-local module, leaves reach unknown.
     pub(crate) fn reachable_sources(
         roots: impl IntoIterator<Item = PathBuf>,
         sources: &ParsedSources,
@@ -307,10 +304,11 @@ impl ModuleMap {
                 let source = sources.source(file)?;
                 let mut includes = SourceReachEdges::default();
                 includes.visit_file(source.syntax()?);
-                for include in includes.targets {
-                    let literal = match include {
+                for target in includes.targets {
+                    let literal = match target.edge {
                         SourceReachEdge::LiteralInclude(literal) => literal,
-                        SourceReachEdge::Unresolved => {
+                        // `ParsedSources` can have no manifest directory for `roots`.
+                        SourceReachEdge::ManifestInclude(_) | SourceReachEdge::Unresolved => {
                             bail!("include target is not a literal path")
                         },
                         SourceReachEdge::UnplacedModule => {
@@ -328,12 +326,27 @@ impl ModuleMap {
     /// reading each through `sources`. Callers ask
     /// [`ParsedSources::module_map`], which resolves each source root once.
     pub(super) fn resolve(source_root: &Path, sources: &ParsedSources) -> Self {
-        Self::for_crate_roots(&crate_root_files(source_root), sources)
+        let manifest_directory = source_root.parent().unwrap_or(source_root);
+        Self::for_package(manifest_directory, &crate_root_files(source_root), sources)
+    }
+
+    /// Resolve every file reachable from the `crate_roots` of one package. Each file gets
+    /// `manifest_directory` in `sources`, so `SourceReachEdge::ManifestInclude` has a path.
+    pub(super) fn for_package(
+        manifest_directory: &Path,
+        crate_roots: &[PathBuf],
+        sources: &ParsedSources,
+    ) -> Self {
+        let manifest_directories = BTreeSet::from([manifest_directory.to_path_buf()]);
+        for crate_root in crate_roots {
+            sources.record_manifest_directories(crate_root, &manifest_directories);
+        }
+        Self::for_crate_roots(crate_roots, sources)
     }
 
     /// Merge each target's mount chains before deciding whether a file has a
     /// single module path suitable for relative rewrites.
-    pub(super) fn for_crate_roots(crate_roots: &[PathBuf], sources: &ParsedSources) -> Self {
+    fn for_crate_roots(crate_roots: &[PathBuf], sources: &ParsedSources) -> Self {
         let mut merged = Self {
             path_keys:    Rc::clone(&sources.path_keys),
             declarations: FxHashMap::default(),
@@ -354,6 +367,7 @@ impl ModuleMap {
         let mut walk = ModuleWalk {
             sources,
             crate_root_id,
+            manifest_directories: sources.manifest_directories(crate_root),
             declarations: FxHashMap::default(),
             visiting: FxHashSet::default(),
         };
@@ -652,12 +666,14 @@ struct Declared {
 }
 
 struct ModuleWalk<'a> {
-    sources:       &'a ParsedSources,
-    crate_root_id: usize,
-    declarations:  FxHashMap<SourcePathKey, FileDeclaration>,
+    sources:              &'a ParsedSources,
+    crate_root_id:        usize,
+    /// The recorded manifest directories of the crate root. Each file of the walk gets them.
+    manifest_directories: BTreeSet<PathBuf>,
+    declarations:         FxHashMap<SourcePathKey, FileDeclaration>,
     /// The `(file, module path)` pairs already being walked, so a `#[path]`
     /// cycle terminates while a file declared at two paths still records both.
-    visiting:      FxHashSet<(SourcePathKey, Vec<String>)>,
+    visiting:             FxHashSet<(SourcePathKey, Vec<String>)>,
 }
 
 impl ModuleWalk<'_> {
@@ -692,9 +708,20 @@ impl ModuleWalk<'_> {
         if let Ok(parsed_source) = self.sources.source(file)
             && let Ok(syntax) = parsed_source.syntax()
         {
+            self.sources
+                .record_manifest_directories(file, &self.manifest_directories);
+            self.record_includes(file);
             self.walk_items(&syntax.items, module_directories, module);
         }
         self.visiting.remove(&visit);
+    }
+
+    /// Record in `ParsedSources` each file that `IncludedText::files` gives for `file`,
+    /// nested includes too.
+    fn record_includes(&self, file: &Path) {
+        for included_file in self.sources.included_text(file).files() {
+            self.sources.record_included(included_file);
+        }
     }
 
     fn walk_items(
@@ -734,47 +761,6 @@ impl ModuleWalk<'_> {
                 );
             }
         }
-    }
-}
-
-enum SourceReachEdge {
-    LiteralInclude(String),
-    Unresolved,
-    UnplacedModule,
-}
-
-#[derive(Default)]
-struct SourceReachEdges {
-    targets: Vec<SourceReachEdge>,
-}
-
-impl<'ast> Visit<'ast> for SourceReachEdges {
-    fn visit_block(&mut self, node: &'ast Block) {
-        // Block-local modules have no crate module path this walk can place.
-        // Retaining Unknown protects their files without inventing a mount.
-        for statement in &node.stmts {
-            if matches!(statement, syn::Stmt::Item(Item::Mod(_))) {
-                self.targets.push(SourceReachEdge::UnplacedModule);
-            }
-        }
-        visit::visit_block(self, node);
-    }
-
-    fn visit_macro(&mut self, node: &'ast Macro) {
-        if node
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident.unraw() == "include")
-        {
-            self.targets.push(
-                syn::parse2::<LitStr>(node.tokens.clone())
-                    .map_or(SourceReachEdge::Unresolved, |literal| {
-                        SourceReachEdge::LiteralInclude(literal.value())
-                    }),
-            );
-        }
-        visit::visit_macro(self, node);
     }
 }
 
@@ -823,13 +809,7 @@ fn path_from_meta(meta: &Meta) -> Option<String> {
     let Meta::NameValue(meta_name_value) = meta else {
         return None;
     };
-    let Expr::Lit(expr_lit) = &meta_name_value.value else {
-        return None;
-    };
-    let Lit::Str(path) = &expr_lit.lit else {
-        return None;
-    };
-    Some(path.value())
+    included_text::string_literal(&meta_name_value.value)
 }
 
 #[cfg(test)]
@@ -867,10 +847,11 @@ mod tests {
     fn declarations_keep_the_first_mount_including_the_empty_crate_root_path() {
         let sources = ParsedSources::default();
         let mut walk = super::ModuleWalk {
-            sources:       &sources,
-            crate_root_id: 0,
-            declarations:  rustc_hash::FxHashMap::default(),
-            visiting:      rustc_hash::FxHashSet::default(),
+            sources:              &sources,
+            crate_root_id:        0,
+            manifest_directories: std::collections::BTreeSet::new(),
+            declarations:         rustc_hash::FxHashMap::default(),
+            visiting:             rustc_hash::FxHashSet::default(),
         };
         let file = Path::new("/repo/src/shared.rs");
         let root = super::Declared {

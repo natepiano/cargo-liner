@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::create;
 use super::line_count;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 pub(super) fn owner(db: &Connection, ticket: &str) -> Result<String, WriteError> {
     db.query_row("SELECT unit FROM tickets WHERE id=?", [ticket], |row| {

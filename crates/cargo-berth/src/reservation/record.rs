@@ -267,6 +267,21 @@ impl Reservation {
         self.protected_tips.replaced()
     }
 
+    /// Each protected tip that can bring the work of the reservation to a branch.
+    ///
+    /// A current tip at the start of the claim brings no work, so it is not in the result.
+    pub(crate) fn recorded_protected_tips(&self) -> impl Iterator<Item = &ProtectedReservationTip> {
+        let current = match self.protected_checkpoint() {
+            RetainedProtectedTip::Retained(protected_tip)
+                if protected_tip.holds_work_after(self.phase_start_head.as_ref()) =>
+            {
+                Some(protected_tip)
+            },
+            RetainedProtectedTip::Retained(_) | RetainedProtectedTip::NotCheckpointed => None,
+        };
+        current.into_iter().chain(self.replaced_protected_tips())
+    }
+
     /// Record a checkpoint or a replacement of the protected tip.
     pub(super) fn record_protected_tip(&mut self, protected_tip: &ProtectedReservationTip) {
         self.protected_tips
@@ -451,6 +466,20 @@ impl Reservation {
     /// when there are none.
     pub(crate) fn accepted_file_scopes(&self) -> Option<ReservationScopeSet> {
         ReservationScopeSet::try_from(self.accepted_files.clone()).ok()
+    }
+
+    /// The files of `scopes` that this reservation accepted at a checkpoint and did not hold at
+    /// that time.
+    pub(super) fn accepted_files_in(
+        &self,
+        scopes: &ReservationScopeSet,
+    ) -> Vec<ReservationScopePath> {
+        scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| self.accepted_files.contains(scope))
+            .map(|scope| scope.path.clone())
+            .collect()
     }
 
     /// Add the files that a checkpoint accepts to `accepted_files`.

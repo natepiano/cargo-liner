@@ -1,0 +1,36 @@
+[
+  {
+    "exit_code": 0,
+    "name": "never-held-stale-cell",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "526967d1fb4aced59b977b6b91fd6400b2c8ea6e",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "526967d1fb4aced59b977b6b91fd6400b2c8ea6e",
+        "unit_tip": "526967d1fb4aced59b977b6b91fd6400b2c8ea6e"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

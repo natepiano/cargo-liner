@@ -96,6 +96,7 @@ use crate::scope::DeclaredReservationScopeSetError;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::session::EarlierClaimsNotRead;
 use crate::session::LocalSessionClaim;
 use crate::session::SessionClaims;
 use crate::verb::claim;
@@ -219,13 +220,13 @@ impl BashObservation {
         };
         *self = Self::from_status(repository, authorization);
         let issuing_work = match &*self {
-            Self::Unavailable => IssuingWorktreeWork::Unknown,
+            Self::Unavailable => IssuingWorktreeWork::UncheckedFiles,
             Self::Observed { paths, .. } if paths.is_empty() => {
                 committed_work(repository, reservations)
             },
             Self::Observed { paths, .. } => {
                 PathCase::read(repository.context().common_git_directory()).map_or(
-                    IssuingWorktreeWork::Unknown,
+                    IssuingWorktreeWork::UncheckedFiles,
                     |path_case| IssuingWorktreeWork::Present {
                         unclaimed_files: unclaimed_files(
                             paths,
@@ -278,10 +279,10 @@ fn committed_work(
     let Ok(Enrollment::Enrolled(berth_config)) =
         BerthConfig::read(&repository.context().configuration_lookup())
     else {
-        return IssuingWorktreeWork::Unknown;
+        return IssuingWorktreeWork::UncheckedCommits;
     };
     let Ok(trunk) = berth_config.repository_trunk() else {
-        return IssuingWorktreeWork::Unknown;
+        return IssuingWorktreeWork::UncheckedCommits;
     };
     let open_reservations = || {
         reservations
@@ -303,7 +304,7 @@ fn committed_work(
         Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
             unclaimed_files: Vec::new(),
         },
-        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::Unknown,
+        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::UncheckedCommits,
     }
 }
 
@@ -495,8 +496,8 @@ pub(crate) fn execute(
         Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
-        Err(DriftExecutionError::EarlierClaimsNotRead) => {
-            OutputEnvelope::earlier_claims_not_read(CommandVerb::Drift)
+        Err(DriftExecutionError::EarlierClaimsNotRead(not_read)) => {
+            OutputEnvelope::earlier_claims_not_read(CommandVerb::Drift, &not_read)
         },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
         Err(DriftExecutionError::Transaction(error)) => {
@@ -715,7 +716,9 @@ fn drift_authorization(
             },
         )),
         LocalSessionClaim::Unproved => Ok(authorization),
-        LocalSessionClaim::NotRead => Err(DriftExecutionError::EarlierClaimsNotRead),
+        LocalSessionClaim::NotRead(not_read) => {
+            Err(DriftExecutionError::EarlierClaimsNotRead(not_read))
+        },
     }
 }
 
@@ -1569,7 +1572,7 @@ enum DriftExecutionError {
     Claim(ClaimError),
     CoordinationIdentity(CoordinationIdentityRejection),
     /// The session index does not hold the claims from before an update yet.
-    EarlierClaimsNotRead,
+    EarlierClaimsNotRead(EarlierClaimsNotRead),
     PostWriteClaimRejected(PostWriteClaimRejection),
 }
 
@@ -1592,7 +1595,7 @@ impl Display for DriftExecutionError {
             Self::Transaction(error) => error.fmt(formatter),
             Self::Claim(error) => error.fmt(formatter),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
-            Self::EarlierClaimsNotRead => {
+            Self::EarlierClaimsNotRead(_) => {
                 formatter.write_str("the session index does not hold the earlier claims yet")
             },
             Self::PostWriteClaimRejected(rejection) => rejection.fmt(formatter),

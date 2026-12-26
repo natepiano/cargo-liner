@@ -43,6 +43,7 @@ use crate::call::TestName;
 use crate::call::TestScope;
 use crate::call::TreeWord;
 use crate::call::TwoOrMore;
+use crate::call::WaitingRunNumber;
 
 fn members() -> Vec<PackageName> {
     vec![PackageName::new("a".into()), PackageName::new("b".into())]
@@ -71,8 +72,9 @@ pub(crate) fn command(line: &str) -> Result<Command, Box<dyn Error>> {
 const fn expected_call(request: Request) -> Call {
     Call {
         context: CallContext {
-            session: SessionFolderChoice::ByRule,
-            item:    ListItemChoice::ByRule,
+            session:  SessionFolderChoice::ByRule,
+            item:     ListItemChoice::ByRule,
+            replaces: Vec::new(),
         },
         request,
     }
@@ -511,8 +513,9 @@ fn features_follow_the_scope() -> Result<(), Refusal> {
 fn context_words_work_in_their_positions() -> Result<(), Refusal> {
     let expected = Call {
         context: CallContext {
-            session: SessionFolderChoice::Folder("run".into()),
-            item:    ListItemChoice::Named(ListItem::try_from("L12")?),
+            session:  SessionFolderChoice::Folder("run".into()),
+            item:     ListItemChoice::Named(ListItem::try_from("L12")?),
+            replaces: Vec::new(),
         },
         request: Request::One(check(
             Scope::Package(package("a")?),
@@ -526,6 +529,60 @@ fn context_words_work_in_their_positions() -> Result<(), Refusal> {
         "--session-dir run check a --item L12",
     ] {
         assert_eq!(parsed(line)?, expected, "{line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn replace_names_each_waiting_run() -> Result<(), Refusal> {
+    const FIRST: &str = "20261225T082204-1464073-96dd";
+    const SECOND: &str = "20261225T095100-7-00a0";
+    let runs = |numbers: &[&str]| {
+        numbers
+            .iter()
+            .map(|number| WaitingRunNumber::try_from(*number))
+            .collect::<Result<Vec<_>, _>>()
+    };
+    for (line, plain, numbers) in [
+        ("--replace FIRST check a", "check a", &[FIRST][..]),
+        ("check --replace FIRST a", "check a", &[FIRST]),
+        ("check a --replace FIRST@staff-7", "check a", &[FIRST]),
+        ("check a --replace FIRST@", "check a", &[FIRST]),
+        (
+            "--replace FIRST check a --replace SECOND --replace FIRST",
+            "check a",
+            &[FIRST, SECOND, FIRST],
+        ),
+        (
+            "check a + --replace FIRST test b --replace SECOND + doc",
+            "check a + test b + doc",
+            &[FIRST, SECOND],
+        ),
+        ("test,lint --replace FIRST a", "test,lint a", &[FIRST]),
+        (
+            "--replace FIRST --session-dir run check --item L12",
+            "--session-dir run check --item L12",
+            &[FIRST],
+        ),
+        ("final a --replace FIRST", "final a", &[FIRST]),
+        // A help command does not read `--replace`.
+        ("help test --replace x", "help test", &[]),
+        ("--replace x --help", "--help", &[]),
+        // `--replace` after `--tree` is the value of `--tree`.
+        (
+            "final --saved --tree --replace",
+            "final --saved --tree --replace",
+            &[],
+        ),
+    ] {
+        let line = line.replace("FIRST", FIRST).replace("SECOND", SECOND);
+        let mut expected = parsed(plain)?;
+        expected.context.replaces = runs(numbers)?;
+        assert_eq!(parsed(&line)?, expected, "{line}");
+    }
+    // The usage comes before the check of the run number.
+    for line in ["--replace x", "--replace x help", "help bogus --replace x"] {
+        assert!(matches!(parsed(line), Err(Refusal::Usage)), "{line}");
     }
     Ok(())
 }

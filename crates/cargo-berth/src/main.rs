@@ -34,6 +34,7 @@ mod gate_timing;
 mod git;
 mod hook;
 mod ids;
+mod kept_work;
 mod ledger;
 mod output;
 #[cfg(test)]

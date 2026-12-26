@@ -25,6 +25,12 @@ pub(crate) enum Refusal {
     BuildFlag(String),
     #[error("{PREFIX} Use --item L<number> to name the List item.")]
     Item,
+    #[error(
+        "{PREFIX} --replace {0} is not a run number. Use the number in the start message of the run, for example 20261225T082204-1464073-96dd. A run with no start message has no number"
+    )]
+    RunNumber(String),
+    #[error("{PREFIX} --replace needs a run. A saved result query starts no run.")]
+    ReplaceWithoutRun,
     #[error("{PREFIX} use test [<package>[,<package>...]] --run-ignored only, without --test.")]
     Ignored,
     #[error("{PREFIX} the package list contains an empty name.")]
@@ -68,6 +74,8 @@ impl From<ValueError> for Refusal {
         match error {
             ValueError::UnknownPackage(name) => Self::UnknownPackage(name),
             ValueError::Item => Self::Item,
+            ValueError::RunNumber(word) if word.is_empty() => Self::RunNumber("(nothing)".into()),
+            ValueError::RunNumber(word) => Self::RunNumber(word),
             ValueError::TestName
             | ValueError::EmptyTree
             | ValueError::Feature

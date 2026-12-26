@@ -17,18 +17,23 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::Mailbox;
+use super::MailboxError;
 use super::admission;
 use super::admission::AdmitRefusal;
 use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::admission::Reserved;
 use super::admission::StoreProgress;
+use super::arming::PreparedWake;
+use super::constants::DAMAGED_FOLDER;
 use super::constants::INDEX_FILE;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
 use super::constants::TEMPORARY_FOLDER;
+use super::damaged;
+use super::damaged::ItemPlace;
 use super::delivery_tests;
 use super::delivery_tests::QUIET;
 use super::fixture;
@@ -41,6 +46,7 @@ use super::pending;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::result::StoredResult;
+use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -63,6 +69,7 @@ use crate::process::ProcessStart;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
+use crate::wake::timer::WakeState;
 
 /// Enough for the small records of one admission.
 const FEW_BYTES: u64 = 100_000;
@@ -219,14 +226,23 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
     let routine = schedule.counts.routine;
     assert_eq!((routine.messages, routine.bytes), (1, bytes));
 
-    let unit = "cargo-courier-wake-staff-s0a1b2c3d4e5-2";
+    let owner = &scene.fixture.settings.machines.timer;
+    let unit = format!("cargo-courier-wake-{owner}-staff-s0a1b2c3d4e5-2");
+    let repair = format!("cargo-courier-repair@{owner}:staff-s0a1b2c3d4e5:2.service");
     assert_eq!(
         scene.calls(),
-        [format!(
-            "systemd-run --user --collect --unit={unit} --on-active=0.001000s \
-             --timer-property=AccuracySec=1ms cargo-courier wake --mailbox staff-s0a1b2c3d4e5 \
-             --version 2"
-        )]
+        [
+            format!("systemctl --user show --property=Id --property=LoadState {repair}"),
+            format!(
+                "systemd-run --user --collect --unit={unit} --on-active=0.001000s \
+                 --timer-property=AccuracySec=1ms --property=OnFailure={repair} \
+                 --property=Restart=on-failure --property=RestartMode=direct \
+                 --property=StartLimitIntervalSec=infinity --property=StartLimitBurst=4 \
+                 --property=RestartSec=30 --property=RestartSteps=2 \
+                 --property=RestartMaxDelaySec=120 cargo-courier wake \
+                 --mailbox staff-s0a1b2c3d4e5 --version 2"
+            )
+        ]
     );
     assert_eq!(schedule.wake.unwrap().unit, unit);
 }
@@ -267,7 +283,7 @@ fn a_full_routine_mailbox_still_takes_urgent_mail() {
         let (schedule, _) = scene.state();
         assert_eq!(
             json!(schedule.notices),
-            json!([{ "condition": { "kind": "full" }, "state": "open" }])
+            json!([{ "condition": { "kind": "full" }, "since": start(), "state": "open" }])
         );
         // The notice goes before the batch.
         assert_eq!(schedule.wake.unwrap().armed_for, start());
@@ -385,7 +401,7 @@ fn a_wake_whose_time_is_over_is_no_wake_for_a_new_message() {
         .unwrap();
     assert_eq!(scene.state().0.wake.unwrap().armed_for, later);
     let calls = scene.calls();
-    assert!(calls[1].starts_with("systemd-run "), "{calls:?}");
+    assert!(calls[3].starts_with("systemd-run "), "{calls:?}");
 }
 
 #[test]
@@ -423,11 +439,11 @@ fn only_an_earlier_deadline_starts_another_timer() {
         );
     }
     let calls = scene.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     let at = start.plus(quiet).to_string();
     let (day, time) = at.trim_end_matches('Z').split_once('T').unwrap();
     assert!(
-        calls[0].contains(&format!(" --on-calendar={day} {time} UTC ")),
+        calls[1].contains(&format!(" --on-calendar={day} {time} UTC ")),
         "{calls:?}"
     );
     let old = scene.state().0.wake.unwrap().unit;
@@ -445,12 +461,12 @@ fn only_an_earlier_deadline_starts_another_timer() {
     let wake = scene.state().0.wake.unwrap();
     assert_eq!(wake.armed_for, now);
     let calls = scene.calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls.len(), 5, "{calls:?}");
     assert!(
-        calls[1].contains(&format!("--unit={} ", wake.unit)),
+        calls[3].contains(&format!("--unit={} ", wake.unit)),
         "{calls:?}"
     );
-    assert_eq!(calls[2], format!("systemctl --user stop {old}.timer"));
+    assert_eq!(calls[4], format!("systemctl --user stop {old}.timer"));
 }
 
 #[test]
@@ -513,17 +529,30 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
 
 #[test]
 fn a_batch_after_a_stopped_writer_has_a_new_start() {
-    let scene = Scene::new();
     let request = batched(fixture::message("body"));
-    scene.stop_a_writer(request.message.id, QUIET);
-    let now = start().plus(Duration::from_mins(20));
-    assert_eq!(
-        scene.admit(&request, now).unwrap(),
-        Admitted::Stored {
-            due:  now.plus(QUIET),
-            wait: HandoffWait::Batch,
+    let damaged = MailboxCondition::Damaged {
+        message: request.message.id,
+        place:   ItemPlace::Pending,
+    };
+    // The writer left no file. Or its damaged file stayed in `pending/`, and the owner removed it.
+    for notice in [None, Some(damaged)] {
+        let scene = Scene::new();
+        scene.stop_a_writer(request.message.id, QUIET);
+        if let Some(notice) = notice {
+            scene.change(|schedule| {
+                schedule.request_notice(notice, start());
+            });
         }
-    );
+        let now = start().plus(Duration::from_mins(20));
+        assert_eq!(
+            scene.admit(&request, now).unwrap(),
+            Admitted::Stored {
+                due:  now.plus(QUIET),
+                wait: HandoffWait::Batch,
+            }
+        );
+        assert_eq!(scene.state().0.notices, []);
+    }
 }
 
 #[test]
@@ -532,7 +561,7 @@ fn a_message_outside_its_time_is_refused() {
     let settings = &scene.fixture.settings;
     let second = Duration::from_secs(1);
     let old = request(fixture::message("body"));
-    let late = old.message.sent_at.plus(settings.receipts.keep + second);
+    let late = old.message.sent_at.plus(settings.receipts.keep);
     let refusal = scene.admit(&old, late).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
 
@@ -542,6 +571,26 @@ fn a_message_outside_its_time_is_refused() {
     assert!(matches!(refusal, AdmitRefusal::ClockSkew), "{refusal}");
     scene.assert_empty();
     scene.admit(&request(early), start().plus(second)).unwrap();
+}
+
+#[test]
+fn a_repeat_of_an_old_message_gives_its_stored_result() {
+    let scene = Scene::new();
+    let waits = request(fixture::message("body"));
+    let late = waits
+        .message
+        .sent_at
+        .plus(scene.fixture.settings.receipts.keep);
+    scene.admit(&waits, start()).unwrap();
+    assert_eq!(
+        scene.admit(&waits, late).unwrap(),
+        Admitted::AlreadyStored(StoredResult::Saved)
+    );
+
+    let unknown = request(fixture::message("other"));
+    let refusal = scene.admit(&unknown, late).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
+    assert_eq!(scene.state().1.entries.len(), 1);
 }
 
 #[test]
@@ -917,37 +966,139 @@ fn a_wake_that_a_pass_used_is_armed_again() {
     let wake = scene.state().0.wake.unwrap();
     assert_eq!(wake.armed_for, start());
     let calls = scene.calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 4, "{calls:?}");
     assert!(
-        calls[1].contains(&format!("--unit={} ", wake.unit)),
+        calls[3].contains(&format!("--unit={} ", wake.unit)),
         "{calls:?}"
     );
-    assert!(!calls[0].contains(&wake.unit), "{calls:?}");
+    assert!(!calls[1].contains(&wake.unit), "{calls:?}");
+}
+
+/// Stores a message whose wake started a pass. The pass found the reservation and left a wake with
+/// `state`. It gives the wake of the message when that wake has no use.
+fn store_after_a_pass(scene: &Scene, state: WakeState) -> Option<ArmedWake> {
+    let mut stored = None;
+    let unused = store_after(scene, &urgent("body"), |schedule| {
+        schedule.wake = Some(ArmedWake {
+            armed_for: start().plus(Duration::from_secs(1)),
+            unit: "pass".to_owned(),
+            version: schedule.version + 1,
+            state,
+        });
+        stored.clone_from(&schedule.wake);
+    })
+    .unwrap();
+    assert_eq!(scene.state().0.wake, stored);
+    unused
 }
 
 #[test]
 fn a_writer_keeps_the_later_wake_of_a_pass() {
     let scene = Scene::new();
-    // The wake of the writer started a pass, which found the reservation.
-    let of_pass = |version| ArmedWake {
-        armed_for: start().plus(Duration::from_secs(1)),
-        unit: "pass".to_owned(),
-        version,
-    };
-    let mut stored = None;
-    let unused = store_after(&scene, &urgent("body"), |schedule| {
-        schedule.wake = Some(of_pass(schedule.version + 1));
-        stored.clone_from(&schedule.wake);
-    })
-    .unwrap()
-    .unwrap();
-    assert_eq!(scene.state().0.wake, stored);
+    let unused = store_after_a_pass(&scene, WakeState::Confirmed).unwrap();
     let calls = scene.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls.len(), 2, "{calls:?}");
     assert!(
-        calls[0].contains(&format!("--unit={} ", unused.unit)),
+        calls[1].contains(&format!("--unit={} ", unused.unit)),
         "{calls:?}"
     );
+}
+
+#[test]
+fn a_writer_keeps_its_timer_while_a_later_wake_can_fail() {
+    let scene = Scene::new();
+    assert_eq!(store_after_a_pass(&scene, WakeState::Starting), None);
+}
+
+/// Stores a wake whose timer does not start yet, and gives the name of its timer too.
+fn prepare(scene: &Scene) -> (PreparedWake, String) {
+    let mut prepared = None;
+    scene.change(|schedule| {
+        let settings = &scene.fixture.settings;
+        let stored = PreparedWake::store_in(schedule, &scene.mailbox, start(), settings);
+        prepared = Some(stored.unwrap());
+    });
+    (prepared.unwrap(), stored_unit(scene))
+}
+
+/// The name of the timer in the schedule.
+fn stored_unit(scene: &Scene) -> String { scene.state().0.wake.unwrap().unit }
+
+/// Starts the timer of a wake that is in the schedule already.
+fn start_prepared(scene: &Scene, prepared: PreparedWake) -> Result<(), MailboxError> {
+    prepared.start(
+        &scene.mailbox,
+        &scene.timers,
+        &scene.fixture.settings,
+        &mut fixture::budget(),
+    )
+}
+
+/// The names of the timers that stopped, in this order.
+fn stopped_units(scene: &Scene) -> Vec<String> {
+    scene
+        .calls()
+        .iter()
+        .filter_map(|call| {
+            call.strip_prefix("systemctl --user stop ")?
+                .strip_suffix(".timer")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn a_later_start_that_fails_gives_back_a_wake_whose_timer_runs() {
+    let scene = Scene::new();
+    scene
+        .admit(&request(fixture::message("body")), start())
+        .unwrap();
+    let confirmed = stored_unit(&scene);
+    let (first, first_unit) = prepare(&scene);
+    let (second, _) = prepare(&scene);
+    start_prepared(&scene, first).unwrap();
+    assert_eq!(stopped_units(&scene), [confirmed]);
+
+    fixture::write_programs(scene.programs.path(), FAILS);
+    let refused = start_prepared(&scene, second);
+    assert!(
+        matches!(refused, Err(MailboxError::Wake(TimerError::Refused { .. }))),
+        "{refused:?}"
+    );
+    assert_eq!(stored_unit(&scene), first_unit);
+    let calls = scene.calls();
+    let started = format!("--unit={first_unit} ");
+    assert!(
+        calls.iter().any(|call| call.contains(&started)),
+        "{calls:?}"
+    );
+    assert!(!stopped_units(&scene).contains(&first_unit), "{calls:?}");
+}
+
+#[test]
+fn a_later_start_leaves_one_timer() {
+    // The writer of the later wake starts its timer last, and then first.
+    for first_starts_first in [true, false] {
+        let scene = Scene::new();
+        let (first, first_unit) = prepare(&scene);
+        let (second, second_unit) = prepare(&scene);
+        let order = if first_starts_first {
+            [first, second]
+        } else {
+            [second, first]
+        };
+        for prepared in order {
+            start_prepared(&scene, prepared).unwrap();
+        }
+        let wake = scene.state().0.wake.unwrap();
+        assert_eq!((wake.unit, wake.state), (second_unit, WakeState::Confirmed));
+        let stopped = stopped_units(&scene);
+        assert_eq!(stopped.last(), Some(&first_unit));
+        assert!(
+            stopped.iter().all(|unit| *unit == first_unit),
+            "{stopped:?}"
+        );
+    }
 }
 
 #[test]
@@ -960,7 +1111,7 @@ fn a_wake_stays_while_a_reservation_needs_its_pass() {
     let refusal = scene.admit(&first, start()).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
     assert_eq!(scene.state().0.reservations.len(), 1);
-    assert_eq!(scene.calls().len(), 1);
+    assert_eq!(scene.calls().len(), 2);
 
     // With no final file the reservation goes away, and its wake with it.
     fs::remove_dir_all(&pending).unwrap();
@@ -970,8 +1121,8 @@ fn a_wake_stays_while_a_reservation_needs_its_pass() {
     assert!(matches!(refusal, AdmitRefusal::Storage(_)), "{refusal}");
     assert_eq!(scene.state().0.reservations.len(), 1);
     let calls = scene.calls();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    assert!(calls[2].starts_with("systemctl --user stop "), "{calls:?}");
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    assert!(calls[4].starts_with("systemctl --user stop "), "{calls:?}");
 }
 
 /// A mailbox whose files change after the reservation and before the publication. `change` is a
@@ -995,7 +1146,7 @@ fn a_stop_after_the_publication_began_is_no_failure() {
     assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
     assert_eq!(scene.files(PENDING_FOLDER).len(), 1);
     // The wake of the message stays, because its pass completes the message.
-    assert_eq!(scene.calls().len(), 1);
+    assert_eq!(scene.calls().len(), 2);
 }
 
 #[test]
@@ -1040,6 +1191,39 @@ fn a_damaged_file_of_a_stopped_writer_makes_room_for_its_message() {
     let (schedule, index) = scene.state();
     assert_eq!(schedule.reservations, []);
     assert_eq!(schedule.counts.routine.messages, 1);
+    assert_eq!(index.entries.len(), 1);
+}
+
+#[test]
+fn a_new_send_leaves_the_kept_item_of_its_id_and_ends_the_notice_about_the_other_one() {
+    let scene = Scene::new();
+    let request = request(fixture::message("body"));
+    let id = request.message.id;
+    let kept = damaged::path(&scene.mailbox.folder, id);
+    fs::create_dir(scene.mailbox.folder.join(DAMAGED_FOLDER)).unwrap();
+    fs::write(&kept, "first").unwrap();
+    // A writer of the same ID stopped, and its damaged file finds no place beside the kept item.
+    scene.stop_a_writer(id, Duration::ZERO);
+    let published = pending::path(&scene.mailbox.folder, id);
+    fs::write(&published, "{}").unwrap();
+    let terms = Terms {
+        settings: &scene.fixture.settings,
+        now:      start(),
+        quiet:    Duration::ZERO,
+    };
+    recovery::recover(&scene.mailbox, terms, 8, &mut fixture::budget()).unwrap();
+    assert_eq!(scene.state().0.notices.len(), 1);
+
+    let result = scene.admit(&request, start());
+    assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
+    let bytes = pending::to_bytes(&request.message).unwrap();
+    assert_eq!(fs::read(published).unwrap(), bytes);
+    assert_eq!(fs::read_to_string(kept).unwrap(), "first");
+    let (schedule, index) = scene.state();
+    let blocks = pending::allocated_bytes(&scene.mailbox.folder, id).unwrap();
+    assert_eq!(schedule.counts.allocated_bytes, blocks);
+    assert_eq!(schedule.notices, []);
+    assert_eq!(schedule.reservations, []);
     assert_eq!(index.entries.len(), 1);
 }
 

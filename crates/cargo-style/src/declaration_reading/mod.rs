@@ -10,7 +10,6 @@ mod built;
 mod built_renames;
 mod declaration_reader;
 mod outcome;
-pub(crate) mod refill;
 
 pub(crate) use self::approvals::Answer;
 pub(crate) use self::approvals::ApprovalFailure;

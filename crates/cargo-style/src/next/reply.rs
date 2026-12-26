@@ -46,9 +46,9 @@ pub(super) enum NextOutcome {
         families:   Vec<FamilyReason>,
     },
     SyncWait {
-        count:    usize,
-        reason:   String,
-        families: Vec<FamilyReason>,
+        unclassified: usize,
+        reason:       String,
+        families:     Vec<FamilyReason>,
     },
     Resume {
         ticket: String,
@@ -68,16 +68,16 @@ pub(super) enum NextOutcome {
         families:     Vec<FamilyReason>,
     },
     StructureWait {
-        crates:   Vec<String>,
-        count:    usize,
-        families: Vec<FamilyReason>,
+        crates:       Vec<String>,
+        unclassified: usize,
+        families:     Vec<FamilyReason>,
     },
     NoWork {
         families: Vec<FamilyReason>,
     },
     Selected {
-        count:  usize,
-        ticket: Box<SelectedTicket>,
+        unclassified: usize,
+        ticket:       Box<SelectedTicket>,
     },
 }
 
@@ -335,9 +335,9 @@ impl NextOutcome {
         }
     }
 
-    pub(super) const fn sync_wait(count: usize, reason: String) -> Self {
+    pub(super) const fn sync_wait(unclassified: usize, reason: String) -> Self {
         Self::SyncWait {
-            count,
+            unclassified,
             reason,
             families: Vec::new(),
         }

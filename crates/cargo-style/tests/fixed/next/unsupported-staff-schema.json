@@ -1,0 +1,12 @@
+[
+  {
+    "diagnostic": [
+      "unsupported staff schema: 99"
+    ],
+    "exit_code": 1,
+    "expectation": "refusal",
+    "name": "unsupported-staff-schema",
+    "staff_source": "case_file",
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

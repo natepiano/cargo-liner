@@ -7,9 +7,10 @@ use std::iter;
 
 use support::courier;
 
-const HANDLED: [(&str, Option<&str>); 10] = [
+const HANDLED: [(&str, Option<&str>); 11] = [
     ("--to", Some("builder")),
     ("--from", Some("tester")),
+    ("--id", Some(ID)),
     ("--text", Some("body")),
     ("--file", Some("input")),
     ("--urgent", None),
@@ -19,6 +20,7 @@ const HANDLED: [(&str, Option<&str>); 10] = [
     ("--here", None),
     ("--timeout", Some("2.5")),
 ];
+const ID: &str = "01900000-0000-7000-8000-00000000000a";
 const REFUSED: [(&str, Option<&str>); 39] = [
     // A push to the user.
     ("--text-id", Some("a")),
@@ -103,13 +105,53 @@ fn assert_usage_error(words: &[&str], input: &[u8], message: &str) -> io::Result
 #[test]
 fn each_handled_option_passes_the_option_check() -> io::Result<()> {
     for (name, value) in HANDLED {
-        // Each command has these two.
-        if !["--from", "--to"].contains(&name) {
+        // Each command has the first two. The last one changes the result of a failure.
+        if !["--from", "--to", "--id"].contains(&name) {
             let words: Vec<_> = iter::once(name).chain(value).collect();
             assert_accepted(&words, b"body")?;
         }
     }
     Ok(())
+}
+
+#[test]
+fn a_failure_with_an_id_does_not_hide_an_earlier_send() -> io::Result<()> {
+    let words = ["--from", "tester", "--to", "builder", "--id", ID];
+    let (code, stdout, _) = send(&words, b"body")?;
+    assert_eq!(code, Some(5), "{stdout}");
+    assert!(
+        stdout.starts_with(
+            "PENDING: this command failed, and an earlier one can have stored the message: the \
+             staff "
+        ),
+        "{stdout}"
+    );
+    let state = format!("\nSEND_ID: {ID}\nSEND_STATE: unknown\nSEND_ACTION: ask with status\n");
+    assert!(stdout.ends_with(&state), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn a_bad_id_is_refused_before_a_read() -> io::Result<()> {
+    for id in [
+        "00000000-0000-4000-8000-000000000001",
+        "01900000-0000-7000-8000-00000000000A",
+        "text",
+    ] {
+        let line = format!("REFUSED: `--id`: `{id}` is not a message ID\n");
+        let words = ["--to", "builder", "--id", id, "--file", "absent"];
+        assert_refused(&words, b"", &line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_conversation_with_no_uuid_is_refused_before_a_read() -> io::Result<()> {
+    assert_refused(
+        &["--to", "session:undefined", "--file", "absent"],
+        b"",
+        "REFUSED: no conversation has the ID session:undefined; the ID must be a lower-case UUID\n",
+    )
 }
 
 #[test]
