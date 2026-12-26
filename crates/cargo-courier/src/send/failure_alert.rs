@@ -18,13 +18,14 @@ use super::failure_mark::Mark;
 use super::failure_mark::MarkError;
 use crate::address::Address;
 use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::DeadlineError;
 use crate::cli;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
-use crate::identity::Priority;
 use crate::mailbox;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryError;
@@ -47,8 +48,7 @@ use crate::wake::slots::SlotError;
 use crate::wake::timer::Timers;
 
 /// Stores an alert in the mailbox of the owner.
-pub(crate) type StoreAlert<'a> =
-    dyn Fn(AlertSubject<'_>, String, &mut Budget) -> Result<AlertEnd, NoticeError> + 'a;
+pub(crate) type StoreAlert<'a> = dyn Fn(String, &mut Budget) -> Result<(), NoticeError> + 'a;
 
 /// Looks for a recipient in the staff record. An error says nothing about the recipient.
 pub(crate) type FindListing<'a> =
@@ -56,19 +56,20 @@ pub(crate) type FindListing<'a> =
 
 /// What an alert is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AlertSubject<'a> {
+enum AlertSubject<'a> {
     /// The deliveries to the recipient with this mailbox.
     Recipient(&'a MailboxId),
     /// The session records of this machine.
     SessionRecords,
 }
 
-/// How the step that stores an alert ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AlertEnd {
-    Stored,
-    /// The alert is about deliveries to the owner, and it would wait for the same delivery.
-    Withheld,
+/// How long the alerts can take.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AlertTime {
+    /// Each alert has the time `DeliverySettings::urgent_total`.
+    Each,
+    /// All alerts of the command end at this time, because its caller waits.
+    Until(Deadline),
 }
 
 /// Whether the staff record has a recipient.
@@ -79,11 +80,12 @@ pub(crate) enum Listing {
 }
 
 /// The alerts about failed deliveries of one state folder. No function here changes a delivery, and
-/// each alert has a budget of its own.
+/// each alert has a read limit of its own.
 pub(crate) struct FailureAlerts<'a> {
     pub(crate) state_root:   PathBuf,
     pub(crate) store:        Box<StoreAlert<'a>>,
     pub(crate) find_listing: Box<FindListing<'a>>,
+    pub(crate) alert_time:   AlertTime,
     pub(crate) settings:     &'a Settings,
 }
 
@@ -92,10 +94,11 @@ impl<'a> FailureAlerts<'a> {
     pub(crate) fn of_this_machine(
         settings: &'a Settings,
         now: Timestamp,
+        alert_time: AlertTime,
     ) -> Result<Self, HomeError> {
         Ok(Self {
             state_root: constants::state_root()?,
-            store: Box::new(move |subject, text, budget| {
+            store: Box::new(move |text, budget| {
                 let timers = Timers::from_path(settings.machines.timer_place())?;
                 let notifier = Notifier {
                     mailboxes: &mailbox::root()?,
@@ -104,9 +107,10 @@ impl<'a> FailureAlerts<'a> {
                     settings,
                     now,
                 };
-                alert_owner(&notifier, subject, text, budget)
+                notifier.alert_owner(MessageId::new(), text, budget)
             }),
             find_listing: Box::new(move |mailbox, budget| listing(mailbox, settings, budget)),
+            alert_time,
             settings,
         })
     }
@@ -192,13 +196,16 @@ impl<'a> FailureAlerts<'a> {
         // The time starts before the mark, so the store normally ends before the mark is abandoned.
         // The last writes of an admission can end later, and then a second alert is possible.
         let budget = &mut Budget::for_attempt(self.settings, self.settings.new_attempt(time_limit));
+        if let AlertTime::Until(deadline) = self.alert_time {
+            budget.deadline = deadline.within(time_limit);
+        }
+        budget.deadline.remaining()?;
         let mark = self.mark(subject);
         if mark.claim(time_limit)? == Claim::Covered {
             return Ok(());
         }
-        match (self.store)(subject, text, budget) {
-            Ok(AlertEnd::Stored) => Ok(mark.set_sent()?),
-            Ok(AlertEnd::Withheld) => Ok(mark.remove()?),
+        match (self.store)(text, budget) {
+            Ok(()) => Ok(mark.set_sent()?),
             Err(error) => {
                 // A mark that stays here is abandoned after its time limit.
                 let _ = mark.remove();
@@ -247,7 +254,7 @@ impl ConditionChange {
     ) -> Self {
         let recipient = message.mailbox();
         let error = match result {
-            Ok(report) if report.is_confirmed() => return Self::End(recipient),
+            Ok(report) if report.is_sent() => return Self::End(recipient),
             Ok(_) => return Self::None,
             Err(error) => error,
         };
@@ -361,28 +368,12 @@ impl From<&DirectError> for FailureAlert {
 pub(crate) enum AlertError {
     #[error(transparent)]
     Mark(#[from] MarkError),
+    #[error("the time for the alerts to the owner is over, so no new alert is stored")]
+    Time(#[from] DeadlineError),
     #[error("the alert to the owner is not stored")]
     Store(#[from] NoticeError),
     #[error("the recipient of a mark cannot be read")]
     Recipient(#[from] RoutingError),
-}
-
-/// Stores the alert `text` in the mailbox of the owner of `notifier`, except an alert about the
-/// owner.
-pub(crate) fn alert_owner(
-    notifier: &Notifier<'_>,
-    subject: AlertSubject<'_>,
-    text: String,
-    budget: &mut Budget,
-) -> Result<AlertEnd, NoticeError> {
-    let owner = notifier.owner(budget)?;
-    if let AlertSubject::Recipient(mailbox) = subject
-        && owner.has_mailbox(mailbox)
-    {
-        return Ok(AlertEnd::Withheld);
-    }
-    notifier.store(owner, (MessageId::new(), Priority::Urgent), text, budget)?;
-    Ok(AlertEnd::Stored)
 }
 
 /// Looks for the owner of `mailbox` in the staff record. A conversation is in it while a staff
@@ -410,8 +401,7 @@ fn listing(
 fn direct_text(message: &StoredMessage, recipient: &MailboxId, error: &DirectError) -> String {
     format!(
         "The direct message {} to {} failed, and this command sent nothing to the recipient. \
-         Cause: {}. A later failure for this recipient gives no alert until a delivery to it is \
-         confirmed.",
+         Cause: {}. A later failure for this recipient gives no alert until a message reaches it.",
         message.id,
         Address::from(recipient),
         cause(error)

@@ -30,7 +30,6 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
 use crate::routing;
-use crate::routing::CurrentConversation;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
 
@@ -62,20 +61,6 @@ pub(crate) struct Receiver {
     pub(super) bound:   BoundRecipient,
     pub(super) quiet:   QuietPeriod,
     pub(super) hold:    Hold,
-    pub(super) current: CurrentConversation,
-}
-
-impl Receiver {
-    /// Whether `mailbox` is the mailbox of the agent or of its current conversation.
-    pub(crate) fn has_mailbox(&self, mailbox: &MailboxId) -> bool {
-        let has_conversation = match (mailbox, &self.current) {
-            (MailboxId::Conversation(native_id), CurrentConversation::Known(current)) => {
-                native_id == current
-            },
-            _ => false,
-        };
-        has_conversation || self.address == Address::from(mailbox)
-    }
 }
 
 impl From<Recipient> for Receiver {
@@ -85,7 +70,6 @@ impl From<Recipient> for Receiver {
             bound:   recipient.bound,
             quiet:   recipient.quiet_period,
             hold:    recipient.hold,
-            current: recipient.current,
         }
     }
 }
@@ -107,12 +91,12 @@ pub(crate) struct Notifier<'a> {
 
 impl Notifier<'_> {
     /// Finds the owner, who gets each alert.
-    pub(crate) fn owner(&self, budget: &mut Budget) -> Result<Receiver, NoticeError> {
+    fn owner(&self, budget: &mut Budget) -> Result<Receiver, NoticeError> {
         (self.find_owner)(self.settings, budget).map_err(NoticeError::Owner)
     }
 
     /// Stores the alert `text` in the mailbox of the owner.
-    pub(super) fn alert_owner(
+    pub(crate) fn alert_owner(
         &self,
         id: MessageId,
         text: String,
@@ -124,7 +108,7 @@ impl Notifier<'_> {
 
     /// Stores the notice `text` in the mailbox of `receiver`. A notice that an earlier call stored
     /// has the same ID, and it is no error.
-    pub(crate) fn store(
+    pub(super) fn store(
         &self,
         receiver: Receiver,
         (id, priority): (MessageId, Priority),
