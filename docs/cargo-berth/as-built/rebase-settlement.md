@@ -44,7 +44,7 @@ Two later steps of the same plan also release by themselves, and neither claims 
 
 #### Upstream confirmation
 
-The local copy of an upstream can be old. `TargetUpstreams` (`src/target_upstreams.rs`) therefore confirms the target branch before a reservation ends as merged. `append_settlement_operations`, `append_merged_run_endings`, `append_orphan_retirements` and `append_stale_unchanged_releases` call `confirm_merge`:
+The local copy of an upstream can be old. `TargetUpstreams` (`src/target_upstreams.rs`) therefore confirms the target branch before a reservation ends as merged. `append_settlement_operations`, `append_merged_run_endings`, `append_orphan_retirements` and `append_stale_unchanged_releases` call `confirm_merge`. `reconcile_with_open_ledger` also calls it for the reservation of a bare `release`, if `CARGO_BERTH_NO_REMOTE_READ` is not `1` and `remote_can_confirm_saved_work` (`src/unconfirmed_merge.rs`) returns true. Only the local target branch must then have the saved commit. The holder must have no uncommitted change of a file of the reservation. If the worktree has a `HEAD`, it must be the saved commit (List 6298):
 
 | Target branch | Result of `confirm_merge` |
 | --- | --- |

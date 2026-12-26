@@ -76,6 +76,20 @@ or unmerged paths keep every phase outstanding. Repeating `release` is safe.
 reservation is still open, for example after a checkpoint. It exits with 9 when
 Berth cannot judge the open reservation, and the message gives the reason.
 
+When a second `release` finds differing files, its message names the branch and
+the commit that judge the reservation. It lists the pending paths of the
+reservation, and it gives other files only as a count. Then it gives the reason
+and the next step. For example, the trunk can have the work while the recorded
+target does not. Merge the work into the recorded target if other units still need protection.
+The alternative, `cargo-berth retarget` to the trunk followed by release, ends
+file protection for units that merge into the recorded target.
+
+If only the local target branch has the saved commit, `release` can read the
+remote. The read takes at most 5 seconds. If it fails, the reservation stays open
+with exit code 8 and the status `target_unread`. The message gives the cause and
+the next command. With `CARGO_BERTH_NO_REMOTE_READ=1`, `release` reads no remote,
+and such a reservation stays `outstanding`.
+
 `integrate` never checkpoints and `release` never moves trunk. Keeping them
 separate is what lets a reservation hold a pinned commit while trunk moves
 underneath it.
@@ -92,7 +106,7 @@ Claimed 2 reservation scope(s) as 01a0371f-ff36-75a3-ad13-b1dee3820f97.
 $ cargo berth board
 The reservation board was read. Use `cargo-berth board --json` to inspect it.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
-Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a; pending paths: crates/parser/src/lib.rs, src/main.rs.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip 292471ef2254a985665228c46355571f54e4148a, judged at main (5d1c0a7e); pending paths: crates/parser/src/lib.rs, src/main.rs. The checkpoint still needs integration. Run `cargo-berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97`.
 $ cargo berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97
 Integrated reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97; the ordering gate was clear.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
