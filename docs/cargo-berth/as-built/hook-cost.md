@@ -231,6 +231,16 @@ Time of one read in a checkout of 4,000 files in 200 folders (test build, natede
 
 The first 16 ms open the repository and decode the index.
 
+Added time of the check for filter drivers (List 6409): one `cargo-berth drift --full --json` command in a checkout of 10,000 tracked files in 500 folders.
+
+| Filter driver | Median | Added time |
+| --- | --- | --- |
+| No driver is configured | 68.8 ms | — |
+| A driver is configured, and no file uses it | 78.3 ms | 9.5 ms |
+| A driver is configured, and each file uses it | 115.5 ms | 46.7 ms |
+
+This is a test build on natedev, with 15 rounds and a load average of about 42. The lowest times give 8.9 ms and 41.3 ms of added time. The driver did not start in this test, so its own time is not in these numbers. The test did not measure a release build. One traced command for each case started one Git process.
+
 ## Check under load
 
 The pre-edit `cargo-berth check` is described in [check-under-load.md](check-under-load.md).
