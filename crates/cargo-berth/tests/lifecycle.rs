@@ -1023,8 +1023,13 @@ fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
 }
 
 #[test]
-fn a_refused_ref_stops_no_command_of_another_reservation() {
-    reanchoring::a_refused_ref_stops_no_command_of_another_reservation();
+fn a_refused_ref_permits_release_claim_and_check_in_other_worktrees() {
+    reanchoring::a_refused_ref_permits_release_claim_and_check_in_other_worktrees();
+}
+
+#[test]
+fn a_refused_ref_permits_order_renew_and_retarget_for_other_reservations() {
+    reanchoring::a_refused_ref_permits_order_renew_and_retarget_for_other_reservations();
 }
 
 #[test]
