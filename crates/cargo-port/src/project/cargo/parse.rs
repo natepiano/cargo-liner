@@ -98,13 +98,12 @@ pub(crate) fn from_cargo_toml(
     };
 
     if table.get("workspace").is_some() {
-        Ok(CargoParseResult::Workspace(Workspace {
-            path: abs_path,
+        Ok(CargoParseResult::Workspace(Workspace::from_manifest(
+            abs_path,
             name,
             worktree_status,
             rust,
-            ..Workspace::default()
-        }))
+        )))
     } else {
         Ok(CargoParseResult::Package(Package {
             path: abs_path,

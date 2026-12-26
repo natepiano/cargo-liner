@@ -202,6 +202,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `check`, `claim` and the edit hook no longer block a file that is equal to the target when another worktree has an open merge of a branch that contains the target. Before, each file of such a merge counted as work of that worktree until the merge was committed. A conflict, a manual edit and each file that is not equal to the target still count as work (List 6585).
+
 - A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
 
 - If a status must read the content of a file that uses a filter driver, for example `git-lfs`, Git now reads the status with a time limit. Before, `cargo-berth` started the driver itself and waited for it with no time limit (List 6409). If a filter driver is configured and the attributes of such a file are not readable, Git also reads the status. A drift check removes no file from a reservation while the attributes of one of the files to remove are not readable. Two limits stay. A file that selects a configured driver, or its attribute, can change after the check and before `cargo-berth` reads the status. `cargo-berth` can then start the driver itself, and that wait has no time limit. If a file with a driver was written in the same second as the Git index, each status of the file starts Git and the driver until another Git command updates the index.
