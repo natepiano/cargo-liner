@@ -27,6 +27,7 @@ use crate::fixes::imports;
 use crate::fixes::imports::ConditionalAttributes;
 use crate::fixes::imports::GateSource;
 use crate::fixes::imports::GateTracking;
+use crate::fixes::imports::ImportBlock;
 use crate::fixes::imports::ImportGroup;
 use crate::fixes::imports::ImportMove;
 use crate::fixes::imports::ImportSource;
@@ -47,9 +48,8 @@ use crate::rust_syntax::PathAnchor;
 /// The file scan installs the root scope, and entering a module replaces it
 /// until that module's traversal finishes; emission never has an absent scope.
 struct ScopedUseFinder {
-    /// Byte offset where new `use` lines insert at the top of the scope.
-    /// Sits just after the last top-of-scope `use`, or at the first
-    /// non-use item, or at the start of the scope when neither exists.
+    /// Insert after the first import block, or before the first item if no imports exist.
+    /// An empty scope supplies its own insertion position.
     insertion_offset: usize,
     /// Indent (spaces and/or tabs) to prepend to inserted `use` lines.
     indent:           String,
@@ -446,31 +446,20 @@ fn compute_scope_for_items(
     default_indent: &str,
     empty_offset: usize,
 ) -> anyhow::Result<ScopedUseFinder> {
-    let mut insertion = ScopeInsertion::EmptyModule(empty_offset);
-    let mut detected_indent: Option<String> = None;
-
-    for item in items {
-        let item_start_lc = item.span().start();
-        let item_start = SourcePosition::new(source, item_start_lc)?.offset;
-        if let ScopeInsertion::EmptyModule(_) = insertion {
-            insertion = ScopeInsertion::BeforeItem(item_start);
-        }
-        if detected_indent.is_none() {
-            detected_indent = Some(indent_for_offset(text, item_start));
-        }
-        if let Item::Use(item_use) = item {
-            let end = SourcePosition::new(source, item_use.span().end())?.offset;
-            let end = if text.as_bytes().get(end) == Some(&b'\n') {
-                end + 1
-            } else {
-                end
-            };
-            insertion = ScopeInsertion::AfterUse(end);
-        }
-    }
-
+    let (insertion, indent) = if let Some(first) = items.first() {
+        let start = SourcePosition::new(source, first.span().start())?.offset;
+        let insertion = match ImportBlock::first(items, text, source)? {
+            ImportBlock::Present { end, .. } => ScopeInsertion::AfterUse(end),
+            ImportBlock::Absent => ScopeInsertion::BeforeItem(start),
+        };
+        (insertion, indent_for_offset(text, start))
+    } else {
+        (
+            ScopeInsertion::EmptyModule(empty_offset),
+            default_indent.to_string(),
+        )
+    };
     let insertion_offset = insertion.offset();
-    let indent = detected_indent.unwrap_or_else(|| default_indent.to_string());
     Ok(ScopedUseFinder {
         insertion_offset,
         indent,
@@ -695,6 +684,12 @@ pub mod child {
     #[test]
     fn moving_imports_checks_glob_scope_and_cfg_overlap() -> anyhow::Result<()> {
         assert_imports_moved(&[
+            (
+                "use crate::a::A;\n\n// Tools\n#[cfg(flag)] use crate::b::B;\n\
+                 fn f() { use crate::api::Apply; }\nuse crate::c::C;\n",
+                "use crate::a::A;\n\n// Tools\n#[cfg(flag)] use crate::b::B;\n\
+                 use crate::api::Apply;\nfn f() {  }\nuse crate::c::C;\n",
+            ),
             (
                 "use crate::api::*;\nfn f() { use crate::api::Apply; }\n",
                 "use crate::api::*;\nfn f() { use crate::api::Apply; }\n",

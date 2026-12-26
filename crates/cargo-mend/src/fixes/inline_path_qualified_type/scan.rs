@@ -1771,6 +1771,20 @@ fn main() {}
     fn rewrites_inline_paths_in_independent_modules() -> anyhow::Result<()> {
         let mut batch = InlinePathBatch::new()?;
         let basic_inline_type_adds_use = basic_inline_type_adds_use(&mut batch)?;
+        let late_import = batch.add_module(
+            "late_import",
+            &[
+                ("mod.rs", "mod git;\nmod reconcile;\n"),
+                ("git.rs", "pub struct HeldCommits;\n"),
+                (
+                    "reconcile.rs",
+                    "use std::path::Path;\n\n\
+                     fn reconcile(_: &Path, _: super::git::HeldCommits) {}\n\n\
+                     #[cfg(test)]\npub(crate) use tests::Fixture;\n\n\
+                     #[cfg(test)]\nmod tests { pub struct Fixture; }\n",
+                ),
+            ],
+        )?;
         let function_return_type = function_return_type(&mut batch)?;
         let multiple_occurrences_one_use = multiple_occurrences_one_use(&mut batch)?;
         let two_types_same_module = two_types_same_module(&mut batch)?;
@@ -1804,6 +1818,14 @@ fn main() {}
             String::from_utf8_lossy(&output.stderr)
         );
         basic_inline_type_adds_use()?;
+        assert_eq!(
+            fs::read_to_string(late_import.join("reconcile.rs"))?,
+            "use std::path::Path;\n\
+             use super::git::HeldCommits;\n\n\
+             fn reconcile(_: &Path, _: HeldCommits) {}\n\n\
+             #[cfg(test)]\npub(crate) use tests::Fixture;\n\n\
+             #[cfg(test)]\nmod tests { pub struct Fixture; }\n"
+        );
         function_return_type()?;
         multiple_occurrences_one_use()?;
         two_types_same_module()?;
