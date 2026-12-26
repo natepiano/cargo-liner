@@ -10,10 +10,9 @@ mod ledger_revision;
 mod support;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use rusqlite::params;
@@ -21,6 +20,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
+use support::test_process::private_directory;
 
 const BUILD_CASE: &str = "unchanged crate inputs with build history";
 
@@ -58,7 +58,7 @@ struct OracleAnswers {
 
 #[test]
 fn original_site_matches_python_in_request_order() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-original-site-");
+    let directory = private_directory("cargo-style-original-site-");
     let root = directory.path();
     let oracle = original_site_answers(root)?;
     let ledger = root.join("ledger.sqlite");
@@ -95,8 +95,8 @@ fn finding_in_ledger(root: &Path, ledger: &str, rules: &str, ids: &[&str]) -> Te
     support::output_with_input(finding_command(root, ledger, rules).args(ids), &[])
 }
 
-fn finding_command(root: &Path, ledger: &str, rules: &str) -> FixtureCommand {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+fn finding_command(root: &Path, ledger: &str, rules: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -319,7 +319,7 @@ fn check_sites(
     line: usize,
     revisions: &[(&str, Option<usize>)],
 ) -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-owner-move-");
+    let directory = private_directory("cargo-style-owner-move-");
     let root = directory.path();
     let repo = root.join("repo");
     let oracle = original_site_answers(root)?;
@@ -463,7 +463,7 @@ fn copy_finding(
 
 #[test]
 fn unreadable_owners_affect_only_their_sites_in_an_unchanged_file() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-unchanged-");
+    let directory = private_directory("cargo-style-unchanged-");
     let root = directory.path();
     let repo = root.join("repo");
     let oracle = original_site_answers(root)?;

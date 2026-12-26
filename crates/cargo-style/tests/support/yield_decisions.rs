@@ -4,19 +4,19 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::TestResult;
 use super::fixture_ledger;
 use super::git_command;
-use super::process;
-use super::process::TestResult;
 use super::successful;
+use super::test_process;
+use super::test_process::TestProcess;
 
 const DROP: &str =
     "1: the yield frees every finding; drop the ticket with style_ledger.py ticket drop";
@@ -69,7 +69,7 @@ fn setup(repo: &Path) -> TestResult<Connection> {
 }
 
 fn read(repo: &Path, request: &Value) -> TestResult<Output> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     let action = if request["operation"] == "files_naming" || request["operation"] == "reservation"
     {
         "checkpoint"
@@ -83,7 +83,7 @@ fn read(repo: &Path, request: &Value) -> TestResult<Output> {
         .arg(repo)
         .arg("--ledger")
         .arg(repo.join("db"));
-    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
+    Ok(TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
 }
 
 fn path(file: &str) -> Value { json!({"operation":"yield_path","id":"1","path":file}) }
@@ -95,7 +95,7 @@ fn refuse(output: &Output, reason: &str) {
 
 #[test]
 fn path_checks_ticket_and_membership() -> TestResult<()> {
-    let root = fixture_tempdir("yield-path-");
+    let root = test_process::private_directory("yield-path-");
     let repo = root.path();
     let db = setup(repo)?;
     for (sql, file, reason) in [
@@ -147,7 +147,7 @@ fn path_checks_ticket_and_membership() -> TestResult<()> {
 
 #[test]
 fn read_ticket_and_recorded_yields_release_nothing() -> TestResult<()> {
-    let root = fixture_tempdir("yield-repeat-");
+    let root = test_process::private_directory("yield-repeat-");
     let repo = root.path();
     let db = setup(repo)?;
     db.execute_batch("UPDATE tickets SET kind='read',finding_ids='[]'")?;
@@ -165,7 +165,7 @@ fn read_ticket_and_recorded_yields_release_nothing() -> TestResult<()> {
 
 #[test]
 fn proposal_uses_base_or_current_tip() -> TestResult<()> {
-    let root = fixture_tempdir("yield-sync-");
+    let root = test_process::private_directory("yield-sync-");
     let repo = root.path();
     let db = setup(repo)?;
     let request = path("src/b.rs");
@@ -185,7 +185,7 @@ fn proposal_uses_base_or_current_tip() -> TestResult<()> {
 
 #[test]
 fn named_refusals_preserve_the_ticket() -> TestResult<()> {
-    let root = fixture_tempdir("yield-refuse-");
+    let root = test_process::private_directory("yield-refuse-");
     let repo = root.path();
     let db = setup(repo)?;
     refuse(
@@ -216,7 +216,7 @@ fn named_refusals_preserve_the_ticket() -> TestResult<()> {
 
 #[test]
 fn named_closure_follows_blocked_needs_in_order() -> TestResult<()> {
-    let root = fixture_tempdir("yield-order-");
+    let root = test_process::private_directory("yield-order-");
     let repo = root.path();
     let db = setup(repo)?;
     db.execute_batch(
@@ -244,7 +244,7 @@ fn named_closure_follows_blocked_needs_in_order() -> TestResult<()> {
 
 #[test]
 fn new_need_changes_the_decision() -> TestResult<()> {
-    let root = fixture_tempdir("yield-need-");
+    let root = test_process::private_directory("yield-need-");
     let repo = root.path();
     let db = setup(repo)?;
     let request = names(&["a"]);
@@ -260,7 +260,7 @@ fn new_need_changes_the_decision() -> TestResult<()> {
 
 #[test]
 fn new_reference_after_base_couples_the_findings() -> TestResult<()> {
-    let root = fixture_tempdir("yield-reference-");
+    let root = test_process::private_directory("yield-reference-");
     let repo = root.path();
     let db = setup(repo)?;
     db.execute_batch(
@@ -277,7 +277,7 @@ fn new_reference_after_base_couples_the_findings() -> TestResult<()> {
 
 #[test]
 fn a_symlink_target_does_not_couple_findings() -> TestResult<()> {
-    let root = fixture_tempdir("yield-link-");
+    let root = test_process::private_directory("yield-link-");
     let repo = root.path();
     let db = setup(repo)?;
     db.execute_batch(
@@ -303,7 +303,7 @@ fn a_symlink_target_does_not_couple_findings() -> TestResult<()> {
 
 #[test]
 fn files_naming_groups_regular_files_in_request_order() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-search-");
+    let root = test_process::private_directory("ticket-search-");
     let repo = root.path();
     let _db = setup(repo)?;
     let text = "old old2 _old other";
@@ -343,7 +343,7 @@ fn files_naming_groups_regular_files_in_request_order() -> TestResult<()> {
 
 #[test]
 fn files_naming_requires_missing_blobs_only_for_negative_answers() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-search-missing-");
+    let root = test_process::private_directory("ticket-search-missing-");
     let repo = root.path();
     let _db = setup(repo)?;
     let blob = git_command::git_input(repo, &["rev-parse", "HEAD:src/a.rs"], b"")?;
@@ -370,7 +370,7 @@ fn files_naming_requires_missing_blobs_only_for_negative_answers() -> TestResult
 
 #[test]
 fn missing_markdown_does_not_block_a_rust_only_module_search() -> TestResult<()> {
-    let root = fixture_tempdir("yield-markdown-");
+    let root = test_process::private_directory("yield-markdown-");
     let repo = root.path();
     let db = setup(repo)?;
     fs::write(repo.join("src/note.md"), "note")?;
@@ -404,7 +404,7 @@ fn reservation_setup(repo: &Path) -> TestResult<Connection> {
 
 #[test]
 fn reservation_moves_and_needs_share_one_search() -> TestResult<()> {
-    let dir = fixture_tempdir("assign-");
+    let dir = test_process::private_directory("assign-");
     let repo = dir.path();
     let db = reservation_setup(repo)?;
     fs::write(repo.join("src/readme.md"), "a")?;
@@ -448,7 +448,7 @@ fn reservation_moves_and_needs_share_one_search() -> TestResult<()> {
 
 #[test]
 fn reservation_uses_head_before_the_ticket_has_a_base() -> TestResult<()> {
-    let dir = fixture_tempdir("unrecorded-");
+    let dir = test_process::private_directory("unrecorded-");
     let repo = dir.path();
     let _db = reservation_setup(repo)?;
     fs::write(repo.join("src/first.rs"), "fn first() {}")?;
@@ -463,7 +463,7 @@ fn reservation_uses_head_before_the_ticket_has_a_base() -> TestResult<()> {
 
 #[test]
 fn reservation_refuses_invalid_plans() -> TestResult<()> {
-    let dir = fixture_tempdir("invalid-");
+    let dir = test_process::private_directory("invalid-");
     let repo = dir.path();
     let db = reservation_setup(repo)?;
     let request = json!({"operation":"reservation","id":"1","change":"assign","head":"HEAD"});
@@ -491,7 +491,7 @@ fn reservation_refuses_invalid_plans() -> TestResult<()> {
 
 #[test]
 fn reservation_update_checks_only_added_paths() -> TestResult<()> {
-    let dir = fixture_tempdir("update-");
+    let dir = test_process::private_directory("update-");
     let repo = dir.path();
     let db = reservation_setup(repo)?;
     db.execute_batch(
@@ -527,7 +527,7 @@ fn reservation_update_checks_only_added_paths() -> TestResult<()> {
 
 #[test]
 fn reservation_split_and_structure_check_other_units() -> TestResult<()> {
-    let dir = fixture_tempdir("split-");
+    let dir = test_process::private_directory("split-");
     let repo = dir.path();
     let db = reservation_setup(repo)?;
     db.execute_batch(r#"UPDATE tickets SET finding_ids='["a"]',base=(SELECT tip FROM sync);

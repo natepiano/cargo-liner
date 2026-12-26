@@ -2,10 +2,9 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde_json::Value;
@@ -24,6 +23,7 @@ use super::original_site_answers;
 use super::site_reply_at;
 use crate::support;
 use crate::support::TestResult;
+use crate::support::test_process;
 
 const LOCAL: &str = "fn label() {\n    map(|g| g + 1)\n}\n";
 const PARAMETER: &str = "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n";
@@ -363,7 +363,7 @@ fn version_digest(result: &Value) -> TestResult<&str> {
 
 #[test]
 fn only_current_parameters_block_the_recorded_local() -> TestResult<()> {
-    let directory = fixture_tempdir("current-parameters-");
+    let directory = test_process::private_directory("current-parameters-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let original = RenameCase::local(LOCAL, LOCAL, 2, Status("admitted"))?;
     let mut cases = vec![original];
@@ -406,7 +406,7 @@ fn only_current_parameters_block_the_recorded_local() -> TestResult<()> {
 
 #[test]
 fn unread_bodies_exempt_only_proved_item_names() -> TestResult<()> {
-    let directory = fixture_tempdir("unread-body-");
+    let directory = test_process::private_directory("unread-body-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let mut cases = Vec::new();
     for expression in ["async move { 1 }", "|| -> usize { 1 }"] {
@@ -433,7 +433,7 @@ fn unread_bodies_exempt_only_proved_item_names() -> TestResult<()> {
 
 #[test]
 fn enclosing_inner_attributes_prevent_admission() -> TestResult<()> {
-    let directory = fixture_tempdir("inner-attributes-");
+    let directory = test_process::private_directory("inner-attributes-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let mut cases = Vec::new();
     for source in [
@@ -466,7 +466,7 @@ fn enclosing_inner_attributes_prevent_admission() -> TestResult<()> {
 
 #[test]
 fn only_true_fields_and_items_receive_the_exemption() -> TestResult<()> {
-    let directory = fixture_tempdir("field-expressions-");
+    let directory = test_process::private_directory("field-expressions-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let locals = [
         "fn label<const checkout_info: usize,\nconst g: usize>() {}\n",
@@ -512,7 +512,7 @@ fn only_true_fields_and_items_receive_the_exemption() -> TestResult<()> {
 
 #[test]
 fn stale_local_text_still_requires_admission() -> TestResult<()> {
-    let directory = fixture_tempdir("stale-locals-");
+    let directory = test_process::private_directory("stale-locals-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let mut cases = Vec::new();
     for body in [
@@ -541,7 +541,7 @@ fn stale_local_text_still_requires_admission() -> TestResult<()> {
 
 #[test]
 fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
-    let directory = fixture_tempdir("stale-companions-");
+    let directory = test_process::private_directory("stale-companions-");
     let fixture = RenameFixture::prepare(directory.path())?;
     let mut cases = vec![RenameCase {
         text: "map(|g| g + 2)".to_owned(),
@@ -598,7 +598,7 @@ fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
 
 #[test]
 fn ticket_refuse_reads_current_blockers_without_a_build_base() -> TestResult<()> {
-    let directory = fixture_tempdir("bulk-rename-");
+    let directory = test_process::private_directory("bulk-rename-");
     let root = directory.path();
     let fixture = RenameFixture::prepare(root)?;
     let database = root.join("ledger.sqlite");
@@ -633,7 +633,7 @@ fn ticket_refuse_reads_current_blockers_without_a_build_base() -> TestResult<()>
     let request = json!({"operation":"ticket_refuse","id":"bulk","policy":root.join("policy.toml"),
             "findings":ids,"by":"person","reason":"execution failed"});
     let output = support::output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .args(["ticket", "checkpoint", "--repo"])
             .arg(root.join("repo"))
             .arg("--ledger")
@@ -666,7 +666,7 @@ fn ticket_refuse_reads_current_blockers_without_a_build_base() -> TestResult<()>
 
 #[test]
 fn merged_recheck_requires_current_admission() -> TestResult<()> {
-    let directory = fixture_tempdir("merged-rename-");
+    let directory = test_process::private_directory("merged-rename-");
     let root = directory.path();
     let fixture = RenameFixture::prepare(root)?;
     let database = root.join("ledger.sqlite");
@@ -681,7 +681,7 @@ fn merged_recheck_requires_current_admission() -> TestResult<()> {
     )?;
     let request = json!({"operation":"recheck_merged","policy":root.join("policy.toml")});
     let output = support::output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .args(["ticket", "checkpoint", "--repo"])
             .arg(root.join("repo"))
             .arg("--ledger")
@@ -708,7 +708,7 @@ fn merged_recheck_requires_current_admission() -> TestResult<()> {
 impl RenameFixture<'_> {
     fn build_decision(&self, decision: &Value) -> TestResult<Output> {
         support::output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            Command::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .args(["ticket", "checkpoint", "--repo"])
                 .arg(self.root.join("repo"))
                 .arg("--ledger")
@@ -741,7 +741,7 @@ impl RenameFixture<'_> {
 
 #[test]
 fn build_checks_linked_and_judging_tickets() -> TestResult<()> {
-    let directory = fixture_tempdir("linked-build-");
+    let directory = test_process::private_directory("linked-build-");
     let root = directory.path();
     let fixture = RenameFixture::prepare(root)?;
     fixture.check(LOCAL, PARAMETER, 2)?;
@@ -805,7 +805,7 @@ fn build_checks_linked_and_judging_tickets() -> TestResult<()> {
 
 #[test]
 fn build_checks_admission_at_the_requested_commit() -> TestResult<()> {
-    let directory = fixture_tempdir("admission-build-");
+    let directory = test_process::private_directory("admission-build-");
     let root = directory.path();
     let fixture = RenameFixture::prepare(root)?;
     let expected = fixture.check(LOCAL, PARAMETER, 2)?;

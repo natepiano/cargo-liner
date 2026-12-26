@@ -2,6 +2,8 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
 // The extension is a separate workspace. cargo fmt follows this module,
 // so it checks the extension files. Nothing compiles it.
 #[cfg(false)]
@@ -13,10 +15,12 @@ mod git_command;
 mod host;
 #[path = "support/ledger_schema.rs"]
 mod ledger_schema;
-#[path = "support/process.rs"]
-mod process;
 #[path = "support/test_files.rs"]
 mod test_files;
+#[path = "../src/test_process.rs"]
+mod test_process;
+#[path = "support/test_result.rs"]
+mod test_result;
 #[path = "support/ticket_fixture.rs"]
 mod ticket_fixture;
 #[path = "support/ticket_writer.rs"]
@@ -28,34 +32,36 @@ mod yield_decisions;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::fixture_output_with_deadline;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_schema::SCHEMA;
-use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
+use test_process::TestProcess;
+use test_process::output_within;
+use test_process::private_directory;
+use test_result::TestResult;
 use ticket_fixture::draft;
 use ticket_writer::call;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
 
+const EXTENSION_CARGO_DEADLINE: Duration = Duration::from_secs(180);
+const PYTHON_DEADLINE: Duration = Duration::from_secs(60);
 const RESERVE_ID_ARGS: [&str; 5] = ["ticket", "reserve-id", "--repo", ".", "--ledger"];
 
-fn start_reserve_id(database: &Path) -> std::io::Result<TestProcessGroup> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+fn start_reserve_id(database: &Path) -> std::io::Result<TestProcess> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command.args(RESERVE_ID_ARGS).arg(database);
-    process::start(&mut command)
+    TestProcess::start(&mut command)
 }
 
 #[test]
 fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-add-");
+    let root = private_directory("ticket-add-");
     let database = root.path().join("ledger.sqlite");
     let ledger = fixture_ledger(&database, SCHEMA)?;
     let mut request = draft();
@@ -98,7 +104,7 @@ fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<(
 
 #[test]
 fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-counter-");
+    let root = private_directory("ticket-counter-");
     let database = root.path().join("ledger.sqlite");
     let ledger = fixture_ledger(&database, SCHEMA)?;
     let first = start_reserve_id(&database)?;
@@ -127,7 +133,7 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
     if let Some(root) = std::env::var_os(host::CLAIM_ROOT_ENV) {
         return host::hold_claim(Path::new(&root));
     }
-    let root = fixture_tempdir("ticket-host-");
+    let root = private_directory("ticket-host-");
     let database = root.path().join("ledger.sqlite");
     {
         let ledger = fixture_ledger(&database, SCHEMA)?;
@@ -140,7 +146,7 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
                 FOREIGN KEY(rule,rule_blob,tip) REFERENCES listed_rules ON DELETE CASCADE);",
         )?;
     }
-    let mut build = FixtureCommand::new(env!("CARGO"));
+    let mut build = Command::new(env!("CARGO"));
     build
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
@@ -151,7 +157,7 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
             "--target-dir",
         ])
         .arg(extension_target());
-    let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
+    let build_output = output_within(&mut build, EXTENSION_CARGO_DEADLINE)?;
     assert!(
         build_output.status.success(),
         "{}",
@@ -160,11 +166,12 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
     let library = extension_target().join("debug").join(&filename);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut install = FixtureCommand::new("python3");
+    let mut install = Command::new("python3");
     install
         .args(["-I", "-B", "-S"])
         .env("HOME", root.path())
-        // The build stages hard links here. A folder on another disk needs copies.
+        // Keep the installer's staging files in the test folder.
+        // If the build is on another disk, the installer copies the library.
         .env("TMPDIR", root.path())
         .arg(manifest.join("tests/ticket_install.py"))
         .arg(manifest.join("../.."))
@@ -172,7 +179,7 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         .arg(&library)
         .arg(&database)
         .env("PYTHONDONTWRITEBYTECODE", "1");
-    let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
+    let installed = output_within(&mut install, PYTHON_DEADLINE)?;
     println!("{}", String::from_utf8_lossy(&installed.stdout));
     assert!(
         installed.status.success(),
@@ -218,15 +225,12 @@ fn ledger_checks(root: &Path, library: &str) -> TestResult<Value> {
     let script = format!(
         "{LEDGER_EXTENSION}{OPEN_LEDGERS}{HELD_JUDGMENTS}\nprint(json.dumps(dict(guards=guards, judgments=judgments)))"
     );
-    let mut command = FixtureCommand::new("python3");
+    let mut command = Command::new("python3");
     command
         .args(["-I", "-c", &script])
         .arg(root.join("cargo/bin").join(library))
         .arg(root.join("guards.sqlite"));
-    successful(&fixture_output_with_deadline(
-        &mut command,
-        Duration::from_secs(60),
-    )?)
+    successful(&output_within(&mut command, PYTHON_DEADLINE)?)
 }
 
 /// Open a new ledger, a ledger without the guards, and that ledger a second time.
@@ -444,7 +448,7 @@ fn check_held_judgments(cells: &Value) {
 
 #[test]
 fn ticket_extension_clippy() -> TestResult<()> {
-    let mut lint = FixtureCommand::new(env!("CARGO"));
+    let mut lint = Command::new(env!("CARGO"));
     lint.current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "clippy",
@@ -456,7 +460,7 @@ fn ticket_extension_clippy() -> TestResult<()> {
         ])
         .arg(extension_target())
         .args(["--", "-D", "warnings"]);
-    let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
+    let checked = output_within(&mut lint, EXTENSION_CARGO_DEADLINE)?;
     assert!(
         checked.status.success(),
         "{}",
@@ -476,7 +480,7 @@ fn assignment(branch: &str) -> Value {
 
 #[test]
 fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-assignment-");
+    let root = private_directory("ticket-assignment-");
     let database = root.path().join("ledger.sqlite");
     let ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
@@ -548,16 +552,16 @@ fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()>
 
 #[test]
 fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-race-");
+    let root = private_directory("ticket-race-");
     let database = root.path().join("ledger.sqlite");
     let _ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .args(["ticket", "assign", "--repo", ".", "--ledger"])
         .arg(&database);
-    let first = process::start(&mut command)?;
-    let second = process::start(&mut command)?;
+    let first = TestProcess::start(&mut command)?;
+    let second = TestProcess::start(&mut command)?;
     let a = serde_json::to_vec(&assignment("refs/heads/a"))?;
     let b = serde_json::to_vec(&assignment("refs/heads/b"))?;
     let (left, right) = std::thread::scope(|scope| {
@@ -657,7 +661,7 @@ fn edit(edit: &Value) -> Value {
 
 #[test]
 fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-closure-");
+    let root = private_directory("ticket-closure-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
@@ -695,7 +699,7 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
 
 #[test]
 fn ticket_edit_refuses_an_old_revision_without_writes() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-revision-");
+    let root = private_directory("ticket-revision-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
@@ -723,7 +727,7 @@ fn ticket_edit_refuses_an_old_revision_without_writes() -> TestResult<()> {
 
 #[test]
 fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-widen-");
+    let root = private_directory("ticket-widen-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let mut request = edit(
@@ -748,7 +752,7 @@ fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
 
 #[test]
 fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-refuse-");
+    let root = private_directory("ticket-refuse-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     db.execute_batch("INSERT INTO judgments(ticket,path) VALUES('1','b.rs');")?;
@@ -810,7 +814,7 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
 
 #[test]
 fn path_yield_drops_a_decision_without_findings() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-path-decision-");
+    let root = private_directory("ticket-path-decision-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let request = edit(&json!({"action":"yield-path","path":"d.rs"}));
@@ -840,7 +844,7 @@ fn path_yield_drops_a_decision_without_findings() -> TestResult<()> {
 
 #[test]
 fn path_yield_that_keeps_only_waived_findings_names_the_drop_command() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-path-waived-");
+    let root = private_directory("ticket-path-waived-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     db.execute_batch("UPDATE held_findings SET state='waived' WHERE finding_id!='b'")?;
@@ -856,7 +860,7 @@ fn path_yield_that_keeps_only_waived_findings_names_the_drop_command() -> TestRe
 
 #[test]
 fn path_yield_keeps_each_finding_and_its_fold() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-path-fold-");
+    let root = private_directory("ticket-path-fold-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     db.execute_batch(HOLD_COLUMNS)?;
@@ -982,7 +986,7 @@ fn finding_row(db: &Connection, identity: &str) -> rusqlite::Result<String> {
 
 #[test]
 fn hold_reopens_only_a_finding_without_a_standing_withdrawal() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-hold-again-");
+    let root = private_directory("ticket-hold-again-");
     let path = root.path().join("db");
     let db = withdrawn_fixture(&path)?;
     // A ticket without a base keeps the proved line.
@@ -1014,7 +1018,7 @@ fn hold_reopens_only_a_finding_without_a_standing_withdrawal() -> TestResult<()>
 
 #[test]
 fn hold_refuses_a_finding_that_stays_withdrawn() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-hold-refused-");
+    let root = private_directory("ticket-hold-refused-");
     let path = root.path().join("db");
     let db = withdrawn_fixture(&path)?;
     // The duplicate stays withdrawn because its finding is live again.
@@ -1052,7 +1056,7 @@ fn hold_refuses_a_finding_that_stays_withdrawn() -> TestResult<()> {
 
 #[test]
 fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-publication-");
+    let root = private_directory("ticket-publication-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     let mut prepare = json!({
@@ -1115,7 +1119,7 @@ fn ticket_publication_recovers_before_and_after_branch_move() -> TestResult<()> 
 
 #[test]
 fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-restore-");
+    let root = private_directory("ticket-restore-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     db.execute_batch(
@@ -1153,7 +1157,7 @@ fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
 
 #[test]
 fn ticket_merge_checks_evidence_and_releases_only_the_confirmed_phase() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-merge-");
+    let root = private_directory("ticket-merge-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     db.execute_batch(r#"
@@ -1220,7 +1224,7 @@ fn ticket_merge_checks_evidence_and_releases_only_the_confirmed_phase() -> TestR
 
 #[test]
 fn ticket_merge_shares_only_complete_workspace_proofs() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-share-");
+    let root = private_directory("ticket-share-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     db.execute_batch(
@@ -1258,7 +1262,7 @@ fn ticket_merge_shares_only_complete_workspace_proofs() -> TestResult<()> {
 
 #[test]
 fn ticket_maintenance_protects_accepted_builds_and_rolls_back_stale_evidence() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-withdraw-");
+    let root = private_directory("ticket-withdraw-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     db.execute_batch(
@@ -1315,7 +1319,7 @@ fn ticket_maintenance_protects_accepted_builds_and_rolls_back_stale_evidence() -
 
 #[test]
 fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResult<()> {
-    let root = fixture_tempdir("ticket-need-");
+    let root = private_directory("ticket-need-");
     let path = root.path().join("db");
     let db = publication_fixture(&path)?;
     let mut request = json!({
@@ -1358,7 +1362,7 @@ fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResu
 
 #[test]
 fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestResult<()> {
-    let root = fixture_tempdir("recheck-");
+    let root = private_directory("recheck-");
     let path = root.path().join("db");
     let db = fixture_ledger(&path, SCHEMA)?;
     db.execute_batch("CREATE TABLE rename_gate_refusals(ticket,finding_id,reason,PRIMARY KEY(ticket,finding_id));
@@ -1420,7 +1424,7 @@ fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestRes
 
 #[test]
 fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
-    let root = fixture_tempdir("candidate-");
+    let root = private_directory("candidate-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     db.execute_batch("CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at);
@@ -1473,7 +1477,7 @@ fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
 
 #[test]
 fn candidate_decisions_preserve_legacy_and_matching_listings() -> TestResult<()> {
-    let root = fixture_tempdir("candidate-cache-");
+    let root = private_directory("candidate-cache-");
     let path = root.path().join("db");
     let db = fixture_ledger(
         &path,

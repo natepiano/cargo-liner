@@ -299,39 +299,40 @@ pub(super) const APPLY_SIDE_BRANCH_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     ..TWO_REBASE_HISTORY
 };
 
-/// An accepted file and later phase work, protected by a second release.
-pub(super) const ACCEPTED_FILE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+/// The rebase skipped the only commit that changed the accepted file.
+pub(super) const ACCEPTED_FILE_COMMIT_SKIPPED: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
-        name: "accepted-file-checkpoint",
+        name: "accepted-file-commit-skipped",
         build: |root| {
-            build_accepted_file_checkpoint(
-                root,
-                ApplyPreparation::Uninterrupted,
-                &["holder addition\n"],
-            );
+            let fixture = rebase_accepted_file(root, &["holder addition\n"]);
+            GIT.run(&fixture.holder, ["rebase", "--skip"]);
         },
         ..REWRITE_MAIN
     },
     ..TWO_REBASE_HISTORY
 };
 
-/// The same checkpoint after two commits changed the accepted file. A rebase onto `main` skipped
-/// the first of these commits and stopped at the second.
-pub(super) const REBASE_STOPPED_AFTER_SKIPPED_COMMIT: LedgerTemplate = LedgerTemplate {
+/// The rebase skipped the first change to the accepted file and kept the second.
+pub(super) const ACCEPTED_FILE_RESOLVED_AFTER_SKIP: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
-        name: "rebase-stopped-after-skipped-commit",
+        name: "accepted-file-resolved-after-skip",
         build: |root| {
-            build_accepted_file_checkpoint(
-                root,
-                ApplyPreparation::Uninterrupted,
-                &["holder addition\n", "later addition\n"],
-            );
-            let fixture = RewriteRepository::at_root(root);
-            stop_rebase_at_the_accepted_file(&fixture.holder);
+            let fixture = rebase_accepted_file(root, &["holder addition\n", "later addition\n"]);
             let skipped = GIT.output(&fixture.holder, ["rebase", "--skip"]);
             assert!(
                 !skipped.status.success(),
                 "the second commit should conflict"
+            );
+            fs::write(
+                fixture.holder.join("unreserved.txt"),
+                "trunk addition\nlater addition\n",
+            )
+            .expect("resolution should keep both additions");
+            GIT.run(&fixture.holder, ["add", "unreserved.txt"]);
+
+            GIT.run(
+                &fixture.holder,
+                ["-c", "core.editor=true", "rebase", "--continue"],
             );
         },
         ..REWRITE_MAIN
@@ -515,13 +516,17 @@ fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, ch
     );
 }
 
-/// Rebase the holder onto `main`, which added the accepted file too.
-pub(super) fn stop_rebase_at_the_accepted_file(holder: &Path) {
-    let stopped = GIT.output(holder, ["rebase", "main"]);
+/// Build the checkpoint, then rebase the holder onto `main`. The rebase stops, because `main` added
+/// the accepted file too.
+fn rebase_accepted_file(root: &Path, changes: &[&str]) -> RewriteRepository {
+    build_accepted_file_checkpoint(root, ApplyPreparation::Uninterrupted, changes);
+    let fixture = RewriteRepository::at_root(root);
+    let stopped = GIT.output(&fixture.holder, ["rebase", "main"]);
     assert!(
         !stopped.status.success(),
         "the first commit should conflict"
     );
+    fixture
 }
 
 /// Unreserved holder work before a live rebase and pruning remove its old commit.

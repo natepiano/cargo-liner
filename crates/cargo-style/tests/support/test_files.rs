@@ -2,28 +2,28 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::TestResult;
 use super::fixture_ledger;
 use super::git_command;
-use super::process;
-use super::process::TestResult;
 use super::successful;
+use super::test_process;
+use super::test_process::TestProcess;
 
 fn read(root: &Path, request: &Value) -> TestResult<Value> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global"))
         .args(["ticket", "checkpoint", "--repo"])
         .arg(root)
         .arg("--ledger")
         .arg(root.join("ledger.sqlite"));
-    successful(&process::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
+    successful(&TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
 }
 
 fn setup(root: &Path) -> TestResult<Connection> {
@@ -68,7 +68,7 @@ fn commit(root: &Path) -> TestResult<String> {
 
 #[test]
 fn test_files_prefer_filed_members_and_use_their_anchor() -> TestResult<()> {
-    let directory = fixture_tempdir("fold-");
+    let directory = test_process::private_directory("fold-");
     let root = directory.path();
     let db = setup(root)?;
     fs::create_dir_all(root.join("src"))?;
@@ -127,7 +127,7 @@ fn test_files_prefer_filed_members_and_use_their_anchor() -> TestResult<()> {
 
 #[test]
 fn test_files_restore_only_unrelated_members() -> TestResult<()> {
-    let directory = fixture_tempdir("unfold-");
+    let directory = test_process::private_directory("unfold-");
     let root = directory.path();
     let db = setup(root)?;
     db.execute_batch("INSERT INTO held_findings(finding_id,text,state) VALUES
@@ -156,7 +156,7 @@ fn test_files_restore_only_unrelated_members() -> TestResult<()> {
 
 #[test]
 fn test_files_resolve_supported_declarations_in_one_request() -> TestResult<()> {
-    let directory = fixture_tempdir("fold-modules-");
+    let directory = test_process::private_directory("fold-modules-");
     let root = directory.path();
     let db = setup(root)?;
     let cases = [
@@ -254,7 +254,7 @@ fn test_files_resolve_supported_declarations_in_one_request() -> TestResult<()> 
 }
 
 fn chain_folds(root_text: &str, chain: &str, owner: &str) -> TestResult<Value> {
-    let directory = fixture_tempdir("fold-unreadable-");
+    let directory = test_process::private_directory("fold-unreadable-");
     let root = directory.path();
     let db = setup(root)?;
     fs::create_dir_all(root.join("src/chain/owner"))?;

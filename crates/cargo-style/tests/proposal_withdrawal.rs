@@ -4,18 +4,18 @@
 mod support;
 
 use std::fs;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
 use support::output_with_input;
+use support::test_process::private_directory;
 
 #[test]
 fn pending_and_stored_proposal_withdrawals_match_python() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-proposal-withdrawal-parity-");
+    let directory = private_directory("cargo-style-proposal-withdrawal-parity-");
     let root = directory.path();
     fs::create_dir(root.join("home"))?;
     let oracle = json_reply(&support::restore(root, "oracle/proposal_withdrawal")?)?;
@@ -23,7 +23,7 @@ fn pending_and_stored_proposal_withdrawals_match_python() -> TestResult<()> {
         let ledger = root.join(format!("{name}.sqlite"));
         let original = fs::read(&ledger)?;
         let reply = json_reply(&output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            Command::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .args(["proposal-withdrawal", "--ledger"])
                 .arg(&ledger),
             &serde_json::to_vec(pending)?,

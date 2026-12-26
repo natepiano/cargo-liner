@@ -4795,6 +4795,14 @@ impl HolderMerge {
         post_commit_drift(&self.lane, &[])
     }
 
+    fn restore_earlier_received_version(&self) -> String {
+        commit_path_without_hooks(&self.holder, HELD_PATH, "earlier work\n");
+        merge_without_hooks(&self.lane, ACTIVE_BRANCH);
+        commit_path_without_hooks(&self.holder, HELD_PATH, "replacement\n");
+        start_merge_without_hooks(&self.lane, ACTIVE_BRANCH);
+        commit_entering_path(&self.lane, HELD_PATH, "earlier work\n")
+    }
+
     fn reject_third_party_change(&self) -> String {
         let (_directory, third) = foreign_worktree(&self.repository, PRODUCTION_BRANCH);
         commit_path_without_hooks(&self.holder, HELD_PATH, "holder work\n");
@@ -5078,6 +5086,36 @@ fn holder_merge_that_restores_the_checkpoint_names_the_merge() {
 }
 
 #[test]
+fn holder_merge_names_only_the_holder_with_a_different_version() {
+    let fixture = HolderMerge::new();
+    dirty_source(&fixture.holder, HELD_PATH);
+    let (_directory, peer) = foreign_worktree(&fixture.repository, EARLIER_BRANCH);
+    let peer_id = claim_with_overlap_answer(
+        &peer,
+        &format!("file:{HELD_PATH}"),
+        THIRD_RUN,
+        &[
+            "--after",
+            &fixture.holder_id,
+            "--overlap-why",
+            "the holder lands first",
+        ],
+    );
+    commit_path_without_hooks(&peer, HELD_PATH, "peer version\n");
+    dirty_source(&peer, HELD_PATH);
+    let merge = fixture.reject_third_party_change();
+    let response = json(&fixture.drift_while_holder_edits());
+    let effects = incursion_effects(&response);
+    assert_eq!(effects.len(), 1, "{response}");
+    let entered = incursion_for(&effects, HELD_PATH);
+    assert_eq!(
+        entered["foreign_reservation_ids"],
+        serde_json::json!([peer_id])
+    );
+    assert_entering_commit(&entered, &merge);
+}
+
+#[test]
 fn holder_merge_keeps_the_stop_for_a_later_holder_version() {
     let fixture = HolderMerge::new();
     let merge = fixture.reject_third_party_change();
@@ -5094,6 +5132,12 @@ fn assert_dropped_holder_work_with_failed_git(command: &str) {
     commit_path_without_hooks(&fixture.lane, HELD_PATH, "lane version\n");
     merge_into_conflict(&fixture.lane, ACTIVE_BRANCH);
     let merge = commit_entering_path(&fixture.lane, HELD_PATH, "lane version\n");
+    let response = drift_with_failed_merge_command(&fixture.lane, command);
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_entering_commit(&entered, &merge);
+}
+
+fn drift_with_failed_merge_command(lane: &Path, command: &str) -> serde_json::Value {
     // The phase comparison also uses diff-tree. Only fail the merge comparison.
     let wrapper = format!(
         r#"#!/bin/sh
@@ -5104,11 +5148,11 @@ esac
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#,
     );
-    let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], &wrapper);
+    let failed = drift_with_git_wrapper(lane, &["--full"], &wrapper);
     assert!(failed.commands().iter().any(|name| name == command));
     let response = json(&failed.output);
-    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
-    assert_entering_commit(&entered, &merge);
+    assert_eq!(failed.output.status.code(), Some(1), "{response}");
+    response
 }
 
 #[test]
@@ -5119,6 +5163,22 @@ fn holder_merge_keeps_the_stop_when_git_cannot_repeat_the_merge() {
 #[test]
 fn holder_merge_names_the_merge_when_diff_tree_fails() {
     assert_dropped_holder_work_with_failed_git("diff-tree");
+}
+
+#[test]
+fn holder_merge_keeps_the_stop_without_diff_tree_or_merge_details() {
+    let fixture = HolderMerge::new();
+    fixture.restore_earlier_received_version();
+    fixture.record_later_work();
+    // A graft file prevents the in-process reader from supplying the merge details.
+    fs::write(fixture.repository.path().join(".git/info/grafts"), b"").expect("write graft file");
+    let response = drift_with_failed_merge_command(&fixture.lane, "diff-tree");
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_eq!(
+        entered["commits"].as_array().map(Vec::len),
+        Some(0),
+        "{response}"
+    );
 }
 
 #[test]
@@ -5241,11 +5301,7 @@ fn holder_merge_that_keeps_the_lane_version_after_an_answer() {
 #[test]
 fn holder_merge_that_restores_the_earlier_received_version() {
     let fixture = HolderMerge::new();
-    commit_path_without_hooks(&fixture.holder, HELD_PATH, "earlier work\n");
-    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
-    commit_path_without_hooks(&fixture.holder, HELD_PATH, "replacement\n");
-    start_merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
-    let merge = commit_entering_path(&fixture.lane, HELD_PATH, "earlier work\n");
+    let merge = fixture.restore_earlier_received_version();
     let response = json(&fixture.drift_with_holder_edit());
     let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
     assert_only_entering_commit(&entered, &merge);
@@ -5380,13 +5436,22 @@ fn target_checkout_incursion(
 
 #[test]
 fn holder_merge_in_the_target_checkout_does_not_claim_third_party_work() {
-    let (entered, rendered) = target_checkout_incursion(|target, third| {
-        let change = commit_entering_path(third, HELD_PATH, "third party work\n");
-        merge_without_hooks(target, PRODUCTION_BRANCH);
-        change
-    });
-    assert_eq!(entered["commits"][0]["origin"], "unknown", "{entered}");
-    assert!(rendered.contains("origin undetermined"), "{rendered}");
+    enum TargetHead {
+        Merge,
+        LaterCommit,
+    }
+    for head in [TargetHead::Merge, TargetHead::LaterCommit] {
+        let (entered, rendered) = target_checkout_incursion(|target, third| {
+            let change = commit_entering_path(third, HELD_PATH, "third party work\n");
+            merge_without_hooks(target, PRODUCTION_BRANCH);
+            if matches!(head, TargetHead::LaterCommit) {
+                commit_path_without_hooks(target, "own.txt", "later target work\n");
+            }
+            change
+        });
+        assert_eq!(entered["commits"][0]["origin"], "unknown", "{entered}");
+        assert!(rendered.contains("origin undetermined"), "{rendered}");
+    }
 }
 
 fn assert_received_after_target_advance(advance: impl FnOnce(&Path, &Path)) {
@@ -5449,6 +5514,43 @@ fn holder_merge_stays_received_when_the_phase_starts_on_a_second_parent() {
 }
 
 #[test]
+fn holder_merge_reports_a_new_blocker_for_work_received_from_the_known_holder() {
+    let repository = initialized_repository();
+    commit_path_without_hooks(repository.path(), HELD_PATH, "first\nmiddle\nlast\n");
+    let fixture = HolderMerge::in_repository(repository);
+    let (_directory, newcomer) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
+
+    // Date the first line change before both claims.
+    fs::write(fixture.lane.join(HELD_PATH), "lane\nmiddle\nlast\n").expect("write lane work");
+    git(&fixture.lane, &["add", HELD_PATH]);
+    assert_success(&commit_with_date(
+        &fixture.lane,
+        "lane work",
+        "2020-01-01T00:00:00Z",
+    ));
+    let new_id = claim(&newcomer, "file:other.txt", THIRD_RUN);
+    dirty_source(&newcomer, HELD_PATH);
+
+    // The holder changes the last line after both claims. The merge needs no manual edit.
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "first\nmiddle\nholder\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    dirty_source(&fixture.holder, HELD_PATH);
+
+    let output = run_berth_with_run(&fixture.lane, &["drift", "--full", "--json"], SECOND_RUN);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    let effects = response["payload"]["data"]["results"][0]["effects"]
+        .as_array()
+        .expect("drift effects");
+    assert!(
+        effects.iter().any(|effect| effect["kind"] == "collision"
+            && effect["paths"] == serde_json::json!([HELD_PATH])
+            && effect["foreign_reservation_ids"] == serde_json::json!([new_id])),
+        "{response}"
+    );
+}
+
+#[test]
 fn holder_merge_has_no_collision_when_another_worktree_receives_the_same_older_file() {
     let fixture = HolderMerge::new();
     let (_directory, other) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
@@ -5483,18 +5585,35 @@ fn holder_merge_has_no_collision_when_another_worktree_receives_the_same_older_f
     assert_received_work(fixture.repository.path(), &json(&output));
 }
 
-fn assert_received_after_holder_rewrite(rewrite: impl FnOnce(&HolderMerge)) {
+fn merged_holder_work() -> (HolderMerge, String) {
     let fixture = HolderMerge::new();
     let holder = &fixture.holder;
     let original = commit_entering_path(holder, HELD_PATH, "holder work\n");
     merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
     dirty_source(holder, HELD_PATH);
     assert_success(&run_berth(holder, &["board", "--json"]));
-    let drift = || run_berth(&fixture.lane, &["drift", "--full", "--json"]);
-    let first = drift();
+    let first = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
     assert_success(&first);
     assert_received_work(fixture.repository.path(), &json(&first));
+    (fixture, original)
+}
 
+#[test]
+fn holder_merge_keeps_the_stop_after_a_soft_reset_and_new_commit() {
+    let (fixture, original) = merged_holder_work();
+    GIT.run_without_hooks(&fixture.holder, ["reset", "--soft", "HEAD~1"]);
+    GIT.run_without_hooks(&fixture.holder, ["commit", "-m", "commit again"]);
+    let output = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_entering_commit(&entered, &original);
+}
+
+fn assert_received_after_holder_rewrite(rewrite: impl FnOnce(&HolderMerge)) {
+    let (fixture, original) = merged_holder_work();
+    let holder = &fixture.holder;
+    let drift = || run_berth(&fixture.lane, &["drift", "--full", "--json"]);
     rewrite(&fixture);
     let second = drift();
     assert_success(&second);
