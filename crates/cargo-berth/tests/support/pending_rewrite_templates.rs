@@ -11,6 +11,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
@@ -27,7 +28,6 @@ const GIT: GitDriver = GitDriver {
 };
 const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
-const PENDING_BYPASS_PREFIX: &str = "cargo-berth-pending-bypass-";
 
 /// An ordered checkpoint whose real rebase hook left a pending marker.
 pub const PENDING_ORDERED_REWRITE: LedgerTemplate = LedgerTemplate {
@@ -136,7 +136,7 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
         .map(|entry| entry.expect("marker entry should read").path())
         .find(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_BYPASS_PREFIX))
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .expect("blocked marker should exist");
     let held_marker = pair.worktrees.join("blocked-marker.json");
@@ -191,14 +191,14 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
     assert_eq!(first_marker["kind"], "branch_rewrite");
     let first_path = root
         .join(".git")
-        .join(format!("{PENDING_BYPASS_PREFIX}000-budget-first.json"));
+        .join(format!("{PENDING_PREFIX}000-budget-first.json"));
     // Preserve the real hook payload while arranging deterministic importer order.
     for entry in fs::read_dir(root.join(".git")).expect("common Git directory should read") {
         let entry = entry.expect("marker entry should read");
         if entry
             .file_name()
             .to_string_lossy()
-            .starts_with(PENDING_BYPASS_PREFIX)
+            .starts_with(PENDING_PREFIX)
         {
             fs::rename(entry.path(), &first_path)
                 .expect("first marker should sort before the blocked marker");
@@ -371,7 +371,7 @@ fn pending_bypass_count(repository_root: &Path) -> usize {
         .expect("common git directory should read")
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with(PENDING_BYPASS_PREFIX))
+        .filter(|name| name.starts_with(PENDING_PREFIX))
         .count()
 }
 
@@ -382,7 +382,7 @@ fn pending_bypass_marker(repository_root: &Path) -> serde_json::Value {
         .map(|entry| entry.path())
         .find(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_BYPASS_PREFIX))
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .expect("pending bypass marker should exist");
     let marker = fs::read(marker_path).expect("pending bypass marker should read");

@@ -579,6 +579,10 @@ fn entering_for_purpose(
         proposed_target,
         repository_trunk,
     );
+    // A refused ref stops no update, so the gate decides as if the reservation had ended.
+    entering.retain(|entering_reservation| {
+        !reconciliation.only_a_refused_ref_keeps_open(entering_reservation.reservation_id)
+    });
     if let GatePurpose::Integrate { reservation_id, .. } = purpose {
         // `GatePurpose::Integrate` answers "integrated" for this reservation, so an
         // `EnteringWork::ReplacedTip` cannot stand for its current work.
@@ -592,6 +596,7 @@ fn entering_for_purpose(
                 .holds_for(*reservation_id)
                 .next()
                 .is_some()
+            && !reconciliation.only_a_refused_ref_keeps_open(*reservation_id)
             && !contains_reservation(&entering, *reservation_id)
         {
             entering.push(EnteringReservation {

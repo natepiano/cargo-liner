@@ -171,6 +171,18 @@ pub(super) fn post_commit_drift(repository_root: &Path, arguments: &[&str]) -> O
         .expect("post-commit drift should run")
 }
 
+pub(super) fn cheap_post_commit_drift(repository_root: &Path) -> Output {
+    berth_command(BERTH_EXECUTABLE)
+        .args(["drift", "--json"])
+        .current_dir(repository_root)
+        .env_remove(BYPASS_ENVIRONMENT)
+        .env_remove(RUN_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
+        .env(POST_COMMIT_ENVIRONMENT, "1")
+        .output()
+        .expect("cheap post-commit drift should run")
+}
+
 pub(super) fn json_output(output: &Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).expect("command should render JSON")
 }
@@ -523,4 +535,54 @@ pub(super) const INTEGRATED_MERGE: LedgerTemplate =
 pub(super) struct IntegratedMerge {
     pub(super) lane:           PathBuf,
     pub(super) reservation_id: String,
+}
+
+/// A claim that drift widened onto `design.md`, beside a clean worktree of another holder.
+///
+/// The claimed file has uncommitted work, so a claim of it from the other worktree needs an answer.
+pub(super) const DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE: LedgerTemplate =
+    recorded_history::template("drift-added-file-beside-another-worktree", |destination| {
+        let repository = initialized_repository();
+        let reservation_id = add_files_by_drift(repository.path(), &["design.md"]);
+        fs::write(repository.path().join("claimed.txt"), "work\n")
+            .expect("claimed file should write");
+        let (foreign_directory, foreign_root) = foreign_worktree(&repository, "answered");
+
+        recorded_history::save(
+            destination,
+            repository.path(),
+            &DriftAddedFileBesideAnotherWorktree {
+                reservation_id,
+                foreign_root,
+            },
+        );
+        drop(foreign_directory);
+    });
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct DriftAddedFileBesideAnotherWorktree {
+    pub(super) reservation_id: String,
+    pub(super) foreign_root:   PathBuf,
+}
+
+/// Commit `files`, claim `claimed.txt`, edit `files`, and let a cheap comparison add them.
+/// Return the reservation ID.
+pub(super) fn add_files_by_drift(root: &Path, files: &[&str]) -> String {
+    for file in files {
+        fs::write(root.join(file), "original\n").expect("tracked file should write");
+        git(root, &["add", file]);
+    }
+    git(root, &["commit", "--quiet", "-m", "tracked files"]);
+    let reservation_id = claim(root, "file:claimed.txt", FIRST_RUN);
+    assert_eq!(
+        json_output(&cheap_post_commit_drift(root))["status"],
+        "clear"
+    );
+    for file in files {
+        fs::write(root.join(file), "edited\n").expect("tracked file should edit");
+    }
+    assert_eq!(
+        json_output(&cheap_post_commit_drift(root))["status"],
+        "widened"
+    );
+    reservation_id
 }

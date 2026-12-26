@@ -15,6 +15,7 @@ pub(super) use cargo_berth_test_support::deferring_run_scope;
 pub(super) use cargo_berth_test_support::write_file;
 
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
+use crate::edges_templates::sequence;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -51,6 +52,7 @@ pub(super) use std::path::PathBuf;
 pub(super) use std::process::Output;
 
 use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
@@ -168,13 +170,6 @@ pub(super) fn deferred_pair(holder_root: &Path, requester_root: &Path) -> (Strin
     let requester = defer_claim(requester_root, "file:src/lib.rs", SECOND_RUN, &holder_id);
     assert!(requester.status.success());
     (holder_id, reservation_id(&requester))
-}
-
-pub(super) fn sequence(repository_root: &Path, before: &str, after: &str, why: &str) -> Output {
-    run_berth(
-        repository_root,
-        &["sequence", before, after, "--why", why, "--json"],
-    )
 }
 
 /// Claim [`deferring_run_scope`] for `run`, then answer `blocker` on `scope` with `--defer`.
@@ -1095,11 +1090,9 @@ fn build_many_ordered_holders(destination: &Path) {
     }
 
     let last_holder = holders.last().expect("last holder");
-    let mut padding_template = fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .find(|event| event["op"] == "claim" && event["reservation_id"] == last_holder.as_str())
+    let mut padding_template = journal_events(root, "claim")
+        .into_iter()
+        .find(|event| event["reservation_id"] == last_holder.as_str())
         .expect("last holder claim");
     let padding_scope = serde_json::json!([{"kind": "tree", "path": "tests"}]);
     padding_template["scopes"] = padding_scope.clone();
@@ -1225,4 +1218,53 @@ fn commit_middle_work(middle_root: &Path) {
             "middle work",
         ],
     );
+}
+
+/// The predecessor in the worktree `early-a` committed its work and released it. The successor
+/// worktree `early-x` has no claim. Both worktrees have the target `integration`.
+pub(super) const RELEASED_PREDECESSOR: cargo_berth_test_support::LedgerTemplate =
+    recorded_history::template("edges-released-predecessor", |destination| {
+        let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+        let predecessor = repo.lane("early-a", "integration");
+        let _ = repo.lane("early-x", "integration");
+        let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
+        assert_success(&claimed);
+        let reservation_id = claim_id(&claimed);
+        repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
+        assert_reservation_open(&repo.run(&predecessor, &["release", &reservation_id, "--json"]));
+        let protected_tip = repo.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
+
+        recorded_history::save(
+            destination,
+            repo.root(),
+            &ReleasedPredecessor {
+                reservation_id,
+                protected_tip,
+            },
+        );
+    });
+
+/// The same predecessor after a later commit. `integration` has only the protected tip.
+pub(super) const PARTLY_LANDED_PREDECESSOR: cargo_berth_test_support::LedgerTemplate =
+    recorded_history::template("edges-partly-landed-predecessor", |destination| {
+        let repo = IntegrationRepository::from_recorded_template(RELEASED_PREDECESSOR);
+        let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+        commit_later_predecessor_work(&repo);
+        repo.git_without_hooks(
+            &repo.integration,
+            &["merge", "--no-ff", "--no-edit", &predecessor.protected_tip],
+        );
+
+        recorded_history::save(destination, repo.root(), &predecessor);
+    });
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct ReleasedPredecessor {
+    pub(super) reservation_id: String,
+    pub(super) protected_tip:  String,
+}
+
+/// Commit more work in the file of [`RELEASED_PREDECESSOR`] on its branch.
+pub(super) fn commit_later_predecessor_work(repo: &IntegrationRepository) {
+    let predecessor = repo.recorded_lane("early-a");
+    repo.commit_file(&predecessor, "shared.txt", "later\n", "later A work");
 }

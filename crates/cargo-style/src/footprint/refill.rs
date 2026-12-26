@@ -1,11 +1,9 @@
 //! Read footprint inputs and publish proofs on the caller's ledger connection.
 
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
@@ -14,47 +12,21 @@ use super::refill_rows;
 use super::refill_rows::Publication;
 use super::write_error::WriteError;
 
-#[derive(Deserialize)]
-struct FindingSources {
-    finding:       String,
-    ticket:        String,
-    rule_blob:     String,
-    build_tickets: Vec<String>,
-    rule:          String,
-    built:         bool,
-}
+const FOOTPRINT_VIEW_PREFIX: &str = "footprint:";
 
 fn edges(request: &str) -> Result<Value, WriteError> {
-    let (sources, searches): (Vec<FindingSources>, BTreeSet<[String; 2]>) =
-        serde_json::from_str(request)?;
-    let mut rows = Vec::new();
-    for source in sources {
-        rows.push(("held_findings", source.finding, ""));
-        rows.push(("tickets", source.ticket, ""));
-        rows.push(("rule_texts", source.rule_blob, ""));
-        for ticket in source.build_tickets {
-            rows.push(("tickets", ticket, ""));
-        }
-        if !source.built {
-            let base = source
-                .rule
-                .strip_suffix("#uncovered")
-                .unwrap_or(&source.rule)
-                .to_owned();
-            rows.push(("judgment_rule", source.rule, ""));
-            rows.push(("judgment_rule", base, ""));
-            rows.push(("built_membership", "built".to_owned(), ""));
-        }
+    let (sources, searches): (Vec<Value>, BTreeSet<[String; 2]>) = serde_json::from_str(request)?;
+    if !sources.is_empty() {
+        return Err(WriteError::Refused(
+            "footprint sources must be empty".into(),
+        ));
     }
-    let mut seen = HashSet::new();
-    rows.retain(|row| seen.insert(row.clone()));
-    let mut result = json!(rows);
-    if let Value::Array(items) = &mut result {
-        for [group, commit] in searches {
-            items.push(json!(["search_domain", group, commit]));
-        }
-    }
-    Ok(result)
+    Ok(Value::Array(
+        searches
+            .into_iter()
+            .map(|[group, commit]| json!(["search_domain", group, commit]))
+            .collect(),
+    ))
 }
 
 #[path = "../next/follow_rows.rs"]
@@ -215,9 +187,10 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [catalog]: [String; 1] = serde_json::from_str(request)?;
             let mut query = db.prepare(
                 "SELECT DISTINCT objects.value FROM refill_findings f,json_each(f.objects) objects
-                WHERE f.catalog=? AND f.view LIKE 'footprint:%'",
+                WHERE f.catalog=? AND f.view LIKE ?",
             )?;
-            let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
+            let pattern = format!("{FOOTPRINT_VIEW_PREFIX}%");
+            let objects = query.query_map([catalog, pattern], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
         "lookup-footprint" => lookup_footprint(db, request),
@@ -227,9 +200,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
 
 pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     let (mut publication, encoded): (Publication, String) = serde_json::from_str(request)?;
-    if refill_rows::versions(db)? != publication.versions {
-        return Ok(());
-    }
     let field = |name: &str| {
         publication
             .values
@@ -238,15 +208,21 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
             .map(str::to_owned)
             .ok_or_else(|| WriteError::Refused(format!("missing footprint {name}")))
     };
+    if !field("view")?.starts_with(FOOTPRINT_VIEW_PREFIX) {
+        return Err(WriteError::Refused(format!(
+            "footprint view must start with {FOOTPRINT_VIEW_PREFIX}"
+        )));
+    }
+    if refill_rows::versions(db)? != publication.versions {
+        return Ok(());
+    }
     let key = field("consumer_key")?;
     let digest = field("result")?;
-    if field("view")?.starts_with("footprint:") {
-        let finding = field("finding_id")?;
-        publication.edges.insert(
-            0,
-            ["finding_needs_membership".into(), finding, String::new()],
-        );
-    }
+    let finding = field("finding_id")?;
+    publication.edges.insert(
+        0,
+        ["finding_needs_membership".into(), finding, String::new()],
+    );
     let previous = db
         .query_row(
             "SELECT result FROM refill_findings WHERE consumer_key=?",

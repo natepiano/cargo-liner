@@ -20,11 +20,12 @@ use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
 use crate::queue::proposals::ProposalSource;
+use crate::rename_admission::PolicyInput;
 use crate::rule_snapshot;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Person {
+pub(super) struct TicketRefusal {
     id:        String,
     findings:  Vec<String>,
     by:        String,
@@ -34,7 +35,7 @@ pub(super) struct Person {
     proposals: ProposalSource,
 }
 
-impl Person {
+impl TicketRefusal {
     pub(super) fn release(self) -> Result<Release, Box<dyn Error>> {
         if self.by.trim().is_empty() || self.reason.trim().is_empty() {
             return Err("ticket refuse requires a non-empty --by and --reason".into());
@@ -45,7 +46,7 @@ impl Person {
         let entries = self
             .findings
             .into_iter()
-            .map(|identity| Entry {
+            .map(|identity| RefusedFinding {
                 identity,
                 reason: self.reason.clone(),
                 disposition: None,
@@ -54,31 +55,26 @@ impl Person {
         Ok(Release {
             id: self.id,
             entries,
-            policy: self.policy,
-            keep_decisions: false,
+            policy: self
+                .policy
+                .map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from),
             proposals: self.proposals,
         })
     }
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Entry {
+#[derive(Serialize)]
+struct RefusedFinding {
     identity:    String,
     reason:      String,
     disposition: Option<Disposition>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Release {
-    id:             String,
-    entries:        Vec<Entry>,
-    #[serde(default)]
-    keep_decisions: bool,
-    policy:         Option<PathBuf>,
-    #[serde(default)]
-    proposals:      ProposalSource,
+    id:        String,
+    entries:   Vec<RefusedFinding>,
+    policy:    PolicyInput,
+    proposals: ProposalSource,
 }
 
 impl Release {
@@ -100,19 +96,7 @@ impl Release {
         Ok(recorded)
     }
 
-    pub(super) fn read(
-        mut self,
-        db: &Connection,
-        repo: &Path,
-        keep: bool,
-    ) -> Result<Value, Box<dyn Error>> {
-        if self
-            .entries
-            .iter()
-            .any(|entry| entry.reason.trim().is_empty())
-        {
-            return Err("bulk refusal requires a reason".into());
-        }
+    pub(super) fn read(mut self, db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
         let recorded = self.remove_recorded(db)?;
         let id = &self.id;
         let mut query = db.prepare(
@@ -126,8 +110,7 @@ impl Release {
             let row = rows
                 .next()?
                 .ok_or_else(|| format!("unknown held finding {identity}"))?;
-            if entry.disposition.is_none()
-                && row.get::<_, String>(0)? == "rename"
+            if row.get::<_, String>(0)? == "rename"
                 && matches!(
                     SingleNameChange::read(
                         &row.get::<_, String>(1)?,
@@ -167,17 +150,18 @@ impl Release {
             .iter()
             .filter(|name| !owned.contains(name.as_str()))
             .collect::<Vec<_>>();
-        let rules = if (keep || self.keep_decisions) && !self.entries.is_empty() {
-            Some(decision_rules(db, id, &kept, &self.proposals)?)
-        } else {
-            None
-        };
+        if self.entries.is_empty() {
+            return Ok(json!({
+                "status":"matching", "revision":ticket.revision, "recorded":recorded, "kept":kept
+            }));
+        }
+        let rules = decision_rules(db, id, &kept, &self.proposals)?;
         if !renames.is_empty() {
             let proof = serde_json::to_value(FindingRequest::rename_proofs(
                 &mut FindingSource::open(repo)?,
                 db,
                 renames,
-                self.policy,
+                &self.policy,
                 Some("HEAD".into()),
             )?)?;
             if proof["observed"]["ledger_revision"] != json!({"revision":ticket.revision}) {
@@ -197,10 +181,10 @@ impl Release {
                 return Err("unexpected rename proof order".into());
             }
         }
-        Ok(
-            json!({"status":if self.entries.is_empty(){"matching"}else{"ready"},"revision":ticket.revision,
-            "recorded":recorded,"kept":kept,"edit":{"action":"refuse","entries":self.entries,"decision_rules":rules}}),
-        )
+        Ok(json!({
+            "status":"ready", "revision":ticket.revision, "recorded":recorded, "kept":kept,
+            "edit":{"action":"refuse","entries":self.entries,"decision_rules":rules}
+        }))
     }
 }
 

@@ -20,7 +20,7 @@ The pieces:
 
 `capture_shell_source` in `crates/cargo-tile/src/hook.rs` uses the embedded POSIX template `crates/cargo-tile/src/cargo-capture-shim.sh`. It inserts the path to `cargo-tile-capture`. `cargo-tile install` moves a toolchain's real cargo to `cargo-tile-real` and writes the shim as `cargo`. `inspect_shim` finds `SHIM_MARKER` within the first `SHIM_MARKER_SEARCH_BYTES` bytes. Line 3 of the current template is `# cargo-tile-shim-version: 4`.
 
-The shell shim execs `cargo-tile-capture` with `--capture-shim`. If `/dev/fd/1` or `/dev/fd/2` is absent before Rust starts, the shell selects `--capture-shim-passthrough`. In that mode, `capture_shim_entry` execs the real cargo without capture.
+Before Rust starts, the shell shim checks stdout and stderr by duplicating each onto descriptor 3 in turn. If both checks succeed, the shim starts `cargo-tile-capture` with `--capture-shim`. If either check fails, the shim selects `--capture-shim-passthrough`. In this mode, `capture_shim_entry` calls `exec_uncaptured_cargo` to run the real cargo without capture. The function sets `CARGOTILE_CAPTURE_FALLBACK` to `terminal: stdout or stderr is closed` without printing the cause.
 
 Per invocation the native runner:
 

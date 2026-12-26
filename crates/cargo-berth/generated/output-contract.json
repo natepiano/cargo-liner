@@ -1227,7 +1227,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
+              "description": "Berth cannot compare the predecessor, the successor's `HEAD` and an ordering branch; the refusal text names the failed check.",
               "type": "string"
             }
           ]
@@ -6665,7 +6665,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
+              "description": "Berth cannot compare the predecessor, the successor's `HEAD` and an ordering branch; the refusal text names the failed check.",
               "type": "string"
             }
           ]
@@ -15466,7 +15466,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
+              "description": "Berth cannot compare the predecessor, the successor's `HEAD` and an ordering branch; the refusal text names the failed check.",
               "type": "string"
             }
           ]

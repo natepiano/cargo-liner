@@ -748,12 +748,37 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     successful(&call(&path, "yield-path", &request)?)?;
     let remaining: String = db.query_row("SELECT finding_ids FROM tickets", [], |r| r.get(0))?;
     assert_eq!(remaining, r#"["finding", "c", "d"]"#);
-    let mut release = edit(
-        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}],
-        "decision_rules":{"proposal.md":"rule","other.md":"other"}}),
-    );
-    assert!(!call(&path, "refuse", &release)?.status.success());
-    release["edit"]["decision_rules"] = Value::Null;
+    let missing_rules = edit(&json!({
+        "action":"refuse",
+        "entries":[{"identity":"c","reason":"first"},{"identity":"finding","reason":"second"}]
+    }));
+    let mut null_rules = missing_rules.clone();
+    null_rules["edit"]["decision_rules"] = Value::Null;
+    let mut release = missing_rules.clone();
+    release["edit"]["decision_rules"] = json!({"proposal.md":"rule","other.md":"other"});
+    for request in [&release, &null_rules, &missing_rules] {
+        assert!(
+            !call(&path, "refuse", request)?.status.success(),
+            "{request}"
+        );
+    }
+    let (findings, proposals, refusals): (String, String, i64) = db.query_row(
+        "SELECT finding_ids,
+            (SELECT group_concat(proposal) FROM
+                (SELECT proposal FROM ticket_proposals WHERE ticket='1' ORDER BY proposal)),
+            (SELECT count(*) FROM bulk_refusals)
+         FROM tickets WHERE id='1'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(findings, remaining);
+    assert_eq!(proposals, "other.md,proposal.md");
+    assert_eq!(refusals, 0);
+    db.execute_batch(
+        "INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,ticket)
+         VALUES('e','rule','e.rs','filed','proposal.md','1','','');
+         UPDATE tickets SET finding_ids=json_insert(finding_ids,'$[#]','e') WHERE id='1';",
+    )?;
     for status in ["applied", "matching"] {
         assert_eq!(
             successful(&call(&path, "refuse", &release)?)?["status"],
@@ -761,14 +786,17 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
         );
     }
     let rows:(i64,i64,String)=db.query_row("SELECT (SELECT count(*) FROM judgments),(SELECT count(*) FROM held_findings WHERE build_ticket='1'),(SELECT group_concat(finding_id) FROM (SELECT finding_id FROM bulk_refusals ORDER BY finding_id))",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-    assert_eq!(rows, (0, 1, "c,finding".into()));
-    // A decision goes with its last finding, and the ticket gets a new primary decision.
+    assert_eq!(rows, (0, 2, "c,finding".into()));
     let decisions: (String, String) = db.query_row(
-        "SELECT proposal,(SELECT group_concat(proposal) FROM ticket_proposals) FROM tickets",
+        "SELECT proposal,(SELECT group_concat(proposal) FROM
+            (SELECT proposal FROM ticket_proposals ORDER BY proposal)) FROM tickets",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    assert_eq!(decisions, ("other.md".into(), "other.md".into()));
+    assert_eq!(
+        decisions,
+        ("proposal.md".into(), "other.md,proposal.md".into())
+    );
     Ok(())
 }
 

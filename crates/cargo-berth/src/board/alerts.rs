@@ -339,15 +339,7 @@ pub(super) fn board_alert_detail(alert: &BoardAlert) -> String {
         BoardAlert::TargetUncovered {
             target,
             waiting_reservations,
-        } => format!(
-            "Target {} has no registered worktree cover; reservations {} remain outstanding.",
-            target.short_name(),
-            waiting_reservations
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        } => alert::target_uncovered_detail(target, waiting_reservations),
         BoardAlert::MergeExtentUnavailable {
             reservation_id,
             failure,
@@ -842,12 +834,16 @@ mod tests {
     use super::BoardAlert;
     use super::BoardOrphanResolutionAction;
     use super::StaleReservationResolutionAction;
+    use super::board_alert_detail;
     use super::board_alerts;
+    use crate::alert::Alert;
     use crate::answer::ConflictAuthorization;
     use crate::board::test_support;
     use crate::board::test_support::BoardFixture;
     use crate::board::test_support::FixtureResult;
     use crate::edge::JudgedTargetTip;
+    use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
     use crate::reservation::ReservationFreshness;
 
     #[test]
@@ -866,6 +862,33 @@ mod tests {
                 serde_json::from_value(wire.clone())?;
             assert_eq!(serde_json::to_value(board_orphan_resolution_action)?, wire);
         }
+        Ok(())
+    }
+
+    /// The board and each other command give the same text.
+    #[test]
+    fn an_uncovered_target_names_the_command_that_ends_the_wait() -> FixtureResult<()> {
+        let target = IntegrationTarget::from_branch_argument("integration")?;
+        let [first, second] = [ReservationId::new(), ReservationId::new()];
+        let expected = format!(
+            "Target integration has no registered worktree cover; reservations {first}, {second} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`. That command ends the reservation, or it tells why the reservation stays open."
+        );
+
+        assert_eq!(
+            board_alert_detail(&BoardAlert::TargetUncovered {
+                target:               target.clone(),
+                waiting_reservations: vec![first, second],
+            }),
+            expected
+        );
+        assert_eq!(
+            Alert::TargetUncovered {
+                target,
+                waiting_reservations: vec![first, second],
+            }
+            .to_string(),
+            expected
+        );
         Ok(())
     }
 

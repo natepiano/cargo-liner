@@ -166,16 +166,7 @@ impl Display for Alert {
             Self::TargetUncovered {
                 target,
                 waiting_reservations,
-            } => write!(
-                formatter,
-                "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. Run `cargo-berth board --json` to verify coverage.",
-                target.short_name(),
-                waiting_reservations
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            } => formatter.write_str(&target_uncovered_detail(target, waiting_reservations)),
             Self::MergeExtentUnavailable {
                 reservation_id,
                 failure,
@@ -237,17 +228,40 @@ pub(crate) struct AlertHolder {
     pub(crate) liveness: WorktreeLiveness,
 }
 
+impl AlertHolder {
+    /// Whose work an alert about only this holder concerns.
+    fn concern(self, invoking_worktree: WorktreeId) -> AlertConcern {
+        if self.worktree == invoking_worktree {
+            return AlertConcern::InvokingWorktree;
+        }
+        match self.liveness {
+            WorktreeLiveness::Live => AlertConcern::LiveHolderElsewhere,
+            WorktreeLiveness::Unavailable => AlertConcern::LockedHolder,
+            WorktreeLiveness::OrphanCandidate
+            | WorktreeLiveness::Orphaned
+            | WorktreeLiveness::Unknown => AlertConcern::NoLiveHolder,
+        }
+    }
+}
+
 /// Whose work one alert concerns, measured from the worktree a response answers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+///
+/// The variants are in priority order. An alert with more than one holder has the greatest
+/// concern of its holders.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 enum AlertConcern {
-    /// The invoking worktree holds a reservation the alert names.
-    InvokingWorktree,
+    /// No worktree that git validates as [`WorktreeLiveness::Live`] and no locked worktree holds
+    /// any reservation the alert names.
+    #[default]
+    NoLiveHolder,
+    /// No worktree that git validates as [`WorktreeLiveness::Live`] holds any reservation the
+    /// alert names, but git keeps the worktree of one of them locked.
+    LockedHolder,
     /// Another worktree that git validates as [`WorktreeLiveness::Live`] holds the alert's
     /// reservations.
     LiveHolderElsewhere,
-    /// No worktree that git validates as [`WorktreeLiveness::Live`] holds any reservation the
-    /// alert names.
-    NoLiveHolder,
+    /// The invoking worktree holds a reservation the alert names.
+    InvokingWorktree,
 }
 
 /// How one response states an outstanding incursion to its reader.
@@ -255,9 +269,11 @@ enum AlertConcern {
 pub(crate) enum IncursionStatement {
     /// The reader must resolve the incident before it changes more files.
     Stop,
-    /// The straying reservation has the concern [`AlertConcern::NoLiveHolder`]: no worktree that
-    /// git validates as [`WorktreeLiveness::Live`] holds it. Any reader can then answer the
-    /// incident, but its own work continues.
+    /// The straying reservation has the concern [`AlertConcern::LockedHolder`]. Any reader can
+    /// answer the incident, but its own work continues.
+    LockedOwnerNotice,
+    /// The straying reservation has the concern [`AlertConcern::NoLiveHolder`]. Any reader can
+    /// answer the incident, but its own work continues.
     OwnerlessNotice,
 }
 
@@ -316,12 +332,17 @@ impl AlertRouting {
             (EngineAnswerOccasion::DirectInvocation, _) | (_, AlertConcern::InvokingWorktree) => {
                 AlertDelivery::Delivered(IncursionStatement::Stop)
             },
+            (EngineAnswerOccasion::OpeningSession, AlertConcern::LockedHolder) => {
+                AlertDelivery::Delivered(IncursionStatement::LockedOwnerNotice)
+            },
             (EngineAnswerOccasion::OpeningSession, AlertConcern::NoLiveHolder) => {
                 AlertDelivery::Delivered(IncursionStatement::OwnerlessNotice)
             },
             (
                 EngineAnswerOccasion::CompletedBashCall,
-                AlertConcern::LiveHolderElsewhere | AlertConcern::NoLiveHolder,
+                AlertConcern::LiveHolderElsewhere
+                | AlertConcern::LockedHolder
+                | AlertConcern::NoLiveHolder,
             )
             | (EngineAnswerOccasion::OpeningSession, AlertConcern::LiveHolderElsewhere) => {
                 AlertDelivery::LeftToOtherResponse
@@ -335,23 +356,12 @@ impl AlertRouting {
     }
 
     fn concern(&self, reservation_ids: &[ReservationId]) -> AlertConcern {
-        let holders = reservation_ids
+        reservation_ids
             .iter()
             .filter_map(|reservation_id| self.holders.get(reservation_id))
-            .collect::<Vec<_>>();
-        if holders
-            .iter()
-            .any(|holder| holder.worktree == self.invoking_worktree)
-        {
-            AlertConcern::InvokingWorktree
-        } else if holders
-            .iter()
-            .any(|holder| holder.liveness == WorktreeLiveness::Live)
-        {
-            AlertConcern::LiveHolderElsewhere
-        } else {
-            AlertConcern::NoLiveHolder
-        }
+            .map(|holder| holder.concern(self.invoking_worktree))
+            .max()
+            .unwrap_or_default()
     }
 }
 
@@ -363,6 +373,36 @@ pub(crate) fn target_missing_detail(
     format!(
         "TARGET MISSING: reservation {reservation_id} targets {}, which no longer resolves. Run `cargo-berth retarget {reservation_id} --target <branch>`.",
         target.short_name()
+    )
+}
+
+/// Render the shared human guidance for a present integration branch without a registered checkout.
+///
+/// `release` first runs the reconciliation that covers the new worktree, so one command is
+/// sufficient. It can also end an `Outstanding` reservation whose holder worktree is removed, which
+/// the reconciliation of `board` keeps.
+pub(crate) fn target_uncovered_detail(
+    target: &IntegrationTarget,
+    waiting_reservations: &[ReservationId],
+) -> String {
+    format!(
+        "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, {}",
+        target.short_name(),
+        waiting_reservations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        waiting_proof_step("<id>")
+    )
+}
+
+/// Name the command that ends `reservation` after its proof, or tells why it stays open.
+///
+/// The text completes a sentence that starts with the condition for the command.
+pub(crate) fn waiting_proof_step(reservation: &str) -> String {
+    format!(
+        "run `cargo-berth release {reservation}`. That command ends the reservation, or it tells why the reservation stays open."
     )
 }
 
@@ -1163,6 +1203,7 @@ mod tests {
         invoking_worktree: WorktreeId,
         held_here:         ReservationId,
         held_elsewhere:    ReservationId,
+        held_by_locked:    ReservationId,
         held_by_absent:    Vec<ReservationId>,
         holders:           HashMap<ReservationId, AlertHolder>,
     }
@@ -1172,6 +1213,7 @@ mod tests {
             let invoking_worktree = WorktreeId::new();
             let held_here = ReservationId::new();
             let held_elsewhere = ReservationId::new();
+            let held_by_locked = ReservationId::new();
             let mut holders = HashMap::from([
                 (
                     held_here,
@@ -1187,10 +1229,16 @@ mod tests {
                         liveness: WorktreeLiveness::Live,
                     },
                 ),
+                (
+                    held_by_locked,
+                    AlertHolder {
+                        worktree: WorktreeId::new(),
+                        liveness: WorktreeLiveness::Unavailable,
+                    },
+                ),
             ]);
             let mut held_by_absent = Vec::new();
             for liveness in [
-                WorktreeLiveness::Unavailable,
                 WorktreeLiveness::OrphanCandidate,
                 WorktreeLiveness::Orphaned,
                 WorktreeLiveness::Unknown,
@@ -1209,6 +1257,7 @@ mod tests {
                 invoking_worktree,
                 held_here,
                 held_elsewhere,
+                held_by_locked,
                 held_by_absent,
                 holders,
             }
@@ -1252,6 +1301,14 @@ mod tests {
                 AlertConcern::LiveHolderElsewhere,
             ),
             (
+                [
+                    routed_reservations.held_by_absent.clone(),
+                    vec![routed_reservations.held_by_locked],
+                ]
+                .concat(),
+                AlertConcern::LockedHolder,
+            ),
+            (
                 routed_reservations.held_by_absent.clone(),
                 AlertConcern::NoLiveHolder,
             ),
@@ -1282,6 +1339,10 @@ mod tests {
                 AlertConcern::LiveHolderElsewhere,
             ),
             (
+                routed_reservations.held_by_locked,
+                AlertConcern::LockedHolder,
+            ),
+            (
                 routed_reservations.held_by_absent[0],
                 AlertConcern::NoLiveHolder,
             ),
@@ -1299,10 +1360,15 @@ mod tests {
                 let expected = match (occasion, concern) {
                     (EngineAnswerOccasion::DirectInvocation, _)
                     | (_, AlertConcern::InvokingWorktree)
-                    | (EngineAnswerOccasion::OpeningSession, AlertConcern::NoLiveHolder) => true,
+                    | (
+                        EngineAnswerOccasion::OpeningSession,
+                        AlertConcern::LockedHolder | AlertConcern::NoLiveHolder,
+                    ) => true,
                     (
                         EngineAnswerOccasion::CompletedBashCall,
-                        AlertConcern::LiveHolderElsewhere | AlertConcern::NoLiveHolder,
+                        AlertConcern::LiveHolderElsewhere
+                        | AlertConcern::LockedHolder
+                        | AlertConcern::NoLiveHolder,
                     )
                     | (EngineAnswerOccasion::OpeningSession, AlertConcern::LiveHolderElsewhere) => {
                         false
@@ -1328,6 +1394,10 @@ mod tests {
         assert_eq!(
             alert_routing.delivery(&[routed_reservations.held_elsewhere]),
             AlertDelivery::LeftToOtherResponse
+        );
+        assert_eq!(
+            alert_routing.delivery(&[routed_reservations.held_by_locked]),
+            AlertDelivery::Delivered(IncursionStatement::LockedOwnerNotice)
         );
         for ownerless in routed_reservations
             .held_by_absent

@@ -26,6 +26,7 @@ use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
 use super::constants::GIT_FULL_HISTORY_ARG;
+use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
@@ -85,6 +86,7 @@ pub(crate) fn commit_range_touches_only(
             GIT_NUL_TERMINATED_ARG,
             GIT_NO_RENAMES_ARG,
             GIT_NO_SHOW_SIGNATURE_ARG,
+            GIT_IGNORE_NO_SUBMODULES_ARG,
             GIT_FIRST_PARENT_MERGE_DIFF_ARG,
             &range,
             GIT_PATHSPEC_SEPARATOR,
@@ -119,11 +121,34 @@ pub(crate) enum CheckpointRefusal {
 }
 
 /// A claim of another unit in the same worktree that can own a commit of the checkpoint range.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) enum BlockingCheckpointClaim {
     Open(ReservationId),
-    /// The claim ended, and its work is not on the target of the checkpoint.
-    Ended(ReservationId),
+    /// The claim ended, and no proof shows its work on the target of the checkpoint.
+    Ended(ReservationId, UnprovedEndedWork),
+}
+
+/// Why no proof shows the work of an ended claim on the target of a checkpoint.
+#[derive(Debug)]
+pub(crate) enum UnprovedEndedWork {
+    /// Git compared the work with the target, and the target does not have all of it.
+    NotOnTarget,
+    /// berth recorded no commit of the claim.
+    NoRecordedCommit,
+    /// The repository does not have this commit of the claim.
+    MissingCommit(GitObjectId),
+    /// Git could not compare the work with the target. The text is the Git failure.
+    GitFailed(String),
+}
+
+impl UnprovedEndedWork {
+    /// Keep the first cause that is not `NotOnTarget`, because it leaves the comparison open.
+    pub(crate) fn or(self, other: Self) -> Self {
+        match self {
+            Self::NotOnTarget => other,
+            Self::NoRecordedCommit | Self::MissingCommit(_) | Self::GitFailed(_) => self,
+        }
+    }
 }
 
 impl CheckpointRefusal {
@@ -154,6 +179,21 @@ pub(crate) enum CheckpointOwnershipCheck {
     MergeFirstParent,
     LaterClaimSuffix,
     ProtectedByOtherWork { reservation_id: ReservationId },
+}
+
+impl CheckpointOwnershipCheck {
+    /// The other reservation that this check found.
+    pub(crate) const fn protecting_reservation(self) -> Option<ReservationId> {
+        match self {
+            Self::ProtectedByOtherWork { reservation_id } => Some(reservation_id),
+            Self::OrdinaryCommit
+            | Self::MergeConflict
+            | Self::MergeResolution
+            | Self::MergeAttribution
+            | Self::MergeFirstParent
+            | Self::LaterClaimSuffix => None,
+        }
+    }
 }
 
 /// The check that reads the changed paths of one commit.
@@ -389,6 +429,10 @@ enum InheritedTree<'history> {
     Empty,
 }
 
+/// Check each merge of `history`.
+///
+/// Berth does not repeat a merge of more than two parents. When such a merge has the tree of its
+/// first parent, it is equal to one two-parent merge after the other, each with that tree.
 fn record_merge_history(
     repository_root: &Path,
     history: &GitText,
@@ -402,42 +446,55 @@ fn record_merge_history(
         let fields: Vec<_> = line.split_ascii_whitespace().collect();
         match fields.as_slice() {
             [commit, _, parent] => {
-                let inherited = inherited_trees
-                    .get(parent)
-                    .cloned()
-                    .unwrap_or(InheritedTree::AtCommit(parent));
+                let inherited = inherited_tree(&inherited_trees, parent);
                 inherited_trees.insert(*commit, inherited);
             },
-            [commit, tree, first, second] => {
+            [commit, _] => {
+                inherited_trees.insert(*commit, InheritedTree::Empty);
+            },
+            [commit, tree, first, merged @ ..] => {
                 let commit_id = commit
                     .parse()
                     .map_err(|error| git_returned(step, commit, &history.source, error))?;
+                if merged.len() > 1 && commit_tree(repository_root, first)?.to_string() != *tree {
+                    return Err(step.refusal(
+                        commit,
+                        "the merge has more than two parents and changes files",
+                    ));
+                }
                 let process = if let Some(process) = &mut merge_process {
                     process
                 } else {
                     merge_process.insert(open_checkpoint_merge(repository_root, &commit_id)?)
                 };
-                let parents = [first, second].map(|parent| {
-                    let inherited = inherited_trees
-                        .get(parent)
-                        .cloned()
-                        .unwrap_or(InheritedTree::AtCommit(parent));
-                    MergeParent {
-                        commit: parent,
-                        inherited,
-                    }
-                });
-                let inherited =
-                    record_merge_paths(repository_root, process, &commit_id, tree, parents, proof)?;
-                if inherited.to_string() != *tree {
-                    inherited_trees.insert(*commit, InheritedTree::FromMerge(inherited));
+                let mut inherited = inherited_tree(&inherited_trees, first);
+                for parent in merged {
+                    let parents = [
+                        MergeParent {
+                            commit: first,
+                            inherited,
+                        },
+                        MergeParent {
+                            commit:    parent,
+                            inherited: inherited_tree(&inherited_trees, parent),
+                        },
+                    ];
+                    inherited = InheritedTree::FromMerge(record_merge_paths(
+                        repository_root,
+                        process,
+                        &commit_id,
+                        tree,
+                        parents,
+                        proof,
+                    )?);
                 }
-            },
-            [commit, _] => {
-                inherited_trees.insert(*commit, InheritedTree::Empty);
-            },
-            [commit, _, _, _, _, ..] => {
-                return Err(step.refusal(commit, "the merge has more than two parents"));
+                // A merge that only repeats Git's own result inherits its full tree.
+                if let InheritedTree::FromMerge(merged_tree) = &inherited
+                    && merged_tree.to_string() == *tree
+                {
+                    continue;
+                }
+                inherited_trees.insert(*commit, inherited);
             },
             _ => {
                 return Err(step.refusal(
@@ -448,6 +505,17 @@ fn record_merge_history(
         }
     }
     Ok(())
+}
+
+/// The content that `commit` inherits. A commit outside the history keeps its full tree.
+fn inherited_tree<'history>(
+    inherited_trees: &HashMap<&'history str, InheritedTree<'history>>,
+    commit: &'history str,
+) -> InheritedTree<'history> {
+    inherited_trees
+        .get(commit)
+        .cloned()
+        .unwrap_or(InheritedTree::AtCommit(commit))
 }
 
 fn open_checkpoint_merge(
@@ -505,6 +573,7 @@ fn record_ordinary_commit_paths(
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
+        GIT_IGNORE_NO_SUBMODULES_ARG,
         GIT_NO_MERGES_ARG,
         GIT_ROOT_ARG,
         GIT_NO_SHOW_SIGNATURE_ARG,
@@ -548,6 +617,7 @@ fn read_tree_changes(
                 GIT_NAME_ONLY_ARG,
                 GIT_NUL_TERMINATED_ARG,
                 GIT_NO_RENAMES_ARG,
+                GIT_IGNORE_NO_SUBMODULES_ARG,
                 before,
                 after,
                 GIT_PATHSPEC_SEPARATOR,
@@ -683,17 +753,7 @@ impl MergeParent<'_> {
     ) -> Result<GitObjectId, CheckpointRefusal> {
         let tree = match &self.inherited {
             InheritedTree::AtCommit(commit) if *commit == self.commit => return Ok(parent.clone()),
-            InheritedTree::AtCommit(commit) => {
-                let expression = format!("{commit}^{{tree}}");
-                read_object_id(
-                    CheckpointEvidenceStep::InheritedTree,
-                    &expression,
-                    command::query(
-                        repository_root,
-                        [GIT_REV_PARSE_COMMAND, "--verify", &expression],
-                    ),
-                )?
-            },
+            InheritedTree::AtCommit(commit) => commit_tree(repository_root, commit)?,
             InheritedTree::FromMerge(tree) => tree.clone(),
             InheritedTree::Empty => read_object_id(
                 CheckpointEvidenceStep::InheritedTree,
@@ -711,6 +771,18 @@ impl MergeParent<'_> {
             hash_object(repository_root, "commit", content.as_bytes()),
         )
     }
+}
+
+fn commit_tree(repository_root: &Path, commit: &str) -> Result<GitObjectId, CheckpointRefusal> {
+    let expression = format!("{commit}^{{tree}}");
+    read_object_id(
+        CheckpointEvidenceStep::InheritedTree,
+        &expression,
+        command::query(
+            repository_root,
+            [GIT_REV_PARSE_COMMAND, "--verify", &expression],
+        ),
+    )
 }
 
 /// Write one Git object of `kind` with `content`.
@@ -807,14 +879,11 @@ enum CommitParents {
     One {
         first: GitObjectId,
     },
-    /// A merge of two commits.
-    Two {
+    /// A merge of two or more commits.
+    Merge {
         first:  GitObjectId,
-        merged: GitObjectId,
-    },
-    /// A merge of more than two commits.
-    More {
-        first: GitObjectId,
+        /// The other parents.
+        merged: Vec<GitObjectId>,
     },
 }
 
@@ -831,9 +900,7 @@ impl CommitPaths {
     pub(crate) const fn first_parent(&self) -> Option<&GitObjectId> {
         match &self.parents {
             CommitParents::Root => None,
-            CommitParents::One { first }
-            | CommitParents::Two { first, .. }
-            | CommitParents::More { first } => Some(first),
+            CommitParents::One { first } | CommitParents::Merge { first, .. } => Some(first),
         }
     }
 
@@ -841,9 +908,7 @@ impl CommitPaths {
     pub(crate) const fn check(&self) -> CommitPathCheck {
         match &self.parents {
             CommitParents::Root | CommitParents::One { .. } => CommitPathCheck::OrdinaryCommit,
-            CommitParents::Two { .. } | CommitParents::More { .. } => {
-                CommitPathCheck::MergeFirstParent
-            },
+            CommitParents::Merge { .. } => CommitPathCheck::MergeFirstParent,
         }
     }
 
@@ -856,27 +921,36 @@ impl CommitPaths {
         .finding(&self.id, path)
     }
 
-    /// The commit with only the paths that are phase work, or `None` when it has no such path.
+    /// The commit with only the paths that are phase work, or `None` when it needs no owner.
     ///
-    /// In a merge of a commit that `target` reaches, a file equal to Git's own merge of the parents
-    /// is not phase work. If Git cannot repeat that merge, every path counts.
+    /// In a merge of one commit that `target` reaches, a file equal to Git's own merge of the
+    /// parents is not phase work. If Git cannot repeat that merge, every path counts. In a merge of
+    /// more commits, every path counts too, because berth does not repeat such a merge.
+    ///
+    /// A commit without a path is work of no claim. A merge is an exception when `target` does not
+    /// reach each merged commit, because the merge brings the other commits into the range.
     pub(crate) fn phase_work(
         mut self,
         repository: &RepositorySnapshot,
         target: &GitObjectId,
     ) -> Result<Option<Self>, CheckpointRefusal> {
-        if let CommitParents::Two { first, merged } = &self.parents
-            && checkpoint_ancestry(repository.repository_root(), merged, target)?
-            && let Ok(by_hand) = repository.hand_merged_paths(&self.id, [first, merged])
-        {
-            self.paths.retain(|path| {
-                by_hand
-                    .iter()
-                    .any(|written| written.as_str().as_bytes() == path)
-            });
-            return Ok((!self.paths.is_empty()).then_some(self));
+        if let CommitParents::Merge { first, merged } = &self.parents {
+            for commit in merged {
+                if !checkpoint_ancestry(repository.repository_root(), commit, target)? {
+                    return Ok(Some(self));
+                }
+            }
+            if let [merged] = merged.as_slice()
+                && let Ok(by_hand) = repository.hand_merged_paths(&self.id, [first, merged])
+            {
+                self.paths.retain(|path| {
+                    by_hand
+                        .iter()
+                        .any(|written| written.as_str().as_bytes() == path)
+                });
+            }
         }
-        Ok(Some(self))
+        Ok((!self.paths.is_empty()).then_some(self))
     }
 }
 
@@ -916,6 +990,7 @@ fn read_commit_paths<'argument>(
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
+        GIT_IGNORE_NO_SUBMODULES_ARG,
         GIT_FIRST_PARENT_MERGE_DIFF_ARG,
         GIT_ROOT_ARG,
         GIT_NO_SHOW_SIGNATURE_ARG,
@@ -930,7 +1005,7 @@ fn read_commit_paths<'argument>(
     parse_commit_paths(&reply.output.stdout, subject, &reply.source)
 }
 
-/// Parse the range log into commits, each with its first parent.
+/// Parse the range log into commits, each with its parents.
 fn parse_commit_paths(
     bytes: &[u8],
     subject: &str,
@@ -951,30 +1026,25 @@ fn parse_commit_paths(
                     )
                 })?
                 .split_ascii_whitespace();
-            let mut parent = |position| {
-                parents
-                    .next()
-                    .map(str::parse::<GitObjectId>)
-                    .transpose()
-                    .map_err(|error| {
-                        step.refusal(
-                            &id,
-                            format_args!("{source} returned an invalid {position} parent: {error}"),
-                        )
-                    })
+            let parse_parent = |parent: &str, position| {
+                parent.parse::<GitObjectId>().map_err(|error| {
+                    step.refusal(
+                        &id,
+                        format_args!("{source} returned an invalid {position} parent: {error}"),
+                    )
+                })
             };
-            let first_parent = parent("first")?;
-            let second_parent = parent("second")?;
-            let parents = match (first_parent, second_parent) {
-                (None, _) => CommitParents::Root,
-                (Some(first), None) => CommitParents::One { first },
-                (Some(first), Some(merged)) => {
-                    if parents.next().is_none() {
-                        CommitParents::Two { first, merged }
-                    } else {
-                        CommitParents::More { first }
-                    }
-                },
+            let first_parent = parents
+                .next()
+                .map(|parent| parse_parent(parent, "first"))
+                .transpose()?;
+            let merged = parents
+                .map(|parent| parse_parent(parent, "merged"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let parents = match first_parent {
+                None => CommitParents::Root,
+                Some(first) if merged.is_empty() => CommitParents::One { first },
+                Some(first) => CommitParents::Merge { first, merged },
             };
             let paths = record.paths.into_iter().map(<[u8]>::to_vec).collect();
             Ok(CommitPaths { id, parents, paths })
@@ -1458,10 +1528,7 @@ pub(crate) fn files_changed_since(
     touched_file_names(&reply)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|name| {
-            let name = GitOutputSource::Child(&reply.source).text(name.to_vec())?;
-            GitOutputSource::Child(&reply.source).path(&name)
-        })
+        .map(|name| GitOutputSource::Child(&reply.source).file_name(name))
         .collect()
 }
 
@@ -1480,6 +1547,7 @@ fn touched_file_log(
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
+        GIT_IGNORE_NO_SUBMODULES_ARG,
         GIT_ROOT_ARG,
         GIT_NO_FOLLOW_ARG,
         GIT_NO_SHOW_SIGNATURE_ARG,

@@ -13,6 +13,7 @@ use std::process::Output;
 use cargo_berth_test_support::CONFIGURATION_PATH;
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::CrossTargetOrdering;
+use cargo_berth_test_support::CrossTargetPair;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::GitDriver;
@@ -28,6 +29,7 @@ use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::deferring_run_scope;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::write_file;
 pub use gate_mode::set_gate_mode;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -120,6 +122,65 @@ pub fn read_cross_target_landing(root: &Path) -> CrossTargetLandingWitnesses {
             .expect("landing witnesses should read"),
     )
     .expect("landing witnesses should decode")
+}
+
+/// A predecessor that `integration` has as one squashed commit, before its released successor
+/// merges that commit.
+pub(crate) const SQUASHED_PREDECESSOR: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "squashed-predecessor",
+        build: build_squashed_predecessor,
+        ..ENROLLED_PAIR.repository
+    },
+    ..ENROLLED_PAIR
+};
+
+/// A predecessor whose commit `integration` has with a new id, before its released successor merges
+/// that commit.
+pub(crate) const REWRITTEN_PREDECESSOR: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "rewritten-predecessor",
+        build: build_rewritten_predecessor,
+        ..ENROLLED_PAIR.repository
+    },
+    ..ENROLLED_PAIR
+};
+
+fn build_squashed_predecessor(root: &Path) {
+    build_rewritten_landing(root, |integration| {
+        GIT.run_without_hooks(integration, ["merge", "--squash", "cross-a"]);
+        GIT.run_without_hooks(integration, ["commit", "--quiet", "-m", "squash A"]);
+    });
+}
+
+fn build_rewritten_predecessor(root: &Path) {
+    build_rewritten_landing(root, |integration| {
+        commit_work_without_hooks(integration, "earlier.txt", "integration\n", "earlier");
+        GIT.run_without_hooks(integration, ["cherry-pick", "cross-a"]);
+    });
+}
+
+/// `land` puts the predecessor on `integration` with a new commit id. One later commit follows
+/// before Berth records the proof. The successor then releases its own commit.
+fn build_rewritten_landing(root: &Path, land: impl FnOnce(&Path)) {
+    let CrossTargetPair {
+        repository,
+        predecessor_id,
+        successor_id,
+    } = IntegrationRepository::cross_target_pair(crate::CROSS_TARGET_PAIR);
+    let integration = &repository.integration;
+    land(integration);
+    let landing = git_stdout(integration, &["rev-parse", "HEAD"]);
+    commit_work_without_hooks(integration, "later.txt", "integration\n", "later");
+    assert_eq!(
+        reservation_row(&repository.board(), &predecessor_id)["lifecycle"]["disposition"],
+        serde_json::json!({"kind": "rewritten_integration", "evidence": landing})
+    );
+    assert_success(&repository.sequence(&predecessor_id, &successor_id, "A lands before X"));
+    let successor = repository.recorded_lane("cross-x");
+    repository.commit_file(&successor, "shared.txt", "X\n", "X work");
+    assert_reservation_open(&repository.run(&successor, &["release", &successor_id, "--json"]));
+    repository.write_recorded_template(root);
 }
 
 /// Two overlapping enrolled lanes with authorized commits and drift reconciled.

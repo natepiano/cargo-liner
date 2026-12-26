@@ -26,8 +26,11 @@ use edges_fixtures::INITIALIZED_REPOSITORY;
 use edges_fixtures::IntegrationRepository;
 use edges_fixtures::JOURNAL_PATH;
 use edges_fixtures::Output;
+use edges_fixtures::PARTLY_LANDED_PREDECESSOR;
 use edges_fixtures::Path;
 use edges_fixtures::PathBuf;
+use edges_fixtures::RELEASED_PREDECESSOR;
+use edges_fixtures::ReleasedPredecessor;
 use edges_fixtures::ReleasedPredecessorRefRetiresOnlyAfterEverySuccessorIsTerminalState;
 use edges_fixtures::SECOND_RUN;
 use edges_fixtures::SameTargetEdgeWaitsForPredecessorToReachIntegrationState;
@@ -39,6 +42,7 @@ use edges_fixtures::assert_success;
 use edges_fixtures::berth_command;
 use edges_fixtures::claim;
 use edges_fixtures::claim_id;
+use edges_fixtures::commit_later_predecessor_work;
 use edges_fixtures::defer_claim;
 use edges_fixtures::deferred_pair;
 use edges_fixtures::dirty_source;
@@ -52,11 +56,11 @@ use edges_fixtures::reservation_id;
 use edges_fixtures::reservation_ref;
 use edges_fixtures::run_berth;
 use edges_fixtures::run_berth_with_session;
-use edges_fixtures::sequence;
 use edges_fixtures::tempdir;
 use edges_fixtures::waiting_action_for;
 use edges_fixtures::write_file;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
+use edges_templates::sequence;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
@@ -67,7 +71,10 @@ mod recorded_history;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::deferring_run_path;
+use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::last_journal_event;
+use cargo_berth_test_support::read_journal;
 pub use cargo_berth_test_support::reservation_row;
 
 #[path = "support/linked_checkout.rs"]
@@ -541,11 +548,7 @@ fn successor_cherry_queries(traced: &TracedBerth, head: &str) -> usize {
 
 /// Read both the legacy and replacement successor verdicts after replay.
 fn successor_verdicts(root: &Path) -> Vec<serde_json::Value> {
-    journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .filter(|event| event["op"] == "successor_scoped_patch_equivalence_checked")
-        .collect()
+    journal_events(root, "successor_scoped_patch_equivalence_checked")
 }
 
 /// Take the witness out of trunk, then put it back, and watch the evidence follow both ways.
@@ -722,10 +725,7 @@ fn assert_equivalence_settlement(fixture: &RewrittenSuccessorFixture, witness: &
             .iter()
             .all(|alert| alert["reservation_id"] != fixture.predecessor_id)
     );
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .collect::<Vec<_>>();
+    let events = read_journal(root);
     let release_index = events
         .iter()
         .position(|event| {
@@ -1083,13 +1083,7 @@ fn journal_record_count(repository_root: &Path) -> usize {
 }
 
 fn journal_operation_count(repository_root: &Path, operation: &str) -> usize {
-    journal_text(repository_root)
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(line)
-                .is_ok_and(|event| event["op"] == operation)
-        })
-        .count()
+    journal_events(repository_root, operation).len()
 }
 
 fn journal_operation_field_values(
@@ -1097,25 +1091,13 @@ fn journal_operation_field_values(
     operation: &str,
     field: &str,
 ) -> Vec<String> {
-    let mut values = journal_text(repository_root)
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["op"] == operation)
+    let mut values = journal_events(repository_root, operation)
+        .iter()
         .filter_map(|event| event[field].as_str().map(str::to_owned))
         .collect::<Vec<_>>();
     values.sort();
     values.dedup();
     values
-}
-
-fn last_journal_event(repository_root: &Path) -> serde_json::Value {
-    serde_json::from_str(
-        journal_text(repository_root)
-            .lines()
-            .last()
-            .expect("journal should contain an event"),
-    )
-    .expect("journal event should decode")
 }
 
 fn run_berth_with_git_trace(
@@ -1576,44 +1558,55 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
 }
 
 /// The merge extent of the predecessor comes from its current branch, so a later commit keeps the
-/// reservation open when only the protected tip is in the target.
+/// reservation open.
 #[test]
 fn a_release_from_another_worktree_keeps_a_predecessor_with_unlanded_work() {
-    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-    let predecessor = repo.lane("early-a", "integration");
-    let successor = repo.lane("early-x", "integration");
-    let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
-    assert_success(&claimed);
-    let predecessor_id = claim_id(&claimed);
-    repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
-    let protected_tip = repo.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
-    let assert_kept = || {
-        let release = repo.run(&successor, &["release", &predecessor_id, "--json"]);
-        assert_reservation_open(&release);
-        assert_eq!(
-            json_output(&release)["payload"]["data"]["pending_paths"],
-            serde_json::json!(["shared.txt"])
-        );
-        let board = repo.board();
-        assert_eq!(
-            reservation_row(&board, &predecessor_id)["lifecycle"],
-            serde_json::json!({"stage": "outstanding", "protected_tip": &protected_tip})
-        );
-    };
-    assert_kept();
+    let repo = IntegrationRepository::from_recorded_template(RELEASED_PREDECESSOR);
+    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+    assert_release_from_successor_keeps(&repo, &predecessor);
 
-    repo.commit_file(&predecessor, "shared.txt", "later\n", "later A work");
-    assert_kept();
+    commit_later_predecessor_work(&repo);
+    assert_release_from_successor_keeps(&repo, &predecessor);
+}
 
-    repo.git_without_hooks(
-        &repo.integration,
-        &["merge", "--no-ff", "--no-edit", &protected_tip],
-    );
-    assert_kept();
+/// The target has only the protected tip, so the later commit keeps the reservation open until it
+/// lands too.
+#[test]
+fn a_release_from_another_worktree_keeps_a_predecessor_until_its_later_commit_lands() {
+    let repo = IntegrationRepository::from_recorded_template(PARTLY_LANDED_PREDECESSOR);
+    let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());
+    assert_release_from_successor_keeps(&repo, &predecessor);
 
     repo.merge_by_commit("early-a");
-    assert_success(&repo.run(&successor, &["release", &predecessor_id, "--json"]));
+    assert_success(&release_from_successor(&repo, &predecessor));
+}
+
+fn release_from_successor(
+    repo: &IntegrationRepository,
+    predecessor: &ReleasedPredecessor,
+) -> Output {
+    repo.run(
+        &repo.recorded_lane("early-x"),
+        &["release", &predecessor.reservation_id, "--json"],
+    )
+}
+
+#[track_caller]
+fn assert_release_from_successor_keeps(
+    repo: &IntegrationRepository,
+    predecessor: &ReleasedPredecessor,
+) {
+    let release = release_from_successor(repo, predecessor);
+    assert_reservation_open(&release);
+    assert_eq!(
+        json_output(&release)["payload"]["data"]["pending_paths"],
+        serde_json::json!(["shared.txt"])
+    );
+    let board = repo.board();
+    assert_eq!(
+        reservation_row(&board, &predecessor.reservation_id)["lifecycle"],
+        serde_json::json!({"stage": "outstanding", "protected_tip": &predecessor.protected_tip})
+    );
 }
 
 #[test]

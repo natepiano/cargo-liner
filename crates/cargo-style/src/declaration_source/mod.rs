@@ -36,7 +36,6 @@ use crate::finding_source::Utf8Source;
 use crate::name_sites;
 use crate::name_sites::BodyFacts;
 use crate::name_sites::NameSiteReading;
-use crate::name_sites::UnreadableBody;
 use crate::retained_reads::RetainedReads;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
@@ -192,10 +191,10 @@ impl DeclarationFile {
     }
 
     pub(crate) fn name_sites(&self, item: &DeclaredItem) -> &NameSiteReading {
-        self.item_index(item).map_or(
-            &NameSiteReading::Unreadable(UnreadableBody::Unreadable),
-            |index| &self.body_facts().sites[index],
-        )
+        self.item_index(item)
+            .map_or(&NameSiteReading::Unreadable, |index| {
+                &self.body_facts().sites[index]
+            })
     }
 
     pub(crate) fn body(&self, item: &DeclaredItem) -> &ItemBody {

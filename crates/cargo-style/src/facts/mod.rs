@@ -27,10 +27,6 @@ use crate::module_scan::ModuleScanReading;
 use crate::module_sites;
 use crate::module_sites::ModuleSiteReading;
 use crate::module_sites::ModuleSitesQuery;
-use crate::name_sites;
-use crate::name_sites::BodyFacts;
-use crate::name_sites::BodyTokens;
-use crate::name_sites::NameSiteReading;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
 use crate::support::digest_encoding;
@@ -73,8 +69,7 @@ enum FactValue<'a> {
     Names(Cow<'a, BTreeSet<String>>),
     Tokens(&'a [Token]),
     ModuleScan(&'a ModuleScan),
-    Declarations(DeclarationFacts<'a>),
-    NameSites(&'a [NameSiteReading]),
+    Declarations(&'a DeclaredFile),
     RustCode(&'a str),
 }
 
@@ -87,20 +82,11 @@ enum Unreadable {
     TokenSpans,
 }
 
-/// Declaration structure and the normalized offsets share one blob reading.
-#[derive(Serialize)]
-struct DeclarationFacts<'a> {
-    #[serde(flatten)]
-    file:        &'a DeclaredFile,
-    body_tokens: &'a BodyTokens,
-}
-
 /// The locale-independent facts of an object that Git supplied.
 pub(crate) struct FactBundle {
     text:         String,
     tokens:       Vec<Token>,
     declarations: DeclaredFile,
-    body:         BodyFacts,
     module_scan:  ModuleScanReading,
     lines:        usize,
     ascii_names:  BTreeSet<String>,
@@ -152,7 +138,6 @@ impl FactReading {
             let declarations = declarations::read_tokens(&tokens);
             FactBundle {
                 text: decoded,
-                body: name_sites::read_facts(&text, &declarations, &tokens),
                 module_scan: module_scan::read_tokens(&tokens),
                 lines: line_count(&text),
                 tokens,
@@ -251,11 +236,7 @@ impl FactBundle {
                     return Reading::Unreadable(Unreadable::TokenSpans);
                 },
             },
-            FactKind::Declarations => FactValue::Declarations(DeclarationFacts {
-                file:        &self.declarations,
-                body_tokens: &self.body.tokens,
-            }),
-            FactKind::NameSites => FactValue::NameSites(&self.body.sites),
+            FactKind::Declarations => FactValue::Declarations(&self.declarations),
         })
     }
 
