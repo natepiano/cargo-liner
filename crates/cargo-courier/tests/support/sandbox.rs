@@ -51,6 +51,7 @@ const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 /// The folder with the sockets of the session. The sandbox has an empty one.
 const SESSION_SOCKETS: &str = "/run/user";
 const SHELL: &str = "/bin/sh";
+const TEMPORARY: &str = "/tmp";
 /// Starts the program in the process of the shell. A temporary file has the ID of its process in
 /// its name, so only this process can put a link there before the program starts.
 const START: &str = r#"
@@ -159,6 +160,11 @@ impl Sandbox {
         };
         fs::create_dir(sandbox.machine.state())?;
         fs::create_dir(sandbox.temporary_folder())?;
+        if writable == Writable::StateAndTemporary
+            && let Ok(relative) = sandbox.machine.root().strip_prefix(TEMPORARY)
+        {
+            fs::create_dir_all(sandbox.temporary_folder().join(relative))?;
+        }
         fs::create_dir_all(sandbox.outside_folder().join("nested"))?;
         for file in [
             sandbox.outside_file(),
@@ -183,13 +189,15 @@ impl Sandbox {
         if writable == Writable::StateAndSockets {
             folders.push(machine.runtime().to_owned());
         }
-        let mut options: Vec<_> = folders
-            .iter()
-            .map(|folder| format!("--bind '{0}' '{0}'", folder.display()))
-            .collect();
+        let mut options = Vec::new();
         if writable == Writable::StateAndTemporary {
+            // The /tmp mount can hide the machine root. Restore it before the writable mounts.
             let folder = self.temporary_folder();
-            options.push(format!("--bind '{}' /tmp", folder.display()));
+            options.push(format!("--bind '{}' {TEMPORARY}", folder.display()));
+            options.push(format!("--ro-bind '{0}' '{0}'", machine.root().display()));
+        }
+        for folder in folders {
+            options.push(format!("--bind '{0}' '{0}'", folder.display()));
         }
         if Path::new(SESSION_SOCKETS).exists() {
             options.push(format!("--tmpfs {SESSION_SOCKETS}"));
