@@ -146,7 +146,7 @@
 **Spec:**
 - Move `crates/cargo-berth-test-support/src` to `crates/cargo-berth/tests/support/fixtures` with `git mv`, and its three `fixtures` files to `crates/cargo-berth/tests/fixtures`. `lib.rs` becomes `mod.rs`.
 - The three links to `child.rs`, `spawn_lock.rs` and `constants/child.rs` (List 5845 step 2b) go. In the unit-test build, the fixtures use the `git` modules of the crate and their one spawn lock. An integration root mounts the same product files with `#[path]` inside the package.
-- `src/main.rs` mounts the fixtures under `#[cfg(test)]`. Twenty integration roots mount them; `process_start_budget.rs` does not. One `dead_code` attribute and one `unused_imports` attribute at each mount kind cover partial use.
+- `src/main.rs` mounts the fixtures under `#[cfg(test)]`. Nineteen integration roots mount them. One `dead_code` attribute and one `unused_imports` attribute at each mount kind cover partial use.
 - Move the seven direct checks outside the tree that each root includes, so each registers once.
 - `git/command.rs` in the test build uses the local spawn observation. Keep the lock proof in `src/git/read.rs`.
 - In `.config/nextest.toml`, the scratch wrapper and the slow-timeout filter become `package(cargo-berth)`.
