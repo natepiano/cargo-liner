@@ -46,6 +46,7 @@ use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::output::ResolvePayload;
 use crate::reconcile;
+use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
 use crate::reservation;
 use crate::reservation::AbandonmentReason;
@@ -174,10 +175,23 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_alerts(reconciliation_report.alerts);
     }
-    let resolution = execute_resolution(
-        resolve_request,
-        &reconciliation_report.retention_maintenance,
-    );
+    let resolution = match &resolve_request.decision {
+        ResolveDecision::Reservation(ReservationRecoveryDecision::IntegratedAs(commit))
+            if settlement_as(&reconciliation_report, resolved_reservation_id, commit) =>
+        {
+            Ok(Enrollment::Enrolled(ResolvePayload::Released {
+                reservation_id:              resolved_reservation_id,
+                disposition:                 ReleaseDisposition::RewrittenIntegration(
+                    commit.clone(),
+                ),
+                session_mapping_publication: reconciliation_report.session_mapping_publication,
+            }))
+        },
+        _ => execute_resolution(
+            resolve_request,
+            &reconciliation_report.retention_maintenance,
+        ),
+    };
     if let Ok(Enrollment::Enrolled(resolve_payload)) = &resolution
         && !matches!(
             resolve_payload,
@@ -192,6 +206,21 @@ fn resolve_reservation(resolve_request: ResolveRequest) -> OutputEnvelope {
     resolution_output(resolution, resolved_reservation_id)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_alerts(reconciliation_report.alerts)
+}
+
+/// Only reconciliation in this call can satisfy the request before command validation.
+fn settlement_as(
+    report: &ReconciliationReport,
+    reservation: ReservationId,
+    commit: &RewrittenIntegrationTrunkCommit,
+) -> bool {
+    report.settlements.iter().any(|settlement| {
+        settlement.reservation_id == reservation
+            && matches!(
+                &settlement.disposition,
+                ReleaseDisposition::RewrittenIntegration(witness) if witness == commit
+            )
+    })
 }
 
 fn resolution_output(
@@ -453,7 +482,6 @@ fn execute_reservation_resolution(
     let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
-    let repository_root = worktree_context.repository_root();
     let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => berth_config,
         Enrollment::Unconfigured {
@@ -511,7 +539,7 @@ fn execute_reservation_resolution(
                     Err(error) => return CommittedActionValidation::Reject(error),
                 };
                 match recovery_operation(
-                    repository_root,
+                    &repository,
                     reservation,
                     resolve_request.reservation_id,
                     recovery_request,
@@ -765,7 +793,7 @@ fn validate_absent_holder_integration(
 }
 
 fn recovery_operation(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     reservation: &Reservation,
     reservation_id: ReservationId,
     recovery_request: ReservationRecoveryDecision,
@@ -782,7 +810,11 @@ fn recovery_operation(
 > {
     let recovery = match &recovery_request {
         ReservationRecoveryDecision::Rehome(reason) => {
-            validate_recreated_holder(repository_root, reservation, &current_worktree_root)?;
+            validate_recreated_holder(
+                repository.repository_root(),
+                reservation,
+                &current_worktree_root,
+            )?;
             WorktreeRecoveryAudit::RecreatedHolder {
                 why: reason.clone(),
             }
@@ -821,12 +853,9 @@ fn recovery_operation(
                 committed_action,
             ))
         },
-        ReservationRecoveryDecision::IntegratedAs(trunk_commit) => rewritten_integration_operation(
-            repository_root,
-            reservation,
-            reservation_id,
-            &trunk_commit,
-        ),
+        ReservationRecoveryDecision::IntegratedAs(trunk_commit) => {
+            rewritten_integration_operation(repository, reservation, reservation_id, &trunk_commit)
+        },
         ReservationRecoveryDecision::IntegratedAbsentHolder(evidence) => Ok((
             JournalOperation::IntegrateAbsentHolder {
                 reservation_id,
@@ -851,7 +880,7 @@ fn recovery_operation(
 
 /// Record an alternate integration witness only after checking the protected work.
 fn rewritten_integration_operation(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     reservation: &Reservation,
     reservation_id: ReservationId,
     trunk_commit: &RewrittenIntegrationTrunkCommit,
@@ -902,7 +931,7 @@ fn rewritten_integration_operation(
             let superseded = ReleaseDisposition::RewrittenIntegration(integration.target);
             if !matches!(
                 git::reachability(
-                    repository_root,
+                    repository.repository_root(),
                     &integration.work_head,
                     trunk_commit.as_ref()
                 )
@@ -933,12 +962,7 @@ fn rewritten_integration_operation(
             return Err(RecoveryRejection::CheckpointRequired);
         },
     };
-    verify_integration_commit_carries_work(
-        repository_root,
-        reservation,
-        &protected_tip,
-        trunk_commit,
-    )?;
+    verify_integration_commit_carries_work(repository, reservation, &protected_tip, trunk_commit)?;
     Ok((
         operation,
         ResolvePayloadSeed::Released {
@@ -1060,13 +1084,13 @@ const fn release_evidence_is_lost(
 /// Target reachability alone accepted any target commit, and a `RewrittenIntegration` witness is
 /// revalidated by ancestry alone afterwards, so a commit lacking the work would stand forever.
 fn verify_integration_commit_carries_work(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     reservation: &Reservation,
     protected_tip: &ProtectedReservationTip,
     commit: &RewrittenIntegrationTrunkCommit,
 ) -> Result<(), RecoveryRejection> {
     match reservation::integration_status(
-        repository_root,
+        repository.repository_root(),
         reservation.phase_start_head(),
         &reservation.landing_scopes(),
         protected_tip,
@@ -1078,9 +1102,9 @@ fn verify_integration_commit_carries_work(
         IntegrationEvidenceStatus::Integrated { .. } => Ok(()),
         IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten => {
             Err(RecoveryRejection::IntegrationCommitLacksWork {
-                reservation_id: reservation.id(),
-                commit:         commit.clone(),
-                protected_tip:  protected_tip.clone(),
+                retirement_advice: orphan_retirement_advice(repository, reservation),
+                commit:            commit.clone(),
+                protected_tip:     protected_tip.clone(),
             })
         },
         IntegrationEvidenceStatus::ObjectUnknown => {
@@ -1202,6 +1226,12 @@ impl ResolvePayloadSeed {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum OrphanRetirementAdvice {
+    Offered,
+    Withheld,
+}
+
 #[derive(Debug)]
 enum RecoveryRejection {
     UnknownReservation,
@@ -1237,9 +1267,9 @@ enum RecoveryRejection {
         basis:  IntegrationEvidenceReachabilityBasis,
     },
     IntegrationCommitLacksWork {
-        reservation_id: ReservationId,
-        commit:         RewrittenIntegrationTrunkCommit,
-        protected_tip:  ProtectedReservationTip,
+        retirement_advice: OrphanRetirementAdvice,
+        commit:            RewrittenIntegrationTrunkCommit,
+        protected_tip:     ProtectedReservationTip,
     },
     IntegrationCommitUncompared {
         commit:        RewrittenIntegrationTrunkCommit,
@@ -1411,13 +1441,12 @@ impl RecoveryRejection {
                 )
             },
             Self::IntegrationCommitLacksWork {
-                reservation_id,
+                retirement_advice,
                 commit,
                 protected_tip,
-            } => format!(
-                "the --integrated-as commit {} does not contain protected tip {protected_tip} or an equivalent of its scoped changes; name an integration target commit that carries this work, or run `cargo-berth resolve {reservation_id} --retire-orphan --why <reason>` when the work landed where git cannot match it",
-                commit.as_ref()
-            ),
+            } => {
+                integration_commit_guidance(reservation, commit, protected_tip, *retirement_advice)
+            },
             Self::IntegrationCommitUncompared {
                 commit,
                 protected_tip,
@@ -1433,6 +1462,50 @@ impl RecoveryRejection {
             },
             Self::EdgeReplay(error) => error.to_string(),
         }
+    }
+}
+
+fn orphan_retirement_advice(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+) -> OrphanRetirementAdvice {
+    if !matches!(
+        reservation.lifecycle(),
+        ReservationLifecycle::Outstanding { .. }
+    ) {
+        return OrphanRetirementAdvice::Offered;
+    }
+    if let Ok(registry) = WorktreeRegistry::read(repository)
+        && matches!(
+            registry.reservation_holder_presence(
+                repository.context().common_git_directory(),
+                reservation,
+            ),
+            ReservationHolderPresence::Absent
+        )
+    {
+        OrphanRetirementAdvice::Offered
+    } else {
+        OrphanRetirementAdvice::Withheld
+    }
+}
+
+fn integration_commit_guidance(
+    reservation: ReservationId,
+    commit: &RewrittenIntegrationTrunkCommit,
+    protected_tip: &ProtectedReservationTip,
+    retirement_advice: OrphanRetirementAdvice,
+) -> String {
+    let guidance = format!(
+        "The --integrated-as commit {} does not contain protected tip {protected_tip} or an equivalent of its scoped changes. Name an integration target commit that carries this work.",
+        commit.as_ref()
+    );
+    if matches!(retirement_advice, OrphanRetirementAdvice::Offered) {
+        format!(
+            "{guidance} If Git cannot match the integrated work, run `cargo-berth resolve {reservation} --retire-orphan --why <reason>`."
+        )
+    } else {
+        guidance
     }
 }
 

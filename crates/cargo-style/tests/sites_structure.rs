@@ -12,11 +12,11 @@ use std::collections::BTreeSet;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::fixture_tempdir;
 use parity::ExpectedSites;
 use parity::run_sites_parity;
 use rusqlite::Connection;
 use support::TestResult;
+use support::parity::test_process::private_directory;
 
 #[test]
 fn structure_sites_match_the_python_ledger() -> TestResult<()> {
@@ -36,7 +36,7 @@ fn type_and_trait_sites_follow_a_changed_tip() -> TestResult<()> {
 /// List every rule at each tip of the group with one state folder. The second pass reads the
 /// stored summaries.
 fn compare_changed_tip(group: &str, directory_prefix: &str) -> TestResult<()> {
-    let directory = fixture_tempdir(directory_prefix);
+    let directory = private_directory(directory_prefix);
     let root = directory.path();
     let state = root.join("state");
     let mut cases = parity::oracle_cases(root, group)?;

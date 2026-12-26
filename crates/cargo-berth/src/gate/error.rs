@@ -11,6 +11,7 @@ use crate::config::ConfigError;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::edge::ReadinessError;
 use crate::git::GitError;
+use crate::git::RetentionMaintenance;
 use crate::ids::ReservationId;
 use crate::ledger::FullRefName;
 use crate::ledger::IntegrationTarget;
@@ -27,7 +28,6 @@ pub(super) enum GateTransactionRejection {
     PermitReplay(ForcedIntegrationPermitReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidCanonicalWorktreeRoot(PathBuf),
-    ReservationNotEntering(ReservationId),
     NoHoldToForce(ReservationId),
     MissingConstraintFact(ReadinessError),
 }
@@ -45,7 +45,7 @@ pub(crate) enum GateError {
     Git(GitError),
     PermitReplay(ForcedIntegrationPermitReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    ReservationNotEntering(ReservationId),
+    ReservationNotEntering(ReservationId, RetentionMaintenance),
     NoHoldToForce(ReservationId),
     MissingConstraintFact(ReadinessError),
     HookReportedNoIssuingDirectory(PathBuf),
@@ -95,7 +95,7 @@ impl Display for GateError {
             Self::CoordinationIdentity(coordination_identity_rejection) => {
                 coordination_identity_rejection.fmt(formatter)
             },
-            Self::ReservationNotEntering(reservation_id) => write!(
+            Self::ReservationNotEntering(reservation_id, _) => write!(
                 formatter,
                 "reservation {reservation_id} is not newly reachable in the proposed target update"
             ),
@@ -143,9 +143,6 @@ impl From<GateTransactionRejection> for GateError {
             },
             GateTransactionRejection::InvalidCanonicalWorktreeRoot(path) => {
                 Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
-            },
-            GateTransactionRejection::ReservationNotEntering(reservation_id) => {
-                Self::ReservationNotEntering(reservation_id)
             },
             GateTransactionRejection::NoHoldToForce(reservation_id) => {
                 Self::NoHoldToForce(reservation_id)

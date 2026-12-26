@@ -1,8 +1,7 @@
 //! The route to a Codex conversation through the queue of its account.
 
 mod client;
-// macOS gives the arguments of another process through no safe call. So a standalone client is not
-// found there, and its thread has no proved owner.
+// Only Linux exposes the open files of a client through /proc.
 #[cfg(target_os = "linux")]
 mod client_process;
 mod codex_transport;
@@ -13,8 +12,23 @@ mod constants;
     reason = "tests should panic on unexpected values"
 )]
 mod fixture;
+mod history;
+mod receipt;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod receipt_tests;
 mod route;
 mod websocket;
 
 pub(super) use codex_transport::CodexTransport;
+pub(crate) use history::Content;
+pub(crate) use history::Event;
+pub(crate) use history::HistoryRecord;
+pub(crate) use history::Item;
+pub(crate) use history::TurnTrigger;
+pub(crate) use history::history_file;
+pub(super) use receipt::proves_read;
 pub(super) use route::CodexRoute;

@@ -2179,9 +2179,12 @@ impl From<UnprovedEndedWork> for CommitProof {
 ///
 /// Each file that one of these commits changed needs a proof. A file that a later commit removed or
 /// gave back its first content has none, because `commit` has no net change there. The other files
-/// are proved when a merge of `commit` changes nothing on `target`. When the target changed the
-/// same files after the landing, its history gives the proof, but only if the target did not undo a
-/// part of the change.
+/// are proved when a merge of `commit` changes nothing on `target`, even after a move.
+/// A path outside the change usually means that the merge followed a move. The move can hide a
+/// missing part, so that path prevents proof. `git::replayed_change` checks every original path.
+/// `prove_saved_work` needs only the files that the merge names.
+/// When the target changed the same files after the landing, its history gives the proof,
+/// but only if the target did not undo a part of the change.
 ///
 /// A merge can take each file from one of its parents. Git then lists no changed file, so only the
 /// merge into `target` shows a choice that the target does not have.
@@ -2231,10 +2234,17 @@ pub(crate) fn commit_proof_on(
         Ok(None) => return CommitProof::Proved,
         Err(_) => return CommitProof::Unavailable,
     };
+    if unmerged
+        .as_slice()
+        .iter()
+        .any(|file| !changed.as_slice().contains(file))
+    {
+        return CommitProof::Unproved;
+    }
     let start = ProtectedPhaseStartHead::from(base);
     // The target can have the change now or in its history. Both need a target that lacks no part,
     // so a missing part starts no search of the history.
-    match git::replayed_change(repository_root, start.as_ref(), commit, target, &unmerged) {
+    match git::replayed_change(repository_root, start.as_ref(), commit, target, &changed) {
         ReplayedChange::Contained => {},
         ReplayedChange::Missing => return CommitProof::Unproved,
         ReplayedChange::Unavailable => return CommitProof::Unavailable,

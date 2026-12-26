@@ -1,8 +1,10 @@
 //! The seam between the delivery rules and the routes to a conversation.
 
 pub(crate) mod claude;
-mod codex;
+pub(crate) mod codex;
+mod constants;
 mod error;
+mod receipt;
 mod route;
 mod submission;
 
@@ -26,3 +28,10 @@ pub(crate) use submission::SubmitResult;
 pub(crate) use submission::UncertainReason;
 use submission::cause;
 use submission::nothing_written;
+
+use crate::identity::NativeId;
+
+impl Destination {
+    /// The native conversation that the claim names.
+    pub(crate) const fn native_id(&self) -> &NativeId { &self.native_id }
+}

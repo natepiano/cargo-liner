@@ -89,6 +89,10 @@ pub(crate) enum DirectResult {
     Queued,
     /// The process still runs, and nothing shows the message.
     NoRecord,
+    /// The Codex queue accepted the message and keeps it after the process ends.
+    KeptInCodexQueue,
+    /// No reply proves that the Codex queue accepted the message.
+    CodexQueueUnknown,
     /// The check has no answer.
     CheckStopped(Cause),
 }

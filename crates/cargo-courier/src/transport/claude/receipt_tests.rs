@@ -29,6 +29,7 @@ use crate::shared_fixture;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
 use crate::transport::StopReason;
+use crate::transport::receipt::stopped;
 
 /// The records of an input that arrived while the conversation was at work.
 const BUSY: &str = include_str!("../../../tests/fixtures/claude_transcript/busy.jsonl");
@@ -380,7 +381,7 @@ fn a_stop_after_the_queue_row_gives_both_facts() {
             ),
             (ReceiptCheck::NotFound, ReceiptCheck::Stopped(reason)),
         ] {
-            assert_eq!(receipt::stopped(found, reason), expected);
+            assert_eq!(stopped(found, reason), expected);
         }
     }
 }

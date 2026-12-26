@@ -28,6 +28,7 @@ use crate::budget::Budget;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::identity::Checksum;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -57,6 +58,7 @@ use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::SECOND_MAILBOX;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::schedule::DeliveryNoticeState;
+use crate::mailbox::schedule::StoredSchedule;
 use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
@@ -368,6 +370,39 @@ fn a_prompt_moves_only_the_batch_of_its_mailbox() {
     machine.pass(&scene, &transport, prompt.plus(QUIET));
     let cleanup = cleanup_after(&scene, prompt.plus(QUIET));
     assert_eq!((transport.count(), wake(&scene)), (2, Some(cleanup)));
+}
+
+#[test]
+fn a_missing_recipient_keeps_the_hold_until_the_quiet_period_is_known() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    let at = delivery_tests::arrival().plus(Duration::from_mins(12));
+    scene
+        .mailbox
+        .hold_prompt(
+            "01900000-0000-7000-8000-000000000001",
+            "turn-1",
+            at,
+            &Checksum::of("Read the report."),
+            &mut tests::ample(),
+        )
+        .unwrap();
+    machine
+        .pass_for(
+            &scene,
+            PassRoute::OfClaims,
+            &|_, _| Ok(RecipientFacts::removed()),
+            None,
+            at,
+        )
+        .unwrap();
+    let stored = scene.mailbox.stored_schedule(&mut tests::ample()).unwrap();
+    let due = match stored {
+        StoredSchedule::Present(schedule) => schedule.delivery_due(QUIET),
+        StoredSchedule::Absent => None,
+    };
+    assert_eq!(due, Some(at.plus(QUIET)));
 }
 
 #[test]
@@ -1359,9 +1394,9 @@ fn an_alert_has_only_the_flushes_that_keep_it() {
     let machine = Machine::new();
     let settings = machine.mailbox().settings;
     let alerts = machine.failure_alerts(&settings, delivery_tests::arrival());
-    // The first alert also creates the mailbox of the owner, with four parents of its folders and
+    // The first alert also creates the mailbox of the owner, with five parents of its folders and
     // the content and the name of two files.
-    let creation = 4 + 2 * 2;
+    let creation = 5 + 2 * 2;
     // The content and the name of the schedule with the reservation, of the message, of the index
     // and of the last schedule.
     let store = 4 * 2;

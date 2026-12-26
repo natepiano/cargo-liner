@@ -5,15 +5,15 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_git_command;
-use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
 use support::output_with_input;
 use support::restore;
+use support::test_process;
+use support::test_process::private_directory;
 
 const LINT_OUTPUT: &[u8] = b"style-lint: clippy start\n  --> src/lib.rs:1:1\n\
     style-lint: clippy passed\nstyle-lint: rustfmt start\nstyle-lint: rustfmt passed\n";
@@ -22,7 +22,7 @@ const RULE: &str = "---\ntier: A\nmechanism: clippy\n---\n# Lint rule\n";
 
 #[test]
 fn prepares_records_for_the_checked_commit() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-lint-records-");
+    let directory = private_directory("cargo-style-lint-records-");
     let repo = directory.path().join("repo");
     let checkout = directory.path().join("lint-checkout");
     let global = directory.path().join("global-rules");
@@ -54,7 +54,7 @@ fn prepares_records_for_the_checked_commit() -> TestResult<()> {
         "repo":repo,"tip":"HEAD","rewritten":true,"status":0,"output":std::str::from_utf8(LINT_OUTPUT)?});
     let setup = json!({"operation":"repository_setup"});
     let output = output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .env("STYLE_HISTORY_NATE_STYLE_DIR", &global)
             .env("XDG_CONFIG_HOME", &config)
             .arg("ticket-work"),
@@ -109,22 +109,21 @@ fn assert_python_records(tip: &str, root: &Path, reply: &Value) -> TestResult<()
 }
 
 fn git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = fixture_git_command()
-        .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "user.name=Lint Fixture",
-            "-c",
-            "user.email=lint@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(arguments)
-        .output()?;
+    let output = test_process::output(
+        test_process::git_command()
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Lint Fixture",
+                "-c",
+                "user.email=lint@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(arguments),
+    )?;
     assert!(
         output.status.success(),
         "git {arguments:?}: {}",

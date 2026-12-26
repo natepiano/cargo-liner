@@ -8,6 +8,7 @@ use serde::Serialize;
 use super::claude;
 use super::claude::ClaudeRoute;
 use super::claude::ClaudeTransport;
+use super::codex;
 use super::codex::CodexRoute;
 use super::codex::CodexTransport;
 use super::error::RouteError;
@@ -115,6 +116,9 @@ impl Destination {
         Self { native_id, owner }
     }
 
+    /// The agent program of the recipient.
+    pub(crate) const fn family(&self) -> Family { self.native_id.family() }
+
     /// Whether `record`, one native record of an agent program, proves that this conversation read
     /// `text`.
     pub(crate) fn proves_read(&self, record: &[u8], text: &str) -> bool {
@@ -122,8 +126,7 @@ impl Destination {
             NativeId::Claude(session) => {
                 claude::proves_read(record, session, &claude::expected_text(text))
             },
-            // No check knows the records of this family.
-            NativeId::Codex(_) => false,
+            NativeId::Codex(thread) => codex::proves_read(record, thread, text),
         }
     }
 }
@@ -258,6 +261,11 @@ mod tests {
             "thread": native_id,
             "staff_id": "s0a1b2c3d4e5",
             "home": "/a",
+            "cursor": {
+                "path": "/a/history.jsonl",
+                "identity": { "device": 1, "inode": 2 },
+                "position": "start_of_file",
+            },
             "server": { "pid": 7, "start": "a" },
             "owner": { "kind": "daemon" },
             "courier": {

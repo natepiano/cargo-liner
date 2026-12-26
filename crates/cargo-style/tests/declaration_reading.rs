@@ -6,10 +6,9 @@ mod ticket_proofs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
@@ -17,6 +16,7 @@ use serde_json::Value;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process::private_directory;
 
 const READING_FIELDS: [&str; 3] = ["declaration", "site_evidence", "approvals"];
 /// The oracle's fixtures, in the order a sorted map holds them.
@@ -31,7 +31,7 @@ struct ReadingCase {
 
 #[test]
 fn declaration_reading_matches_python() -> TestResult<()> {
-    let temporary = fixture_tempdir("cargo-style-declaration-reading-");
+    let temporary = private_directory("cargo-style-declaration-reading-");
     let root = temporary.path();
     let oracle = oracle_replies(root)?;
     assert_eq!(
@@ -68,7 +68,7 @@ fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult
     const FINDING: &str = "0000000000000001";
     const AFTER: &str = "Rename quotas.rs to github.rs. Update the module declaration and re-exports in rate_limit/mod.rs.";
 
-    let fixture = fixture_tempdir("cargo-style-missing-rename-source-");
+    let fixture = private_directory("cargo-style-missing-rename-source-");
     let root = fixture.path();
     let repo = root.join("repo");
     std::fs::create_dir_all(repo.join("src/rate_limit"))?;
@@ -189,7 +189,7 @@ fn approvals_reject_a_repeated_decision() -> TestResult<()> {
         (r#"{"a.md": "approved", "a.md": "declined"}"#, "a.md"),
         (r#"{"a.md": "approved", "./a.md": "approved"}"#, "a.md"),
     ] {
-        let temporary = fixture_tempdir("cargo-style-approvals-repeated-");
+        let temporary = private_directory("cargo-style-approvals-repeated-");
         let root = temporary.path();
         std::fs::write(
             root.join("approvals.json"),
@@ -209,10 +209,10 @@ fn approvals_reject_a_repeated_decision() -> TestResult<()> {
 
 #[test]
 fn approvals_need_rules() -> TestResult<()> {
-    let temporary = fixture_tempdir("cargo-style-approvals-usage-");
+    let temporary = private_directory("cargo-style-approvals-usage-");
     let root = temporary.path();
     let output = output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .arg("finding")
             .arg("--repo")
             .arg(root)
@@ -269,7 +269,7 @@ fn finding(root: &Path, ids: &[&str]) -> TestResult<Output> {
 }
 
 fn finding_with(root: &Path, ids: &[&str], approvals: Approvals) -> TestResult<Output> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")

@@ -4,12 +4,10 @@
 
 use std::cmp::Reverse;
 use std::fs;
-use std::fs::DirBuilder;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Write;
-use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -45,7 +43,6 @@ use super::pending::PendingError;
 use super::record::RecordError;
 use super::support;
 use crate::config::Settings;
-use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::DeliveryId;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -236,7 +233,7 @@ enum LogError {
     Io(#[from] io::Error),
     #[error("a log event has no JSON form")]
     Form(#[from] Error),
-    #[error("a log file cannot be examined")]
+    #[error("the folder or a file of the log cannot be used")]
     File(#[from] DurableError),
     #[error("`{0}` has the name of a log file and is no file")]
     OtherEntry(PathBuf),
@@ -361,14 +358,11 @@ pub(crate) fn append_repair<E>(
 
 /// Does `work` in the folder of the log with the lock of the log. A link in the place of the folder
 /// is an error, so no removal leaves the state root. The log can be lost after a stop of the
-/// machine, so its folder and its files get no flush.
+/// machine, so its folder and its files get no flush. The path of the state root gets one, because
+/// each mailbox needs it.
 fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Result<(), LogError> {
     let folder = root.join(LOG_FOLDER);
-    durable::require_folders(root, &folder)?;
-    DirBuilder::new()
-        .recursive(true)
-        .mode(PRIVATE_FOLDER_MODE)
-        .create(&folder)?;
+    durable::create_unflushed_folder_below(root, &folder)?;
     // A unit test can hold the log lock until this call returns.
     let wait = if cfg!(test) {
         Duration::ZERO

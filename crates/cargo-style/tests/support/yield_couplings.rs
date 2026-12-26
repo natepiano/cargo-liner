@@ -1,16 +1,16 @@
 //! Compare the ticket read with the proposal yield cases in `test_style_ledger_tickets.py`.
 
 use std::fs;
+use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use serde_json::json;
 
+use super::TestResult;
 use super::fixture_ledger;
 use super::git_command;
-use super::process;
-use super::process::TestResult;
 use super::successful;
+use super::test_process;
+use super::test_process::TestProcess;
 
 type Finding = (&'static str, &'static str, &'static str);
 const KEPT: Finding = (
@@ -32,7 +32,7 @@ fn check(
     files: &[(&str, &str)],
     expected: &[&str],
 ) -> TestResult<()> {
-    let root = fixture_tempdir("yield-couplings-");
+    let root = test_process::private_directory("yield-couplings-");
     let repo = root.path();
     git_command::git_input(repo, &["init", "-q"], b"")?;
     fs::write(
@@ -89,7 +89,7 @@ fn check(
             [id, path, kind, after],
         )?;
     }
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .args(["ticket", "yield-path", "--repo"])
         .arg(repo)
@@ -97,7 +97,8 @@ fn check(
         .arg(database);
     let mut request =
         json!({"operation":"yield_couplings","commit":commit,"kept":["kept"],"freed":["freed"]});
-    let output = process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+    let output =
+        TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
     assert_eq!(successful(&output)?, json!(expected), "{files:?}");
     if expected.is_empty() {
         let original =
@@ -109,14 +110,14 @@ fn check(
         )?;
         git_command::git_input(repo, &["replace", &original, &replacement], b"")?;
         let changed =
-            process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+            TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
         assert_eq!(
             successful(&changed)?,
             json!(["crates/alpha/src/b.rs names a, a module that kept renames"])
         );
         request["commit"] = json!("missing-revision");
         let failed =
-            process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
+            TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?;
         assert!(!failed.status.success());
     }
     Ok(())
@@ -546,7 +547,7 @@ fn glob_inside_macro() -> TestResult<()> {
 #[test]
 fn independent_edit_paths_and_blocked_needs() -> TestResult<()> {
     for blocked in [false, true] {
-        let root = fixture_tempdir("yield-needs-");
+        let root = test_process::private_directory("yield-needs-");
         let path = root.path().join("db");
         let db = super::edit_fixture(&path)?;
         let mut request = super::edit(&json!({"action":"yield-findings","named":["finding"],
@@ -577,7 +578,7 @@ fn independent_edit_paths_and_blocked_needs() -> TestResult<()> {
 
 #[test]
 fn changed_need_and_new_reference_prevent_release() -> TestResult<()> {
-    let root = fixture_tempdir("yield-change-");
+    let root = test_process::private_directory("yield-change-");
     let path = root.path().join("db");
     let db = super::edit_fixture(&path)?;
     let mut request = super::edit(&json!({"action":"yield-findings","named":["finding"],

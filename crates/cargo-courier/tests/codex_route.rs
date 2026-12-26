@@ -26,6 +26,7 @@ use std::process::Stdio;
 use codex_server::Behavior;
 use codex_server::CodexServer;
 use codex_server::QUEUE_ADD;
+use jiff::Timestamp;
 use machine::BUILDER;
 use machine::SYSTEMD_RUN;
 use serde_json::Value;
@@ -47,6 +48,7 @@ const SENDER_THREAD: &str = "00000000-0000-4000-8000-00000000000a";
 /// A machine on which builder and courier are Codex conversations of one account.
 struct Scene {
     machine: TemporaryMachine,
+    history: PathBuf,
     /// The thread of builder. Each scene has its own one, because the program looks for clients in
     /// all processes of the user, also in those of the other tests.
     thread:  String,
@@ -55,9 +57,27 @@ struct Scene {
 impl Scene {
     fn new() -> io::Result<Self> {
         let machine = recorded_machine::new(PROGRAM, CODEX_ON)?;
+        let thread = Uuid::now_v7();
+        let (seconds, _) = thread
+            .get_timestamp()
+            .ok_or(io::ErrorKind::InvalidData)?
+            .to_unix();
+        let time = Timestamp::from_second(i64::try_from(seconds).map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        let folder = machine
+            .runtime()
+            .join(".codex/sessions")
+            .join(time.strftime("%Y/%m/%d").to_string());
+        fs::create_dir_all(&folder)?;
+        let history = folder.join(format!(
+            "rollout-{}-{thread}.jsonl",
+            time.strftime("%FT%H-%M-%S")
+        ));
+        fs::write(&history, b"")?;
         let scene = Self {
             machine,
-            thread: Uuid::now_v7().to_string(),
+            history,
+            thread: thread.to_string(),
         };
         fs::create_dir_all(scene.home().join(CONTROL_FOLDER))?;
         staff_record::change_staff(&scene.machine, |staff| {
@@ -93,7 +113,11 @@ impl Scene {
 
     /// Starts a server that has no thread.
     fn empty_server(&self) -> io::Result<CodexServer> {
-        CodexServer::start(&self.socket(), Behavior::Queue, &[])
+        CodexServer::start(
+            &self.socket(),
+            Behavior::Complete(self.history.clone()),
+            &[],
+        )
     }
 
     /// The one delivery record of builder.
@@ -151,10 +175,26 @@ fn assert_one_request(scene: &Scene, server: &CodexServer) -> String {
 #[test]
 fn one_message_gives_one_queue_request() -> io::Result<()> {
     let scene = Scene::new()?;
-    let server = scene.owner(Behavior::Queue)?;
+    let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
     let output = scene.send()?;
     assert_outcome(&output, "SENT: ", 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("SEND_STATE: confirmed\n"), "{stdout}");
+    assert_one_request(&scene, &server);
+    Ok(())
+}
+
+#[test]
+fn a_queue_reply_without_a_read_keeps_the_direct_record() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::Queue(scene.history.clone()))?;
+    let output = scene.send()?;
+    assert_outcome(&output, "SENT: ", 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.lines().next(),
+        Some("SENT: the Codex queue of the conversation has the message and keeps it")
+    );
     assert!(stdout.contains("SEND_STATE: submitted\n"), "{stdout}");
     let delivery = assert_one_request(&scene, &server);
 
@@ -196,10 +236,26 @@ fn a_refused_connection_gets_no_request() -> io::Result<()> {
 }
 
 #[test]
+fn a_codex_address_uses_the_account_of_its_current_member() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
+    let output = scene.send_to(&format!("codex:{}", scene.thread))?;
+    assert_outcome(&output, "SENT: ", 0);
+    assert_one_request(&scene, &server);
+    Ok(())
+}
+
+#[test]
 fn a_conversation_with_no_known_account_gets_no_request() -> io::Result<()> {
     let scene = Scene::new()?;
-    let server = scene.owner(Behavior::Queue)?;
-    // An address of a conversation names no staff member, and so no account.
+    let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
+    staff_record::change_staff(&scene.machine, |staff| {
+        for row in staff["rows"].as_array_mut().into_iter().flatten() {
+            if row["name"] == "builder" {
+                row["current_session"] = json!("");
+            }
+        }
+    })?;
     let output = scene.send_to(&format!("codex:{}", scene.thread))?;
     assert_outcome(
         &output,
@@ -227,7 +283,7 @@ fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Res
     drop(server);
     fs::remove_file(scene.socket())?;
 
-    let server = scene.owner(Behavior::Queue)?;
+    let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
     assert_outcome(&scene.send()?, "SENT: ", 0);
     assert_one_request(&scene, &server);
     Ok(())
@@ -250,17 +306,23 @@ fn a_refused_request_is_a_failure() -> io::Result<()> {
 fn a_request_without_a_readable_reply_is_uncertain() -> io::Result<()> {
     for behavior in [Behavior::CloseAfterRequest, Behavior::DeclareLargeReply] {
         let scene = Scene::new()?;
-        let server = scene.owner(behavior)?;
+        let server = scene.owner(behavior(scene.history.clone()))?;
         assert_outcome(&scene.send()?, "PENDING: ", 5);
         assert_one_request(&scene, &server);
     }
     Ok(())
 }
 
-#[test]
-fn stored_mail_with_an_unknown_reply_is_not_submitted_again() -> io::Result<()> {
+struct StoredMail {
+    scene:  Scene,
+    server: CodexServer,
+    record: PathBuf,
+    claim:  Value,
+}
+
+fn stored_mail_with_an_unknown_reply() -> io::Result<StoredMail> {
     let scene = Scene::new()?;
-    let server = scene.owner(Behavior::CloseAfterRequest)?;
+    let server = scene.owner(Behavior::CloseAfterRequest(scene.history.clone()))?;
     // A sender with no conversation has no family, so its message is stored.
     let words = [
         "send", "--from", "tester", "--to", "builder", "--urgent", "--text", BODY,
@@ -273,11 +335,57 @@ fn stored_mail_with_an_unknown_reply_is_not_submitted_again() -> io::Result<()> 
     let mut claim: Value = serde_json::from_slice(&fs::read(&record)?)?;
     assert_eq!(claim["state"], "submitting");
     claim["submitted_at"] = json!("2026-01-01T00:00:00Z");
-    let claim = claim.to_string();
-    fs::write(&record, &claim)?;
+    fs::write(&record, claim.to_string())?;
+    Ok(StoredMail {
+        scene,
+        server,
+        record,
+        claim,
+    })
+}
+
+#[test]
+fn stored_mail_with_an_unknown_reply_is_not_submitted_again() -> io::Result<()> {
+    let StoredMail {
+        scene,
+        server,
+        record,
+        claim,
+    } = stored_mail_with_an_unknown_reply()?;
     scene.machine.run(&["wake", "--mailbox", BUILDER], b"")?;
     // The pass did the check.
-    assert_ne!(fs::read_to_string(&record).ok(), Some(claim));
+    assert_ne!(fs::read_to_string(&record).ok(), Some(claim.to_string()));
+    let uncertain: Value = serde_json::from_slice(&fs::read(&record)?)?;
+    assert_eq!(uncertain["state"], "uncertain");
+    let delivery = assert_one_request(&scene, &server);
+    assert_eq!(uncertain["delivery"], delivery);
+    Ok(())
+}
+
+#[test]
+fn a_later_check_confirms_stored_mail_with_an_unknown_reply() -> io::Result<()> {
+    let StoredMail {
+        scene,
+        server,
+        record,
+        claim,
+    } = stored_mail_with_an_unknown_reply()?;
+
+    fs::rename(scene.history.with_extension("original"), &scene.history)?;
+    codex_server::append_input(&scene.history, &server.received(QUEUE_ADD)[0])?;
+    let output = scene.machine.run(&["wake", "--mailbox", BUILDER], b"")?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(!record.try_exists()?);
+    assert_eq!(scene.machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    let receipts = scene.machine.mailbox(BUILDER).join("receipts/urgent");
+    let mut entries = Vec::new();
+    for file in fs::read_dir(receipts)? {
+        let page: Value = serde_json::from_slice(&fs::read(file?.path())?)?;
+        entries.extend(page["entries"].as_array().into_iter().flatten().cloned());
+    }
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["id"], claim["messages"][0]);
+    assert_eq!(entries[0]["result"], "confirmed");
     assert_one_request(&scene, &server);
     Ok(())
 }
@@ -286,34 +394,80 @@ fn stored_mail_with_an_unknown_reply_is_not_submitted_again() -> io::Result<()> 
 #[cfg(target_os = "linux")]
 mod standalone_client {
     use std::io;
+    use std::io::Read;
+    use std::io::Write;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixStream;
     use std::process::Child;
     use std::process::Command;
     use std::process::Stdio;
 
     use serde_json::Value;
+    use uuid::Uuid;
 
     use super::Behavior;
+    use super::CodexServer;
+    use super::NO_SERVER;
     use super::QUEUE_ADD;
     use super::Scene;
+
+    const CLIENT: &str = r#"
+        set -e
+        while read -r action; do
+            case "$action" in
+                ready) ;;
+                write) exec 3>>"$HISTORY" ;;
+                read) exec 3<"$HISTORY" ;;
+                change) exec 3>&-; exec 3>>"$OTHER" ;;
+                both) exec 3>>"$HISTORY" 4>>"$OTHER" ;;
+                *) exit 1 ;;
+            esac
+            printf '.'
+        done
+    "#;
 
     /// The drop ends the client.
     struct StandaloneClient {
         process: Child,
+        control: UnixStream,
     }
 
     impl StandaloneClient {
-        /// Starts a client that runs the thread of builder without the server.
-        fn start(scene: &Scene) -> io::Result<Self> {
+        fn start(scene: &Scene) -> io::Result<Self> { Self::with_arguments(scene, &[]) }
+
+        fn with_arguments(scene: &Scene, arguments: &[&str]) -> io::Result<Self> {
             let program = scene.machine.runtime().join("codex");
-            symlink("/bin/sh", &program)?;
+            if !program.try_exists()? {
+                symlink("/bin/sh", &program)?;
+            }
+            let other = scene
+                .history
+                .with_file_name(format!("rollout-other-{}.jsonl", Uuid::now_v7()));
+            let (control, shell) = UnixStream::pair()?;
             let process = Command::new(program)
-                .args(["-c", "read -r line", "resume", &scene.thread, "--no-daemon"])
+                .args(["-c", CLIENT])
+                .args(arguments)
                 .env_clear()
                 .env("CODEX_HOME", scene.home())
-                .stdin(Stdio::piped())
+                .env("HISTORY", &scene.history)
+                .env("OTHER", other)
+                .stdin(Stdio::from(OwnedFd::from(shell.try_clone()?)))
+                .stdout(Stdio::from(OwnedFd::from(shell)))
                 .spawn()?;
-            Ok(Self { process })
+            let client = Self { process, control };
+            client.command("ready")?;
+            Ok(client)
+        }
+
+        /// The shell replies only after the file change.
+        fn command(&self, action: &str) -> io::Result<()> {
+            let mut control = &self.control;
+            writeln!(control, "{action}")?;
+            let mut reply = [0];
+            control.read_exact(&mut reply)?;
+            assert_eq!(reply, *b".");
+            Ok(())
         }
     }
 
@@ -328,7 +482,8 @@ mod standalone_client {
     fn a_client_without_the_server_gets_its_message_from_the_queue() -> io::Result<()> {
         let scene = Scene::new()?;
         let server = scene.empty_server()?;
-        let _client = StandaloneClient::start(&scene)?;
+        let client = StandaloneClient::start(&scene)?;
+        client.command("write")?;
         super::assert_outcome(&scene.send()?, "SENT: ", 0);
         super::assert_one_request(&scene, &server);
         Ok(())
@@ -337,13 +492,92 @@ mod standalone_client {
     #[test]
     fn a_thread_with_two_owners_gets_no_request() -> io::Result<()> {
         let scene = Scene::new()?;
-        let server = scene.owner(Behavior::Queue)?;
-        let _client = StandaloneClient::start(&scene)?;
+        let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
+        let client = StandaloneClient::start(&scene)?;
+        client.command("write")?;
         super::assert_outcome(
             &scene.send()?,
             "FAILED: more than one server can own the conversation",
             3,
         );
+        assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn another_app_server_with_the_history_gets_no_request() -> io::Result<()> {
+        for action in ["write", "both"] {
+            let scene = Scene::new()?;
+            let server = if action == "both" {
+                scene.owner(Behavior::Complete(scene.history.clone()))?
+            } else {
+                scene.empty_server()?
+            };
+            let other = StandaloneClient::with_arguments(&scene, &["app-server"])?;
+            other.command(action)?;
+            super::assert_outcome(
+                &scene.send()?,
+                "FAILED: more than one server can own the conversation",
+                3,
+            );
+            assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn two_clients_of_the_same_thread_get_no_request() -> io::Result<()> {
+        let scene = Scene::new()?;
+        let server = scene.empty_server()?;
+        let first = StandaloneClient::start(&scene)?;
+        let second = StandaloneClient::start(&scene)?;
+        first.command("write")?;
+        second.command("write")?;
+        super::assert_outcome(
+            &scene.send()?,
+            "FAILED: more than one server can own the conversation",
+            3,
+        );
+        assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_open_history_for_writing_proves_a_client() -> io::Result<()> {
+        for actions in [&[][..], &["read"], &["both"], &["write", "change"]] {
+            let scene = Scene::new()?;
+            let server = scene.empty_server()?;
+            let client = StandaloneClient::start(&scene)?;
+            for action in actions {
+                client.command(action)?;
+            }
+            super::assert_outcome(&scene.send()?, NO_SERVER, 3);
+            assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ended_client_gets_no_request() -> io::Result<()> {
+        let scene = Scene::new()?;
+        let server = scene.empty_server()?;
+        let client = StandaloneClient::start(&scene)?;
+        client.command("write")?;
+        drop(client);
+        super::assert_outcome(&scene.send()?, NO_SERVER, 3);
+        assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_that_changes_threads_after_the_proof_gets_no_request() -> io::Result<()> {
+        let scene = Scene::new()?;
+        let client = StandaloneClient::start(&scene)?;
+        client.command("write")?;
+        let change = Behavior::SwitchThread(Box::new(move || client.command("change")));
+        let server = CodexServer::start(&scene.socket(), change, &[])?;
+        super::assert_outcome(&scene.send()?, NO_SERVER, 3);
+        assert_eq!(server.received("initialize").len(), 2);
         assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
         Ok(())
     }

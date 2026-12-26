@@ -422,6 +422,86 @@ fn each_result_of_the_last_check_gives_its_text_one_time() {
     }
 }
 
+fn codex_route() -> ProvenRoute {
+    serde_json::from_str(include_str!(
+        "../../tests/fixtures/codex_history/route.json"
+    ))
+    .unwrap()
+}
+
+fn assert_codex_notice(queue_row: QueueRow, last: Answer, text: &str) {
+    let direct = Direct::new(&[NOT_FOUND, NOT_FOUND, NOT_FOUND, last]);
+    let Office { machine, scene } = &direct.office;
+    let destination: Destination = serde_json::from_value(json!({
+        "native_id": "codex:01900000-0000-7000-8000-000000000001",
+        "owner": { "kind": "staff", "staff_id": "s00000000001" },
+    }))
+    .unwrap();
+    let delivery = DeliveryId::new();
+    let text_sent = format!("{}\n\nDelivery ID: {delivery}", direct.message.body);
+    let mail = UnprovenMail {
+        message: &direct.message,
+        destination: &destination,
+        submission: &Submission {
+            delivery,
+            checksum: Checksum::of(&text_sent),
+            text: text_sent,
+        },
+        route: codex_route(),
+        queue_row,
+        submitted_at: delivery_tests::due(),
+        read_bytes_left: BYTES,
+    };
+    direct::keep(
+        machine.fixture.root(),
+        &mail,
+        delivery_tests::after(STORED),
+        &machine.timers,
+        tests::ample().deadline,
+        &scene.settings,
+    )
+    .unwrap();
+    direct.end_checks();
+    assert_eq!(direct.office.counts(), [1, 0, 0]);
+    assert_eq!(
+        direct.office.one_notice(SESSION),
+        format!("{} {text}", direct.head("15 minutes"))
+    );
+}
+
+#[test]
+fn a_codex_queue_reply_tells_the_sender_to_avoid_a_second_copy() {
+    assert_codex_notice(
+        QueueRow::Seen,
+        NOT_FOUND,
+        "The Codex queue of that conversation accepted the message and keeps it, also when the \
+         process ends. It can still arrive. Do not send it again.",
+    );
+}
+
+#[test]
+fn no_codex_queue_reply_tells_the_sender_to_ask_the_recipient() {
+    assert_codex_notice(
+        QueueRow::NotSeen,
+        NOT_FOUND,
+        "Nothing shows that the Codex queue of that conversation has the message. It can still \
+         arrive. Ask the recipient before you send it again.",
+    );
+}
+
+#[test]
+fn a_stopped_codex_check_reports_the_cause_even_after_a_queue_reply() {
+    assert_codex_notice(
+        QueueRow::Seen,
+        Answer::Check(ReceiptCheck::Stopped(StopReason::Truncated)),
+        &format!(
+            "The last check did not end: {}. The result is not known. Ask the recipient before \
+             you send it again.",
+            StopReason::Truncated
+        ),
+    );
+}
+
 #[test]
 fn a_record_with_no_bytes_left_ends_at_its_first_check() {
     let direct = Direct::new(&[Answer::Check(ReceiptCheck::Confirmed)]);

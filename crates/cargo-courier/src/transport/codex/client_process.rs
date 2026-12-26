@@ -2,115 +2,177 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use super::constants::APP_SERVER;
 use super::constants::CODEX_HOME;
-use super::constants::CONFIGURATION_OPTIONS;
 use super::constants::DEFAULT_HOME;
-use super::constants::NO_DAEMON;
+use super::constants::HISTORY_PREFIX;
+use super::constants::HISTORY_SUFFIX;
 use super::constants::PROGRAM_NAME;
-use super::constants::RESUME;
+use super::constants::SESSIONS;
+use super::constants::THREAD_LENGTH;
 use super::constants::USER_HOME;
+use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
+use crate::identity;
 use crate::process;
 use crate::process::Pid;
 use crate::process::ProcessError;
 use crate::process::ProcessIdentity;
 use crate::transport::RouteError;
 
-/// How a client gets to its thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ClientKind {
-    /// It shows a thread of the server of its account.
-    Daemon,
-    /// It runs the thread itself, and it takes messages from the queue of its account.
-    Standalone,
+/// The histories that a program has open for writing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenHistory {
+    None,
+    OfThread,
+    Other,
+    Both,
 }
 
-/// A program that opened one thread.
+/// The role of a program that can own the thread.
+enum HistoryWriter {
+    None,
+    Client(ClientProcess),
+    AppServer,
+}
+
 struct ClientProcess {
     process: ProcessIdentity,
-    home:    PathBuf,
-    kind:    ClientKind,
+    account: PathBuf,
 }
 
-/// Finds each client in the account `home` that runs `thread` itself. A client that opened the
-/// thread in another account is an error, because that account has another queue.
-///
-/// Only the command line names the thread. So this does not find a client that started a new thread
-/// or opened it by a name. A client that changed to another thread later still counts for the first
-/// one, and then only the receipt check shows that nobody reads the message.
+/// Finds clients that write only this history. The connected server can also write it.
+/// Another writer with an exact `app-server` argument counts as a competing owner.
+/// The search reads only the start of the command line that `process::arguments` gives. It can miss
+/// a later argument.
 pub(super) fn standalone(
-    thread: &str,
+    history: &Cursor,
     home: &Path,
+    server: Pid,
     budget: &mut Budget,
 ) -> Result<Vec<ProcessIdentity>, RouteError> {
-    let mut processes = Vec::new();
+    let sessions = match fs::canonicalize(home.join(SESSIONS)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result?,
+    };
+    let mut clients = Vec::new();
     for pid in process::named(PROGRAM_NAME, budget)? {
-        match client(pid, thread, budget) {
-            Ok(Some(client)) => {
-                if !is_same_folder(&client.home, home)? {
+        if pid == server {
+            continue;
+        }
+        match client(pid, history, &sessions, budget) {
+            Ok(HistoryWriter::Client(ClientProcess { process, account })) => {
+                if !is_same_folder(&account, home)? {
                     return Err(RouteError::SeveralOwners);
                 }
-                if client.kind == ClientKind::Standalone {
-                    processes.push(client.process);
-                }
+                clients.push(process);
             },
-            // The program ended, and another user can have its ID now.
-            Ok(None) | Err(ProcessError::Gone(_) | ProcessError::OtherUser(_)) => {},
+            Ok(HistoryWriter::AppServer) => return Err(RouteError::SeveralOwners),
+            // Another user can have the ID of a process that ended.
+            Ok(HistoryWriter::None) | Err(ProcessError::Gone(_) | ProcessError::OtherUser(_)) => {},
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(processes)
+    Ok(clients)
 }
 
 fn client(
     pid: Pid,
-    thread: &str,
+    history: &Cursor,
+    sessions: &Path,
     budget: &mut Budget,
-) -> Result<Option<ClientProcess>, ProcessError> {
-    // The start comes first, so a new process with this ID later has another start.
-    let start = process::process_start(pid, budget)?;
-    let Some(kind) = kind(&process::arguments(pid, budget)?, thread) else {
-        return Ok(None);
+) -> Result<HistoryWriter, ProcessError> {
+    let process = ProcessIdentity {
+        pid,
+        start: process::process_start(pid, budget)?,
     };
+    let open = has_thread(&process, history, sessions, budget)?;
+    if matches!(open, OpenHistory::None | OpenHistory::Other) {
+        return Ok(HistoryWriter::None);
+    }
+    let arguments = process::arguments(pid, budget)?;
+    if arguments.iter().any(|argument| argument == APP_SERVER) {
+        return Ok(HistoryWriter::AppServer);
+    }
+    if open == OpenHistory::Both {
+        return Ok(HistoryWriter::None);
+    }
     let mut variables = HomeVariables::default();
     process::visit_environment(pid, budget, |variable| variables.visit(variable))?;
-    Ok(Some(ClientProcess {
-        process: ProcessIdentity { pid, start },
-        home: variables
-            .account_home()
-            .ok_or(ProcessError::Malformed(pid))?,
-        kind,
-    }))
+    // The environment of a process that ends is empty or cut.
+    process::executable(pid)?;
+    let account = variables
+        .account_home()
+        .ok_or(ProcessError::Malformed(pid))?;
+    Ok(HistoryWriter::Client(ClientProcess { process, account }))
 }
 
-/// The kind of the client when its arguments open `thread`.
-///
-/// A client with a configuration option can run without the server. When the server has the thread
-/// too, `route::find_owner` then refuses the two owners. An option after a prompt that is longer
-/// than the read of `process::arguments` is not seen.
-fn kind(arguments: &[Vec<u8>], thread: &str) -> Option<ClientKind> {
-    arguments
-        .iter()
-        .skip_while(|argument| *argument != RESUME.as_bytes())
-        .any(|argument| argument == thread.as_bytes())
-        .then(|| {
-            let is_standalone = arguments.iter().any(|argument| {
-                argument == NO_DAEMON.as_bytes()
-                    || CONFIGURATION_OPTIONS
-                        .iter()
-                        .any(|option| argument.starts_with(option.as_bytes()))
-            });
-            if is_standalone {
-                ClientKind::Standalone
-            } else {
-                ClientKind::Daemon
-            }
-        })
+/// A client can change threads between the proof and the write.
+pub(super) fn require_thread(
+    client: &ProcessIdentity,
+    history: &Cursor,
+    home: &Path,
+    budget: &mut Budget,
+) -> Result<(), RouteError> {
+    let sessions = fs::canonicalize(home.join(SESSIONS)).map_err(|error| match error.kind() {
+        ErrorKind::NotFound => RouteError::NoServer,
+        _ => error.into(),
+    })?;
+    match has_thread(client, history, &sessions, budget) {
+        Ok(OpenHistory::OfThread) => Ok(()),
+        Ok(OpenHistory::None | OpenHistory::Other | OpenHistory::Both)
+        | Err(ProcessError::Gone(_) | ProcessError::OtherUser(_)) => Err(RouteError::NoServer),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn has_thread(
+    client: &ProcessIdentity,
+    history: &Cursor,
+    sessions: &Path,
+    budget: &mut Budget,
+) -> Result<OpenHistory, ProcessError> {
+    let mut open = OpenHistory::None;
+    process::visit_writable_files(
+        client.pid,
+        budget,
+        |path| path.starts_with(sessions) && is_history(path),
+        |metadata| {
+            open = match (open, history.identifies(metadata)) {
+                (OpenHistory::None, true) => OpenHistory::OfThread,
+                (OpenHistory::None, false) => OpenHistory::Other,
+                (OpenHistory::Other, true) | (OpenHistory::OfThread, false) => OpenHistory::Both,
+                (known, _) => known,
+            };
+        },
+    )?;
+    let start = process::process_start(client.pid, budget)?;
+    Ok(if start == client.start {
+        open
+    } else {
+        OpenHistory::None
+    })
+}
+
+fn is_history(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let name = name.as_encoded_bytes();
+    let Some(stem) = name.strip_suffix(HISTORY_SUFFIX.as_bytes()) else {
+        return false;
+    };
+    stem.starts_with(HISTORY_PREFIX.as_bytes())
+        && str::from_utf8(&stem[stem.len().saturating_sub(THREAD_LENGTH)..])
+            .ok()
+            .and_then(identity::canonical_uuid)
+            .is_some()
 }
 
 /// The variables that name the folder of the account.
@@ -151,41 +213,7 @@ fn is_same_folder(one: &Path, other: &Path) -> Result<bool, RouteError> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::ClientKind;
     use super::HomeVariables;
-    use super::NO_DAEMON;
-    use super::PROGRAM_NAME;
-    use super::RESUME;
-    use super::kind;
-    use crate::transport::codex::fixture::THREAD;
-
-    #[test]
-    fn only_a_client_that_names_the_thread_is_found() {
-        for (arguments, expected) in [
-            (vec![PROGRAM_NAME, RESUME, THREAD], Some(ClientKind::Daemon)),
-            (
-                vec![PROGRAM_NAME, RESUME, NO_DAEMON, THREAD, "-C", "/a"],
-                Some(ClientKind::Standalone),
-            ),
-            (
-                vec![PROGRAM_NAME, "-c", "a=b", RESUME, THREAD],
-                Some(ClientKind::Standalone),
-            ),
-            (
-                vec![PROGRAM_NAME, RESUME, THREAD, "--config=a=b"],
-                Some(ClientKind::Standalone),
-            ),
-            (vec![PROGRAM_NAME, RESUME, "--last"], None),
-            (vec![PROGRAM_NAME, THREAD, RESUME], None),
-            (vec![PROGRAM_NAME, "app-server"], None),
-        ] {
-            let bytes: Vec<_> = arguments
-                .iter()
-                .map(|argument| argument.as_bytes().to_vec())
-                .collect();
-            assert_eq!(kind(&bytes, THREAD), expected, "{arguments:?}");
-        }
-    }
 
     #[test]
     fn the_account_is_in_its_variable_or_in_the_folder_of_the_user() {

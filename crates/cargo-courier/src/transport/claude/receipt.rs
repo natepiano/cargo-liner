@@ -16,10 +16,8 @@ use std::path::PathBuf;
 use serde::Deserialize;
 
 use super::body;
-use super::constants::ALLOWANCE_BESIDE_RECORD;
 use super::constants::ENVELOPE_CLOSE;
 use super::constants::ENVELOPE_OPEN;
-use super::constants::JSON_QUOTES;
 use super::constants::MAX_PROJECTS;
 use super::constants::RECORD_FIELD_BYTES;
 use super::constants::TEXT_COPIES;
@@ -27,14 +25,14 @@ use super::constants::TRANSCRIPT_EXTENSION;
 use super::frame;
 use crate::bounded::file_tail;
 use crate::bounded::file_tail::Cursor;
-use crate::bounded::file_tail::RecordLimits;
-use crate::bounded::file_tail::TailStop;
-use crate::bounded::file_tail::Visit;
 use crate::budget::Budget;
 use crate::transport::ExpectedText;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
-use crate::transport::StopReason;
+use crate::transport::constants::ALLOWANCE_BESIDE_RECORD;
+use crate::transport::constants::JSON_QUOTES;
+use crate::transport::receipt;
+use crate::transport::receipt::Trace;
 
 /// One record of a transcript that holds an input. Each other record has another form.
 #[derive(Deserialize)]
@@ -102,13 +100,6 @@ enum Operation {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Origin {
     Peer,
-}
-
-/// What one record shows about an input.
-enum Trace {
-    Read,
-    Queued,
-    Absent,
 }
 
 /// The input that a submission makes in the transcript of its recipient.
@@ -211,64 +202,9 @@ pub(super) fn check(
     budget: &mut Budget,
 ) -> ReceiptCheck {
     let expected = ExpectedInput { session, body };
-    let smallest_check = expected.smallest_check();
-    let readable = budget.reads.remaining();
-    let record_bytes = smallest_check
-        .min(readable)
-        .saturating_sub(ALLOWANCE_BESIDE_RECORD);
-    let limits = RecordLimits {
-        record_bytes: usize::try_from(record_bytes).unwrap_or(usize::MAX),
-    };
-    let mut found = ReceiptCheck::NotFound;
-    loop {
-        let result = file_tail::read_records(cursor, limits, budget, |record| {
-            match expected.trace_in(record) {
-                Trace::Read => {
-                    found = ReceiptCheck::Confirmed;
-                    return Visit::Stop;
-                },
-                Trace::Queued => found = ReceiptCheck::Queued,
-                Trace::Absent => {},
-            }
-            Visit::Continue
-        });
-        let reason = match result {
-            Ok(_) if found == ReceiptCheck::Confirmed => return found,
-            Ok(next) => {
-                *cursor = next;
-                return found;
-            },
-            // The record is too large for the input, so the input can only be after it.
-            Err(TailStop::OversizedRecord(next)) if readable >= smallest_check => {
-                *cursor = next;
-                continue;
-            },
-            Err(TailStop::Allowance(next)) => {
-                *cursor = next;
-                StopReason::Allowance
-            },
-            Err(TailStop::Deadline(next)) => {
-                *cursor = next;
-                StopReason::Deadline
-            },
-            // The record can be the input. The cursor stays before it for a check that can read it.
-            Err(TailStop::OversizedRecord(_)) => StopReason::OversizedRecord,
-            Err(TailStop::Replaced) => StopReason::Replaced,
-            Err(TailStop::Truncated) => StopReason::Truncated,
-            Err(TailStop::PositionLost) => StopReason::PositionLost,
-            Err(TailStop::Compressed) => StopReason::Compressed,
-            Err(TailStop::Io(_)) => StopReason::Unreadable,
-        };
-        return stopped(found, reason);
-    }
-}
-
-/// The answer of a check that found `found` and then stopped for `reason`.
-pub(super) const fn stopped(found: ReceiptCheck, reason: StopReason) -> ReceiptCheck {
-    match found {
-        ReceiptCheck::Queued => ReceiptCheck::QueuedThenStopped(reason),
-        _ => ReceiptCheck::Stopped(reason),
-    }
+    receipt::check(cursor, expected.smallest_check(), budget, |record| {
+        expected.trace_in(record)
+    })
 }
 
 /// Finds the transcript by the ID of the conversation. The name of the project folder does not

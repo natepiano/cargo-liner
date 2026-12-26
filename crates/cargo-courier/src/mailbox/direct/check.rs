@@ -123,6 +123,8 @@ enum RecipientProcess {
     Runs,
     Ended,
     Unknown(Cause),
+    /// The Codex queue keeps the message after the process ends.
+    NotUsed,
     /// A later check follows, and only the last one reads the state of the process.
     NotRead,
 }
@@ -281,6 +283,8 @@ impl DirectContext<'_> {
             (Some(cause), ..) | (None, RecipientProcess::Unknown(cause), _) => {
                 DirectResult::CheckStopped(cause)
             },
+            (None, RecipientProcess::NotUsed, QueueRow::Seen) => DirectResult::KeptInCodexQueue,
+            (None, RecipientProcess::NotUsed, QueueRow::NotSeen) => DirectResult::CodexQueueUnknown,
             (None, RecipientProcess::Ended, _) => DirectResult::ProcessEnded,
             (None, RecipientProcess::Runs, QueueRow::Seen) => DirectResult::Queued,
             (None, RecipientProcess::Runs, QueueRow::NotSeen) => DirectResult::NoRecord,
@@ -312,9 +316,7 @@ impl DirectContext<'_> {
 impl RecipientProcess {
     fn of(route: &ProvenRoute, budget: &mut Budget) -> Self {
         let Some(process) = route.process() else {
-            return Self::Unknown(Cause::new(
-                "the route does not name the process of the recipient",
-            ));
+            return Self::NotUsed;
         };
         match process.liveness(budget) {
             Ok(Liveness::Alive) => Self::Runs,

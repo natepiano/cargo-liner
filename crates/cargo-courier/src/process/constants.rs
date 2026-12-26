@@ -10,9 +10,14 @@ pub(super) const ENVIRONMENT_CHUNK_BYTES: usize = 4_096;
 /// The process exited, and the system removes its record.
 #[cfg(target_os = "linux")]
 pub(super) const EXITED_STATES: [&str; 2] = ["X", "x"];
+/// The flags are near the start of the descriptor record.
+pub(crate) const FDINFO_BYTES: u64 = 1_024;
 /// More than the longest name of a program in `/proc/<pid>/comm`.
 #[cfg(target_os = "linux")]
 pub(super) const NAME_BYTES: usize = 64;
+/// The largest number of descriptors in one visit.
+#[cfg(target_os = "linux")]
+pub(super) const OPEN_FILES: usize = 4_096;
 /// The position after the name of the process, as in each `_FIELD`. The name can hold spaces and
 /// parentheses.
 #[cfg(target_os = "linux")]

@@ -21313,6 +21313,23 @@
         }
       ],
       "title": "scoped_patch_evaluator_version"
+    },
+    "scoped_patch_position_rules": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The rules for the position of the protected work in the target history.",
+      "oneOf": [
+        {
+          "const": "all_commits",
+          "description": "Count all target commits that touch the protected files.",
+          "type": "string"
+        },
+        {
+          "const": "shared_history",
+          "description": "List scoped phase commits outside the target's first-parent line.\nReplay from the real merge base and each listed commit.\nIgnore shared history only if no replay changes a reserved file or finds a conflict.",
+          "type": "string"
+        }
+      ],
+      "title": "scoped_patch_position_rules"
     }
   },
   "version": 7

@@ -321,3 +321,28 @@ fn a_cursor_with_an_impossible_position_is_refused() {
         );
     }
 }
+
+#[test]
+fn a_tail_starts_with_the_first_complete_record_in_range() {
+    let (_directory, path) = file_with(b"first\nlast\n");
+    for (bytes, expected) in [
+        (20, vec!["first", "last"]),
+        (8, vec!["last"]),
+        (5, vec!["last"]),
+    ] {
+        let budget = &mut fixture::budget(100);
+        let cursor = file_tail::cursor_before_end(&path, bytes, budget).unwrap();
+        let (records, end) = read_all(&cursor, budget);
+        assert_eq!(end.unwrap(), end_of(&path));
+        assert_eq!(records, expected, "{bytes}");
+    }
+}
+
+#[test]
+fn a_tail_refuses_a_compressed_file_even_from_the_start() {
+    for mark in COMPRESSED_MARKS {
+        let (_directory, path) = file_with(mark);
+        let result = file_tail::cursor_before_end(&path, 100, &mut fixture::budget(100));
+        assert!(matches!(result, Err(TailError::Compressed)), "{result:?}");
+    }
+}

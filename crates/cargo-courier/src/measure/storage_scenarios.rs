@@ -81,6 +81,7 @@ use crate::mailbox::ROUTINE_RECEIPTS_FOLDER;
 use crate::mailbox::SCHEDULE_FILE;
 use crate::mailbox::TEMPORARY_FOLDER;
 use crate::mailbox::TEMPORARY_SUFFIX;
+use crate::message::Timestamp;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 use crate::send::TEXT;
@@ -273,12 +274,13 @@ pub(super) fn mailbox_full(workspace: &Workspace) -> Result<Run, StepError> {
     for _ in 0..DIRECT_CLAIMS {
         claim.add_copy(attempt.machine(), PLANNER)?;
     }
-    // No command of this machine makes a hold, because only the Codex route does.
+    // A hold of the present does not expire, so the pass keeps each one.
+    let held_at = Timestamp::now().to_string();
     change_schedule(attempt.machine(), PLANNER, |schedule| {
         let hold = json!({
             "thread": HELD_PROMPT,
             "turn": HELD_PROMPT,
-            "at": PAST,
+            "at": held_at,
             "digest": peers::checksum(b""),
         });
         schedule["prompt_holds"] = json!(vec![hold; HELD_PROMPTS]);
