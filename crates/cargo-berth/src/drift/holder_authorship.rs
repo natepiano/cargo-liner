@@ -72,6 +72,9 @@ impl HolderAuthorship {
         for (holder_id, chain) in holders.into_iter().zip(chains) {
             authorship.chains.entry(holder_id).or_default().push(chain);
         }
+        if ancestry.target_parents().len() > 2 {
+            return authorship;
+        }
         authorship.received.extend(
             commits
                 .iter()

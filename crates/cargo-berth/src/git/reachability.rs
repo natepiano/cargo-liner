@@ -251,6 +251,13 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    pub(crate) fn target_parents(&self) -> &[GitObjectId] {
+        match &self.candidate_history {
+            HistoricalCandidateHistory::Available(history) => self.known_parents(&history.target),
+            HistoricalCandidateHistory::NeedsGitQuery => &[],
+        }
+    }
+
     /// The parents of a commit in Git's order. The slice is empty when no retained history
     /// names them.
     pub(crate) fn known_parents(&self, commit: &GitObjectId) -> &[GitObjectId] {

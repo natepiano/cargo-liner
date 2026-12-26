@@ -6417,7 +6417,7 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
                 commit.subject,
                 match commit.origin {
                     IncursionCommitOrigin::PhaseAuthored =>
-                        "on this phase's own line, not in a named holder",
+                        "on this phase's own line, not on the first-parent line of a named holder",
                     IncursionCommitOrigin::NotOnTarget => "not on the integration target",
                     IncursionCommitOrigin::AlreadyOnTrunk =>
                         "already on the integration target, so this phase received it",

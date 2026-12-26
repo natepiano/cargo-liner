@@ -1079,7 +1079,23 @@ The trunk gate still checks the order of the finished work. In `gate/decision.rs
 
 For a two-parent merge, `writes::written_paths` excludes files that match Git's automatic merge. A manual edit counts even without a conflict or when the holder changed the same file. Drift checks merges that list files different from both parents. At `HEAD`, drift also checks a two-parent merge when the combined diff omits a queried file or the entire merge. Both write selection and incursion attribution use `writes::include_head_resolution`. They share the saved `git merge-tree` answer. If a manual change concerns an omitted file, one `git diff-tree` compares the merge with its second parent. A file that matches the second parent adds no merge write. If the automatic merge fails, drift keeps listed paths and checks omitted paths against the second parent. Unknown ancestry keeps the observed paths. Staged, unstaged and untracked paths stay unit writes.
 
-**An incursion names only its entering commits.** `name_incursion_commits` uses the history from before the lock. It lists a commit only if it entered at least one named holder during that holder's claim. It omits commits that the target already carried. Working-tree edits alone have no commit. Each `IncursionCommit` gives the subject, paths and origin. For `phase_authored`, the phase's first-parent chain must include the commit. This can include a manual edit at the merge tip. Drift must also prove that every chain of every named holder excludes the commit. An unreadable chain or a cover prevents that proof. Without proof, a commit outside the integration target has origin `not_on_target`. In a target checkout, drift reports `phase_authored` with the same proof and `unknown` otherwise. If drift cannot determine target membership, it reports `unknown`. The text for `phase_authored` states only “on this phase's own line, not in a named holder”.
+An octopus merge has more than two parents. It keeps the stop for a holder's commit even when the
+merge drops no change. A finished commit of an outstanding holder is the exception: it gives no
+stop, also when the merge drops its change. Drift checks only the merge at `HEAD` for dropped changes. A third branch can
+drop the holder's change in a merge. If the unit then merges that branch cleanly, drift gives the
+unit no stop. A later merge can lose the holder's change without a conflict.
+
+**An incursion names only its entering commits.** `name_incursion_commits` uses the history from
+before the lock. It lists a commit only if it entered at least one named holder during that holder's
+claim. It omits commits that the target already carried. Working-tree edits alone have no commit.
+Each `IncursionCommit` gives the subject, paths and origin. For `phase_authored`, the phase's
+first-parent chain must include the commit. This can include a manual edit at the merge tip. Drift
+must also prove that every chain of every named holder excludes the commit. An unreadable chain or a
+cover prevents that proof. Without proof, a commit outside the integration target has origin
+`not_on_target`. In a target checkout, drift reports `phase_authored` with the same proof and
+`unknown` otherwise. If drift cannot determine target membership, it reports `unknown`. The text for
+`phase_authored` states only “on this phase's own line, not on the first-parent line of a named
+holder”.
 
 **A committed-only path is judged against the holders in force when an entering commit wrote it.** `classification::blocking_coverage` drops holders whose `claimed_at` follows the latest entering commit's committer time. Target-reachable commits cannot make a later holder appear to have been entered. A staged, unstaged, or untracked path is judged against present holders. `RecordedAt::follows` compares at whole seconds, matching `%ct`, so a claim and commit in the same second retain the holder. A holder's claim time also stands in for scopes widened later, conservatively retaining it. A holder arriving between the pre-lock pass and lock is judged against the present because its path had no pre-lock attribution candidate.
 

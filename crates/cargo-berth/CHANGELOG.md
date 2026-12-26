@@ -583,13 +583,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   worktree must be on its claim branch. If the merging unit changed the file itself, also
   in the merge commit, or if the proof cannot be read, the incursion stays. It also stays
   after a fast-forward (List 6533).
-- A merge commit that rejects the holder's version of a held file opens an incursion that
-  names the merge (List 6533).
+- A merge commit of two branches that drops the holder's change to a held file opens an
+  incursion that names the merge. Drift finds this only while the merge is at `HEAD`. If a
+  third branch drops the change, and the unit merges that branch cleanly, no incursion opens.
+  A later merge can then lose the holder's change without a conflict (List 6533).
+- A merge commit of more than two branches keeps the incursion for the holder's commit, also
+  if the merge drops nothing. The commits of a holder's checkpoint give no incursion there
+  (List 6533).
 - An incursion no longer says "this phase authored it". The text for `phase_authored` is
-  "on this phase's own line, not in a named holder". A different commit that the target
-  does not have gets the text "not on the integration target" and the JSON value
-  `not_on_target`. In a checkout of the target, such a different commit has the text
-  "origin undetermined". This is also the text if the target cannot be read (List 6533).
+  "on this phase's own line, not on the first-parent line of a named holder". A different
+  commit that the target does not have gets the text "not on the integration target" and the
+  JSON value `not_on_target`. In a checkout of the target, such a different commit has the
+  text "origin undetermined". This is also the text if the target cannot be read (List 6533).
 
 ### Notes
 
