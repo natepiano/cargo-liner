@@ -16,9 +16,16 @@ pub(crate) struct StoredSummary {
     pub(crate) summary: Vec<u8>,
 }
 
+/// Skip disk syncs because each test restores its own database.
+fn fixture_writer(database: &Path) -> TestResult<Connection> {
+    let connection = Connection::open(database)?;
+    connection.execute_batch("PRAGMA synchronous=OFF")?;
+    Ok(connection)
+}
+
 /// Give a fixture ledger the `ledger_revision` table of schema 52, with `revision`.
 pub(crate) fn set_ledger_revision(ledger: &Path, revision: i64) -> TestResult<()> {
-    let connection = Connection::open(ledger)?;
+    let connection = fixture_writer(ledger)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS ledger_revision (
             id INTEGER PRIMARY KEY CHECK (id = 1), revision INTEGER NOT NULL
@@ -33,7 +40,7 @@ pub(crate) fn set_ledger_revision(ledger: &Path, revision: i64) -> TestResult<()
 
 /// Remove the `ledger_revision` table, as in a ledger before schema 52.
 pub(crate) fn drop_ledger_revision(ledger: &Path) -> TestResult<()> {
-    Connection::open(ledger)?.execute_batch("DROP TABLE IF EXISTS ledger_revision")?;
+    fixture_writer(ledger)?.execute_batch("DROP TABLE IF EXISTS ledger_revision")?;
     Ok(())
 }
 
@@ -70,13 +77,13 @@ pub(crate) fn stored_summaries(database: &Path) -> TestResult<Vec<StoredSummary>
 /// Replace the bytes of every stored cell summary.
 pub(crate) fn set_summaries(database: &Path, summary: &[u8]) -> TestResult<()> {
     let _ =
-        Connection::open(database)?.execute("UPDATE cell_summaries SET summary = ?1", [summary])?;
+        fixture_writer(database)?.execute("UPDATE cell_summaries SET summary = ?1", [summary])?;
     Ok(())
 }
 
 /// Replace the commit resolutions and keep the comparison blobs of each summary.
 pub(crate) fn set_commits(database: &Path, commits: &str) -> TestResult<()> {
-    let _ = Connection::open(database)?.execute(
+    let _ = fixture_writer(database)?.execute(
         "UPDATE cell_summaries SET commits = json_set(commits, '$.commits', json(?1))",
         [commits],
     )?;
@@ -86,7 +93,7 @@ pub(crate) fn set_commits(database: &Path, commits: &str) -> TestResult<()> {
 /// Remove every stored cell summary, so the next run starts cold.
 pub(crate) fn clear_summaries(database: &Path) -> TestResult<()> {
     if !stored_summaries(database)?.is_empty() {
-        Connection::open(database)?.execute_batch("DELETE FROM cell_summaries")?;
+        fixture_writer(database)?.execute_batch("DELETE FROM cell_summaries")?;
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 """Restore a recorded Python fixture under the private directory of one Rust test."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import base64
 import gzip
 import json
@@ -10,6 +10,14 @@ import pwd
 import socket
 import sqlite3
 import sys
+
+
+@contextmanager
+def fixture_writer(path: Path):
+    """Skip disk syncs because each test restores its own database."""
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=OFF").close()
+        yield db
 
 
 def relocate_manifest(root):
@@ -25,7 +33,7 @@ def relocate_manifest(root):
         return subprocess.check_output(["git", "-C", repo, *args], env=env, input=data).strip()
 
     ledger = root / "absolute member in the request repository.sqlite"
-    with closing(sqlite3.connect(ledger)) as db, db:
+    with fixture_writer(ledger) as db, db:
         tip, = db.execute("SELECT tip FROM sync").fetchone()
         source = git("show", tip + ":Cargo.toml").decode()
         old = json.loads(source.split("=", 1)[1])[0]
@@ -108,7 +116,7 @@ def restore(root, name):
             case "bytes":
                 path.write_bytes(base64.b64decode(value))
             case "sql":
-                with closing(sqlite3.connect(path)) as db:
+                with fixture_writer(path) as db:
                     db.executescript(value)
             case "link":
                 links.append((path, value))
