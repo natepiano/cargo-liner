@@ -1835,7 +1835,7 @@ census-test = []
         "{support}"
     );
     for features in ["--all-features", "--no-default-features"] {
-        let check = std::process::Command::new(env!("CARGO"))
+        let check = cargo_command()
             .current_dir(root)
             .args(["check", "--lib", features])
             .output()
