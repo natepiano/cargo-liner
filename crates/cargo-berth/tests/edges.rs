@@ -2140,6 +2140,53 @@ fn rewritten_successor_content_is_cached_for_fulfilled_and_holding_edges() {
 }
 
 #[test]
+fn old_successor_position_refusal_retries_once() {
+    let repository =
+        edges_templates::legacy_negative_template(SuccessorGap::Protected).instantiate();
+    let root = repository.path();
+    let state = edges_templates::legacy_negative_state(root);
+    append_edge_fixture_event(
+        root,
+        serde_json::json!({
+            "op": "successor_scoped_patch_equivalence_checked",
+            "predecessor_reservation_id": state.predecessor_id,
+            "subject": 1,
+            "successor_head": state.successor_head,
+            "verdict": "different",
+            "evaluator_version": "historical_candidate",
+        }),
+    );
+    let first = run_berth_with_git_trace(
+        root,
+        &[
+            "sequence",
+            &state.predecessor_id,
+            &state.successor_id,
+            "--why",
+            "check the protected gap",
+            "--json",
+        ],
+        "",
+    );
+    assert!(
+        first.output.status.success(),
+        "{}",
+        json_output(&first.output)
+    );
+    assert_eq!(successor_cherry_queries(&first, &state.successor_head), 1);
+    let verdicts = successor_verdicts(root);
+    assert_eq!(verdicts.len(), 3);
+    assert_eq!(verdicts[2]["verdict"], "different");
+    assert_eq!(verdicts[2]["position_rules"], "shared_history");
+    let restarted = run_traced_board(root);
+    assert_eq!(
+        successor_cherry_queries(&restarted, &state.successor_head),
+        0
+    );
+    assert_eq!(successor_verdicts(root), verdicts);
+}
+
+#[test]
 fn legacy_negative_unrelated_gap_retries_once_under_scoped_contiguity() {
     assert_legacy_negative_retries_once(SuccessorGap::Unrelated);
 }

@@ -4862,6 +4862,50 @@ fn first_drift_after_holder_merge(fixture: &HolderMerge) -> Output {
     output
 }
 
+fn assert_unreserved_files_after_holder_merge(fixture: &HolderMerge, expected: &str) {
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "unreserved work\n");
+    // Record the holder's commits before the merge, as its commit hook does.
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+
+    let output = first_drift_after_holder_merge(fixture);
+    assert_success(&output);
+    assert_eq!(
+        json_output(&output)["message"],
+        format!("Committed changes are in files that no reservation holds: {expected}.")
+    );
+}
+
+#[test]
+fn holder_merge_with_an_active_holder_names_only_the_free_file() {
+    let fixture = HolderMerge::new();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    assert_unreserved_files_after_holder_merge(&fixture, FREE_PATH);
+}
+
+#[test]
+fn holder_merge_with_a_checkpointed_holder_names_only_the_free_file() {
+    let fixture = HolderMerge::new();
+    fixture.checkpoint();
+    assert_unreserved_files_after_holder_merge(&fixture, FREE_PATH);
+}
+
+#[test]
+fn holder_merge_after_the_holder_abandons_the_reservation_names_both_files() {
+    let fixture = HolderMerge::new();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    let abandon = [
+        "release",
+        &fixture.holder_id,
+        "--abandon",
+        "--why",
+        "discard holder work",
+        "--json",
+    ];
+    assert_success(&run_berth(&fixture.holder, &abandon));
+    assert_unreserved_files_after_holder_merge(&fixture, &format!("{FREE_PATH}, {HELD_PATH}"));
+}
+
 #[test]
 fn holder_merge_first_drift_accepts_unrecorded_holder_work() {
     let fixture = HolderMerge::new();

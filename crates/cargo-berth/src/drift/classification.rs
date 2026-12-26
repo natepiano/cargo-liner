@@ -719,7 +719,8 @@ pub(super) fn classify_locked(
         let reservation = reservations.reservation(*reservation_id)?;
         let mut drift_effect_builder = DriftEffectBuilder::default();
         let drift_coverage_probe = subject_coverage_probe(reservations, reservation, path_case);
-        let widening_admission = WideningAdmission::new(reservations, reservation, changes);
+        let widening_admission =
+            WideningAdmission::new(reservations, reservation, changes, path_case);
         changes.visit_paths(*reservation_id, |path| {
             if reservation_covers_path(reservation, path, path_case) {
                 return;
@@ -799,7 +800,7 @@ pub(super) fn classify_locked(
 struct UnheldPaths {
     /// Paths that several reservations could take.
     unattributed:     Vec<ReservationScopePath>,
-    /// Files that a commit before `HEAD` changed.
+    /// Files that a commit before `HEAD` changed and no open reservation declares.
     unreserved_files: Vec<ReservationScopePath>,
 }
 

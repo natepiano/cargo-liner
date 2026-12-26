@@ -768,6 +768,113 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
 
+For a checkpoint, automatic release and `resolve --integrated-as` use the same
+test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
+requires both checks.
+
+1. Git replays the complete change from `phase_start_head` to `protected_tip`
+   on the candidate commit. No protected file can have a conflict or change.
+2. The target commits that brought the work must follow each other in the
+   first-parent history of the affected files. This rule also applies when
+   different commits brought different files.
+
+The position check normally ignores a target commit that the protected tip contains.
+It also ignores a target merge if the protected tip contains all parents after the first.
+These commits neither count as copies nor separate copies.
+The check normally excludes holder merges from unmatched work.
+
+The check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
+
+- No scoped target commit would remain.
+- No protected patch needs a copy outside the shared history.
+- The holder renamed a file within the reservation.
+- A replay from the real merge base or a listed commit changes a reserved file or causes a conflict in the reservation.
+
+Main can copy a change that the holder later removes.
+The check then keeps all target commits if the replay list includes the original commit in the holder's history.
+Even with all target commits, the check can accept the extra text that the last limit below describes.
+
+If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
+This read identifies which merge brought each commit, even when no copy exists.
+The following coverage check runs only when the position check would otherwise ignore shared history.
+It skips protected renames.
+It can run even when the replay from the phase start already reports missing work.
+
+1. Git merges the protected tip into the target from the real merge base.
+   This checks every reserved file, including files that match the phase start.
+   The replay costs up to two processes, `git merge-tree` and `git diff`.
+2. One `git rev-list --full-history` process runs if the replay finds no change or conflict.
+   It lists commits on the holder's branch that changed reserved files during the phase.
+   cargo-berth excludes commits on the first-parent line of main.
+   It keeps commits that main received through a merge.
+   The list can grow if the holder merged main after main merged many branches.
+3. Git repeats the replay from each listed commit, at up to two processes per commit.
+   The check stops at the first replay that fails to confirm the work.
+
+For N listed commits, coverage adds up to `2 + 1 + 2N` Git processes per comparison.
+N has no limit.
+One evaluation can compare the historical candidate first and the current target second.
+Each comparison has its own list.
+
+If a Git process fails, exceeds its time limit or gives unreadable output, cargo-berth stores no verdict for that comparison.
+The reservation stays open and the next pass repeats the check.
+A conflict that the holder resolved earlier does not by itself make the check keep all commits.
+
+Six limits remain.
+
+- Main can delete a line that the holder keeps in a merge or restores in a later commit.
+  If main copies the other work immediately, both checks can accept the work without that line.
+  A squash counts as a copy.
+  One intervening commit can give the same result if the shared main commit also changed a file of the work.
+  `resolve --integrated-as` then accepts the state.
+  Automatic release keeps the reservation while a merge of the holder's current branch still changes a reserved file.
+  Automatic release can accept when the holder resets its branch to main.
+  It can also accept when the worktree is at main and the claim branch no longer exists under its original name.
+  The same applies at main if the holder started the claim with a detached `HEAD`.
+  The reservation then ends, and the commit with the line stays in a saved ref ([Kept commits](#kept-commits)).
+- Main can merge the holder's work and remove a line that the holder kept.
+  A later merge misses this loss only if main's history includes the holder commit that kept the line.
+- A holder rename can make replay follow another file that main moved outside the reservation.
+  Without an intervening main change, both checks can miss the holder's edit to that file.
+  `resolve --integrated-as` then accepts the state.
+  Automatic release keeps the reservation while its merge extent names the new path outside the reservation.
+  If another open reservation of the holder covers that path, automatic release can also accept this state.
+  The reservation then ends, and the commit with the edit stays in a saved ref.
+- Main can copy a commit before the holder amends it to remove part of the work.
+  If main copies the next commit immediately, both checks can accept the extra text.
+  The original commit no longer appears in the holder's history.
+  The history looks the same as if another author wrote that text on main.
+  Do not amend a commit after main copies it.
+- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`.
+  Main then copies the commit again.
+  Both checks accept the text, because main made the last decision.
+- Main can copy work before the holder removes part of it in a later commit.
+  If the copies on main follow each other, `resolve --integrated-as` and automatic release can both accept.
+  One intervening commit can give the same result.
+  Main keeps the text that the holder removed.
+  This can also happen without shared history or when one merge on main brought only part of the work.
+  A merge of the holder branch gives the same content because main and the holder changed the text in different orders.
+  If the holder removed a complete file change, a saved ref keeps the commit.
+
+To remove part of the work after main copies it, follow these steps.
+
+1. Merge main into the holder branch so that it contains the copy.
+2. Remove the part in a new commit on the holder branch.
+3. Merge the holder branch into main.
+
+Automatic release can end a saved checkpoint before step 2 if main has all its work.
+Then claim the files again before step 2.
+After step 2, automatic release keeps the reservation while a merge of the holder's current branch still changes a reserved file.
+Do not reset or delete that branch before step 3.
+Do not name an earlier main commit with `resolve --integrated-as` before step 3.
+A copy of the removal commit instead of the merge can leave the reservation open until main merges the holder branch.
+
+If reconciliation during `resolve` records the requested witness, the command reports that release.
+When the comparison finds missing work, the refusal asks for a target commit that carries the work.
+For an outstanding reservation, the refusal offers `--retire-orphan` only
+when cargo-berth verifies that the holder is absent. For a released reservation
+with lost evidence, the refusal always offers `--retire-orphan`.
+
 Explicit `resolve --integrated-as` can release an active reservation without a
 checkpoint. The named commit must be reachable from the reservation's target
 proof commit and the repository trunk. It must contain the clean work head and
@@ -876,14 +983,21 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 
 **Cost.**
 
-- One proof starts at most approximately 24 Git processes. The number depends on the step that gives the answer (`commit_proof_on`):
+- The number of Git processes for one proof depends on where `commit_proof_on` stops.
   - 3, if a later commit removed a file or gave it back its first content.
   - 4 if the merge changes nothing on the target or names a path outside the change. The path check needs no Git process.
   - 5 or 6 if the replay finds a missing part.
-  - 12 to 24, if the target changed the same lines and the proof reads the target history. A target commit that has the full change adds a second comparison of up to 10 processes.
+  - If replay finds the full change, `prove_saved_work` checks the current target first.
+    If that proof fails, it searches for a historical candidate and checks that commit if it finds one.
+    Each comparison can add a parent read and up to `2 + 1 + 2N` processes for shared history.
+    The number N of listed commits has no limit, so one proof has no fixed process limit.
 
   All proofs of one pass use one `git merge-tree --stdin` process, so a later proof starts one process less. If Git must read the history, each proof can start a few more. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If that read needs Git, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
-- One pass gives at most 8 proofs, so it starts at most approximately 200 Git processes: 8 proofs, up to two reads for each of 8 kept commits, and three for the messages and the refs. A long range after a squash thus needs several passes. All kept commits of one pass use the same 8 proofs, so a long range can wait longer if many other commits also need a proof. A landing by merge or fast-forward has none of this cost.
+- All kept commits share a limit of 8 proofs per pass.
+  The pass has no fixed limit on Git processes.
+  A long range after a squash can need several passes.
+  Other kept commits can use some of the 8 proofs and delay the range.
+  A merge or fast-forward needs no proof if the target history already contains the commits.
 - If Git itself fails during a proof, for example because it cannot read an object, the result is `JudgmentResult::Unavailable`. Such a commit is always due again (`KeptCommit::is_due`), also when no branch changed. If the failure stays, each `release` and each `board` that a person or an agent starts directly repeats up to 8 proofs. A `claim` and a hook give no proof. The cost ends when Git can read the commit and the target again. A missing commit does not have this cost, because it waits for a new target commit.
 - After the target moved, at most one more Git process for each reservation tells if the proved commits stay valid. It runs only if the read in process does not find the old target commit. This is the case for a rewritten target, a shallow clone or a replace ref.
 - The proofs run in `board` and `release` by hand, after the reconciliation and before the command prints its answer. They run outside the mutation lock, so they do not make other commands wait. The lock covers only the removal of the refs and the write of `kept-work.json`. If the pass cannot get the lock in 60 seconds, or cannot read the branches, it saves the results of its proofs. The next pass then does not repeat them. The Git hooks, `claim` and `check` give no proof.
@@ -914,11 +1028,39 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 
 Ancestry is the fast answer, not the only one. When a reservation's protected tip stops being an ancestor of trunk, the change the reservation made *inside its own scopes* — measured from `phase_start_head` — is compared against trunk history: first against the earliest historical trunk commit that could contain it, then against current trunk. An amended, rebased, or squashed commit whose scoped content survives still certifies; the same paths carrying different content do not. `IntegrationEvidenceStatus::Integrated { trunk_oid, proof, witness }` carries the trunk the evidence was evaluated against, the proof as `IntegrationProof::{ProtectedTipAncestor, ScopedPatchEquivalent, RewrittenWitnessAncestor}`, and the commit containing the work as `IntegrationWitness::{EvaluatedTrunk, Historical(..)}`. Records written before `proof` decode as `ProtectedTipAncestor`, and records without `witness` as `EvaluatedTrunk`. A released `RewrittenIntegration` revalidates by one ancestry query against its witness and never reaches scoped replay. `docs/cargo-berth/as-built/rebase-settlement.md` covers candidate discovery, the witness, settlement, and rewrite capture.
 
-The ancestry-success path issues no extra subprocess. The fallback batches every scope into one comparison composed of merge-base, rev-list, tree/index, merge-tree, and diff — roughly a dozen git invocations, run once per retained reservation during reconciliation. Every one routes through the typed `GitCommandExecution` boundary, so a git that could not start stays distinct from a git that ran and answered no: merge-base exit 1 (unrelated histories) and merge-tree exit 1 (conflict) both resolve to a definitive `Different`, never `Unavailable`.
+Successful ancestry checks need no extra Git process.
+Otherwise, reconciliation compares all scopes together.
+It can compare a historical candidate and then the current target in one evaluation.
+Each comparison can read merge parents and check shared history, even if the first replay reports missing work.
+The number of Git processes depends on the history and has no fixed limit.
+`GitCommandExecution` distinguishes a process failure from a Git answer.
+Exit 1 from `merge-base` means unrelated histories and gives the definitive result `Different`.
+Exit 1 from `merge-tree` signals a conflict.
+It gives `Different` only if the reservation covers the conflict.
 
-The proof is cached against the pair that produced it. `IntegrationProofSubjectRevision` versions the baseline, protected content, and scopes a proof was checked under, and advances on `Widen`, `Resnapshot`, a `RewrittenIntegration` release, and release-disposition replacement — never on ordinary revalidation. `RetainedScopedPatchTargetVerdicts` retains definitive verdicts (`Integrated`, `NotIntegrated`, `TrunkRewritten`), each with its witness and `ScopedPatchEvaluatorVersion`, for the two most recent targets; lookup ignores a `Legacy` negative so the subject is reevaluated under current rules. An `ObjectUnknown` comparison is never cached, because it is a transient environment fact and storing it would make one failed subprocess durable across restarts, and a historical proof that could not be evaluated is journalled as an attempt rather than a negative verdict. The cache and its schedule reach the journal as `ScopedPatchEquivalenceChecked` and `ScopedPatchComparisonAttempted`, so both survive a restart from replay alone.
+The cache uses the proof subject and target.
+`IntegrationProofSubjectRevision` tracks changes to the baseline, protected content and scopes.
+`Widen`, `Resnapshot`, a `RewrittenIntegration` release and replacement of the release disposition advance the revision.
+Ordinary revalidation keeps it.
+`RetainedScopedPatchTargetVerdicts` keeps definitive verdicts for the two most recent targets.
+Each entry records its witness, evaluator version and position rules.
+Lookup reuses an `Integrated` verdict.
+It reuses `NotIntegrated` or `TrunkRewritten` only if both the evaluator version and the position rules are current.
+The journal records a verdict as `ScopedPatchEquivalenceChecked`.
+For `ObjectUnknown` or `HistoricalEvidenceUnavailable`, it records only `ScopedPatchComparisonAttempted`.
+These results can come from a temporary fault, and a stored verdict would keep that fault after a restart.
+Both records survive a restart.
 
-Reconciliation admits **one** cold scoped comparison per trunk target per pass; historical candidate discovery, certification, current-trunk replay, and mapped rewrite acceptance share that slot. Targets that lose the slot are scheduled round-robin over a bounded attempt history, so a skipped subject is preferred next pass and a subject whose comparison keeps returning `ObjectUnknown` cannot starve the others. A deferral is not neutral: `DeferredScopedPatchIntegrationStatus` decides what the materialized evidence still proves — `StillValid` only for an equivalence proof bound to the trunk actually observed, and `Degraded` to `NotIntegrated` both for a protected-tip proof reachability has just refuted and for an equivalence proof bound to an earlier target. Degradation is durable: the `EvidenceRevalidated` append precedes the schedule update, so the correct answer is the one that replays.
+Reconciliation admits **one** new scoped evaluation per trunk target per pass.
+Historical candidate discovery, certification, current-trunk replay and mapped rewrite acceptance share that slot.
+A stopped rewrite has one separate slot for each target.
+Reconciliation uses a limited history of attempts to select subjects in turn.
+It gives a skipped subject priority on the next pass.
+Repeated `ObjectUnknown` results cannot block other subjects.
+During deferral, `DeferredScopedPatchIntegrationStatus` reports `StillValid` only for an equivalence proof against the observed trunk.
+It reports `Degraded` for an equivalence proof against an earlier target or an ancestry proof that failed the reachability check.
+In both cases, reconciliation records `NotIntegrated` in `EvidenceRevalidated` before it updates the schedule.
+A replay of the journal then gives the correct state.
 
 Successor edges use the same proof on a different axis. `SuccessorIncorporationEvidence` — `ProtectedTipAncestor`, `IntegratedTrunkAncestor`, `ScopedPatchEquivalent`, `NotIncorporated`, `PredecessorUnknown`, `SuccessorUnknown`, `SuccessorWorktreeMissing`, `SuccessorWorktreeUnverified`, `ComparisonFailed` — is reported per predecessor as `PredecessorSuccessorIncorporation`. The subject is the predecessor's checkpoint tip, or the witness commit for a `RewrittenIntegration` release; only a checkpoint tip enters scoped comparison, so a successor holding equivalent content without the witness commit keeps holding. `Edge::readiness` reads only the snapshot; the git work assembles every predecessor's subject into one `descendant_commits` call. Successor verdicts have their own cache, keyed by the predecessor's proof-subject revision and the successor head, with its own retention limit (512, against 2 for trunk targets) because twenty heads are twenty targets. A deferred head keeps reporting `AwaitingSuccessorIncorporation`: a deferral never reads as incorporation.
 

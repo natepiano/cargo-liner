@@ -27,6 +27,7 @@ use crate::reservation::ProtectedReservationTip;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ScopedPatchEvaluatorVersion;
+use crate::reservation::ScopedPatchPositionRules;
 
 const CONTRACT_NAME: &str = "cargo-berth-output";
 
@@ -86,6 +87,10 @@ fn generated_schemas<LifecycleSchema: JsonSchema>() -> Result<GeneratedSchemas, 
     schemas.insert(
         "scoped_patch_evaluator_version".to_owned(),
         schema_value::<ScopedPatchEvaluatorVersion>()?,
+    );
+    schemas.insert(
+        "scoped_patch_position_rules".to_owned(),
+        schema_value::<ScopedPatchPositionRules>()?,
     );
     schemas.insert(
         "integration_witness".to_owned(),

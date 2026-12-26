@@ -35,6 +35,7 @@ use super::constants::GIT_MERGE_DIFF_PER_PARENT_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
+use super::constants::GIT_NO_COMMIT_HEADER_ARG;
 use super::constants::GIT_NO_FOLLOW_ARG;
 use super::constants::GIT_NO_MERGE_BASE_EXIT_CODE;
 use super::constants::GIT_NO_MERGES_ARG;
@@ -407,7 +408,7 @@ pub(crate) fn unlanded_commit_paths_fit(
         GIT_REV_LIST_COMMAND,
         "--topo-order",
         GIT_REVERSE_ARG,
-        "--no-commit-header",
+        GIT_NO_COMMIT_HEADER_ARG,
         "--format=%H %T %P",
     ]
     .into_iter()
