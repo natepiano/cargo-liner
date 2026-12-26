@@ -1274,7 +1274,7 @@ fn a_new_send_leaves_the_kept_item_of_its_id_and_ends_the_notice_about_the_other
 #[test]
 #[ignore = "it waits for the disk, which can be busy"]
 fn an_admission_with_real_flushes() {
-    let scene = Scene::of(Fixture::on_disk(), STARTS);
+    let scene = Scene::of(Fixture::new(), STARTS);
     let request = request(fixture::message("body"));
     let before = Instant::now();
     let (result, flushes) =

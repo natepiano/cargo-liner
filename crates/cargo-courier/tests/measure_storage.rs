@@ -14,7 +14,7 @@ use serde_json::Value;
 /// Runs `scenario` one time. Requires the usage of each command and of each group, and gives the
 /// run.
 fn measure(scenario: &str) -> io::Result<Value> {
-    let out = folder::in_memory()?;
+    let out = folder::temporary()?;
     let path = out.path().to_string_lossy();
     let words = ["measure", scenario, "--out", &path, "--runs", "1"];
     let output = support::courier(&words, b"")?;

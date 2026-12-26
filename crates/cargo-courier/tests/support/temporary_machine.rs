@@ -21,7 +21,7 @@ pub(crate) struct TemporaryMachine {
 impl TemporaryMachine {
     /// The machine with the alias `alias`, which runs the executable `program`.
     pub(crate) fn new(alias: &str, program: &str) -> io::Result<Self> {
-        let root = folder::in_memory()?;
+        let root = folder::temporary()?;
         // The path of a socket must be short.
         let runtime = Builder::new().tempdir_in("/tmp")?;
         let folders = Folders {

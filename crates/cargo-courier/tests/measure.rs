@@ -57,8 +57,8 @@ struct Caller {
 impl Caller {
     fn new() -> io::Result<Self> {
         let caller = Self {
-            folder: folder::in_memory()?,
-            report: folder::in_memory()?,
+            folder: folder::temporary()?,
+            report: folder::temporary()?,
         };
         for (name, content) in CALLER_FILES {
             let path = caller.path(name);
@@ -216,8 +216,8 @@ fn restore_starts_no_timer_for_a_paused_recipient() -> io::Result<()> {
 #[test]
 fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
     const KNOWN: &str = "known";
-    let empty = folder::in_memory()?;
-    let used = folder::in_memory()?;
+    let empty = folder::temporary()?;
+    let used = folder::temporary()?;
     for name in ["other", "work"] {
         let folder = used.path().join(name);
         fs::create_dir(&folder)?;

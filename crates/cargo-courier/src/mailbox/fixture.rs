@@ -147,15 +147,8 @@ pub(super) fn write_at(path: &Path, at: Timestamp) {
     file.set_modified(UNIX_EPOCH + since_1970).unwrap();
 }
 
-/// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
-/// while another program flushes that disk.
-pub(crate) fn folder() -> TempDir {
-    if cfg!(target_os = "linux") {
-        TempDir::new_in("/dev/shm").unwrap()
-    } else {
-        TempDir::new().unwrap()
-    }
-}
+/// Creates a folder in the system temporary directory.
+pub(crate) fn folder() -> TempDir { TempDir::new().unwrap() }
 
 /// A mailbox in its own state folder.
 pub(crate) struct Fixture {
@@ -166,12 +159,8 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-    pub(crate) fn new() -> Self { Self::in_folder(folder()) }
-
-    /// A mailbox on the disk, for a test that measures the disk.
-    pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
-
-    fn in_folder(state: TempDir) -> Self {
+    pub(crate) fn new() -> Self {
+        let state = folder();
         let root = state.path().join(MAILBOXES_FOLDER);
         fs::create_dir(&root).unwrap();
         Self {
