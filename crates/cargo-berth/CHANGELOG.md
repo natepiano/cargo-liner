@@ -204,6 +204,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- cargo-berth now keeps the saved copy of a commit if a file or folder move on the target hides a missing change. Before, it could remove the last saved copy of a commit although a part of the change was on no target commit (List 6663).
+
 - `check`, `claim` and the edit hook no longer block a file that is equal to the target when another worktree has an open merge of a branch that contains the target. Before, each file of such a merge counted as work of that worktree until the merge was committed. A conflict, a manual edit and each file that is not equal to the target still count as work (List 6585).
 
 - A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
