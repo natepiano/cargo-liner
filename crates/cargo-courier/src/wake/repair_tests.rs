@@ -44,6 +44,7 @@ use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::STARTS;
+use crate::mailbox::transfer_tests;
 use crate::message::Hold;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
@@ -349,6 +350,14 @@ fn a_repair_wake_arms_the_wake_of_a_mailbox_with_work() {
         assert_eq!(pass_tests::starts(&failed.machine.calls()), 1);
         assert_eq!(failed.request(), None);
     }
+
+    let failed = Failed::new();
+    transfer_tests::list(&failed.scene);
+    repair_again(&failed);
+    let transport = ScriptedTransport::new();
+    failed.machine.pass(&failed.scene, &transport, now);
+    assert_eq!(transport.count(), 0);
+    assert!(failed.scene.body_file(failed.message.id).exists());
 
     // The pause keeps the only message, so a pass has no work.
     let mut failed = Failed::new();

@@ -49,3 +49,8 @@ pub(crate) mod timer;
 )]
 mod timer_tests;
 mod wake_check;
+
+#[cfg(test)]
+pub(crate) use pass_tests::Machine;
+#[cfg(test)]
+pub(crate) use pass_tests::alerts;

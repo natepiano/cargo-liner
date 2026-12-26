@@ -474,7 +474,7 @@ fn a_refused_delivery_keeps_its_mail_and_its_receipts() {
     let transport = ScriptedTransport::with(&[REFUSED], &[]);
     let selection = delivery_tests::select(&messages.each_ref());
     let result = scene.deliver(&transport, &selection, delivery_tests::due());
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
 
     let now = delivery_tests::due().plus(TWO_DAYS);
     assert_mail_stays(&scene, &messages, now);

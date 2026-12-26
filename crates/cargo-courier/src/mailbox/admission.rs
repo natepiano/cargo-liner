@@ -14,6 +14,7 @@ use super::arming;
 use super::arming::PreparedWake;
 use super::capacity;
 use super::capacity::Admission;
+use super::constants::FIRST_GENERATION;
 use super::constants::MAILBOXES_FOLDER;
 use super::damaged::ItemPlace;
 use super::index::Index;
@@ -35,13 +36,17 @@ use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
+use super::schedule::StoredSchedule;
+use super::schedule::WriterState;
 use super::settlement;
 use super::settlement::Books;
 use super::settlement::PublishedFile;
 use super::settlement::Terms;
+use super::transfer;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::config::Settings;
+use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Hold;
@@ -261,6 +266,26 @@ pub(super) fn admit(
     }
 }
 
+/// Direct mail has no reservation. Check a supplied ID without creating a mailbox.
+pub(crate) fn check_direct_id(
+    recipient: &MailboxId,
+    id: MessageId,
+    budget: &mut Budget,
+) -> Result<(), AdmitRefusal> {
+    let mailbox = Mailbox::at(&super::root()?, recipient);
+    if let StoredSchedule::Present(schedule) = mailbox.stored_schedule(budget)? {
+        check_moved_id(&mailbox.folder, &schedule, id)?;
+    }
+    Ok(())
+}
+
+fn check_moved_id(folder: &Path, schedule: &Schedule, id: MessageId) -> Result<(), AdmitRefusal> {
+    if schedule.writer_generation > FIRST_GENERATION && transfer::is_moved(folder, id)? {
+        return Err(AdmitRefusal::IdReused);
+    }
+    Ok(())
+}
+
 /// Checks the time of a new message. No receipt can protect a message with a refused time.
 pub(crate) fn check_time(
     sent_at: Timestamp,
@@ -302,6 +327,10 @@ pub(super) fn reserve(
     if let Some(result) = stored_result(mailbox, (&schedule, &index), message, budget)? {
         return Ok(Reserved::AlreadyStored(result));
     }
+    if schedule.writer_state() == WriterState::Stopped {
+        return Err(AdmitRefusal::StaleGeneration);
+    }
+    check_moved_id(lock.folder(), &schedule, message.id)?;
     check_time(message.sent_at, now, settings)?;
     match earlier_writer(mailbox, &schedule, message.id, budget)? {
         EarlierWriter::Absent => {},
@@ -515,6 +544,9 @@ pub(super) fn store(
         let lock = mailbox.lock(budget)?;
         let (mut schedule, mut index) = Mailbox::read(&lock, budget)?;
         let version = schedule.version;
+        if schedule.writer_state() == WriterState::Stopped {
+            return Err(AdmitRefusal::StaleGeneration);
+        }
         schedule.require_generation(place.schedule.writer_generation)?;
         if armed.is_none() && !schedule.has_wake_for(reserved, place.due, now) {
             // A pass used the wake. The commit gives a version, and a timer name, to this writer.

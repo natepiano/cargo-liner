@@ -30,6 +30,7 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome;
 use crate::routing;
+use crate::routing::MailService;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
 
@@ -52,24 +53,28 @@ pub(crate) enum NoticeError {
     Timer(#[from] TimerError),
     #[error("no timer program is available, so the alert stays open")]
     NoTimers,
+    #[error("the receiver uses the old mailbox")]
+    OldMailbox,
 }
 
 /// The agent that gets a notice.
 pub(crate) struct Receiver {
     /// The address that always names the mailbox of the agent.
-    pub(super) address: Address,
-    pub(super) bound:   BoundRecipient,
-    pub(super) quiet:   QuietPeriod,
-    pub(super) hold:    Hold,
+    pub(super) address:      Address,
+    pub(super) mail_service: MailService,
+    pub(super) bound:        BoundRecipient,
+    pub(super) quiet:        QuietPeriod,
+    pub(super) hold:         Hold,
 }
 
 impl From<Recipient> for Receiver {
     fn from(recipient: Recipient) -> Self {
         Self {
-            address: Address::from(&recipient.mailbox),
-            bound:   recipient.bound,
-            quiet:   recipient.quiet_period,
-            hold:    recipient.hold,
+            address:      Address::from(&recipient.mailbox),
+            mail_service: recipient.mail_service,
+            bound:        recipient.bound,
+            quiet:        recipient.quiet_period,
+            hold:         recipient.hold,
         }
     }
 }
@@ -115,6 +120,9 @@ impl Notifier<'_> {
         text: String,
         budget: &mut Budget,
     ) -> Result<(), NoticeError> {
+        if receiver.mail_service != MailService::Courier {
+            return Err(NoticeError::OldMailbox);
+        }
         let request = AdmitRequest {
             message:    StoredMessage {
                 id,

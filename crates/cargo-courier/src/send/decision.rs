@@ -32,6 +32,7 @@ use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::RecipientFacts;
+use crate::mailbox::delivery::Retry;
 use crate::message;
 use crate::message::AddressType;
 use crate::message::Protection;
@@ -230,10 +231,17 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
         result,
         alert_facts,
     } = match route {
-        // No mailbox checks the time of direct mail.
-        MessageRoute::Direct => match mailbox::check_time(request.message.sent_at, now, settings) {
-            Ok(()) => send_direct(&request.message, &recipient, budget, settings),
-            Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+        MessageRoute::Direct => {
+            let check = match id_source {
+                IdSource::Given(id) => {
+                    mailbox::check_direct_id(&recipient.mailbox, id, &mut budget)
+                },
+                IdSource::New => Ok(()),
+            };
+            match check.and_then(|()| mailbox::check_time(request.message.sent_at, now, settings)) {
+                Ok(()) => send_direct(&request.message, &recipient, budget, settings),
+                Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
+            }
         },
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
@@ -462,7 +470,11 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
             DeliveryState::Saved,
         ),
         // The delivery printed the cause.
-        Ok(Delivered::Rejected) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::Automatic)) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::OwnerReview)) => kept(
+            "saved; the mailbox will not try again. The owner decides with review".to_owned(),
+            DeliveryState::Saved,
+        ),
         Ok(Delivered::Lost) => Report::from(Answer::Failed {
             detail: "the file of the message was lost before the delivery".to_owned(),
         }),
@@ -524,6 +536,7 @@ mod tests {
     use super::EndsError;
     use super::IdSource;
     use super::MessageId;
+    use super::Retry;
     use super::Timestamp;
     use crate::budget;
     use crate::mailbox::MailboxError;
@@ -720,7 +733,12 @@ mod tests {
             ),
             (Ok(Delivered::Postponed), again),
             (Ok(Delivered::Later(free)), later.as_str()),
-            (Ok(Delivered::Rejected), again),
+            (Ok(Delivered::Rejected(Retry::Automatic)), again),
+            (
+                Ok(Delivered::Rejected(Retry::OwnerReview)),
+                "KEPT: saved; the mailbox will not try again. The owner decides with \
+                 review\nSEND_STATE: saved\n",
+            ),
             (
                 Ok(Delivered::Lost),
                 "FAILED: the file of the message was lost before the delivery\nSEND_STATE: \

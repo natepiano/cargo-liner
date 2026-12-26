@@ -69,11 +69,14 @@ use crate::mailbox::delivery::Mail;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery::SlotUse;
+#[cfg(test)]
+use crate::mailbox::delivery_tests::Scene;
 use crate::mailbox::direct::DirectCheck;
 use crate::mailbox::direct::DirectContext;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
 use crate::mailbox::schedule::StoredSchedule;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::Terms;
@@ -603,7 +606,9 @@ impl Pass<'_> {
             .schedule
             .restore_delivery(&books.index, books.terms.quiet);
         let claim_times = books.set_claim_deadlines(budget.deadline)?;
-        if let Ok(recipient) = &present {
+        if books.schedule.writer_state() == WriterState::Taking
+            && let Ok(recipient) = &present
+        {
             books.record_delay(self.seen(recipient), mail, &claim_times);
         }
         if end == PassEnd::Complete {
@@ -648,6 +653,36 @@ impl Pass<'_> {
         present?;
         Ok(())
     }
+}
+
+/// Runs the retry from the agenda that the pass read before the move.
+#[cfg(test)]
+pub(crate) fn retry_across_move(
+    scene: &Scene,
+    transport: &dyn Transport,
+    now: Timestamp,
+    change: impl FnOnce(),
+) {
+    let office = super::notices_tests::Office::new();
+    let result = office.with_pass(scene, now, |pass| {
+        let pass = Pass {
+            route: PassRoute::On(transport),
+            ..pass
+        };
+        let (work, _) = pass.due_work(&scene.recipient, &mut attempt_budget(&scene.settings))?;
+        change();
+        let mut retries = 0;
+        for item in work {
+            if matches!(item, Work::Retry { .. }) {
+                let progress =
+                    pass.perform(item, &scene.recipient, &mut DeliveryEvidence::default())?;
+                assert_eq!(progress, Progress::Waits);
+                retries += 1;
+            }
+        }
+        Ok::<_, PassError>(retries)
+    });
+    assert!(matches!(result, Ok(1)), "{result:?}");
 }
 
 pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
@@ -782,7 +817,7 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
             Delivered::Confirmed
             | Delivered::ConfirmedOpen
             | Delivered::Submitted
-            | Delivered::Rejected
+            | Delivered::Rejected(_)
             | Delivered::Lost
             | Delivered::Uncertain,
         ) => Ok(Progress::Moved),

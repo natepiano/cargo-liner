@@ -267,28 +267,11 @@ fn urgent_from_codex(machine: &Machine, text: &str) -> Command {
     command
 }
 
-/// Stores a message for planner, which starts each program of the timers one time, and gives the
-/// time of this. The first start of a new script can be slow, and the alerts of one `send` have
-/// only a short time.
-fn start_timer_programs(machine: &Machine) -> io::Result<Duration> {
-    let start = Instant::now();
-    let result = send(machine, "planner", "text", &[])?;
-    let first_start = start.elapsed();
-    assert_eq!(result.outcome, "KEPT", "{first_start:?}: {result:?}");
-    assert_wakes(machine, PLANNER, 1)?;
-    Ok(first_start)
-}
-
-/// The one alert of reader after the commands that began at `start`. A missing alert shows their
-/// time and the time `first_start` of `start_timer_programs`.
-fn owner_alert(machine: &Machine, first_start: Duration, start: Instant) -> io::Result<Value> {
+/// Show the command time if the alert misses its deadline.
+fn owner_alert(machine: &Machine, start: Instant) -> io::Result<Value> {
     let time = start.elapsed();
     let alerts = machine.pending(READER)?.len();
-    assert_eq!(
-        alerts, 1,
-        "the first start of the timer programs took {first_start:?}, and the commands after it \
-         took {time:?}"
-    );
+    assert_eq!(alerts, 1, "the commands took {time:?}");
     only_message(machine, READER)
 }
 
@@ -1227,7 +1210,6 @@ fn repeated_failures_of_direct_mail_give_one_alert_and_the_same_result() -> io::
     assert_nothing_stored(&machine)?;
 
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    let first_start = start_timer_programs(&machine)?;
     let start = Instant::now();
     let mut ids = Vec::new();
     for _ in 0..2 {
@@ -1242,7 +1224,7 @@ fn repeated_failures_of_direct_mail_give_one_alert_and_the_same_result() -> io::
         );
         ids.extend(result.id);
     }
-    let alert = owner_alert(&machine, first_start, start)?;
+    let alert = owner_alert(&machine, start)?;
     let body = alert["body"].as_str().unwrap_or_default();
     let first_words = format!("The direct message {} to staff:s00000000001 failed", ids[0]);
     assert!(body.starts_with(&first_words), "{body}");
@@ -1275,11 +1257,10 @@ fn a_failed_direct_message_prints_its_result_before_the_alert() -> io::Result<()
     );
     machine.add_recorder(SYSTEMD_RUN, &copy)?;
     let result_file = File::create(&result)?;
-    let first_start = start_timer_programs(&machine)?;
     let start = Instant::now();
     let status = urgent(&machine, "a").stdout(result_file).status()?;
     assert_eq!(status.code(), Some(3));
-    owner_alert(&machine, first_start, start)?;
+    owner_alert(&machine, start)?;
     let result = fs::read_to_string(result)?;
     assert!(result.starts_with("FAILED: "), "{result}");
     assert_eq!(fs::read_to_string(before_alert)?, result);
@@ -1316,10 +1297,9 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     // The next failure stores the alert, and the caller gets the same result.
     fs::write(&settings, lines)?;
     machine.add_recorder(SYSTEMD_RUN, "")?;
-    let first_start = start_timer_programs(&machine)?;
     let start = Instant::now();
     let in_time = urgent(&machine, "a").output()?;
-    owner_alert(&machine, first_start, start)?;
+    owner_alert(&machine, start)?;
     for output in [late, in_time] {
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert!(output.stdout.starts_with(b"FAILED: "), "{output:?}");
@@ -1333,14 +1313,13 @@ fn direct_and_stored_mail_share_the_alert_about_the_session_records() -> io::Res
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    let first_start = start_timer_programs(&machine)?;
     peers.add_large_records()?;
     let direct = urgent_to(&machine, "planner", "text");
     let stored = urgent_from_codex(&machine, "text");
     for mut command in [direct, stored] {
         let start = Instant::now();
         command.output()?;
-        let alert = owner_alert(&machine, first_start, start)?;
+        let alert = owner_alert(&machine, start)?;
         let body = alert["body"].as_str().unwrap_or_default();
         assert!(body.contains(" have more than 131072 bytes. "), "{body}");
         let marks = vec![format!("{SESSION_RECORDS}.sent")];
@@ -1363,13 +1342,12 @@ fn direct_mail_arrives_near_the_limit_of_the_session_records_and_gives_one_alert
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
-    let first_start = start_timer_programs(&machine)?;
     peers.add_records_near_limit()?;
     for text in ["first", "second"] {
         let start = Instant::now();
         let (result, _) = send_through(&peers, urgent(&machine, text), Recording::Written)?;
         result.assert(RECORDED);
-        let alert = owner_alert(&machine, first_start, start)?;
+        let alert = owner_alert(&machine, start)?;
         let body = alert["body"].as_str().unwrap_or_default();
         assert!(body.contains(" The limit is 131072 bytes. "), "{body}");
         assert!(!body.contains(" more than 131072 bytes"), "{body}");

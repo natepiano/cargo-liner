@@ -28,6 +28,7 @@ use super::damaged;
 use super::delivery::Delivered;
 use super::delivery_tests;
 use super::delivery_tests::QUIET;
+use super::delivery_tests::REFUSED;
 use super::delivery_tests::Scene;
 use super::delivery_tests::ScriptedTransport;
 use super::fixture;
@@ -39,6 +40,8 @@ use super::receipts::ReceiptResult;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::schedule::DeliveryCondition;
+use super::schedule::DeliveryNoticeState;
+use super::settlement::Books;
 use super::settlement::Terms;
 use crate::constants::PROGRAM;
 use crate::identity::MessageId;
@@ -194,7 +197,7 @@ fn stop_at_each_flush(submits: &[SubmitResult]) -> u32 {
         scene.add(&message, delivery_tests::arrival());
         let selection = delivery_tests::select(&[&message]);
         let mut delivered = scene.deliver(&transport, &selection, due).unwrap();
-        while matches!(delivered, Delivered::Rejected)
+        while matches!(delivered, Delivered::Rejected(_))
             && let NextAttempt::At(retry_at) = scene.next_attempt()
         {
             delivered = scene.retry(&transport, scene.delivery(), retry_at).unwrap();
@@ -349,6 +352,150 @@ fn a_retry_of_a_stopped_process_keeps_its_attempt_count_and_its_cause() {
         assert_eq!(claim.cause, Cause::new(cause));
         assert_eq!(scene.state().0.deadlines.retry, Some(now));
     }
+}
+
+#[test]
+fn a_rejection_before_the_index_commit_keeps_the_failure_of_the_damaged_message() {
+    for (split, retry) in [(false, false), (true, false), (false, true), (true, true)] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let message = scene.add_new("body", delivery_tests::arrival());
+        let now = delivery_tests::due();
+        let claim = if retry {
+            let transport = ScriptedTransport::with(&[REFUSED], &[]);
+            scene
+                .deliver(&transport, &delivery_tests::select(&[&message]), now)
+                .unwrap();
+            let Some(StoredClaim::Rejected(first)) = scene.claims().pop() else {
+                panic!("the first attempt was not rejected");
+            };
+            let facts = first.facts.clone();
+            let claim = first.retry(facts.destination, facts.owner);
+            let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
+            StoredClaim::from(claim.clone()).save(&lock).unwrap();
+            claim
+        } else {
+            scene.claim(&message, now)
+        };
+        let original = claim.facts.delivery;
+        fs::remove_file(scene.body_file(message.id)).unwrap();
+        {
+            let budget = &mut fixture::budget();
+            let lock = scene.mailbox.lock(budget).unwrap();
+            let terms = Terms {
+                settings: &scene.settings,
+                now,
+                quiet: QUIET,
+            };
+            let mut books = Books::open(&scene.mailbox, &lock, terms, budget).unwrap();
+            let error = pending::read(lock.folder(), message.id, budget).unwrap_err();
+            assert!(
+                books
+                    .set_aside(claim, &[(message.id, error)], budget)
+                    .unwrap()
+                    .is_none()
+            );
+            // The process stops before it commits the index.
+        }
+        assert_eq!(
+            scene.state().1.entries[0].state,
+            EntryState::Claimed(original)
+        );
+        let rejected = scene
+            .claims()
+            .into_iter()
+            .find(|claim| matches!(claim, StoredClaim::Rejected(_)))
+            .unwrap();
+        let delivery = rejected.facts().delivery;
+        stop_writers(&scene);
+        if split {
+            assert_eq!(recover(&scene, now, 1).unwrap(), RecoveryStep::More);
+            assert_eq!(
+                scene.state().1.entries[0].state,
+                EntryState::Claimed(delivery)
+            );
+        }
+        assert_eq!(recover(&scene, now, 8).unwrap(), RecoveryStep::Clean);
+        assert_eq!(
+            scene.state().1.entries[0].state,
+            EntryState::Claimed(delivery)
+        );
+        assert!(
+            scene
+                .claims()
+                .iter()
+                .any(|claim| claim.facts().delivery == delivery)
+        );
+        assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Failed));
+        assert_eq!(scene.claims().len(), 1);
+        let (schedule, _) = scene.state();
+        assert_eq!(schedule.deadlines.retry, None);
+        assert_eq!(schedule.deadlines.receipt_check, None);
+        assert_eq!(schedule.deadlines.delivery, None);
+        assert_eq!(schedule.notices.len(), 1);
+        assert!(
+            scene
+                .state()
+                .0
+                .has_notice(DeliveryCondition::Failed { delivery })
+        );
+    }
+}
+
+#[test]
+fn a_retry_after_a_stop_keeps_the_damaged_message_in_its_own_failed_claim() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let [lost, kept] =
+        ["damaged text", "valid text"].map(|body| scene.add_new(body, delivery_tests::arrival()));
+    let group = delivery_tests::select(&[&lost, &kept]);
+    let refusal = ScriptedTransport::with(&[REFUSED], &[]);
+    scene
+        .deliver(&refusal, &group, delivery_tests::due())
+        .unwrap();
+    let delivery = scene.delivery();
+    let NextAttempt::At(now) = scene.next_attempt() else {
+        panic!("the delivery has no retry");
+    };
+    fs::write(scene.body_file(lost.id), "{").unwrap();
+    let copies = fixture::folder();
+    let mode = FlushMode::Copied {
+        state:  fixture.root().to_owned(),
+        copies: copies.path().to_owned(),
+    };
+    let (_, flushes) = fixture::with_flushes(mode, || {
+        scene
+            .retry(&ScriptedTransport::new(), delivery, now)
+            .unwrap()
+    });
+    // The new rejection reached the disk before the shorter retry and the index.
+    let copy = (1..=flushes)
+        .map(|step| Scene::open(&copies.path().join(step.to_string())))
+        .find(|copy| {
+            let claims = copy.claims();
+            claims.iter().any(|claim| matches!(claim, StoredClaim::Prepared(attempt)
+                if attempt.facts.delivery == delivery && attempt.facts.messages.len() == 2))
+                && claims.iter().any(|claim| matches!(claim, StoredClaim::Rejected(failed)
+                    if failed.facts.messages == [lost.id] && failed.next_attempt == NextAttempt::Never))
+        })
+        .unwrap();
+    assert_eq!(
+        copy.state().1.find(lost.id).unwrap().state,
+        EntryState::Claimed(delivery)
+    );
+    stop_writers(&copy);
+    assert_eq!(recover(&copy, now, 8).unwrap(), RecoveryStep::Clean);
+    // Even a readable text belongs to the failed claim now.
+    fs::write(copy.body_file(lost.id), serde_json::to_vec(&lost).unwrap()).unwrap();
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let result = copy.retry(&transport, delivery, now).unwrap();
+    assert!(matches!(result, Delivered::Confirmed), "{result:?}");
+    let submissions = transport.submitted.lock().unwrap();
+    assert_eq!(submissions.len(), 1);
+    assert!(submissions[0].text.contains(&kept.body));
+    assert!(!submissions[0].text.contains(&lost.body));
+    assert_eq!(copy.receipt(kept.id), Some(ReceiptResult::Confirmed));
+    copy.assert_failed_alone(lost.id, now, &DeliveryNoticeState::Open);
 }
 
 #[test]

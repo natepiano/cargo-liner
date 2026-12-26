@@ -551,6 +551,19 @@ fn the_cleanup_removes_only_the_marks_of_absent_recipients() -> io::Result<()> {
 fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
     let sandbox = sandbox_with_mail("")?;
     empty_mailbox(&sandbox)?;
+    check_empty_mailbox(sandbox)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_stopped_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    empty_mailbox(&sandbox)?;
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    check_empty_mailbox(sandbox)
+}
+
+fn check_empty_mailbox(sandbox: Sandbox) -> io::Result<()> {
     let records = [INDEX, REPEAT, SCHEDULE].map(|name| mailbox(&sandbox, name));
     for folder in [
         "",
@@ -1231,4 +1244,75 @@ fn a_damaged_direct_record_moves_with_no_change_of_its_neighbours() -> io::Resul
     assert_eq!(names(&alerts)?.len(), 2);
     assert_eq!(names(&damaged)?.len(), before.len() + 2);
     assert_all_kept(&planted)
+}
+
+/// Give the link target the same file name that a removal uses.
+fn copy_outside(sandbox: &Sandbox, file: &Path) -> io::Result<()> {
+    let name = file
+        .file_name()
+        .ok_or_else(|| io::Error::other("no name"))?;
+    fs::copy(file, sandbox.outside_folder().join(name))?;
+    Ok(())
+}
+
+/// A retry keeps a claim until the message moves.
+fn rejected_claim(sandbox: &Sandbox) -> io::Result<PathBuf> {
+    let path = mailbox(sandbox, INDEX);
+    let mut index = read_json(&path)?;
+    let entry = &mut index["entries"][0];
+    let delivery = Uuid::now_v7();
+    entry["state"] = json!("claimed");
+    entry["delivery"] = json!(delivery);
+    let claim = json!({
+        "delivery": delivery, "state": "rejected", "messages": [entry["id"]],
+        "priority": "routine", "attempt": 1, "checks_done": 0,
+        "destination": {
+            "native_id": format!("session:{BUILDER_SESSION}"),
+            "owner": { "kind": "staff", "staff_id": "s00000000001" },
+        },
+        "owner": { "pid": STOPPED, "start": "1" },
+        "retry_at": PAST, "cause": "busy",
+    });
+    fs::write(path, index.to_string())?;
+    let file = mailbox(sandbox, &format!("delivery/{delivery}.json"));
+    fs::write(&file, claim.to_string())?;
+    Ok(file)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_start_refuses_links_in_the_place_of_message_and_claim_folders() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let claim = rejected_claim(&sandbox)?;
+    let pending = sandbox.machine.pending(BUILDER)?;
+    let start = ["move", "start", "--mailbox", BUILDER];
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    fs::create_dir_all(mailbox(&sandbox, "moved"))?;
+    for file in [&pending[0], &claim] {
+        copy_outside(&sandbox, file)?;
+    }
+    for name in ["pending", "moved", "delivery"] {
+        let folder = mailbox(&sandbox, name);
+        let output = run_with_folder_link(&sandbox, &folder, &start, b"")?;
+        assert_eq!(output.status.code(), Some(3), "{name}: {output:?}");
+    }
+    run(&sandbox, &start)?;
+    assert_removed(&pending[0]);
+    assert_removed(&claim);
+    Ok(())
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn recovery_refuses_a_link_to_an_unreferenced_rejected_claim() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let claim = rejected_claim(&sandbox)?;
+    empty_mailbox(&sandbox)?;
+    copy_outside(&sandbox, &claim)?;
+    let stop = ["move", "stop", "--mailbox", BUILDER];
+    let output = run_with_folder_link(&sandbox, &mailbox(&sandbox, "delivery"), &stop, b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    run(&sandbox, &stop)?;
+    assert_removed(&claim);
+    Ok(())
 }

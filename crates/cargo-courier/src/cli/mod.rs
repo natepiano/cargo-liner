@@ -47,10 +47,11 @@ pub(crate) enum Command {
     Listen,
     Review,
     Measure,
+    Move,
 }
 
 impl Command {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Send,
         Self::Status,
         Self::Receive,
@@ -64,6 +65,7 @@ impl Command {
         Self::Listen,
         Self::Review,
         Self::Measure,
+        Self::Move,
     ];
 
     fn find(word: &str) -> Option<Self> {
@@ -85,6 +87,7 @@ impl Command {
             Self::Listen => "listen",
             Self::Review => "review",
             Self::Measure => "measure",
+            Self::Move => "move",
         }
     }
 
@@ -102,6 +105,7 @@ impl Command {
             Self::HookCheck => "Check one tool call before it sends",
             Self::Listen => "Wait for requests to the Claude Courier",
             Self::Review => "Show the mail that needs its owner",
+            Self::Move => "Stop or start one mailbox",
             Self::Measure => "Measure the resource use of each command",
         }
     }
@@ -112,6 +116,7 @@ impl Command {
             Self::HookCheck => return transport::claude::hook_check::run(arguments),
             // The children have their own settings, and those of the caller must not reach them.
             Self::Measure => return measure::run(arguments),
+            Self::Move => mailbox::transfer::run,
             Self::Send => send::run,
             Self::Status => status::run,
             Self::Receive => remote::run,
