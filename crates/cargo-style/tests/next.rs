@@ -1,18 +1,13 @@
 //! Compare next outcomes and apply their effects to a copy of the initial state.
 
-#[path = "../src/child_wait.rs"]
-mod child_wait;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 #[path = "support/search.rs"]
 mod search;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
-#[path = "support/next_parity.rs"]
+#[path = "support/parity.rs"]
 mod support;
-#[path = "../src/test_process.rs"]
-#[expect(dead_code, reason = "This test uses only part of the process runner.")]
-mod test_process;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -22,9 +17,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -36,8 +31,8 @@ use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::output_with_input;
-use support::process::start;
+use support::test_process;
+use support::test_process::TestProcess;
 
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
@@ -300,7 +295,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
     let empty = root.join("empty-state");
     let timed = root.join("timed-state");
     let fresh_stores = [unset.as_path(), empty.as_path(), timed.as_path()];
-    let mut refusal = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut refusal = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     refusal.current_dir(&reports).arg("next");
     check_stage_report(
         &mut refusal,
@@ -356,33 +351,31 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
 }
 
 fn check_stage_report(
-    command: &mut FixtureCommand,
+    command: &mut Command,
     reports: &Path,
     [unset, empty, timed_store]: [&Path; 3],
     exit_code: i32,
     active: &[&str],
 ) -> TestResult<(Vec<u8>, StageReport)> {
-    let baseline = start(
+    let baseline = test_process::output(
         command
             .env_remove(STAGE_TIMES_ENV)
             .env(STATE_DIRECTORY, unset),
-    )?
-    .wait_with_output()?;
+    )?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
-    let empty =
-        start(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?.wait_with_output()?;
+    let empty = test_process::output(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
     assert_eq!(baseline.status, empty.status);
     assert_eq!(baseline.stdout, empty.stdout);
     assert_eq!(baseline.stderr, empty.stderr);
 
-    let mut child = start(
+    let child = TestProcess::start(
         command
             .env(STAGE_TIMES_ENV, reports)
             .env(STATE_DIRECTORY, timed_store),
     )?;
-    let pid = child.child_mut().id();
-    let timed = child.wait_with_output()?;
+    let pid = child.id();
+    let timed = child.output_with_input(&[])?;
     assert_eq!(
         timed.status.code(),
         Some(exit_code),
@@ -987,12 +980,11 @@ fn check_document_history_without_temp(
     )?;
     fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
 
-    let fallback = start(
+    let fallback = test_process::output(
         next_command(root, directory, unit, StaffSource::Local)?
             .env("TMPDIR", root.join("missing-temp"))
             .env(STATE_DIRECTORY, root.join("fallback-state")),
-    )?
-    .output_with_input(&[])?;
+    )?;
     assert_eq!(fallback.stderr, registered.stderr);
     assert_eq!(fallback.status, registered.status);
     assert_eq!(fallback.stdout, registered.stdout);
@@ -1652,7 +1644,7 @@ exec git "$@"
         let path = env::var_os("PATH").ok_or("PATH is unset")?;
         let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(
+        Ok(test_process::output(
             command
                 .env(STATE_DIRECTORY, self.store)
                 .env("PATH", search_path)
@@ -1660,8 +1652,7 @@ exec git "$@"
                 .env("FIXTURE_DOC_REPO", self.root)
                 .env("FIXTURE_LOG_REF", next_tip)
                 .env("FIXTURE_LOG_RESTORE", restore),
-        )?
-        .output_with_input(&[])?)
+        )?)
     }
 }
 
@@ -1912,7 +1903,9 @@ impl NextFixture<'_> {
 
     fn next_under(&self, home: &Path, state: &Path) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(command.env("HOME", home).env(STATE_DIRECTORY, state))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env("HOME", home).env(STATE_DIRECTORY, state),
+        )?)
     }
 
     fn memo_tip(&self) -> TestResult<String> {
@@ -2031,7 +2024,9 @@ struct NextFixture<'a> {
 impl NextFixture<'_> {
     fn next(&self, unit: &str) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, unit, StaffSource::Local)?;
-        Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env(STATE_DIRECTORY, self.store),
+        )?)
     }
 
     fn next_without_store(&self) -> TestResult<Output> {
@@ -2082,18 +2077,15 @@ impl NextFixture<'_> {
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = output_with_input(
-        FixtureCommand::new("git")
+    let output = test_process::output(
+        test_process::git_command()
             .arg("-C")
             .arg(repository)
             .args(arguments)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Next Test")
             .env("GIT_AUTHOR_EMAIL", "next@example.invalid")
             .env("GIT_COMMITTER_NAME", "Next Test")
             .env("GIT_COMMITTER_EMAIL", "next@example.invalid"),
-        &[],
     )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -2344,9 +2336,11 @@ fn run_next(
     )
 }
 
-fn next_with_fresh_state(root: &Path, command: &mut FixtureCommand) -> TestResult<Output> {
+fn next_with_fresh_state(root: &Path, command: &mut Command) -> TestResult<Output> {
     let state = tempfile::tempdir_in(root)?;
-    Ok(start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(&[])?)
+    Ok(test_process::output(
+        command.env(STATE_DIRECTORY, state.path()),
+    )?)
 }
 
 fn next_command(
@@ -2354,7 +2348,7 @@ fn next_command(
     directory: &Path,
     unit: &str,
     staff_source: StaffSource,
-) -> TestResult<FixtureCommand> {
+) -> TestResult<Command> {
     next_command_with_state(
         root,
         directory,
@@ -2370,8 +2364,8 @@ fn next_command_with_state(
     unit: &str,
     staff_source: StaffSource,
     state: &Path,
-) -> TestResult<FixtureCommand> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+) -> TestResult<Command> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
         .env("PATH", search::path()?)
@@ -2394,7 +2388,7 @@ fn next_command_with_state(
 }
 
 fn configure_staff(
-    command: &mut FixtureCommand,
+    command: &mut Command,
     root: &Path,
     directory: &Path,
     source: StaffSource,

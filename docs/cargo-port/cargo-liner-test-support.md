@@ -74,12 +74,11 @@
 
 **Spec:**
 - Start when the style branches r1691rest, l113h, l113e and s5 are on main. The showrunner reports each one. They change `tests/ticket.rs`, `src/finding_source.rs` and `src/binding/applied/mod.rs`.
-- `tests/ticket.rs` passes a `FixtureCommand` to `tests/support/process.rs`. That file and `tests/support/git_command.rs` serve almost all other test roots. One change therefore moves all of them.
+- Before this phase, `tests/ticket.rs` passed a `FixtureCommand` to `tests/support/process.rs`. That file and `tests/support/git_command.rs` served almost all other test roots. One change therefore moves all of them.
 - Delete `tests/support/process.rs`. Its callers use `test_process`. Keep `TestResult` in `tests/support/mod.rs` or beside its users.
-- `tests/next.rs` already mounts the runner and uses `private_directory`. It still runs its commands through `FixtureCommand` and `tests/support/process.rs`.
+- `tests/next.rs` mounts `tests/support/parity.rs`, runs its commands with the runner and uses `private_directory`.
 - The builder in `tests/support/fixed.rs` returns a `Command`. Its callers in `src/footprint/reservations_tests.rs` and `tests/coverage.rs` then use the runner, not `Command::output`.
 - The runner stops a descendant that survives its parent. The call succeeds. The old `output` call returned an error.
-- Keep `tests/next.rs`, `tests/support/next_parity.rs`, `tests/support/process.rs` and the `cargo-berth-test-support` dependency until a second commit. List 6634 lands later and moves the tests in `tests/next.rs` to the temporary folder of the run.
 - Remove the `cargo-berth-test-support` line from `Cargo.toml`.
 
 **Files:**
@@ -89,6 +88,7 @@
 - `crates/cargo-style/src/footprint/reservations_tests.rs` — uses the runner
 - `crates/cargo-style/src/queue/selection.rs` — uses `private_directory`
 - `crates/cargo-style/src/test_process.rs` — the runner; a caller can give it a file for stderr
+- `crates/cargo-style/src/test_process_tests.rs` — the runner tests
 - `crates/cargo-style/tests/coverage.rs` — uses the runner
 - `crates/cargo-style/tests/declaration_reading.rs` — uses the runner
 - `crates/cargo-style/tests/fact_store.rs` — uses the runner
@@ -97,7 +97,7 @@
 - `crates/cargo-style/tests/footprint.rs` — uses the runner
 - `crates/cargo-style/tests/ledger_guards.rs` — uses the runner
 - `crates/cargo-style/tests/lint_records.rs` — uses the runner
-- `crates/cargo-style/tests/next.rs` — one path; the second commit moves it to the runner
+- `crates/cargo-style/tests/next.rs` — uses the runner
 - `crates/cargo-style/tests/original_site.rs` — uses the runner
 - `crates/cargo-style/tests/outside_rename.rs` — uses the runner
 - `crates/cargo-style/tests/proposal_withdrawal.rs` — uses the runner
@@ -114,9 +114,8 @@
 - `crates/cargo-style/tests/support/git_command.rs` — uses the runner
 - `crates/cargo-style/tests/support/host.rs` — uses the runner
 - `crates/cargo-style/tests/support/mod.rs` — module links
-- `crates/cargo-style/tests/support/next_parity.rs` — new; the second commit deletes it
 - `crates/cargo-style/tests/support/parity.rs` — uses the runner
-- `crates/cargo-style/tests/support/process.rs` — only its caller tests/next.rs stays; the second commit deletes it
+- `crates/cargo-style/tests/support/process.rs` — deleted
 - `crates/cargo-style/tests/support/test_files.rs` — uses the runner
 - `crates/cargo-style/tests/support/test_result.rs` — new; the shared result type
 - `crates/cargo-style/tests/support/ticket_proofs.rs` — uses the runner
@@ -125,8 +124,8 @@
 - `crates/cargo-style/tests/support/yield_decisions.rs` — uses the runner
 - `crates/cargo-style/tests/ticket.rs` — uses the runner
 - `crates/cargo-style/tests/ticket_work.rs` — uses the runner
-- `crates/cargo-style/Cargo.toml` — second commit: dev-dependency removed
-- `Cargo.lock` — second commit: edge removed
+- `crates/cargo-style/Cargo.toml` — dev-dependency removed
+- `Cargo.lock` — edge removed
 
 **Workers:** 1 writer — the shared support files tie the roots together
 - `impl` — all files; hub: `crates/cargo-style/tests/support/mod.rs`
@@ -142,7 +141,7 @@
 
 **Acceptance gate:**
 - `verify.sh test cargo-style` passes on natedev and on the Mac, with the same test names as before the phase.
-- After the first commit, `git grep -nE 'cargo.berth.test.support' -- crates/cargo-style` names only `Cargo.toml`, `tests/next.rs`, `tests/support/next_parity.rs` and `tests/support/process.rs`. After the second commit, it is empty.
+- `git grep -nE 'cargo.berth.test.support' -- crates/cargo-style` is empty.
 
 ### Phase 4 — cargo-berth owns its fixtures and cargo-berth-test-support is gone  · status: todo
 
