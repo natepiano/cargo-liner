@@ -28,10 +28,9 @@ const GIT: GitDriver = GitDriver {
 
 /// The initial source and berth policy shared by board histories.
 pub(crate) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "initialized",
+    build:      build_initialized_repository,
 };
 
 /// A protected reservation whose amended trunk keeps equivalent source.

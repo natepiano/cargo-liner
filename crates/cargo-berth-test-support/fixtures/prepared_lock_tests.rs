@@ -74,7 +74,6 @@ pub const PREPARED_LOCK_REPOSITORIES: [LedgerTemplate; 5] = [
 const fn template(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
     LedgerTemplate {
         repository:   RepositoryTemplate {
-            target_directory: env!("CARGO_TARGET_TMPDIR"),
             executable: BERTH_EXECUTABLE,
             name,
             build,

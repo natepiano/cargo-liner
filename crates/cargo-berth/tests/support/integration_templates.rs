@@ -33,10 +33,9 @@ pub(super) const STATE: &str = ".git/integration-preparation-id";
 
 pub(super) const ENDED_FIRST_COVER: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       env!("CARGO_BIN_EXE_cargo-berth"),
-        name:             "ended-first-cover",
-        build:            build_ended_first_cover,
+        executable: env!("CARGO_BIN_EXE_cargo-berth"),
+        name:       "ended-first-cover",
+        build:      build_ended_first_cover,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

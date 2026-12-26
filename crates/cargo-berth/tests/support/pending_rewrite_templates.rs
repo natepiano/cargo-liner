@@ -32,10 +32,9 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 /// An ordered checkpoint whose real rebase hook left a pending marker.
 pub const PENDING_ORDERED_REWRITE: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       BERTH_EXECUTABLE,
-        name:             "pending-ordered-rewrite",
-        build:            build_pending_ordered_rewrite,
+        executable: BERTH_EXECUTABLE,
+        name:       "pending-ordered-rewrite",
+        build:      build_pending_ordered_rewrite,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

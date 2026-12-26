@@ -7,7 +7,6 @@
 //! absolute path, so a snapshot is restored at the root it was captured from,
 //! unless `DirectorySnapshot::replace_text` first rewrites each recorded path.
 
-use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::Permissions;
@@ -22,7 +21,7 @@ use std::process::Stdio;
 
 use crate::CommandDeadlineExt as _;
 use crate::FixtureCommand as Command;
-use crate::repository_template;
+use crate::fixture_cache_root;
 
 /// The files and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]
@@ -167,8 +166,7 @@ impl ImmutableShellExecutable {
         let mut identity = DefaultHasher::new();
         contents.hash(&mut identity);
         permissions.mode().hash(&mut identity);
-        let binary = env::current_exe().expect("fixture executable should resolve");
-        let cache = repository_template::fixture_cache_root(&binary).join("executables");
+        let cache = fixture_cache_root().join("executables");
         fs::create_dir_all(&cache).expect("executable cache should exist");
         let source = cache.join(format!("{:016x}", identity.finish()));
         let lock = File::create(source.with_extension("lock"))
@@ -247,8 +245,7 @@ mod tests {
     #[test]
     fn shared_script_replacement_keeps_its_other_copy_and_mutable_files_private() {
         // The inode assertion requires both installed scripts on the cache filesystem.
-        let executable = env::current_exe().expect("test executable should resolve");
-        let parent = repository_template::fixture_cache_root(&executable).join("private");
+        let parent = fixture_cache_root().join("private");
         fs::create_dir_all(&parent).expect("cache fixture parent should exist");
         let root = tempfile::Builder::new()
             .prefix("shared-script-")
