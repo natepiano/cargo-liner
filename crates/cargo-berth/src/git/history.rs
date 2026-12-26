@@ -11,6 +11,7 @@ use super::constants::GIT_REV_LIST_COMMAND;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::CommitObjectResolution;
+use super::reachability::HolderChain;
 use super::read;
 use super::read::CommitRepositoryReader;
 use super::read::GitReadRequirement;
@@ -175,6 +176,53 @@ fn phase_endpoint(
     })
 }
 
+/// Accept a chain only when the oldest commit has the phase start as its first parent.
+pub(super) fn holder_chains(
+    root: &Path,
+    missing: &[(usize, &GitObjectId, &GitObjectId)],
+    chains: &mut [HolderChain],
+) -> Result<RepositoryRead<()>, GitError> {
+    #[cfg(test)]
+    test_work::record(Work::HistoryRead);
+    let reader = CommitRepositoryReader::new(root);
+    let repository = match history_repository(&reader)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let source = GitOutputSource::InProcess(GIT_REV_LIST_COMMAND, root);
+    for &(index, start, tip) in missing {
+        let start = match phase_endpoint(root, &reader, start)? {
+            PhaseEndpoint::Resolved(start) => start,
+            PhaseEndpoint::Missing | PhaseEndpoint::Unreadable => continue,
+            PhaseEndpoint::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        };
+        let Ok(walk) = repository
+            .rev_walk([object_id(root, tip)?])
+            .first_parent_only()
+            .with_hidden([start])
+            .all()
+        else {
+            continue;
+        };
+        let mut commits = HashSet::new();
+        for entry in walk {
+            let Ok(commit) = entry else {
+                break;
+            };
+            #[cfg(test)]
+            if commit.generation.is_none() {
+                test_work::record(Work::HistoryObjectDecode);
+            }
+            commits.insert(source.object_id(&commit.id.to_string())?);
+            if commit.parent_ids.first() == Some(&start) {
+                chains[index] = HolderChain::Known(commits);
+                break;
+            }
+        }
+    }
+    Ok(RepositoryRead::InProcess(()))
+}
+
 /// Open the repository once. Hide the start and its ancestors in each phase walk.
 ///
 /// If a parent is not older than its child, gix can include commits that the start reaches.
@@ -262,6 +310,8 @@ mod tests {
     use super::read;
     use super::read_tips;
     use super::rewrite_ranges;
+    use crate::git::HolderChain;
+    use crate::git::PhaseStartTargetFirstParentHistories;
     use crate::git::command;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
@@ -402,6 +452,19 @@ mod tests {
             let linear = &commits[depth + 1];
             let target = &commits[depth + 2];
             let merge = &commits[depth + 3];
+            let chains = PhaseStartTargetFirstParentHistories::default()
+                .holder_first_parent_chains(root, &[(start, merge)]);
+            assert!(matches!(
+                chains.as_slice(),
+                [HolderChain::Known(chain)] if *chain == HashSet::from([linear.clone(), merge.clone()])
+            ));
+            let work = WorkCounter::start();
+            let side = PhaseStartTargetFirstParentHistories::default()
+                .holder_first_parent_chains(root, &[(target, merge)]);
+            let counts = work.finish();
+            assert!(matches!(side.as_slice(), [HolderChain::Unavailable]));
+            // Only the merge, the linear commit and its parent precede the common ancestor.
+            assert_eq!(counts.history_object_decodes, 3);
             let phases = [
                 PhaseTips {
                     start,

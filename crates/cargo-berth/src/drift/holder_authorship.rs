@@ -1,4 +1,4 @@
-//! Evidence for the commits that each holder wrote.
+//! First-parent history for each holder.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -17,7 +17,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::worktree::WorktreeHead;
 
 /// `chains` holds the first-parent `HolderChain` values for each holder.
-/// `received` holds the commits that entered with the merge at `HEAD`.
+/// `received` holds the path log commits that entered with the merge at `HEAD`.
 /// After a fast-forward, a shared commit still rules out `IncursionCommitOrigin::PhaseAuthored`.
 #[derive(Default)]
 pub(super) struct HolderAuthorship {
@@ -51,6 +51,8 @@ impl HolderAuthorship {
             let start = holder.phase_start_head().as_ref();
             if let Ok(observed) = snapshot.reservation(holder_id)
                 && let WorktreeHead::Resolved(head) = &observed.worktree_head
+                && let Ok(Some(tip)) = holder.claim_branch_tip(root)
+                && &tip == head
             {
                 holders.push(holder_id);
                 intervals.push((start, head));

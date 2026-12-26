@@ -579,13 +579,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open reservation with a different target protects that commit. The other reservation
   does not change and still protects the commit (List 6440).
 - A merge commit that brings in the holder's own commit to a held file no longer opens an
-  incursion. If the merging unit changed the file itself, also in the merge commit, or if
-  the proof cannot be read, the incursion stays. It also stays after a fast-forward
-  (List 6533).
-- An incursion says "this phase authored it" only when that is proved. A commit without
-  that proof has the text "not on the integration target" and the JSON value
-  `not_on_target`. If the target cannot be read, the text is "origin undetermined", as
-  before (List 6533).
+  incursion. For work after the holder's checkpoint, or without a checkpoint, the holder's
+  worktree must be on its claim branch. If the merging unit changed the file itself, also
+  in the merge commit, or if the proof cannot be read, the incursion stays. It also stays
+  after a fast-forward (List 6533).
+- A merge commit that rejects the holder's version of a held file opens an incursion that
+  names the merge (List 6533).
+- An incursion no longer says "this phase authored it". The text for `phase_authored` is
+  "on this phase's own line, not in a named holder". A different commit that the target
+  does not have gets the text "not on the integration target" and the JSON value
+  `not_on_target`. In a checkout of the target, such a different commit has the text
+  "origin undetermined". This is also the text if the target cannot be read (List 6533).
 
 ### Notes
 

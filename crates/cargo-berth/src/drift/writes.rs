@@ -49,7 +49,65 @@ pub(super) fn phase_commit_origin(
     }
 }
 
-/// The paths that the author of one commit wrote.
+/// Git's combined diff omits a file that matches either parent.
+/// Add each omitted path to `commits` if `RepositorySnapshot::hand_merged_paths` lists it
+/// and it differs from the second parent.
+/// If Git cannot repeat the merge, add each omitted path that differs from the second parent.
+pub(super) fn include_head_resolution(
+    repository: &git::RepositorySnapshot,
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    head: &GitObjectId,
+    paths: &[ReservationScopePath],
+    commits: &mut Vec<IncursionPathCommit>,
+) -> Result<(), DriftFingerprintError> {
+    let [ours, theirs] = ancestry.known_parents(head) else {
+        return Ok(());
+    };
+    let listed = commits.iter_mut().find(|commit| &commit.commit == head);
+    let mut missing = paths
+        .iter()
+        .filter(|path| {
+            listed
+                .as_ref()
+                .is_none_or(|commit| !commit.paths.contains(path))
+        })
+        .collect::<HashSet<_>>();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // If the merge fails, count differences from the second parent to protect work the merge may
+    // have dropped.
+    if let Ok(manual) = repository.hand_merged_paths(head, [ours, theirs]) {
+        missing.retain(|path| manual.contains(path));
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let reply =
+        repository
+            .head_merge_diff(head, theirs)
+            .map_err(DriftFingerprintError::query_at(
+                "compare the merge with its second parent",
+                repository.repository_root(),
+            ))?;
+    let names = missing
+        .into_iter()
+        .map(|path| path.as_str().as_bytes())
+        .collect::<HashSet<_>>();
+    let mut records =
+        git_output::parse_selected_path_log(&reply.output.stdout, |path| names.contains(path))
+            .map_err(|error| error.output_at(&reply.source))?;
+    if let Some(merge) = records.pop() {
+        if let Some(commit) = listed {
+            commit.paths.extend(merge.paths);
+        } else if !merge.paths.is_empty() {
+            commits.insert(0, merge);
+        }
+    }
+    Ok(())
+}
+
+/// The paths that count as writes in one commit.
 ///
 /// In a merge of two commits, a file equal to Git's own merge of the parents is not a write.
 /// If the parents or that merge cannot be read, every path counts.
@@ -118,11 +176,9 @@ impl CommittedWriteSelection {
             paths,
         );
         let output = git_output::completed_git_output(invocation)?;
-        // Dense combined merge diffs name only paths changed relative to every parent:
-        // the resolution is the unit's write, while a path copied from a parent is not.
-        // `written_paths` also drops a file that Git merged by itself.
-        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+        let mut commits = git_output::parse_incursion_path_log(&output.output.stdout)
             .map_err(|error| error.output_at(&output.source))?;
+        include_head_resolution(repository, ancestry, target, paths, &mut commits)?;
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
                 repository,

@@ -40,6 +40,7 @@ use super::constants::GIT_BRANCHES_ARG;
 use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
+use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_IGNORE_MISSING_ARG;
 use super::constants::GIT_IS_ANCESTOR_ARG;
@@ -2030,7 +2031,8 @@ fn git_phase_range(graph: &CommitAncestryGraph, phase: &PhaseTips<'_>) -> Rewrit
     )
 }
 
-/// Split a failed read to isolate damaged history from readable tips.
+/// Keep `HolderChain::Unavailable` for each interval that `history::holder_chains` or
+/// `git_holder_chain` cannot prove.
 fn read_missing_holder_chains(
     root: &Path,
     missing: &[(usize, &GitObjectId, &GitObjectId)],
@@ -2039,15 +2041,50 @@ fn read_missing_holder_chains(
     if missing.is_empty() {
         return;
     }
-    let tips = missing.iter().map(|&(_, _, tip)| tip).collect::<Vec<_>>();
-    if let Ok(graph) = tip_ancestry_graph(root, &tips) {
-        for &(index, start, tip) in missing {
-            chains[index] = graph.holder_chain(start, tip);
-        }
-    } else if missing.len() > 1 {
-        let (left, right) = missing.split_at(missing.len() / 2);
-        read_missing_holder_chains(root, left, chains);
-        read_missing_holder_chains(root, right, chains);
+    let Ok(RepositoryRead::GitRequired(reason)) = history::holder_chains(root, missing, chains)
+    else {
+        return;
+    };
+    // A shared rev-list exclusion could hide part of another holder's interval.
+    for &(index, start, tip) in missing {
+        chains[index] = reason
+            .execute(|| git_holder_chain(root, start, tip))
+            .unwrap_or(HolderChain::Unavailable);
+    }
+}
+
+/// Give each interval one deadline. Git excludes the start but prints its parent link.
+fn git_holder_chain(
+    root: &Path,
+    start: &GitObjectId,
+    tip: &GitObjectId,
+) -> Result<HolderChain, GitError> {
+    let reply = command::query(
+        root,
+        [
+            GIT_REV_LIST_COMMAND.to_owned(),
+            GIT_FIRST_PARENT_ARG.to_owned(),
+            GIT_PARENTS_ARG.to_owned(),
+            tip.to_string(),
+            format!("{GIT_EXCLUDE_REVISION_PREFIX}{start}"),
+        ],
+    )?
+    .success()?;
+    let source = GitOutputSource::Child(&reply.source);
+    let output = source.text(reply.output.stdout)?;
+    let graph = CommitAncestryGraph::parse(source, &output)?;
+    let boundary = output
+        .lines()
+        .next_back()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .map(|id| source.object_id(id))
+        .transpose()?;
+    if boundary.as_ref() == Some(start) && graph.contains(tip) {
+        Ok(HolderChain::Known(
+            graph.parents_by_commit.into_keys().collect(),
+        ))
+    } else {
+        Ok(HolderChain::Unavailable)
     }
 }
 
@@ -3146,6 +3183,40 @@ mod tests {
             assert_eq!(normal, &HashSet::from([middle.clone(), tip.clone()]));
             assert_eq!(partial, &HashSet::from([middle.clone()]));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn holder_chains_with_grafts_require_a_first_parent_start() -> FixtureResult {
+        let checkout = tempfile::tempdir()?;
+        let root = checkout.path();
+        let commits = fixture::import_commits(
+            root,
+            &[
+                (&[], &[]),
+                (&[1], &[]),
+                (&[2], &[]),
+                (&[2], &[]),
+                (&[4, 3], &[]),
+            ],
+        )?;
+        let start = &commits[1];
+        let linear = &commits[2];
+        let side = &commits[3];
+        let merge = &commits[4];
+        std::fs::create_dir_all(root.join(".git/info"))?;
+        // The graft reverses the parent order. Only Git sees the linear commit first.
+        std::fs::write(
+            root.join(".git/info/grafts"),
+            format!("{merge} {linear} {side}\n"),
+        )?;
+        let chains = super::PhaseStartTargetFirstParentHistories::default()
+            .holder_first_parent_chains(root, &[(start, merge), (side, merge)]);
+        assert!(matches!(
+            chains.as_slice(),
+            [super::HolderChain::Known(chain), super::HolderChain::Unavailable]
+                if *chain == HashSet::from([linear.clone(), merge.clone()])
+        ));
         Ok(())
     }
 

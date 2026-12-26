@@ -85,6 +85,29 @@ pub(super) struct IncursionAttributionBatch {
 }
 
 impl IncursionAttributionBatch {
+    /// Add the merge if a phase range contains `subjects.target` and the log omits a write.
+    fn include_head_resolution_in_range(
+        &mut self,
+        repository: &git::RepositorySnapshot,
+        ancestry: &PhaseStartTargetFirstParentHistories,
+        subjects: &IncursionAttributionSubjects,
+    ) -> Result<(), DriftFingerprintError> {
+        if self
+            .anchors
+            .values()
+            .any(|anchor| anchor.range_commits.contains(&subjects.target))
+        {
+            writes::include_head_resolution(
+                repository,
+                ancestry,
+                &subjects.target,
+                &subjects.paths,
+                &mut self.commits,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Drop, from each commit in a phase range, the paths that Git merged by itself.
     fn keep_written_paths(
         &mut self,
@@ -304,7 +327,7 @@ impl CoveredIntegrationAnchors {
 }
 
 enum IncursionCommitOriginMembership {
-    /// The comparison range was written directly on the recorded integration target.
+    /// The checkout uses the recorded integration target.
     TargetCheckout,
     Classified(HashSet<GitObjectId>),
     CannotClassifyOrigin,
@@ -458,20 +481,14 @@ pub(super) fn read_committed_foreign_paths(
             object_id,
         })
         .collect::<Vec<_>>();
-    let mut batch = attribution_batch(
-        repository_root,
-        &IncursionAttributionSubjects {
-            target: observed_tip.clone(),
-            boundary: attribution_boundary(ancestry, &anchors),
-            anchors,
-            paths,
-            covers: CoveredIntegrationAnchors::observe(
-                repository,
-                reservations,
-                repository_snapshot,
-            ),
-        },
-    )?;
+    let subjects = IncursionAttributionSubjects {
+        target: observed_tip.clone(),
+        boundary: attribution_boundary(ancestry, &anchors),
+        anchors,
+        paths,
+        covers: CoveredIntegrationAnchors::observe(repository, reservations, repository_snapshot),
+    };
+    let mut batch = attribution_batch(repository_root, &subjects)?;
     for (phase_start, anchor) in &mut batch.anchors {
         if let ScopedPatchTargetHistory::ProvenFirstParentInterval { commits } =
             ancestry.after_phase_start(phase_start)
@@ -485,6 +502,7 @@ pub(super) fn read_committed_foreign_paths(
             }
         });
     }
+    batch.include_head_resolution_in_range(repository, ancestry, &subjects)?;
     batch.keep_written_paths(repository, ancestry);
     batch.observe_origin_membership(repository, observed_tip, distinct_targets);
     record_released_sibling_checkpoints(
@@ -585,15 +603,22 @@ pub(super) fn path_commit_authorship(
     )
 }
 
+fn origin_membership_for_reservation(
+    batch: &IncursionAttributionBatch,
+    reservation_id: ReservationId,
+) -> Option<&IncursionCommitOriginMembership> {
+    batch
+        .origin_targets
+        .get(&reservation_id)
+        .and_then(|target| batch.origin_membership.get(target))
+}
+
 fn origin_for_commit(
     batch: &IncursionAttributionBatch,
     reservation_id: ReservationId,
     commit: &GitObjectId,
 ) -> IncursionCommitOrigin {
-    batch
-        .origin_targets
-        .get(&reservation_id)
-        .and_then(|target| batch.origin_membership.get(target))
+    origin_membership_for_reservation(batch, reservation_id)
         .map_or(IncursionCommitOrigin::Unknown, |membership| {
             commit_origin(membership, commit)
         })
@@ -873,7 +898,11 @@ fn commits_for_paths(
             }
             ordering::normalize_paths(&mut paths);
             let mut origin = origin_for_commit(batch, reservation_id, &commit.commit);
-            if origin == IncursionCommitOrigin::NotOnTarget
+            let target_checkout = matches!(
+                origin_membership_for_reservation(batch, reservation_id),
+                Some(IncursionCommitOriginMembership::TargetCheckout)
+            );
+            if (origin == IncursionCommitOrigin::NotOnTarget || target_checkout)
                 && anchor.phase_chain.contains(&commit.commit)
                 && holders
                     .iter()
@@ -897,14 +926,14 @@ fn commit_origin(
     commit: &GitObjectId,
 ) -> IncursionCommitOrigin {
     match origin_membership {
-        IncursionCommitOriginMembership::TargetCheckout => IncursionCommitOrigin::NotOnTarget,
         IncursionCommitOriginMembership::Classified(commits_outside_origin_basis)
             if commits_outside_origin_basis.contains(commit) =>
         {
             IncursionCommitOrigin::NotOnTarget
         },
         IncursionCommitOriginMembership::Classified(_) => IncursionCommitOrigin::AlreadyOnTrunk,
-        IncursionCommitOriginMembership::CannotClassifyOrigin => IncursionCommitOrigin::Unknown,
+        IncursionCommitOriginMembership::TargetCheckout
+        | IncursionCommitOriginMembership::CannotClassifyOrigin => IncursionCommitOrigin::Unknown,
     }
 }
 
