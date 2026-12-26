@@ -56,6 +56,11 @@ pub(super) struct ChildRecord {
     pub(super) usage:             ResourceUsage,
 }
 
+impl ChildRecord {
+    /// The time from the start of the child to its end.
+    pub(super) const fn elapsed(&self) -> Duration { self.ended.saturating_sub(self.started) }
+}
+
 /// The words after the first word of the helper: `<record> -- <program> <words>`.
 struct MeasuredCommand {
     /// The file that gets the `ChildRecord`.

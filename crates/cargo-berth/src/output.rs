@@ -40,6 +40,7 @@ use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
+use crate::constants::HOLDER_UNREAD_SUMMARY;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::constants::KEEP_HEAD_STEP;
 use crate::constants::KEPT_WORK_SUMMARY;
@@ -144,12 +145,14 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::session::CurrentSessionMappingRemoval;
+use crate::session::EarlierClaimsNotRead;
 use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
 use crate::target_upstreams::UnreadTargetReason;
 use crate::target_upstreams::UnreadTargetUpstream;
 use crate::told_incursion::ToldIncursion;
 use crate::told_incursion::ToldIncursions;
+use crate::unread_holder::UnreadHolderRefusal;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -814,6 +817,8 @@ declare_output_contract_metadata! {
         InvalidInput => ("invalid_input", UsageError);
         /// Another mutation retained the ledger lock through the retry window.
         Contention => ("contention", BlockedByContention);
+        /// A worktree with a reservation was not readable, moved or changed a requested file.
+        HolderUnread => ("holder_unread", BlockedByContention);
         /// A `sequence` recorded one durable ordering edge.
         Sequenced => ("sequenced", Clear);
         /// The requested directed edge already exists.
@@ -1957,6 +1962,110 @@ impl Display for LaterWorkSource {
         match self {
             Self::Branch(branch) => write!(formatter, "{branch}"),
             Self::Commit(commit) => write!(formatter, "commit {commit}"),
+        }
+    }
+}
+
+/// The files that differ between the branch that judges a reservation and the holder worktree.
+pub(crate) struct PendingFiles {
+    /// The ref that supplies the proof, such as `origin/main` or `main`.
+    reference: String,
+    /// Each file that differs.
+    paths:     Vec<ReservationScopePath>,
+    /// The files in `paths` that the reservation holds or accepted.
+    own:       Vec<ReservationScopePath>,
+}
+
+impl PendingFiles {
+    pub(crate) fn new(
+        reference: String,
+        paths: Vec<ReservationScopePath>,
+        is_own: impl Fn(&ReservationScopePath) -> bool,
+    ) -> Self {
+        let own = paths.iter().filter(|path| is_own(path)).cloned().collect();
+        Self {
+            reference,
+            paths,
+            own,
+        }
+    }
+
+    /// Whether a file of the reservation differs.
+    pub(crate) const fn has_own(&self) -> bool { !self.own.is_empty() }
+
+    /// Count the files that are not files of the reservation.
+    fn other_files(&self) -> Option<String> {
+        let reference = &self.reference;
+        match self.paths.len() - self.own.len() {
+            0 => None,
+            1 => Some(format!(
+                "1 other file differs between {reference} and the holder worktree."
+            )),
+            count => Some(format!(
+                "{count} other files differ between {reference} and the holder worktree."
+            )),
+        }
+    }
+
+    /// The end of a sentence about a checkpoint that was judged at `commit`.
+    fn judged_at(&self, commit: &GitObjectId) -> String {
+        let mut text = format!(
+            ", judged at {} ({})",
+            self.reference,
+            short_object_id(commit)
+        );
+        if self.has_own() {
+            let _ = write!(text, "; pending paths: {}", joined_paths(&self.own));
+        }
+        text.push('.');
+        if let Some(other_files) = self.other_files() {
+            let _ = write!(text, " {other_files}");
+        }
+        text
+    }
+}
+
+/// Where the release explains why the reservation stays open.
+pub(crate) enum OpenReservationReason {
+    /// The message gives the reason and the next step.
+    Inline(String),
+    /// The rewrite notice asks the user to repeat the release.
+    RewriteNotice,
+}
+
+/// The branch that judges an open reservation, and its commit.
+pub(crate) enum JudgedBranch {
+    /// The recorded target exists.
+    RecordedTarget {
+        target: IntegrationTarget,
+        commit: GitObjectId,
+    },
+    /// The recorded target does not exist, so the trunk judges the reservation.
+    TrunkInPlaceOf {
+        missing: IntegrationTarget,
+        commit:  GitObjectId,
+    },
+    /// Git cannot read the commit.
+    Unread,
+}
+
+impl JudgedBranch {
+    /// Name the branch and its commit. `reference` is the ref that supplies the proof.
+    fn open_message(&self, reservation_id: ReservationId, reference: &str) -> String {
+        match self {
+            Self::RecordedTarget { target, commit } => format!(
+                "Reservation {reservation_id} remains outstanding: its recorded target is {}, judged at {reference} ({}).",
+                target.short_name(),
+                short_object_id(commit)
+            ),
+            Self::TrunkInPlaceOf { missing, commit } => format!(
+                "Reservation {reservation_id} remains outstanding. Its recorded target {} does not exist, so {reference} at {} judges it.",
+                missing.short_name(),
+                short_object_id(commit)
+            ),
+            Self::Unread => format!(
+                "Reservation {reservation_id} remains outstanding: Git cannot read the commit of {reference}, which judges it."
+            ),
         }
     }
 }
@@ -3459,8 +3568,8 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         reason: CoordinationIdentityRejection,
     ) -> Self {
-        if reason.awaits_earlier_claims() {
-            return Self::earlier_claims_not_read(CommandVerb::Integrate);
+        if let Some(not_read) = reason.earlier_claims_not_read() {
+            return Self::earlier_claims_not_read(CommandVerb::Integrate, not_read);
         }
         let message = reason.to_string();
         let summary = format!("cargo-berth rejected integration for reservation {reservation_id}.");
@@ -3487,8 +3596,8 @@ impl OutputEnvelope {
         command_verb: CommandVerb,
         reason: CoordinationIdentityRejection,
     ) -> Self {
-        if reason.awaits_earlier_claims() {
-            return Self::earlier_claims_not_read(command_verb);
+        if let Some(not_read) = reason.earlier_claims_not_read() {
+            return Self::earlier_claims_not_read(command_verb, not_read);
         }
         let reservations = reason.reservation_ids();
         let message = reason.to_string();
@@ -3886,6 +3995,7 @@ impl OutputEnvelope {
             | OutputStatus::ContradictsLiveOrdering
             | OutputStatus::BlockedByOrdering
             | OutputStatus::InvalidInput
+            | OutputStatus::HolderUnread
             | OutputStatus::Sequenced
             | OutputStatus::DuplicateOrderingEdge
             | OutputStatus::OrderingCycle
@@ -3925,10 +4035,33 @@ impl OutputEnvelope {
         }
     }
 
+    /// Refuse a request because a worktree with a reservation could not be read safely.
+    pub(crate) fn holder_unread(command_verb: CommandVerb, refusal: UnreadHolderRefusal) -> Self {
+        Self {
+            output_contract_version:   OUTPUT_CONTRACT_VERSION,
+            maintenance_notice:        MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb:                      command_verb,
+            status:                    OutputStatus::HolderUnread,
+            exit_code:                 BerthExit::BlockedByContention,
+            reservations:              Vec::new(),
+            blocked_by:                refusal.reservations,
+            presentation:              engine_result_presentation(
+                HOLDER_UNREAD_SUMMARY,
+                &refusal.message,
+            ),
+            message:                   refusal.message,
+            payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
+        }
+    }
+
     /// Report that the session index does not hold the claims from before an update yet.
     ///
     /// The hook of a Bash call states nothing, because the next call checks the files again.
-    pub(crate) fn earlier_claims_not_read(command_verb: CommandVerb) -> Self {
+    pub(crate) fn earlier_claims_not_read(
+        command_verb: CommandVerb,
+        not_read: &EarlierClaimsNotRead,
+    ) -> Self {
         let output = Self::contention(command_verb, EARLIER_CLAIMS_NOT_READ_SUMMARY);
         if matches!(
             EngineAnswerOccasion::current(),
@@ -3936,12 +4069,10 @@ impl OutputEnvelope {
         ) {
             return output;
         }
+        let detail = format!("{not_read}{EARLIER_CLAIMS_NOT_READ_DETAIL}");
         Self {
-            message: format!("{EARLIER_CLAIMS_NOT_READ_SUMMARY} {EARLIER_CLAIMS_NOT_READ_DETAIL}"),
-            presentation: engine_result_presentation(
-                EARLIER_CLAIMS_NOT_READ_SUMMARY,
-                EARLIER_CLAIMS_NOT_READ_DETAIL,
-            ),
+            message: format!("{EARLIER_CLAIMS_NOT_READ_SUMMARY} {detail}"),
+            presentation: engine_result_presentation(EARLIER_CLAIMS_NOT_READ_SUMMARY, &detail),
             ..output
         }
     }
@@ -4108,19 +4239,42 @@ impl OutputEnvelope {
         )
     }
 
+    /// Explain why the recorded target does not have proof of the merge.
+    /// Ask for a commit of uncommitted changes, name the branch with the work, or give the fetch
+    /// command.
+    pub(crate) fn with_unconfirmed_work(self, reason: String) -> Self {
+        self.with_notices(
+            "The recorded target is not confirmed to have the work of the reservation.",
+            vec![reason],
+        )
+    }
+
+    /// Report the branch and pending files. Add the reason unless the rewrite notice gives it.
     pub(crate) fn release_outstanding(
         reservation_id: ReservationId,
-        pending_paths: Vec<ReservationScopePath>,
+        pending_files: PendingFiles,
         marker: CoordinationRunMarkerRetirement,
+        judged_branch: &JudgedBranch,
+        reason: OpenReservationReason,
     ) -> Self {
-        let message = format!(
-            "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
-            joined_paths(&pending_paths)
-        );
+        let mut message = judged_branch.open_message(reservation_id, &pending_files.reference);
+        if pending_files.has_own() {
+            let _ = write!(
+                message,
+                " Pending paths: {}.",
+                joined_paths(&pending_files.own)
+            );
+        }
+        if let Some(other_files) = pending_files.other_files() {
+            let _ = write!(message, " {other_files}");
+        }
+        if let OpenReservationReason::Inline(reason) = reason {
+            let _ = write!(message, " {reason}");
+        }
         Self::release_in_state(
             ReleasePayload::Outstanding {
                 reservation_id,
-                pending_paths,
+                pending_paths: pending_files.paths,
                 marker,
             },
             FinishedRelease::Open,
@@ -4170,7 +4324,7 @@ impl OutputEnvelope {
     }
 
     pub(crate) fn release_checkpointed(
-        pending_paths: Vec<ReservationScopePath>,
+        pending_files: PendingFiles,
         reservation_id: ReservationId,
         protected_tip: ProtectedReservationTip,
         trunk_oid: GitObjectId,
@@ -4180,12 +4334,13 @@ impl OutputEnvelope {
         let message = checkpoint_release_message(
             reservation_id,
             &protected_tip,
-            &pending_paths,
+            &trunk_oid,
+            &pending_files,
             &session_mapping_publication,
         );
         Self::release_in_state(
             ReleasePayload::Checkpointed {
-                pending_paths,
+                pending_paths: pending_files.paths,
                 reservation_id,
                 protected_tip,
                 trunk_oid,
@@ -4198,29 +4353,19 @@ impl OutputEnvelope {
     }
 
     pub(crate) fn release_resnapshotted(
-        pending_paths: Vec<ReservationScopePath>,
+        pending_files: PendingFiles,
         reservation_id: ReservationId,
         protected_tip: ProtectedReservationTip,
         trunk_oid: GitObjectId,
         marker: CoordinationRunMarkerRetirement,
     ) -> Self {
-        let message = if pending_paths.is_empty() {
-            format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
-            )
-        } else {
-            format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
-                pending_paths
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        };
+        let message = format!(
+            "Reservation {reservation_id} now retains protected tip {protected_tip}{} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
+            pending_files.judged_at(&trunk_oid)
+        );
         Self::release_in_state(
             ReleasePayload::Resnapshotted {
-                pending_paths,
+                pending_paths: pending_files.paths,
                 reservation_id,
                 protected_tip,
                 trunk_oid,
@@ -4854,9 +4999,42 @@ impl OutputEnvelope {
         rendered_blocks_presentation(blocks)
     }
 
+    /// Show the agent each worktree that cargo-berth could not read for this request.
+    pub(crate) fn with_unread_holders(mut self, alerts: Vec<Alert>) -> Self {
+        if alerts.is_empty() {
+            return self;
+        }
+        let mut blocks = self.rendered_blocks();
+        blocks.extend(
+            alerts.iter().map(|alert| {
+                presentation::engine_message_block(&alert.summary(), &alert.to_string())
+            }),
+        );
+        self.presentation = rendered_blocks_presentation(blocks);
+        self.payload.alerts.extend(alerts);
+        self
+    }
+
+    /// Give the text of the unread holder alerts, which the edit hook must show to the agent.
+    pub(crate) fn unread_holder_text(&self) -> Option<String> {
+        let texts = self
+            .payload
+            .alerts
+            .iter()
+            .filter(|alert| matches!(alert, Alert::HolderUnread { .. }))
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    }
+
     /// Attach alerts derived by the reconciliation that preceded this command.
+    ///
+    /// An `Alert::HolderUnread` of this command stays, because cargo-berth shows it one time.
     pub(crate) fn with_alerts(mut self, alerts: Vec<Alert>) -> Self {
-        self.payload.alerts = alerts;
+        self.payload
+            .alerts
+            .retain(|alert| matches!(alert, Alert::HolderUnread { .. }));
+        self.payload.alerts.extend(alerts);
         if matches!(self.payload.facts, OutputFacts::Drift(_)) {
             self.refresh_post_tool_use_presentation();
         }
@@ -6273,23 +6451,14 @@ fn overlap_holder_description(conflicts: &[ReservationConflict]) -> String {
 fn checkpoint_release_message(
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
-    pending_paths: &[ReservationScopePath],
+    trunk_oid: &GitObjectId,
+    pending_files: &PendingFiles,
     session_mapping_publication: &SessionIdentityMappingPublication,
 ) -> String {
-    let checkpoint = if pending_paths.is_empty() {
-        format!(
-            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
-        )
-    } else {
-        format!(
-            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
-            pending_paths
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    };
+    let checkpoint = format!(
+        "Reservation {reservation_id} is outstanding at protected tip {protected_tip}{} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
+        pending_files.judged_at(trunk_oid)
+    );
     message_with_session_mapping_publication(checkpoint, session_mapping_publication)
 }
 
@@ -6334,6 +6503,14 @@ fn session_mapping_publication_presentation(
 /// The abbreviated object-name length a reader can paste into a git command.
 const SHORT_OBJECT_ID_CHARACTERS: usize = 8;
 
+pub(crate) fn short_object_id(commit: &GitObjectId) -> String {
+    commit
+        .to_string()
+        .chars()
+        .take(SHORT_OBJECT_ID_CHARACTERS)
+        .collect()
+}
+
 /// Name the commits behind an incursion's entered paths, or nothing when it has none.
 ///
 /// A path that arrived on a commit and a path just written read identically otherwise,
@@ -6348,15 +6525,12 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
         .map(|commit| {
             format!(
                 "{} \"{}\" ({}) covering {}",
-                commit
-                    .commit
-                    .to_string()
-                    .chars()
-                    .take(SHORT_OBJECT_ID_CHARACTERS)
-                    .collect::<String>(),
+                short_object_id(&commit.commit),
                 commit.subject,
                 match commit.origin {
-                    IncursionCommitOrigin::PhaseAuthored => "this phase authored it",
+                    IncursionCommitOrigin::PhaseAuthored =>
+                        "on this phase's own line, not on the first-parent line of a named holder",
+                    IncursionCommitOrigin::NotOnTarget => "not on the integration target",
                     IncursionCommitOrigin::AlreadyOnTrunk =>
                         "already on the integration target, so this phase received it",
                     IncursionCommitOrigin::Unknown => "origin undetermined",
@@ -6386,7 +6560,7 @@ fn drift_message(report: &DriftReport) -> String {
     }
     if !report.unreserved_files.is_empty() {
         statements.push(format!(
-            "Earlier commits changed files that no reservation holds: {}.",
+            "Committed changes are in files that no reservation holds: {}.",
             joined_paths(&report.unreserved_files)
         ));
     }
@@ -7265,9 +7439,12 @@ mod tests {
     use super::DriftCheckEnd;
     use super::FeedbackEffect;
     use super::IntegrationEvidenceStatus;
+    use super::JudgedBranch;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
+    use super::OpenReservationReason;
     use super::OutputEnvelope;
     use super::OutputStatus;
+    use super::PendingFiles;
     use super::PostCommitRendering;
     use super::PostToolUseRendering;
     use super::ReconciledSettlement;
@@ -7752,18 +7929,54 @@ mod tests {
     #[test]
     fn refusal_recovery_pending_paths() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
+        let own: ReservationScopePath = "src/lib.rs".parse()?;
         let output = OutputEnvelope::release_outstanding(
             id,
-            vec!["src/lib.rs".parse()?],
+            PendingFiles::new(
+                "origin/main".to_owned(),
+                vec!["docs/a.md".parse()?, "docs/b.md".parse()?, own.clone()],
+                |path| *path == own,
+            ),
             super::CoordinationRunMarkerRetirement::Removed,
+            &JudgedBranch::RecordedTarget {
+                target: IntegrationTarget::from_branch_argument("main")?,
+                commit: "b".repeat(40).parse()?,
+            },
+            OpenReservationReason::Inline("Merge the work.".to_owned()),
         );
         assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
         assert_recovery(
             &output,
             &format!(
-                "Reservation {id} remains outstanding; pending paths: src/lib.rs. Integrate the pending changes. Run `cargo-berth release {id}`."
+                "Reservation {id} remains outstanding: its recorded target is main, judged at origin/main (bbbbbbbb). Pending paths: src/lib.rs. 2 other files differ between origin/main and the holder worktree. Merge the work."
             ),
         )?;
+        assert_eq!(
+            serde_json::to_value(output)?["payload"]["data"]["pending_paths"],
+            json!(["docs/a.md", "docs/b.md", "src/lib.rs"])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_open_message_names_the_branch_that_judges() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let missing = JudgedBranch::TrunkInPlaceOf {
+            missing: IntegrationTarget::from_branch_argument("integration")?,
+            commit:  "b".repeat(40).parse()?,
+        };
+        assert_eq!(
+            missing.open_message(id, "origin/main"),
+            format!(
+                "Reservation {id} remains outstanding. Its recorded target integration does not exist, so origin/main at bbbbbbbb judges it."
+            )
+        );
+        assert_eq!(
+            JudgedBranch::Unread.open_message(id, "origin/main"),
+            format!(
+                "Reservation {id} remains outstanding: Git cannot read the commit of origin/main, which judges it."
+            )
+        );
         Ok(())
     }
 
@@ -7784,7 +7997,16 @@ mod tests {
                 &"2222222222222222222222222222222222222222".parse()?,
                 &super::ReleaseDiagnostic::Conclusive,
             ),
-            OutputEnvelope::release_outstanding(id, vec!["changed.rs".parse()?], marker),
+            OutputEnvelope::release_outstanding(
+                id,
+                PendingFiles::new("main".to_owned(), vec!["changed.rs".parse()?], |_| true),
+                marker,
+                &JudgedBranch::RecordedTarget {
+                    target: IntegrationTarget::from_branch_argument("main")?,
+                    commit: "b".repeat(40).parse()?,
+                },
+                OpenReservationReason::Inline("Merge the work.".to_owned()),
+            ),
         ] {
             let message = open.with_unlanded_accepted_files(id, &files).message;
             for text in [
@@ -7921,7 +8143,7 @@ mod tests {
         let id = ReservationId::new();
         let tip = "a".repeat(40);
         let output = OutputEnvelope::release_checkpointed(
-            Vec::new(),
+            PendingFiles::new("main".to_owned(), Vec::new(), |_| true),
             id,
             tip.parse()?,
             "b".repeat(40).parse()?,
@@ -7932,7 +8154,7 @@ mod tests {
         assert_recovery(
             &output,
             &format!(
-                "Reservation {id} is outstanding at protected tip {tip}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
+                "Reservation {id} is outstanding at protected tip {tip}, judged at main (bbbbbbbb). The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
             ),
         )?;
         Ok(())

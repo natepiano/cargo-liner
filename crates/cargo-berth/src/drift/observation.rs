@@ -745,8 +745,9 @@ fn observe_full(
 /// repository setup, not lane work, whether the file is untracked or tracked and modified, so
 /// every partition drops it. A committed change to that file still counts through
 /// `git::unmerged_branch_paths`.
-/// `TrunkMergeIndex` removes imported target content from `status.staged` because it is not branch
-/// work. It keeps conflicts in `status.staged` and manual edits in `status.unstaged`.
+/// If the target contains the merge parent, `TrunkMergeIndex` excludes staged files that match that
+/// parent. If Git confirms that the target lacks the parent, it excludes staged files that match
+/// the current target. Conflicts stay in `status.staged`. Manual edits stay in `status.unstaged`.
 pub(crate) fn observe_merge_working_tree(
     repository: &RepositorySnapshot,
     repository_root: &Path,

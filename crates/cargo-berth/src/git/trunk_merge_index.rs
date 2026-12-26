@@ -1,4 +1,4 @@
-//! Branch-owned index paths during a pending merge of the target branch.
+//! Branch-owned index paths during an open merge.
 
 const READ_MERGE_STATE: &str = "read the merge state";
 
@@ -24,19 +24,20 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::WorktreeContext;
 
-/// The index paths that remain branch work during a merge of the target branch.
+/// The staged paths that the lane must protect during an open merge.
 pub(crate) enum TrunkMergeIndex {
-    /// No supported merge of the target branch is pending; keep every dirty path.
+    /// Keep each dirty path unless Git can classify a single merge parent.
     Absent,
-    /// These index paths differ from the merged target commit, including conflicts.
+    /// The index can import target files directly or through a side branch.
     Pending {
-        /// Preserve staged work and conflict stages that differ from the target side.
+        /// Keep conflicts and staged paths that differ from the comparison commit.
         own_paths: HashSet<ReservationScopePath>,
     },
 }
 
 impl TrunkMergeIndex {
-    /// Exclude imported index content only when the target already contains its merge parent.
+    /// Compare the index with `MERGE_HEAD` if the target contains that commit.
+    /// Otherwise, compare the index with the current target when Git confirms both commits exist.
     pub(crate) fn observe(root: &Path, trunk: &GitObjectId) -> Result<Self, GitError> {
         let worktree_context =
             WorktreeContext::discover(root).map_err(|error| GitError::RepositoryReadFailed {
@@ -63,10 +64,12 @@ impl TrunkMergeIndex {
         let [parent] = parents.as_slice() else {
             return Ok(Self::Absent);
         };
-        if reachability::reachability(root, parent, trunk)? != Reachability::Ancestor {
-            return Ok(Self::Absent);
-        }
-        let parent = parent.to_string();
+        let comparison = match reachability::reachability(root, parent, trunk)? {
+            Reachability::Ancestor => parent,
+            Reachability::NotAncestor => trunk,
+            Reachability::ObjectUnknown => return Ok(Self::Absent),
+        };
+        let comparison = comparison.to_string();
         let reply = command::query(
             root,
             [
@@ -75,7 +78,7 @@ impl TrunkMergeIndex {
                 GIT_NAME_ONLY_ARG,
                 GIT_NUL_TERMINATED_ARG,
                 GIT_NO_RENAMES_ARG,
-                &parent,
+                &comparison,
                 GIT_PATHSPEC_SEPARATOR,
             ],
         )?

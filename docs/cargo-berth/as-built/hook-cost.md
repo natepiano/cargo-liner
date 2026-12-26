@@ -65,9 +65,24 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 `SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
 `RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
+Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
+Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
+A full drift run starts at most one `git diff-tree` to compare the merge with its second parent.
+This check applies when the combined diff omits a possible manual change at `HEAD`.
+Both checks share that result within the run.
+Drift compares the merge, first parent and holder trees in process.
+If the comparison with the second parent fails, drift reads the merge details in process.
+Neither read starts a Git process.
+
+Drift uses the observed graph for holder history and reads missing intervals in process.
+If an interval needs Git, drift starts one `git rev-list --first-parent` for that interval.
+If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
+It also runs `git rev-parse` if the ref exists.
+The reflog and earlier tips of a rewritten claim branch never start Git.
+
 The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
-`drift` and the post-commit hook do not use this record. Without an answer they count every file of the merge as a write, so they ask Git each time.
+`drift` and the post-commit hook do not use this record. They ask Git each time. Without an answer, they count each listed file as a write. At `HEAD`, they also check omitted files against the second parent.
 Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
 `the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
@@ -142,8 +157,55 @@ A comparison also needs the complete status in these cases:
 - the file system ignores letter case;
 - the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
 
-`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules. If the read can need the content of a file that selects a filter driver, Git reads the status (`filter_drivers`, List 6409).
+If a driver is configured and the attributes of a file are not readable, the file counts as a file with a filter driver. After such an error, each later file of the check counts as one too. An error of the status is not safe here: the holder then counts as not read, and an edit of a file that it did not reserve can pass with only an alert.
+Before drift removes files from a reservation, `files_that_status_can_show` reads the metadata of each file that a status can show. It also reads the attribute files for each of them that exists, with or without a configured driver. This starts no Git process.
 Metadata proves nothing for a file that changed in the second of the index file.
+
+Known limits of the check for filter drivers:
+
+- A file that selects a configured driver, or its attribute, can change after `filter_drivers` and before `gix` reads its status. `gix` can then start the driver, and that wait has no time limit.
+- It is not proved that `gix` returns an error for a real attribute file without read permission. The tests give the decision a made error. If `gix` skips such a file without an error, `filter_drivers` sees no driver for the files below it, and `gix` can start the driver with no time limit. `files_that_status_can_show` then also sees no error, and drift can remove a changed file from a reservation.
+- A file with a driver that was written in the same second as the index needs a read of its content in each status that selects it. Berth does not update the index. Thus each such status starts Git, and Git starts the driver, until another Git command updates the index.
+
+### The second read of a holder
+
+A full pass can have no answer about a holder: the read of its worktree failed, or its `HEAD` moved during the pass. The last extent of the holder then stays, but it does not have the new work.
+`unread_holder::judge` closes this gap for `check`, `claim` and the edit hook. It runs after the pass and holds no lock.
+It reads such a holder one more time, but only for the requested files that no other rule judges. The caller does not hold these files, and the usual overlap rule does not protect them for the holder. That rule permits earlier work of the holder that the `HEAD` of the caller contains, for example in a worktree on top of the holder's branch. The second read judges such a file (`ReservationFacts::scopes_protected_from`).
+It reads `HEAD`, the status of these files and the files in the `HEAD` commit. If the holder reserved one of the files, it also reads them in the claim branch. Then it reads `HEAD` again (`RepositorySnapshot::holder_files`).
+
+| Result | Answer |
+| --- | --- |
+| None of the files has work in the holder | The change passes |
+| The folder of the holder is absent | The change passes |
+| One of the files has work in the holder | `holder_unread`, exit code 6 |
+| `HEAD` moved again | `holder_unread`, exit code 6 |
+| Not readable, and the holder reserved one of the files | `holder_unread`, exit code 6 |
+| Not readable, and the holder reserved none of the files | The change passes with the alert `holder_unread` |
+
+The second read is in process. It starts no Git process and waits for none. Where a read needs Git, for example for submodules, a filter driver or more than one merge base, the holder counts as not readable. A file that only the target has also counts as not readable, because a rename in the target can move work of the holder to it.
+A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
+
+A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
+
+`hook/told_record.rs` keeps the alert in one record for the repository. Thus the repository gets the same folder and error one time in 24 hours. Two checks at one moment can both give it. The record gets the alert only after the change is permitted, so a check or a claim that fails does not use it. The edit hook gives the alert in `additionalContext`, because Claude does not get the reason of an "allow" decision.
+The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
+
+Known limits of the second read:
+
+- The identity of the holder worktree is not readable. The change passes, because it is not proved that the folder is the holder.
+- The holder is locked, and its registration gives no `HEAD` value. The change passes, because the folder can be absent.
+- The target or the trunk has no readable commit. The change passes.
+- The folder of the holder is absent, and its last commit came after the last complete read. The change passes.
+- The holder changes a file after the second read and before the ledger records the claim of the caller. The change passes.
+- A Bash command changed a file while the holder was not readable. Drift then reserves the file for the caller without a statement, and later edits of this file pass.
+- The ledger was full, and the maintenance of the claim read the holders a second time. This claim does not judge a holder that only this second pass could not read.
+- The holder commits and resets to the same commit during one check. The comparison of `HEAD` finds no move. The short answer of the edit hook has the same limit.
+- The holder is not readable, and it changed a file that it did not reserve. The change of this file passes with the alert.
+- The target renamed a folder, and the holder added a file to the old folder. Git can move that file to a requested file, and the comparison of the requested file does not see it. The same is true for a requested folder that has a file which the target renamed and the holder changed under its old name. The next complete read of the holder finds it.
+- While a holder is not readable, some answers are more strict than usual. An overlap answer does not permit a file that the holder reserved and that its last extent does not protect. An outstanding reservation with an empty extent also refuses the files that it declared. The read compares the holder with the target, so a caller that contains the work of the holder can also get a refusal.
+
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
 The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
 The number of judged files has no limit, but the read uses the complete status when that is cheaper:
@@ -156,7 +218,7 @@ The next board, claim, release, gate, full drift or drift after a commit of the 
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
-Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver or whose attributes are not readable.
 
 | Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
 | --- | --- | --- | --- |
@@ -168,6 +230,16 @@ Time of one read in a checkout of 4,000 files in 200 folders (test build, natede
 | 4,000 | 25 ms | 57 ms | — |
 
 The first 16 ms open the repository and decode the index.
+
+Added time of the check for filter drivers (List 6409): one `cargo-berth drift --full --json` command in a checkout of 10,000 tracked files in 500 folders.
+
+| Filter driver | Median | Added time |
+| --- | --- | --- |
+| No driver is configured | 68.8 ms | — |
+| A driver is configured, and no file uses it | 78.3 ms | 9.5 ms |
+| A driver is configured, and each file uses it | 115.5 ms | 46.7 ms |
+
+This is a test build on natedev, with 15 rounds and a load average of about 42. The lowest times give 8.9 ms and 41.3 ms of added time. The driver did not start in this test, so its own time is not in these numbers. The test did not measure a release build. One traced command for each case started one Git process.
 
 ## Check under load
 
@@ -181,6 +253,9 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 - If the holder is not on the claim branch, and the reservation contains the edited path, it also reads the tip of the claim branch. If that tip is not the commit of the holder, it compares the tip with the target. This adds one reference read and at most one comparison for each such reservation.
 - The worktree registry read already names the branch of each worktree. A holder on its claim branch thus adds no read.
 - While a holder is away from its claim branch and has work there that the target does not have, the recorded key has `left_branch`. A pass then does not use the recorded extent of that holder again. Each pass reads its changed files and compares both branches. `has_left_work` in `observe_merge_extent` makes this decision.
+- The last step reads the `HEAD` of each holder worktree again (`DisjointEditObservation::prove`). A different commit, a different branch or a failed read gives no proof, and the hook then makes the complete pass. Thus the step finds a commit that a holder makes before this read.
+- This step starts no Git process. Its cost is counted from the code, not measured: one open of the repository (8 to 13 files) for the complete step, and two files for each holder worktree, which are its `HEAD` and its branch. A detached `HEAD` needs one file. A branch that is only in `packed-refs` costs eight open calls for each holder, and six of them find no file. The step opens `packed-refs` one time, after it read the branch files of all holders. With 200 worktrees, the short check opens at least 3,394 files before this step. When each branch has its own file, the step adds about 30 files for 10 holder worktrees, and about 410 for 199.
+- In a repository that needs a Git process for this read, the hook always makes the complete pass while a holder exists. Examples are replacement references, `reftable`, SHA-256 objects, a changed Git configuration environment, and a branch that is a symbolic reference.
 - One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
 
 ## The cost of a stopped rewrite
@@ -198,9 +273,10 @@ A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for e
 - A pass without a stopped rewrite has no second comparison.
 - The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
 - Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
-- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work. Only a possible match or an unavailable range needs an ordered `rev-list` for that phase and marker (`protected_phase_commits`).
-- While a marker is pending, the pass reads the reservation refs once. It reuses the commits from judgments and walks the remaining tips once per phase.
-- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed Git read causes separate retries.
+- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work.
+- During judgment, `PendingRewrite::candidate` in `reconcile.rs` calls `protected_phase_commits` for a possible match or an unavailable range. This starts an ordered Git `rev-list` for that phase and marker.
+- While a marker is pending, the pass reads the reservation refs once. `RewritePhase::read_all` reuses the commits from judgments and walks the remaining tips once per phase. If the read in the process fails, the range is `Unavailable`. This step does not start Git after that failure. The phase keeps only its recorded tips, held commits and commits from earlier judgments.
+- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed shared Git read causes separate retries for each phase.
 - The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
 
 Measured for List 6407 and List 6510: a debug build on natedev, one `board` command in a test repository with 7000 commits, 100 outstanding reservations and 10 worktrees. Each cell has the Git processes of one counted pass and the median time of the 9 passes after it. The second pass has no time of its own. Each column is one run. The load of the machine can change a time by much more than 10 %, so the number of processes is the reliable value.
@@ -213,7 +289,7 @@ Measured for List 6407 and List 6510: a debug build on natedev, one `board` comm
 | Refused ref, later passes | 9, 315 ms | 100, 528 ms | 181, 578 ms | 10, 508 ms |
 
 - Refused ref: on main, the first pass deletes the marker, and the record of the new commit is lost. Now the marker stays, so each later pass judges it again. The programs in turn in one repository gave 336 ms for main and 531 ms now. Without the marker, both programs need the same time. The kept marker thus costs about 200 ms in each pass, until a person removes the lock of the ref.
-- Stopped rebase, second pass: the amended commit now gets a ref for 8 more reservations of its worktree. `kept_work` compares each new ref with the target one time, with about 6 Git processes, for at most 8 refs in one pass. Then it keeps the answer. The number of processes is thus higher than on main in the second and the third pass. From the fourth pass, it is the same as on main.
+- On the second pass of the stopped rebase, the amended commit gets a ref for 8 more reservations in its worktree. `kept_work` compares at most 8 refs per pass. Each comparison starts about 6 Git processes. `KeptCommit::is_due` reuses an `Unproved` result only while the target commit and holder tip stay the same. Each move of either tip makes the comparison due again. A moving target can therefore cause the higher process count to return. In this measurement, the second and third passes used more processes than main. From the fourth pass, the counts matched main.
 
 ## How it works
 

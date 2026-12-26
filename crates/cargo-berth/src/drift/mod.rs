@@ -6,6 +6,7 @@ mod constants;
 mod execution;
 mod fingerprint;
 mod git_output;
+mod holder_authorship;
 mod identity;
 mod observation;
 mod ordering;

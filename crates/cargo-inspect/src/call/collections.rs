@@ -5,6 +5,10 @@ pub(crate) struct OneOrMore<T> {
 }
 
 impl<T> OneOrMore<T> {
+    pub(crate) fn map(self, mut map: impl FnMut(T) -> T) -> Self {
+        Self::new(map(self.first), self.more.into_iter().map(map).collect())
+    }
+
     pub(crate) const fn new(first: T, more: Vec<T>) -> Self { Self { first, more } }
 }
 

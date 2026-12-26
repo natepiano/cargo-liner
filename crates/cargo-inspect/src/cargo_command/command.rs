@@ -2,17 +2,25 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::LintPlan;
-use super::build;
 use super::features::FeatureScope;
 use super::features::FeatureSelection;
-use super::nextest;
-use crate::call::Command;
+use crate::call::Check;
+use crate::call::Doc;
 use crate::call::FailureMode;
+use crate::call::Features;
+use crate::call::Scope;
 use crate::constants::CARGO;
+use crate::constants::FLAG_ALL_TARGETS;
+use crate::constants::FLAG_FEATURES;
+use crate::constants::FLAG_JOBS;
+use crate::constants::FLAG_KEEP_GOING;
+use crate::constants::FLAG_NO_DEPS;
+use crate::constants::FLAG_UNSET;
+use crate::constants::FLAG_WORKSPACE;
 use crate::constants::PREFIX;
 use crate::workspace::DevTable;
 use crate::workspace::Platform;
+use crate::workspace::UnknownPackage;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,21 +29,10 @@ pub(crate) enum DevFeatureUse {
     TargetsOnly,
 }
 
-pub(crate) struct Inputs<'a> {
-    pub(crate) tests:    TestOptions<'a>,
-    pub(crate) doc_jobs: NonZeroUsize,
-}
-
 pub(crate) struct TestOptions<'a> {
-    pub(crate) gpu_filter:   &'a str,
-    pub(crate) platform:     Platform,
-    pub(crate) dev_features: DevFeatureUse,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CommandPlan {
-    Complete(Vec<CargoCommand>),
-    Lint(LintPlan),
+    pub(super) gpu_filter:   &'a str,
+    pub(super) platform:     Platform,
+    pub(super) dev_features: DevFeatureUse,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,8 +57,8 @@ pub(crate) enum CommandError {
     Example { name: String, scope: String },
     #[error("{PREFIX} {scope} has no {target}")]
     Build { scope: String, target: String },
-    #[error("{PREFIX} package {0} not found in workspace")]
-    Package(String),
+    #[error("{PREFIX} package {} not found in workspace", (.0).0)]
+    Package(#[from] UnknownPackage),
 }
 
 impl CargoCommand {
@@ -75,7 +72,7 @@ impl CargoCommand {
             words.push("env".into());
             for item in &self.env {
                 if let EnvironmentChange::Remove(name) = item {
-                    words.extend(["-u".into(), name.clone()]);
+                    words.extend([FLAG_UNSET.into(), name.clone()]);
                 }
             }
             for item in &self.env {
@@ -110,12 +107,12 @@ impl CargoCommand {
     }
     pub(super) fn features(&mut self, names: &[String]) {
         if !names.is_empty() {
-            self.add(&["--features", &names.join(",")]);
+            self.add(&[FLAG_FEATURES, &names.join(",")]);
         }
     }
 
     pub(super) fn private_jobs(&mut self, jobs: NonZeroUsize) {
-        self.add(&["--jobs", &jobs.to_string()]);
+        self.add(&[FLAG_JOBS, &jobs.to_string()]);
         self.env.extend(
             ["CARGO_MAKEFLAGS", "MAKEFLAGS", "MFLAGS"]
                 .map(|key| EnvironmentChange::Remove(key.into())),
@@ -123,66 +120,47 @@ impl CargoCommand {
     }
 }
 
-pub(super) fn check(facts: &WorkspaceFacts, mode: FailureMode, names: &[String]) -> CargoCommand {
-    let mut command = CargoCommand::cargo(facts, &["check", "--workspace", "--all-targets"]);
-    if mode == FailureMode::KeepGoing {
-        command.args.push("--keep-going".into());
+pub(super) fn check_with_features(
+    facts: &WorkspaceFacts,
+    failure_mode: FailureMode,
+    names: &[String],
+) -> CargoCommand {
+    let mut command = CargoCommand::cargo(facts, &["check", FLAG_WORKSPACE, FLAG_ALL_TARGETS]);
+    if failure_mode == FailureMode::KeepGoing {
+        command.args.push(FLAG_KEEP_GOING.into());
     }
     command.features(names);
     command
 }
 
-pub(super) fn commands(
-    command: &Command,
+fn selected_features(scope: &Scope, features: &Features, dev: &DevTable) -> FeatureSelection {
+    FeatureSelection::new(
+        FeatureScope::from(scope),
+        features,
+        Vec::new(),
+        &dev.features,
+    )
+}
+
+pub(crate) fn check(step: &Check, facts: &WorkspaceFacts, dev: &DevTable) -> CargoCommand {
+    let names = selected_features(&step.scope, &step.features, dev);
+    check_with_features(facts, step.failure_mode, names.with_dev())
+}
+
+pub(crate) fn doc(
+    step: &Doc,
     facts: &WorkspaceFacts,
     dev: &DevTable,
-    inputs: &Inputs<'_>,
-) -> Result<CommandPlan, CommandError> {
-    let single = match command {
-        Command::Check(step) => check(
-            facts,
-            step.failure,
-            FeatureSelection::new(
-                FeatureScope::from(&step.scope),
-                &step.features,
-                Vec::new(),
-                &dev.features,
-            )
-            .with_dev(),
-        ),
-        Command::Build(step) => build::build(step, facts, dev)?,
-        Command::Example(step) => build::example(step, facts, dev)?,
-        Command::Lint(step) => return Ok(CommandPlan::Lint(LintPlan::new(step, facts))),
-        Command::Doc(step) => {
-            let mut doc = CargoCommand::cargo(facts, &["doc", "--no-deps"]);
-            doc.private_jobs(inputs.doc_jobs);
-            doc.env.push(EnvironmentChange::Set(
-                "RUSTDOCFLAGS".into(),
-                "-D warnings".into(),
-            ));
-            doc.args.push("--workspace".into());
-            doc.features(
-                FeatureSelection::new(
-                    FeatureScope::from(&step.scope),
-                    &step.features,
-                    Vec::new(),
-                    &dev.features,
-                )
-                .with_dev(),
-            );
-            doc
-        },
-        Command::Test(step) => {
-            return nextest::test(step, facts, dev, &inputs.tests).map(CommandPlan::Complete);
-        },
-        Command::Final(step) => {
-            return Ok(CommandPlan::Complete(nextest::final_step(
-                step,
-                facts,
-                dev,
-                &inputs.tests,
-            )));
-        },
-    };
-    Ok(CommandPlan::Complete(vec![single]))
+    jobs: NonZeroUsize,
+) -> CargoCommand {
+    let mut doc = CargoCommand::cargo(facts, &["doc", FLAG_NO_DEPS]);
+    doc.private_jobs(jobs);
+    doc.env.push(EnvironmentChange::Set(
+        "RUSTDOCFLAGS".into(),
+        "-D warnings".into(),
+    ));
+    doc.args.push(FLAG_WORKSPACE.into());
+    let names = selected_features(&step.scope, &step.features, dev);
+    doc.features(names.with_dev());
+    doc
 }

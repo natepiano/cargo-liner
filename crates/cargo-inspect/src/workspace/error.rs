@@ -25,3 +25,8 @@ pub(crate) enum WorkspaceError {
     #[error("{PREFIX} cargo metadata: {source}")]
     InvalidMetadata { source: serde_json::Error },
 }
+
+#[cfg(test)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("unknown package: {0}")]
+pub(crate) struct UnknownPackage(pub(crate) String);

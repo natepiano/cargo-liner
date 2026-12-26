@@ -9,13 +9,16 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::thread;
 
+use super::classification::PreLockForeignPathClassification;
 use super::git_output;
 use super::git_output::DriftFingerprintError;
 use super::git_output::IncursionAttributionActivity;
 use super::git_output::IncursionAttributionAnchorState;
 use super::git_output::IncursionPathCommit;
+use super::holder_authorship::HolderAuthorship;
 use super::identity::DriftActingIdentity;
 use super::observation::FullPhaseHistoryObservation;
+use super::observation::FullPhaseStartChanges;
 use super::observation::ObservedDriftChanges;
 use super::observation::ReservationPhaseHistory;
 use super::ordering;
@@ -25,15 +28,17 @@ use super::report::IncursionCommit;
 use super::report::IncursionCommitOrigin;
 use super::report::ReservationDriftResult;
 use super::writes;
+use super::writes::HeadResolution;
 use super::writes::PhaseCommitOrigin;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
+use crate::git::FirstParentChain;
 use crate::git::LocalTargetUpstream;
 use crate::git::PhaseStartTargetFirstParentHistories;
+use crate::git::ScopedPatchTargetHistory;
 use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
-use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ClaimSource;
@@ -59,6 +64,7 @@ struct IncursionAttributionSubjects {
 }
 
 struct IncursionAnchorAttribution {
+    phase_chain:   FirstParentChain,
     state:         IncursionAttributionAnchorState,
     range_commits: HashSet<GitObjectId>,
     /// Range commits of a checkpointed reservation: a sibling in the subject's worktree, or
@@ -78,9 +84,99 @@ pub(super) struct IncursionAttributionBatch {
     origin_targets:      HashMap<ReservationId, IntegrationTarget>,
     origin_membership:   BTreeMap<IntegrationTarget, IncursionCommitOriginMembership>,
     covered_integration: CoveredIntegrationHistory,
+    authorship:          HolderAuthorship,
+    /// The merge changed these paths, but neither read supplied its commit details.
+    unnamed_merge_paths: Vec<ReservationScopePath>,
 }
 
 impl IncursionAttributionBatch {
+    pub(super) fn received_at_head(
+        &self,
+        ancestry: &PhaseStartTargetFirstParentHistories,
+    ) -> HashSet<GitObjectId> {
+        self.commits
+            .iter()
+            .filter(|commit| ancestry.entered_with_target_merge(&commit.commit))
+            .map(|commit| commit.commit.clone())
+            .collect()
+    }
+
+    pub(super) fn needs_holder_reflog(
+        &self,
+        reservations: &RetainedReservationSet,
+        classification: &PreLockForeignPathClassification,
+        holder: ReservationId,
+        chain: &FirstParentChain,
+    ) -> bool {
+        classification
+            .committed_paths_for_holder(holder)
+            .any(|(subject, path)| {
+                let Ok(reservation) = reservations.reservation(subject) else {
+                    return false;
+                };
+                let Some(anchor) = self.anchors.get(reservation.phase_start_head().as_ref()) else {
+                    return false;
+                };
+                self.commits.iter().any(|commit| {
+                    anchor.range_commits.contains(&commit.commit)
+                        && anchor.phase_chain.excludes(&commit.commit)
+                        && !chain.contains(&commit.commit)
+                        && commit.paths.contains(path)
+                })
+            })
+    }
+
+    fn select_phase_commits(
+        &mut self,
+        ancestry: &PhaseStartTargetFirstParentHistories,
+        full_changes: &FullPhaseStartChanges,
+    ) {
+        for (phase_start, anchor) in &mut self.anchors {
+            if let ScopedPatchTargetHistory::ProvenFirstParentInterval { commits } =
+                ancestry.after_phase_start(phase_start)
+            {
+                anchor.phase_chain = FirstParentChain::Known(commits.iter().cloned().collect());
+            }
+            anchor.range_commits.retain(|commit| {
+                match full_changes.commit_origin(phase_start, commit) {
+                    PhaseCommitOrigin::UnitWritten | PhaseCommitOrigin::Unclassified => true,
+                    PhaseCommitOrigin::ReceivedFromMergeBranch => false,
+                }
+            });
+        }
+    }
+
+    /// Add the merge if a phase range contains `subjects.target` and the log omits a write.
+    fn include_head_resolution_in_range<'a>(
+        &mut self,
+        repository: &git::RepositorySnapshot,
+        ancestry: &'a PhaseStartTargetFirstParentHistories,
+        subjects: &'a IncursionAttributionSubjects,
+    ) -> HeadResolution<'a> {
+        if self
+            .anchors
+            .values()
+            .any(|anchor| anchor.range_commits.contains(&subjects.target))
+        {
+            writes::include_head_resolution(
+                repository,
+                ancestry,
+                &subjects.target,
+                &subjects.paths,
+                &mut self.commits,
+            )
+        } else {
+            HeadResolution::NoMerge
+        }
+    }
+
+    pub(super) fn merge_paths(&self, head: &GitObjectId) -> &[ReservationScopePath] {
+        self.commits
+            .iter()
+            .find(|commit| &commit.commit == head)
+            .map_or(&[], |commit| commit.paths.as_slice())
+    }
+
     /// Drop, from each commit in a phase range, the paths that Git merged by itself.
     fn keep_written_paths(
         &mut self,
@@ -95,6 +191,34 @@ impl IncursionAttributionBatch {
             {
                 commit.paths = writes::written_paths(repository, ancestry, commit);
             }
+        }
+    }
+
+    /// Classify commit membership once per target when a phase has usable history.
+    fn observe_origin_membership(
+        &mut self,
+        repository: &git::RepositorySnapshot,
+        observed_tip: &GitObjectId,
+        distinct_targets: BTreeMap<IntegrationTarget, JudgedTargetTip>,
+    ) {
+        if self
+            .anchors
+            .values()
+            .any(|anchor| anchor.state == IncursionAttributionAnchorState::UsableAncestor)
+        {
+            self.origin_membership = distinct_targets
+                .into_iter()
+                .map(|(target, observation)| {
+                    let membership = IncursionCommitOriginMembership::observe(
+                        repository,
+                        &observation,
+                        observed_tip,
+                        &target,
+                        &self.anchors,
+                    );
+                    (target, membership)
+                })
+                .collect();
         }
     }
 }
@@ -191,7 +315,7 @@ pub(super) enum CommittedForeignPathHistory {
     NoCommittedPaths,
     /// Required history could not be read.
     Unavailable,
-    Read(IncursionAttributionBatch),
+    Read(Box<IncursionAttributionBatch>),
 }
 
 /// Authorship of one path inside the reservation's committed range.
@@ -272,7 +396,7 @@ impl CoveredIntegrationAnchors {
 }
 
 enum IncursionCommitOriginMembership {
-    /// The comparison range was written directly on the recorded integration target.
+    /// The checkout uses the recorded integration target.
     TargetCheckout,
     Classified(HashSet<GitObjectId>),
     CannotClassifyOrigin,
@@ -335,6 +459,9 @@ pub(super) fn covered_path_contribution(
     let CommittedForeignPathHistory::Read(batch) = history else {
         return CoveredPathContribution::EvidenceUnavailable;
     };
+    if batch.unnamed_merge_paths.contains(path) {
+        return CoveredPathContribution::EvidenceUnavailable;
+    }
     let Some(contribution) = batch.covered_integration.holders.get(&holder) else {
         return CoveredPathContribution::EnteringWork;
     };
@@ -366,23 +493,24 @@ pub(super) fn covered_path_contribution(
 
 /// Read the commits behind the paths a phase committed into a foreign holder's scope.
 ///
-/// `committed_foreign_paths` names each such path with the reservation whose phase range
-/// carried it. Nothing is read when there are none, or when the observation is not a full
-/// comparison with an anchored target — a cheap comparison reads no committed history.
+/// [`PreLockForeignPathClassification::committed_foreign_paths`] pairs each path with the
+/// reservation whose phase includes the commit. An empty list needs no history read.
+/// Only a full comparison with an anchored target reads committed history.
 pub(super) fn read_committed_foreign_paths(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     changes: &ObservedDriftChanges,
     acting_identity: DriftActingIdentity,
     repository_snapshot: &RepositorySnapshot,
-    committed_foreign_paths: &[(ReservationId, ReservationScopePath)],
+    classification: &PreLockForeignPathClassification,
 ) -> Result<CommittedForeignPathHistory, DriftFingerprintError> {
     let repository_root = repository.repository_root();
     let mut anchors = Vec::new();
     let mut paths = Vec::new();
     let mut origin_targets = HashMap::new();
     let mut distinct_targets = BTreeMap::new();
-    for (reservation_id, path) in committed_foreign_paths {
+    let committed_foreign_paths = classification.committed_foreign_paths();
+    for (reservation_id, path) in &committed_foreign_paths {
         let Ok(reservation) = reservations.reservation(*reservation_id) else {
             continue;
         };
@@ -425,57 +553,39 @@ pub(super) fn read_committed_foreign_paths(
             object_id,
         })
         .collect::<Vec<_>>();
-    let mut batch = attribution_batch(
-        repository_root,
-        &IncursionAttributionSubjects {
-            target: observed_tip.clone(),
-            boundary: attribution_boundary(ancestry, &anchors),
-            anchors,
-            paths,
-            covers: CoveredIntegrationAnchors::observe(
-                repository,
-                reservations,
-                repository_snapshot,
-            ),
-        },
-    )?;
-    for (phase_start, anchor) in &mut batch.anchors {
-        anchor.range_commits.retain(|commit| {
-            match full_changes.commit_origin(phase_start, commit) {
-                PhaseCommitOrigin::UnitWritten | PhaseCommitOrigin::Unclassified => true,
-                PhaseCommitOrigin::ReceivedFromMergeBranch => false,
-            }
-        });
-    }
+    let subjects = IncursionAttributionSubjects {
+        target: observed_tip.clone(),
+        boundary: attribution_boundary(ancestry, &anchors),
+        anchors,
+        paths,
+        covers: CoveredIntegrationAnchors::observe(repository, reservations, repository_snapshot),
+    };
+    let mut batch = attribution_batch(repository_root, &subjects)?;
+    batch.select_phase_commits(ancestry, full_changes);
+    let resolution = batch.include_head_resolution_in_range(repository, ancestry, &subjects);
     batch.keep_written_paths(repository, ancestry);
-    if batch
-        .anchors
-        .values()
-        .any(|anchor| anchor.state == IncursionAttributionAnchorState::UsableAncestor)
-    {
-        batch.origin_membership = distinct_targets
-            .into_iter()
-            .map(|(target, observation)| {
-                let membership = IncursionCommitOriginMembership::observe(
-                    repository,
-                    &observation,
-                    observed_tip,
-                    &target,
-                    &batch.anchors,
-                );
-                (target, membership)
-            })
-            .collect();
-    }
+    batch.observe_origin_membership(repository, observed_tip, distinct_targets);
     record_released_sibling_checkpoints(
         repository_root,
         reservations,
-        committed_foreign_paths,
+        &committed_foreign_paths,
         &mut batch.anchors,
     )?;
     record_received_finished_work(reservations, ancestry, &mut batch.anchors);
+    batch.authorship = HolderAuthorship::observe(
+        repository_root,
+        reservations,
+        repository_snapshot,
+        classification,
+        ancestry,
+        &batch,
+        &resolution,
+    );
+    if let HeadResolution::DiffUnavailable { unnamed_paths, .. } = resolution {
+        batch.unnamed_merge_paths = unnamed_paths;
+    }
     batch.origin_targets = origin_targets;
-    Ok(CommittedForeignPathHistory::Read(batch))
+    Ok(CommittedForeignPathHistory::Read(Box::new(batch)))
 }
 
 /// Authorship excludes commits received from the local target as well as its upstream;
@@ -526,6 +636,9 @@ pub(super) fn path_commit_authorship(
         },
         CommittedForeignPathHistory::Read(batch) => batch,
     };
+    if batch.unnamed_merge_paths.contains(path) {
+        return PathCommitAuthorship::HistoryUnavailable;
+    }
     let Some(anchor) = batch.anchors.get(phase_start) else {
         return PathCommitAuthorship::HistoryUnavailable;
     };
@@ -549,11 +662,9 @@ pub(super) fn path_commit_authorship(
                 != IncursionCommitOrigin::AlreadyOnTrunk
         })
         .filter(|commit| {
-            holders.iter().any(|holder| {
-                reservations
-                    .reservation(*holder)
-                    .is_ok_and(|holder| !holder.claimed_at().follows(commit.committed_at))
-            })
+            batch
+                .authorship
+                .enters(reservations, &anchor.phase_chain, holders, commit, path)
         })
         .map(|commit| commit.commit.clone())
         .collect::<Vec<_>>();
@@ -563,30 +674,40 @@ pub(super) fn path_commit_authorship(
     )
 }
 
+fn origin_membership_for_reservation(
+    batch: &IncursionAttributionBatch,
+    reservation_id: ReservationId,
+) -> Option<&IncursionCommitOriginMembership> {
+    batch
+        .origin_targets
+        .get(&reservation_id)
+        .and_then(|target| batch.origin_membership.get(target))
+}
+
 fn origin_for_commit(
     batch: &IncursionAttributionBatch,
     reservation_id: ReservationId,
     commit: &GitObjectId,
 ) -> IncursionCommitOrigin {
-    batch
-        .origin_targets
-        .get(&reservation_id)
-        .and_then(|target| batch.origin_membership.get(target))
+    origin_membership_for_reservation(batch, reservation_id)
         .map_or(IncursionCommitOrigin::Unknown, |membership| {
             commit_origin(membership, commit)
         })
 }
 
-/// When one path was last committed to inside the phase range starting at `phase_start`.
-///
-/// `None` when the batch did not read that range — its phase start is unknown to git or is
-/// not an ancestor of the target — or when no commit in it touched the path.
+/// Return the latest commit time for a write to this path in the phase range.
+/// Return `None` if Git cannot prove the range or no commit changes the path.
+/// Also return `None` if every change is received work, finished work or already on the trunk.
 pub(super) fn latest_commit(
     batch: &IncursionAttributionBatch,
     reservation_id: ReservationId,
     phase_start: &GitObjectId,
     path: &ReservationScopePath,
+    holders: &[ReservationId],
 ) -> Option<CommitterTime> {
+    if batch.unnamed_merge_paths.contains(path) {
+        return None;
+    }
     let anchor = batch.anchors.get(phase_start)?;
     if anchor.state != IncursionAttributionAnchorState::UsableAncestor {
         return None;
@@ -600,6 +721,16 @@ pub(super) fn latest_commit(
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
+        })
+        .filter(|commit| {
+            holders.iter().any(|&holder_id| {
+                !batch.authorship.received_from(
+                    &anchor.phase_chain,
+                    holder_id,
+                    &commit.commit,
+                    path,
+                )
+            })
         })
         .map(|commit| commit.committed_at)
         .max()
@@ -650,18 +781,13 @@ pub(super) fn name_incursion_commits(
                 continue;
             };
             let selected_paths = committed_incursion_paths(committed, paths);
-            let earliest_claim = foreign_reservation_ids
-                .as_slice()
-                .iter()
-                .filter_map(|holder_id| reservations.reservation(*holder_id).ok())
-                .map(|holder| holder.claimed_at().clone())
-                .min();
             *commits = commits_for_paths(
                 batch,
                 *reservation_id,
                 phase_start,
                 &selected_paths,
-                earliest_claim.as_ref(),
+                reservations,
+                foreign_reservation_ids.as_slice(),
             );
         }
     }
@@ -708,24 +834,31 @@ fn attribution_boundary(
     ancestry.path_log_boundary(&starts)
 }
 
-fn attribution_batch(
-    repository_root: &Path,
+fn initial_anchor_attributions(
     subjects: &IncursionAttributionSubjects,
-) -> Result<IncursionAttributionBatch, DriftFingerprintError> {
-    let mut anchors = subjects
+) -> HashMap<GitObjectId, IncursionAnchorAttribution> {
+    subjects
         .anchors
         .iter()
         .map(|anchor| {
             (
                 anchor.object_id.clone(),
                 IncursionAnchorAttribution {
+                    phase_chain:   FirstParentChain::Unavailable,
                     state:         anchor.state,
                     range_commits: HashSet::new(),
                     finished_work: HashSet::new(),
                 },
             )
         })
-        .collect::<HashMap<_, _>>();
+        .collect()
+}
+
+fn attribution_batch(
+    repository_root: &Path,
+    subjects: &IncursionAttributionSubjects,
+) -> Result<IncursionAttributionBatch, DriftFingerprintError> {
+    let mut anchors = initial_anchor_attributions(subjects);
     let has_usable_anchor = subjects
         .anchors
         .iter()
@@ -737,6 +870,8 @@ fn attribution_batch(
             origin_targets: HashMap::new(),
             origin_membership: BTreeMap::new(),
             covered_integration: CoveredIntegrationHistory::default(),
+            authorship: HolderAuthorship::default(),
+            unnamed_merge_paths: Vec::new(),
         });
     }
     let subject_anchor_ids = attribution_anchor_ids(subjects);
@@ -806,20 +941,20 @@ fn attribution_batch(
         origin_targets: HashMap::new(),
         origin_membership: BTreeMap::new(),
         covered_integration,
+        authorship: HolderAuthorship::default(),
+        unnamed_merge_paths: Vec::new(),
     })
 }
 
-/// The commits behind the selected paths that were made while a named holder stood.
-///
-/// `earliest_claim` is the oldest claim among the incursion's holders. A commit older than
-/// it entered nobody the incident names — that holder is kept for a later commit on the
-/// same path — so the message does not accuse it.
+/// [`HolderAuthorship::enters`] checks the claim time and excludes work from the holder.
+/// Keep the commit if it entered at least one named holder's scope.
 fn commits_for_paths(
     batch: &IncursionAttributionBatch,
     reservation_id: ReservationId,
     phase_start: &GitObjectId,
     selected_paths: &[ReservationScopePath],
-    earliest_claim: Option<&RecordedAt>,
+    reservations: &RetainedReservationSet,
+    holders: &[ReservationId],
 ) -> Vec<IncursionCommit> {
     let Some(anchor) = batch.anchors.get(phase_start) else {
         return Vec::new();
@@ -836,26 +971,41 @@ fn commits_for_paths(
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
         })
-        .filter(|commit| !earliest_claim.is_some_and(|claim| claim.follows(commit.committed_at)))
         .filter_map(|commit| {
             let mut paths = commit
                 .paths
                 .iter()
                 .filter(|path| selected_paths.contains(path))
+                .filter(|path| {
+                    batch.authorship.enters(
+                        reservations,
+                        &anchor.phase_chain,
+                        holders,
+                        commit,
+                        path,
+                    )
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             if paths.is_empty() {
                 return None;
             }
             ordering::normalize_paths(&mut paths);
+            let mut origin = origin_for_commit(batch, reservation_id, &commit.commit);
+            let target_checkout = matches!(
+                origin_membership_for_reservation(batch, reservation_id),
+                Some(IncursionCommitOriginMembership::TargetCheckout)
+            );
+            if (origin == IncursionCommitOrigin::NotOnTarget || target_checkout)
+                && anchor.phase_chain.contains(&commit.commit)
+                && holders
+                    .iter()
+                    .all(|&holder_id| batch.authorship.excludes(holder_id, &commit.commit))
+            {
+                origin = IncursionCommitOrigin::PhaseAuthored;
+            }
             Some(IncursionCommit {
-                origin: batch
-                    .origin_targets
-                    .get(&reservation_id)
-                    .and_then(|target| batch.origin_membership.get(target))
-                    .map_or(IncursionCommitOrigin::Unknown, |membership| {
-                        commit_origin(membership, &commit.commit)
-                    }),
+                origin,
                 commit: commit.commit.clone(),
                 subject: commit.subject.clone(),
                 paths,
@@ -870,14 +1020,14 @@ fn commit_origin(
     commit: &GitObjectId,
 ) -> IncursionCommitOrigin {
     match origin_membership {
-        IncursionCommitOriginMembership::TargetCheckout => IncursionCommitOrigin::PhaseAuthored,
         IncursionCommitOriginMembership::Classified(commits_outside_origin_basis)
             if commits_outside_origin_basis.contains(commit) =>
         {
-            IncursionCommitOrigin::PhaseAuthored
+            IncursionCommitOrigin::NotOnTarget
         },
         IncursionCommitOriginMembership::Classified(_) => IncursionCommitOrigin::AlreadyOnTrunk,
-        IncursionCommitOriginMembership::CannotClassifyOrigin => IncursionCommitOrigin::Unknown,
+        IncursionCommitOriginMembership::TargetCheckout
+        | IncursionCommitOriginMembership::CannotClassifyOrigin => IncursionCommitOrigin::Unknown,
     }
 }
 
@@ -892,6 +1042,7 @@ mod tests {
     use serde_json::Value;
     use serde_json::json;
 
+    use super::FirstParentChain;
     use super::IncursionAnchorAttribution;
     use super::IncursionAttributionAnchorState;
     use super::IncursionAttributionSubjectAnchor;
@@ -976,6 +1127,7 @@ mod tests {
         HashMap::from([(
             anchor.clone(),
             IncursionAnchorAttribution {
+                phase_chain:   FirstParentChain::Unavailable,
                 state:         IncursionAttributionAnchorState::UsableAncestor,
                 range_commits: range_commits.iter().cloned().collect(),
                 finished_work: HashSet::new(),

@@ -32,6 +32,7 @@ use std::process::Output;
 use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
+use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::fixture_output_with_deadline;
 use cargo_berth_test_support::fixture_tempdir;
 use ledger_schema::SCHEMA;
@@ -43,6 +44,14 @@ use ticket_fixture::draft;
 use ticket_writer::call;
 use ticket_writer::fixture_ledger;
 use ticket_writer::successful;
+
+const RESERVE_ID_ARGS: [&str; 5] = ["ticket", "reserve-id", "--repo", ".", "--ledger"];
+
+fn start_reserve_id(database: &Path) -> std::io::Result<TestProcessGroup> {
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command.args(RESERVE_ID_ARGS).arg(database);
+    process::start(&mut command)
+}
 
 #[test]
 fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
@@ -59,7 +68,7 @@ fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<(
         "matching"
     );
     assert_eq!(
-        successful(&call(&database, "reserve-id", &Value::Null)?)?["id"],
+        successful(&start_reserve_id(&database)?.output_with_input(&[])?)?["id"],
         "2"
     );
     request["id"] = json!("2");
@@ -92,12 +101,8 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     let root = fixture_tempdir("ticket-counter-");
     let database = root.path().join("ledger.sqlite");
     let ledger = fixture_ledger(&database, SCHEMA)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .args(["ticket", "reserve-id", "--repo", ".", "--ledger"])
-        .arg(&database);
-    let first = process::start(&mut command)?;
-    let second = process::start(&mut command)?;
+    let first = start_reserve_id(&database)?;
+    let second = start_reserve_id(&database)?;
     let mut numbers = [
         successful(&first.output_with_input(&[])?)?["id"].to_string(),
         successful(&second.output_with_input(&[])?)?["id"].to_string(),
@@ -105,7 +110,7 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     numbers.sort();
     assert_eq!(numbers, ["\"1\"", "\"2\""]);
     ledger.execute_batch("UPDATE schema_version SET version=53")?;
-    let refused = call(&database, "reserve-id", &Value::Null)?;
+    let refused = start_reserve_id(&database)?.output_with_input(&[])?;
     assert!(!refused.status.success());
     assert_eq!(
         ledger.query_row("SELECT value FROM ticket_counter", [], |row| row
@@ -175,8 +180,10 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         String::from_utf8_lossy(&installed.stderr)
     );
     host::check(root.path())?;
-    check_guards(root.path(), &filename)?;
-    check_held_judgments(root.path(), &filename)
+    let checks = ledger_checks(root.path(), &filename)?;
+    check_guards(&checks["guards"])?;
+    check_held_judgments(&checks["judgments"]);
+    Ok(())
 }
 
 /// Open a ledger with the installed extension, and call the extension.
@@ -205,11 +212,15 @@ def call(db, action, request):
     return json.loads(row[0])
 "#;
 
-/// Run a script after `LEDGER_EXTENSION` and read its reply.
-fn run_script(root: &Path, library: &str, script: &str) -> TestResult<Value> {
+/// Run `OPEN_LEDGERS` and `HELD_JUDGMENTS` after `LEDGER_EXTENSION` in one Python process.
+/// Each script opens its own ledgers.
+fn ledger_checks(root: &Path, library: &str) -> TestResult<Value> {
+    let script = format!(
+        "{LEDGER_EXTENSION}{OPEN_LEDGERS}{HELD_JUDGMENTS}\nprint(json.dumps(dict(guards=guards, judgments=judgments)))"
+    );
     let mut command = FixtureCommand::new("python3");
     command
-        .args(["-I", "-c", &format!("{LEDGER_EXTENSION}{script}")])
+        .args(["-I", "-c", &script])
         .arg(root.join("cargo/bin").join(library))
         .arg(root.join("guards.sqlite"));
     successful(&fixture_output_with_deadline(
@@ -236,11 +247,10 @@ db, old, first = guarded()
 db.close()
 db, again, second = guarded()
 db.close()
-print(json.dumps({"new": new, "old": old, "again": again, "unchanged": first == second}))
+guards = {"new": new, "old": old, "again": again, "unchanged": first == second}
 "#;
 
-fn check_guards(root: &Path, library: &str) -> TestResult<()> {
-    let ledgers = run_script(root, library, OPEN_LEDGERS)?;
+fn check_guards(ledgers: &Value) -> TestResult<()> {
     let triggers: Vec<_> = ledgers["new"]
         .as_array()
         .ok_or("missing the guards")?
@@ -348,7 +358,7 @@ def recorded_outside(commit):
     return rows(db)["findings"]
 
 
-print(json.dumps({
+judgments = {
     "only": corrected([], {"closed": WITHDRAWN}),
     "one_of_two": corrected(["open"], {
         "open": "", "closed": WITHDRAWN, "equal": WITHDRAWN + ",duplicate_of='open'"}),
@@ -361,11 +371,10 @@ print(json.dumps({
     "other_verdicts": corrected([], OTHER_VERDICTS[0], 3, *OTHER_VERDICTS[1:]),
     "recorded_again": recorded_again(),
     "outside": [recorded_outside("later"), recorded_outside("newest")],
-}))
+}
 "#;
 
-fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
-    let cells = run_script(root, library, HELD_JUDGMENTS)?;
+fn check_held_judgments(cells: &Value) {
     let held = json!([[1, "held"]]);
     let clean = json!([[1, "clean"]]);
     assert_eq!(
@@ -431,7 +440,6 @@ fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
         json!([{"earlier":"withdrawn","changed":"unfiled"},
             {"earlier":"withdrawn","changed":"withdrawn"}])
     );
-    Ok(())
 }
 
 #[test]

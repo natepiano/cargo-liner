@@ -15,6 +15,8 @@ pub(super) use git_arguments::GIT_BINARY;
 pub(crate) use git_arguments::GIT_DIR_PREFIX;
 pub(super) use git_arguments::GIT_NO_OPTIONAL_LOCKS_ARG as CHILD_NO_OPTIONAL_LOCKS_ARG;
 
+/// The pending work that a late child names in its error.
+pub(super) const CHILD_EXIT: &str = "child exit";
 /// Repository history walks and hooks may need seconds on a loaded host.
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
 /// The pending work that a late output pipe names in its error.
@@ -24,7 +26,8 @@ pub(super) const OUTPUT_END: &str =
 pub(super) const OUTPUT_READ_BUFFER_SIZE: usize = 8192;
 /// Adopted fixture children may have pipe writers outside a group we own.
 pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup checks exit without allocating descriptors or workers.
+/// The time between two checks for the end of a child in `wait_with_checks` and in
+/// `ChildProcess::stop`. A check allocates no descriptor and no worker.
 pub(super) const REAP_CHECK_INTERVAL: Duration = Duration::from_millis(1);
 /// SIGKILL cleanup is bounded independently of the operation that failed.
 pub(super) const REAP_DEADLINE: Duration = Duration::from_millis(250);

@@ -47,10 +47,9 @@ pub(super) const STATE_PATH: &str = ".git/rewrite-fixture.json";
 
 /// The empty-ledger main and holder checkout before any phase starts.
 pub(super) const REWRITE_MAIN: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "rewrite-main",
-    build:            build_rewrite_main,
+    executable: BERTH_EXECUTABLE,
+    name:       "rewrite-main",
+    build:      build_rewrite_main,
 };
 
 /// An active phase containing both protected hunks, before either split workflow.

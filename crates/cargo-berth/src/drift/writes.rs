@@ -49,7 +49,100 @@ pub(super) fn phase_commit_origin(
     }
 }
 
-/// The paths that the author of one commit wrote.
+pub(super) enum HeadResolution<'a> {
+    NoMerge,
+    Compared {
+        head:  &'a GitObjectId,
+        first: &'a GitObjectId,
+    },
+    DiffUnavailable {
+        head:          &'a GitObjectId,
+        unnamed_paths: Vec<ReservationScopePath>,
+    },
+}
+
+/// Git's combined diff omits a file that matches either parent.
+/// If `RepositorySnapshot::hand_merged_paths` lists an omitted file, compare it with the second
+/// parent. If a comparison fails, keep the file: the merge may have dropped a change.
+pub(super) fn include_head_resolution<'a>(
+    repository: &git::RepositorySnapshot,
+    ancestry: &'a PhaseStartTargetFirstParentHistories,
+    head: &'a GitObjectId,
+    paths: &[ReservationScopePath],
+    commits: &mut Vec<IncursionPathCommit>,
+) -> HeadResolution<'a> {
+    let [ours, theirs] = ancestry.known_parents(head) else {
+        return HeadResolution::NoMerge;
+    };
+    let compared = HeadResolution::Compared { head, first: ours };
+    let listed = commits.iter_mut().find(|commit| &commit.commit == head);
+    let mut missing = paths
+        .iter()
+        .filter(|path| {
+            listed
+                .as_ref()
+                .is_none_or(|commit| !commit.paths.contains(path))
+        })
+        .collect::<HashSet<_>>();
+    if missing.is_empty() {
+        return compared;
+    }
+    if let Ok(manual) = repository.hand_merged_paths(head, [ours, theirs]) {
+        missing.retain(|path| manual.contains(path));
+    }
+    if missing.is_empty() {
+        return compared;
+    }
+    let names = missing
+        .iter()
+        .map(|path| path.as_str().as_bytes())
+        .collect::<HashSet<_>>();
+    let records = repository
+        .head_merge_diff(head, theirs)
+        .ok()
+        .and_then(|reply| {
+            git_output::parse_selected_path_log(&reply.output.stdout, |path| names.contains(path))
+                .ok()
+        });
+    if let Some(mut records) = records {
+        if let Some(merge) = records.pop() {
+            if let Some(commit) = listed {
+                commit.paths.extend(merge.paths);
+            } else if !merge.paths.is_empty() {
+                commits.insert(0, merge);
+            }
+        }
+        return compared;
+    }
+    let mut paths = missing.into_iter().cloned().collect::<Vec<_>>();
+    ordering::normalize_paths(&mut paths);
+    if let Some(commit) = listed {
+        commit.paths.extend(paths);
+    } else {
+        let Ok((committed_at, subject)) = git::merge_details(repository.repository_root(), head)
+        else {
+            return HeadResolution::DiffUnavailable {
+                head,
+                unnamed_paths: paths,
+            };
+        };
+        commits.insert(
+            0,
+            IncursionPathCommit {
+                commit: head.clone(),
+                committed_at,
+                subject,
+                paths,
+            },
+        );
+    }
+    HeadResolution::DiffUnavailable {
+        head,
+        unnamed_paths: Vec::new(),
+    }
+}
+
+/// The paths that count as writes in one commit.
 ///
 /// In a merge of two commits, a file equal to Git's own merge of the parents is not a write.
 /// If the parents or that merge cannot be read, every path counts.
@@ -118,22 +211,40 @@ impl CommittedWriteSelection {
             paths,
         );
         let output = git_output::completed_git_output(invocation)?;
-        // Dense combined merge diffs name only paths changed relative to every parent:
-        // the resolution is the unit's write, while a path copied from a parent is not.
-        // `written_paths` also drops a file that Git merged by itself.
-        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+        let mut commits = git_output::parse_incursion_path_log(&output.output.stdout)
             .map_err(|error| error.output_at(&output.source))?;
-        if no_new_target_history {
-            return Ok(Self::writes_from_first_parent_intervals(
+        let resolution = include_head_resolution(repository, ancestry, target, paths, &mut commits);
+        let mut selection = if no_new_target_history {
+            Self::writes_from_first_parent_intervals(
                 repository,
                 ancestry,
                 anchor_states,
                 &commits,
                 target,
                 paths,
-            ));
+            )
+        } else {
+            Self::writes_outside_targets(
+                repository,
+                ancestry,
+                anchor_states,
+                &tips,
+                &commits,
+                target,
+            )?
+        };
+        if let HeadResolution::DiffUnavailable { unnamed_paths, .. } = resolution
+            && let Self::UnitWrites {
+                by_phase_start,
+                head_paths,
+            } = &mut selection
+        {
+            for selected in by_phase_start.values_mut() {
+                selected.extend(unnamed_paths.iter().cloned());
+            }
+            head_paths.extend(unnamed_paths);
         }
-        Self::writes_outside_targets(repository, ancestry, anchor_states, &tips, &commits, target)
+        Ok(selection)
     }
 
     fn writes_outside_targets(

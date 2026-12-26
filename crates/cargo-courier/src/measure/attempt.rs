@@ -1,16 +1,18 @@
 //! One private machine and the measured commands that run on it.
 
-use std::cell::RefCell;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Write;
-use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
+use std::thread::ScopedJoinHandle;
 
 use super::child;
 use super::child::ChildRecord;
@@ -21,6 +23,7 @@ use super::constants::MEASURE;
 use super::constants::RECIPIENT_SESSION;
 use super::constants::RECORDS_FOLDER;
 use super::constants::STAFF_INDEX_BUILD;
+use super::disk_use::DiskUse;
 use super::peers;
 use super::peers::ClaudePeers;
 use super::peers::Machine;
@@ -34,7 +37,6 @@ use super::workspace::RunFolders;
 use super::workspace::Workspace;
 use crate::config::SEND_FILE;
 use crate::config::Settings;
-use crate::mailbox::durable;
 
 /// A machine with its folders. A command of it gets no variable and no path of the caller, and it
 /// runs through its own helper process.
@@ -43,7 +45,9 @@ pub(super) struct Attempt {
     /// The program that each helper starts.
     program:  PathBuf,
     /// The name of each command. The place of a name is the number of its record.
-    commands: RefCell<Vec<String>>,
+    commands: Mutex<Vec<String>>,
+    /// The lines of `Attempt::new` in the settings.
+    settings: String,
     folders:  RunFolders,
 }
 
@@ -52,7 +56,7 @@ impl Attempt {
     pub(super) fn new(workspace: &Workspace, settings: &str) -> Result<Self, StepError> {
         let folders = workspace.run_folders()?;
         let machine = Machine::new(THERE, &workspace.helper, folders.paths())?;
-        peers::count_timer_programs(&machine)?;
+        peers::add_timer_programs(&machine, "")?;
         fs::create_dir(folders.root().join(RECORDS_FOLDER))?;
         OpenOptions::new()
             .append(true)
@@ -64,7 +68,8 @@ impl Attempt {
         Ok(Self {
             machine,
             program: workspace.program.clone(),
-            commands: RefCell::default(),
+            commands: Mutex::default(),
+            settings: settings.to_owned(),
             folders,
         })
     }
@@ -76,7 +81,7 @@ impl Attempt {
 
     /// The command with `words` that the report calls `name`, before its start.
     pub(super) fn command(&self, name: &str, words: &[&str]) -> Command {
-        let mut commands = self.commands.borrow_mut();
+        let mut commands = self.commands();
         let mut command = self.machine.command(&[MEASURE, CHILD]);
         command
             .arg(self.record(commands.len()))
@@ -112,8 +117,7 @@ impl Attempt {
     /// The process ID of the first command `name`, which runs now.
     pub(super) fn pid(&self, name: &str) -> io::Result<u32> {
         let number = self
-            .commands
-            .borrow()
+            .commands()
             .iter()
             .position(|command| command == name)
             .ok_or(ErrorKind::NotFound)?;
@@ -129,8 +133,7 @@ impl Attempt {
     /// The usage of each command, in the order of the calls of `command`. Each one must be at its
     /// end.
     pub(super) fn children(&self) -> Result<Vec<NamedChild>, StepError> {
-        self.commands
-            .borrow()
+        self.commands()
             .iter()
             .enumerate()
             .map(|(number, name)| {
@@ -153,10 +156,22 @@ impl Attempt {
         step::require(pending.len() == 1, step, format_args!("{pending:?}"))
     }
 
+    /// Requires that `mailbox` has no message after `step`.
+    pub(super) fn require_no_mail(&self, step: &str, mailbox: &str) -> Result<(), StepError> {
+        let pending = self.machine.pending(mailbox)?;
+        step::require(pending.is_empty(), step, format_args!("{pending:?}"))
+    }
+
     /// The run of the commands with the present size of the state.
     pub(super) fn finish(&self) -> Result<Run, StepError> {
-        let allocated_bytes = allocated_bytes(&self.machine.state())?;
-        Ok(Run::new(self.children()?, allocated_bytes))
+        let state = DiskUse::of(&self.machine.state())?;
+        let mut run = Run::new(self.children()?, state.allocated_bytes);
+        run.settings = self.settings.lines().map(str::to_owned).collect();
+        Ok(run)
+    }
+
+    fn commands(&self) -> MutexGuard<'_, Vec<String>> {
+        self.commands.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn record(&self, number: usize) -> PathBuf {
@@ -167,20 +182,11 @@ impl Attempt {
     }
 }
 
-/// The bytes that `folder` and all files below it use on the disk. An absent folder uses none.
-fn allocated_bytes(folder: &Path) -> io::Result<u64> {
-    let entries = match fs::read_dir(folder) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
-        entries => entries?,
-    };
-    let mut bytes = durable::blocks(&folder.symlink_metadata()?);
-    for entry in entries {
-        let entry = entry?;
-        bytes += if entry.file_type()?.is_dir() {
-            allocated_bytes(&entry.path())?
-        } else {
-            durable::blocks(&entry.metadata()?)
-        };
-    }
-    Ok(bytes)
+/// Requires the success of the command `name` that `thread` runs.
+pub(super) fn joined(
+    name: &str,
+    thread: ScopedJoinHandle<'_, io::Result<Output>>,
+) -> Result<(), StepError> {
+    let output = thread.join().map_err(|_| StepError::Thread)??;
+    step::require_success(name, &output)
 }

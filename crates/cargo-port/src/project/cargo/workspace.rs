@@ -4,7 +4,7 @@ use std::path::Path;
 
 use super::member_group::MemberGroup;
 use super::rust_info::RustInfo;
-use super::vendored_package::VendoredPackage;
+use super::rust_info::VendoredPackage;
 use crate::lint::LintRuns;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
@@ -18,12 +18,9 @@ use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
 use crate::project::status::Visibility;
 
-/// A Rust workspace project. Contains member groups in addition to the
-/// shared `RustInfo` data. Implements `Deref<Target = RustInfo>` for uniform
-/// access.
-///
-/// Construct via struct literal — all fields default to empty/none, so tests
-/// can use `..Default::default()`.
+/// `Workspace` stores [`MemberGroup`] values in `groups` and shared [`RustInfo`] data in `rust`.
+/// `Deref` gives workspaces and packages the same access to `RustInfo`.
+/// Tests can use `..Workspace::default()` for empty fields.
 #[derive(Clone, Default)]
 pub(crate) struct Workspace {
     pub path:            AbsolutePath,
@@ -34,6 +31,21 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) const fn from_manifest(
+        path: AbsolutePath,
+        name: Option<String>,
+        worktree_status: WorktreeStatus,
+        rust: RustInfo,
+    ) -> Self {
+        Self {
+            path,
+            name,
+            worktree_status,
+            rust,
+            groups: Vec::new(),
+        }
+    }
+
     pub(crate) fn groups(&self) -> &[MemberGroup] { &self.groups }
 
     pub(crate) const fn groups_mut(&mut self) -> &mut Vec<MemberGroup> { &mut self.groups }

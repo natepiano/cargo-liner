@@ -10,6 +10,7 @@ use crate::call::Check;
 use crate::call::Command;
 use crate::call::Doc;
 use crate::call::Example;
+use crate::call::Features;
 use crate::call::Final;
 use crate::call::Lint;
 use crate::call::ListableStep;
@@ -59,70 +60,69 @@ impl PendingStep<'_> {
         let scope = match self.packages {
             Packages::Workspace => TestScope::Workspace,
             Packages::One(name) => TestScope::Package(Package::new(name, members)?),
-            Packages::Several(names) => {
-                TestScope::Packages(names.try_map(|name| Package::new(name, members))?)
-            },
+            Packages::Several(names) => TestScope::Packages(names.resolve(members)?),
         };
         let command = match self.action {
-            Action::Check(failure, features) => Command::Check(Check {
+            Action::Check(failure_mode, features) => Command::Check(Check {
+                features: qualify(&scope, features),
                 scope: single(scope)?,
-                failure,
-                features,
+                failure_mode,
             }),
             Action::Build(target, profile, features, attachment, system) => Command::Build(Build {
+                features: qualify(&scope, features),
                 scope: single(scope)?,
                 target,
                 profile,
-                features,
                 attachment,
                 system,
             }),
-            Action::Lint(mode, saved) => Command::Lint(Lint {
+            Action::Lint(mode, saved_results) => Command::Lint(Lint {
                 scope: single(scope)?,
                 mode,
-                saved,
+                saved_results,
             }),
             Action::Doc(features) => Command::Doc(Doc {
-                scope: single(scope)?,
-                features,
+                features: qualify(&scope, features),
+                scope:    single(scope)?,
             }),
             Action::Example(selection) => Command::Example(Example {
                 scope: single(scope)?,
                 selection,
             }),
-            Action::Final(gpu) => Command::Final(Final {
+            Action::Final(gpu_tests) => Command::Final(Final {
                 scope: single(scope)?,
-                gpu,
+                gpu_tests,
             }),
             Action::Query(query) => return Ok(Request::SavedFinalQuery(query)),
-            Action::Test(selection, features, gpu, saved) => {
+            Action::Test(selection, features, gpu_tests, saved_results) => {
+                let features = qualify(&scope, features);
                 let test = match selection {
                     Selection::All => Test::All {
                         scope,
                         features,
-                        gpu,
-                        saved,
+                        gpu_tests,
+                        saved_results,
                     },
                     Selection::Names(names) => Test::Names {
                         scope,
                         names,
                         features,
-                        gpu,
-                        saved,
+                        gpu_tests,
+                        saved_results,
                     },
                     Selection::Ignored(names) => Test::Ignored {
                         scope,
                         names,
                         features,
-                        gpu,
-                        saved,
+                        gpu_tests,
+                        saved_results,
                     },
                     Selection::Integration(target) => Test::IntegrationTarget {
                         scope: single(scope)?,
                         target,
                         features,
-                        gpu,
-                        saved,
+                        gpu_tests,
+                        saved_results,
                     },
                 };
                 Command::Test(test)
@@ -137,5 +137,14 @@ fn single(scope: TestScope) -> Result<Scope, Refusal> {
         TestScope::Workspace => Ok(Scope::Workspace),
         TestScope::Package(package) => Ok(Scope::Package(package)),
         TestScope::Packages(_) => Err(Refusal::TargetPackages),
+    }
+}
+
+fn qualify(scope: &TestScope, features: Features) -> Features {
+    match (scope, features) {
+        (TestScope::Package(package), Features::Named(names)) => {
+            Features::Named(names.map(|name| name.qualify(package.name())))
+        },
+        (_, features) => features,
     }
 }

@@ -2,7 +2,7 @@ use std::path::Path;
 
 use super::package::Package;
 use super::rust_info::RustInfo;
-use super::vendored_package::VendoredPackage;
+use super::rust_info::VendoredPackage;
 use super::workspace::Workspace;
 use crate::lint::LintRuns;
 use crate::project::ProjectFields;

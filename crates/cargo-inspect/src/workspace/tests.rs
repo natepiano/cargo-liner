@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 use cargo_metadata::Metadata;
 use serde_json::json;
@@ -18,11 +16,9 @@ use super::WorkspaceFacts;
 use super::environment;
 use super::manifest::Checkout;
 use crate::call::OneOrMore;
-use crate::cargo_command;
-use crate::cargo_command::DevFeatureUse;
-use crate::cargo_command::Inputs;
-use crate::cargo_command::TestOptions;
+use crate::cargo_command::CargoCommand;
 use crate::cli::tests;
+use crate::constants::EXPIRING_LIMIT;
 use crate::constants::HANG_GUARD;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -53,10 +49,8 @@ fn manifest_values() -> TestResult {
         return Err("expected a tools checkout".into());
     };
     assert_eq!(variable.as_ref(), "_TOOLS2");
-    assert_eq!(
-        packages,
-        OneOrMore::new("a-one".to_owned(), vec!["b_2".to_owned()])
-    );
+    let names: Vec<_> = packages.iter().map(AsRef::as_ref).collect();
+    assert_eq!(names, ["a-one", "b_2"]);
     let [build] = dev.prebuilds.as_slice() else {
         return Err("expected one prebuild".into());
     };
@@ -210,6 +204,11 @@ fn example_scope_and_fault_order() -> TestResult {
     )?;
     fs::write(root.join("b/examples/alpha.rs"), "#[cfg(test)]\n#[test]")?;
     let facts = examples(root)?;
+    let member = facts.member(&tests::package("b")?)?;
+    assert_eq!(
+        member.manifest_path.as_std_path(),
+        root.join("b/Cargo.toml")
+    );
     for line in [
         "test a",
         "test b --filter x",
@@ -259,14 +258,6 @@ fn unknown_examples_and_build_targets() -> TestResult {
     let dir = TempDir::new()?;
     let facts = examples(dir.path())?;
     let dev = DevTable::parse("", DevUse::Features)?;
-    let options = Inputs {
-        doc_jobs: NonZeroUsize::MIN,
-        tests:    TestOptions {
-            gpu_filter:   "test(draw)",
-            platform:     Platform::Linux,
-            dev_features: DevFeatureUse::CommandAndTargets,
-        },
-    };
     for (line, expected) in [
         (
             "example a --name demo",
@@ -290,7 +281,7 @@ fn unknown_examples_and_build_targets() -> TestResult {
             "verify.sh: workspace has no binary; name an example with --example <name>",
         ),
     ] {
-        let result = cargo_command::commands(&tests::command(line)?, &facts, &dev, &options);
+        let result = CargoCommand::build_or_example(&tests::command(line)?, &facts, &dev);
         assert_eq!(
             result.err().map(|error| error.to_string()).as_deref(),
             Some(expected),
@@ -301,7 +292,6 @@ fn unknown_examples_and_build_targets() -> TestResult {
 }
 
 type Shell = BTreeMap<String, String>;
-const STOPPED_CHILD_LIMIT: Duration = Duration::from_millis(20);
 
 fn fake_direnv(home: &Path, folder: &Path) -> std::io::Result<Shell> {
     fs::create_dir_all(folder)?;
@@ -539,17 +529,17 @@ fn direnv_errors() -> TestResult {
         ("exit 7\n", HANG_GUARD, "direnv exit 7"),
         (
             "exec 1>&- 2>&-\nkill -STOP $$\n",
-            STOPPED_CHILD_LIMIT,
+            EXPIRING_LIMIT,
             "direnv timed out after 0.02 s",
         ),
         (
             "exec 3<gate\nread -r line <&3 &\nexit 0\n",
-            STOPPED_CHILD_LIMIT,
+            EXPIRING_LIMIT,
             "direnv timed out after 0.02 s",
         ),
         (
             "kill -STOP $$\n",
-            STOPPED_CHILD_LIMIT,
+            EXPIRING_LIMIT,
             "direnv timed out after 0.02 s",
         ),
     ] {
@@ -576,7 +566,7 @@ fn direnv_errors() -> TestResult {
         &base,
         std::slice::from_ref(&folder),
         "work-",
-        STOPPED_CHILD_LIMIT,
+        EXPIRING_LIMIT,
     );
     assert_eq!(
         result.err().map(|error| error.to_string()),

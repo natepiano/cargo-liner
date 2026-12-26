@@ -33,10 +33,9 @@ pub(super) const STATE: &str = ".git/integration-preparation-id";
 
 pub(super) const ENDED_FIRST_COVER: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       env!("CARGO_BIN_EXE_cargo-berth"),
-        name:             "ended-first-cover",
-        build:            build_ended_first_cover,
+        executable: env!("CARGO_BIN_EXE_cargo-berth"),
+        name:       "ended-first-cover",
+        build:      build_ended_first_cover,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,
@@ -155,6 +154,8 @@ fn build_pending_trunk_merge(root: &Path) {
         "trunk base\n\n\n\nbranch work\n",
         "own branch work",
     );
+    let side = repo.lane("side", "integration");
+    repo.commit_file(&side, "side.txt", "side work\n", "side work");
     repo.commit_file(
         &repo.integration,
         "conflict.txt",
@@ -179,17 +180,9 @@ fn build_pending_trunk_merge(root: &Path) {
         "trunk work\n",
         "manual base",
     );
-    let merge = cargo_berth_test_support::git_command(env!("CARGO_BIN_EXE_cargo-berth"))
-        .args(["merge", "--no-ff", "--no-commit", "integration"])
-        .current_dir(&lane)
-        .output()
-        .expect("pending merge should run");
-    assert_eq!(
-        merge.status.code(),
-        Some(1),
-        "the merge should have a conflict"
-    );
-    fs::write(lane.join("manual.txt"), "manual branch work\n").expect("manual edit should write");
+    repo.commit_file(&repo.integration, "later.txt", "first\n", "first import");
+    repo.commit_file(&repo.integration, "staged.txt", "base\n", "staged base");
+    repo.git(&side, &["merge", "--no-edit", "integration"]);
     repo.write_recorded_template(root);
     fs::write(root.join(STATE), id).expect("lane reservation id should write");
 }

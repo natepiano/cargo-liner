@@ -28,10 +28,9 @@ const GIT: GitDriver = GitDriver {
     cleared_environment: &["CARGO_BERTH_RUN", "CARGO_BERTH_SESSION_ID"],
 };
 const INITIALIZED: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "parallel-initialized",
-    build:            build_initialized,
+    executable: BERTH_EXECUTABLE,
+    name:       "parallel-initialized",
+    build:      build_initialized,
 };
 /// The parallel tests' starting repository, built by the setup script before they start.
 pub(crate) const INITIALIZED_BEFORE_RUN: LedgerTemplate = INITIALIZED.before_run();

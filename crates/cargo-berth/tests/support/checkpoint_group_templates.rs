@@ -161,7 +161,6 @@ const STACKED_CLAIMS: LedgerTemplate = template("stacked-claims", |root| {
 const fn template(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
     LedgerTemplate {
         repository:   RepositoryTemplate {
-            target_directory: env!("CARGO_TARGET_TMPDIR"),
             executable: BERTH,
             name,
             build,

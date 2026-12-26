@@ -11,6 +11,7 @@ use super::WorkspaceError;
 use super::manifest::DevTable;
 use super::manifest::ManifestError;
 use super::metadata;
+use crate::constants::FLAG_SHOW_TOPLEVEL;
 use crate::constants::GIT;
 
 pub(crate) struct OpenedWorkspace {
@@ -53,7 +54,7 @@ pub(crate) fn open(usage: DevUse) -> Result<OpenedWorkspace, WorkspaceError> {
     let caller =
         std::env::current_dir().map_err(|source| WorkspaceError::CurrentDirectory { source })?;
     let root = Command::new(GIT)
-        .args(["rev-parse", "--show-toplevel"])
+        .args(["rev-parse", FLAG_SHOW_TOPLEVEL])
         .output()
         .ok()
         .filter(|output| output.status.success())

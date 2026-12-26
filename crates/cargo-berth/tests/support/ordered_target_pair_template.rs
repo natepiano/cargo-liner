@@ -31,10 +31,9 @@ pub(super) const WITNESSES: &str = ".git/ordered-target-pair.json";
 /// Two independent tips with a real deferred claim and sequence edge.
 pub(crate) const SEPARATE_TARGET_PAIR: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       BERTH_EXECUTABLE,
-        name:             "separate-ordered-target-pair",
-        build:            |root| build_pair(root, SuccessorAncestry::Separate),
+        executable: BERTH_EXECUTABLE,
+        name:       "separate-ordered-target-pair",
+        build:      |root| build_pair(root, SuccessorAncestry::Separate),
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

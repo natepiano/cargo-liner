@@ -232,28 +232,8 @@ pub(super) fn extract_vendored_new(items: &mut Vec<RootItem>) {
     // Convert vendored items to `VendoredPackage`
     let mut vendored_projects: Vec<(VendoredDestination, VendoredPackage)> = Vec::new();
     for &(vi, vendored_destination) in &vendored_map {
-        let vendored = match &items[vi] {
-            RootItem::Rust(RustProject::Package(p)) => VendoredPackage {
-                path:            p.path.clone(),
-                name:            p.name().map(String::from),
-                worktree_status: p.worktree_status.clone(),
-                project_info:    p.rust.project_info.clone(),
-                cargo:           p.rust.cargo.clone(),
-                crates_io:       p.rust.crates_io.clone(),
-            },
-            RootItem::Rust(RustProject::Workspace(ws)) => VendoredPackage {
-                path: ws.path().clone(),
-                name: ws.name().map(String::from),
-                worktree_status: ws.worktree_status().clone(),
-                cargo: ws.cargo.clone(),
-                ..VendoredPackage::default()
-            },
-            RootItem::NonRust(nr) => VendoredPackage {
-                path: nr.path().clone(),
-                name: nr.name().map(String::from),
-                ..VendoredPackage::default()
-            },
-            _ => continue,
+        let Ok(vendored) = VendoredPackage::try_from(&items[vi]) else {
+            continue;
         };
         vendored_projects.push((vendored_destination, vendored));
     }

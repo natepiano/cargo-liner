@@ -393,8 +393,8 @@ pub(super) fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit(
     }
 }
 
-/// Two amends wait, and one command moves the checkpoint over only one of them. The release asks
-/// for the same command again, and that command moves the checkpoint to HEAD.
+/// The first release handles one of two amends. It asks only for another release.
+/// The second release moves the checkpoint to HEAD and then names the merge.
 pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
     let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
     let journal = fixture.root().join(JOURNAL_PATH);
@@ -418,6 +418,7 @@ pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
         let message = response["message"].as_str().expect("release message");
         assert_eq!(message.contains(&next_step), waits, "{message}");
         assert_eq!(message.contains(&way_out), waits, "{message}");
+        assert_eq!(message.contains("Merge the work into"), !waits, "{message}");
         assert!(!message.contains("put them directly on"), "{message}");
         let protected_tip = retained_tip(&fixture, &id);
         let repeated = format!("with the same protected tip {protected_tip}, Git cannot compare");

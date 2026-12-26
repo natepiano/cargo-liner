@@ -186,10 +186,9 @@ fn build_rewritten_landing(root: &Path, land: impl FnOnce(&Path)) {
 /// Two overlapping enrolled lanes with authorized commits and drift reconciled.
 pub const ENROLLED_PAIR: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       BERTH_EXECUTABLE,
-        name:             "enrolled-pair",
-        build:            build_enrolled_pair,
+        executable: BERTH_EXECUTABLE,
+        name:       "enrolled-pair",
+        build:      build_enrolled_pair,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

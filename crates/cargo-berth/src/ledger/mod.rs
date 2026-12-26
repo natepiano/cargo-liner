@@ -126,6 +126,8 @@ pub(crate) use journal::WorktreeRecoveryAudit;
 pub(crate) use journal::read_claim_records;
 pub(crate) use journal::read_session_journal;
 pub(crate) use journal::read_session_journal_after;
+pub(crate) use lock::FileLock;
+pub(crate) use lock::lock_file_within;
 pub(crate) use lock::notify_mutation_lock_waits;
 pub(crate) use ordering_repair::OrderingClaimOrigin;
 pub(crate) use ordering_repair::OrderingCycleRepair;

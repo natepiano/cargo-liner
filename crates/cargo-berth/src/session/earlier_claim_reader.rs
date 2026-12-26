@@ -1,17 +1,62 @@
 //! The read of the claims from before an update that the session index does not hold yet.
 
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::path::Path;
 use std::time::Duration;
 use std::time::Instant;
 
 use super::EarlierClaims;
 use super::SessionIdentityStore;
+use super::SessionIdentityStoreError;
+use super::SessionIndexLockAttempt;
 use super::SessionIndexPublication;
 use super::SessionMappingChange;
 use super::identity_mapping_path;
 use crate::ledger;
 use crate::ledger::ClaimRecordsRead;
 use crate::ledger::JournalError;
+
+/// Why the session index does not hold the claims from before an update.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum EarlierClaimsNotRead {
+    /// Another process reads the claims, or a later command continues the read.
+    Unfinished,
+    /// An error stopped the read or the last save of its progress.
+    Blocked {
+        /// The file and the error that stopped the read or the save of its progress.
+        diagnostic: String,
+    },
+}
+
+impl EarlierClaimsNotRead {
+    pub(super) fn blocked(error: &impl Display) -> Self {
+        Self::Blocked {
+            diagnostic: error.to_string(),
+        }
+    }
+}
+
+/// Write the sentences that come before the instruction to repeat the command.
+impl Display for EarlierClaimsNotRead {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unfinished => Ok(()),
+            Self::Blocked { diagnostic } => write!(
+                formatter,
+                "The read of these claims stopped: {diagnostic}. Repair the cause. "
+            ),
+        }
+    }
+}
+
+/// Whether the session index holds the claims from before an update after a read.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum EarlierClaimsRead {
+    Complete,
+    Incomplete(EarlierClaimsNotRead),
+}
 
 /// Reads the claim records in parts, and saves the index after each part.
 ///
@@ -37,25 +82,41 @@ impl EarlierClaimReader {
         }
     }
 
-    pub(super) fn read(mut self, index: &mut SessionIdentityStore, ledger_directory: &Path) {
-        let start = Instant::now();
-        while !index.holds_earlier_claims() && start.elapsed() < Self::TIME_LIMIT {
-            // The ledger read of the same command reports a journal that it cannot open.
-            if self
-                .read_part(index, ledger_directory, Self::PART_BYTES)
-                .is_err()
-            {
-                return;
-            }
-        }
+    pub(super) fn read(
+        self,
+        index: &mut SessionIdentityStore,
+        ledger_directory: &Path,
+    ) -> EarlierClaimsRead {
+        self.read_parts(index, ledger_directory, Self::PART_BYTES, Self::TIME_LIMIT)
     }
 
+    fn read_parts(
+        mut self,
+        index: &mut SessionIdentityStore,
+        ledger_directory: &Path,
+        maximum_bytes: u64,
+        time_limit: Duration,
+    ) -> EarlierClaimsRead {
+        let start = Instant::now();
+        while !index.holds_earlier_claims() {
+            match self.read_part(index, ledger_directory, maximum_bytes) {
+                Ok(EarlierClaimsRead::Incomplete(_)) if start.elapsed() < time_limit => {},
+                Ok(read) => return read,
+                Err(error) => {
+                    return EarlierClaimsRead::Incomplete(EarlierClaimsNotRead::blocked(&error));
+                },
+            }
+        }
+        EarlierClaimsRead::Complete
+    }
+
+    /// Read and save one part, and tell whether the index then holds all earlier claims.
     fn read_part(
         &mut self,
         index: &mut SessionIdentityStore,
         ledger_directory: &Path,
         maximum_bytes: u64,
-    ) -> Result<(), JournalError> {
+    ) -> Result<EarlierClaimsRead, JournalError> {
         let position = match index.earlier_claims {
             EarlierClaims::ReadTo(position) => Some(position),
             EarlierClaims::Unread | EarlierClaims::Read => None,
@@ -69,38 +130,50 @@ impl EarlierClaimReader {
             ClaimRecordsRead::All => EarlierClaims::Read,
         };
         index.add_earlier_claims(&self.unsaved, progress);
-        self.save(index, ledger_directory);
-        Ok(())
+        let saved = self.save(index, ledger_directory);
+        // The save can replace the index, so this check comes after it.
+        if index.holds_earlier_claims() {
+            return Ok(EarlierClaimsRead::Complete);
+        }
+        Ok(EarlierClaimsRead::Incomplete(saved.map_or_else(
+            |error| EarlierClaimsNotRead::blocked(&error),
+            |()| EarlierClaimsNotRead::Unfinished,
+        )))
     }
 
-    /// Save the claims in the current index. This does not wait for another writer. Without a save,
-    /// the claims stay for the save of the next part.
+    /// Save the claims in the current index. This does not wait for another writer, and a lock that
+    /// another writer holds is not an error. Without a save, the claims stay for the save of the
+    /// next part.
     ///
     /// Another writer can replace the index with one that it prepared before the last save, or with
     /// a complete one. The read then continues from that index and its progress.
-    fn save(&mut self, index: &mut SessionIdentityStore, ledger_directory: &Path) {
-        let Some(publication) = SessionIndexPublication::try_lock(ledger_directory) else {
-            return;
+    fn save(
+        &mut self,
+        index: &mut SessionIdentityStore,
+        ledger_directory: &Path,
+    ) -> Result<(), SessionIdentityStoreError> {
+        let SessionIndexLockAttempt::Acquired(publication) =
+            SessionIndexPublication::try_lock(ledger_directory)?
+        else {
+            return Ok(());
         };
         let mapping_path = identity_mapping_path(ledger_directory);
-        let Ok(mut current) = SessionIdentityStore::read_saved(&mapping_path) else {
-            return;
-        };
+        let mut current = SessionIdentityStore::read_saved(&mapping_path)?;
         current.catch_up(ledger_directory);
         // An index without a journal position cannot save the progress of this read.
         if current.earlier_claims != self.saved || current.journal_position.is_none() {
             self.saved = current.earlier_claims;
             self.unsaved.clear();
             *index = current;
-            return;
+            return Ok(());
         }
         current.add_earlier_claims(&self.unsaved, index.earlier_claims);
-        if let Ok(bytes) = serde_json::to_vec(&current)
-            && publication.replace(&mapping_path, &bytes).is_ok()
-        {
-            self.saved = index.earlier_claims;
-            self.unsaved.clear();
-        }
+        let bytes = serde_json::to_vec(&current)
+            .map_err(|error| SessionIdentityStoreError::encode(ledger_directory, error))?;
+        publication.replace(&mapping_path, &bytes)?;
+        self.saved = index.earlier_claims;
+        self.unsaved.clear();
+        Ok(())
     }
 }
 
@@ -112,14 +185,19 @@ mod tests {
     use std::error::Error;
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
 
     use serde_json::Value;
 
     use super::EarlierClaimReader;
+    use super::EarlierClaimsNotRead;
+    use super::EarlierClaimsRead;
     use super::SessionIdentityStore;
     use super::SessionIndexPublication;
     use crate::ids::ReservationId;
     use crate::ledger;
+    use crate::ledger::publication::sync_tests;
+    use crate::ledger::publication::sync_tests::SyncStep;
     use crate::session;
 
     const CLAIMANT: &str = "53cbd814-74dd-4655-a2e1-dc6615f1fb9d";
@@ -133,6 +211,16 @@ mod tests {
         Ok(serde_json::from_slice(&fs::read(
             session::identity_mapping_path(directory),
         )?)?)
+    }
+
+    /// Get the cause of a read that an error stopped.
+    fn blocked_diagnostic(read: EarlierClaimsRead) -> Result<String, Box<dyn Error>> {
+        match read {
+            EarlierClaimsRead::Incomplete(EarlierClaimsNotRead::Blocked { diagnostic }) => {
+                Ok(diagnostic)
+            },
+            other => Err(format!("the read has no cause: {other:?}").into()),
+        }
     }
 
     /// Write a journal with two claims and an index that does not know the claimant.
@@ -202,6 +290,94 @@ mod tests {
         for id in &ids {
             assert_eq!(saved["renamed_claims"][CLAIMANT][id], RUN);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_names_the_journal_that_it_cannot_open() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        write_older_index(directory)?;
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let journal_path = directory.join(ledger::JOURNAL_FILE_NAME);
+        fs::remove_file(&journal_path)?;
+        let error = fs::File::open(&journal_path)
+            .err()
+            .ok_or("the journal is absent")?;
+
+        let read = EarlierClaimReader::new(&index).read(&mut index, directory);
+
+        let diagnostic = blocked_diagnostic(read)?;
+        let cause = format!("{}: {error}", journal_path.display());
+        assert!(diagnostic.ends_with(&cause), "{diagnostic}");
+        Ok(())
+    }
+
+    /// The first part leaves one claim, so the read ends at its time limit without a save.
+    #[test]
+    fn a_read_names_the_error_that_stops_the_save_of_its_progress() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        let (_, older) = write_older_index(directory)?;
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let reader = EarlierClaimReader::new(&index);
+
+        let (read, _) = sync_tests::record(directory, Some(SyncStep::File), || {
+            reader.read_parts(&mut index, directory, 1, Duration::ZERO)
+        });
+
+        let diagnostic = blocked_diagnostic(read)?;
+        let mapping_path = session::identity_mapping_path(directory);
+        assert!(
+            diagnostic.contains(&mapping_path.display().to_string()),
+            "{diagnostic}"
+        );
+        assert!(
+            diagnostic.ends_with("injected File sync failure"),
+            "{diagnostic}"
+        );
+        assert_eq!(saved_index(directory)?, older);
+        Ok(())
+    }
+
+    /// The command can use the claims that it read, also when it cannot save them.
+    #[test]
+    fn a_complete_read_needs_no_save() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        write_older_index(directory)?;
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let reader = EarlierClaimReader::new(&index);
+
+        let (read, _) = sync_tests::record(directory, Some(SyncStep::File), || {
+            reader.read(&mut index, directory)
+        });
+
+        assert_eq!(read, EarlierClaimsRead::Complete);
+        assert!(index.holds_earlier_claims());
+        Ok(())
+    }
+
+    /// The next command continues the read, so there is no cause to repair.
+    #[test]
+    fn a_read_at_its_time_limit_names_no_cause() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        write_older_index(directory)?;
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let unfinished = EarlierClaimsRead::Incomplete(EarlierClaimsNotRead::Unfinished);
+
+        let writer = SessionIndexPublication::lock(directory)?;
+        let reader = EarlierClaimReader::new(&index);
+        let unsaved = reader.read_parts(&mut index, directory, 1, Duration::ZERO);
+        assert_eq!(unsaved, unfinished);
+        drop(writer);
+
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let reader = EarlierClaimReader::new(&index);
+        let saved = reader.read_parts(&mut index, directory, 1, Duration::ZERO);
+        assert_eq!(saved, unfinished);
+        assert!(saved_index(directory)?["earlier_claims"]["read_to"].is_object());
         Ok(())
     }
 

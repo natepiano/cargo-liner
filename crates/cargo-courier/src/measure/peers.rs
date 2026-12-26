@@ -26,19 +26,21 @@ use machine::SYSTEMCTL;
 use machine::SYSTEMD_RUN;
 pub(super) use machine::THERE;
 pub(super) use request::Request;
+pub(super) use request::checksum;
 pub(super) use request::reply;
 pub(super) use running_command::output_during;
 
 use crate::constants::MEASURE_FILE;
 
-/// Makes each timer program of `machine` add a line to the count file of the command that starts
-/// it, as a command of the program does. So the lines give the number of processes.
-pub(super) fn count_timer_programs(machine: &Machine) -> io::Result<()> {
+/// Makes each timer program of `machine` run `script` before its usual answer. The program also
+/// adds a line to the count file of the command that starts it, as a command of the program does.
+/// So the lines give the number of processes.
+pub(super) fn add_timer_programs(machine: &Machine, script: &str) -> io::Result<()> {
     for name in [SYSTEMCTL, SYSTEMD_RUN] {
         let answers = machine::answers(name, "");
         machine.add_program(
             name,
-            &format!("echo \"$$ 0\" >> \"${MEASURE_FILE}\"\n{answers}"),
+            &format!("echo \"$$ 0\" >> \"${MEASURE_FILE}\"\n{script}{answers}"),
         )?;
     }
     Ok(())

@@ -264,6 +264,31 @@ fn urgent_from_codex(machine: &Machine, text: &str) -> Command {
     command
 }
 
+/// Stores a message for planner, which starts each program of the timers one time, and gives the
+/// time of this. The first start of a new script can be slow, and the alerts of one `send` have
+/// only a short time.
+fn start_timer_programs(machine: &Machine) -> io::Result<Duration> {
+    let start = Instant::now();
+    let result = send(machine, "planner", "text", &[])?;
+    let first_start = start.elapsed();
+    assert_eq!(result.outcome, "KEPT", "{first_start:?}: {result:?}");
+    assert_wakes(machine, PLANNER, 1)?;
+    Ok(first_start)
+}
+
+/// The one alert of reader after the commands that began at `start`. A missing alert shows their
+/// time and the time `first_start` of `start_timer_programs`.
+fn owner_alert(machine: &Machine, first_start: Duration, start: Instant) -> io::Result<Value> {
+    let time = start.elapsed();
+    let alerts = machine.pending(READER)?.len();
+    assert_eq!(
+        alerts, 1,
+        "the first start of the timer programs took {first_start:?}, and the commands after it \
+         took {time:?}"
+    );
+    only_message(machine, READER)
+}
+
 /// The Courier and builder on `machine`. This process is then a Claude conversation.
 fn peers(machine: &Machine) -> io::Result<ClaudePeers<'_>> {
     ClaudePeers::start(Scene {
@@ -287,11 +312,11 @@ fn send_through(
     Ok((SendResult::read(&output)?, text))
 }
 
-/// Takes the one urgent slot of `machine`. The slot is free again when the file closes.
-fn take_slot(machine: &Machine) -> io::Result<File> {
+/// The file holds the slot until it closes.
+fn take_slot(machine: &Machine, name: &str) -> io::Result<File> {
     let slots = machine.state().join(SLOTS);
     fs::create_dir_all(&slots)?;
-    let slot = File::create(slots.join("urgent-1.lock"))?;
+    let slot = File::create(slots.join(name))?;
     slot.try_lock()?;
     Ok(slot)
 }
@@ -300,7 +325,7 @@ fn take_slot(machine: &Machine) -> io::Result<File> {
 /// was in use.
 fn machine_with_waiting_reader() -> io::Result<TemporaryMachine> {
     let machine = machine(ONE_SLOT)?;
-    let _slot = take_slot(&machine)?;
+    let _slot = take_slot(&machine, "urgent-1.lock")?;
     send(&machine, "reader", "first", &["--urgent"])?.assert(TRIED_AGAIN);
     assert_wakes(&machine, READER, 2)?;
     Ok(machine)
@@ -730,7 +755,7 @@ fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()
 #[test]
 fn a_stored_urgent_message_with_no_free_slot_leaves_one_wake() -> io::Result<()> {
     let machine = machine(ONE_SLOT)?;
-    let _slot = take_slot(&machine)?;
+    let _slot = take_slot(&machine, "urgent-1.lock")?;
     let output = urgent_from_codex(&machine, "text").output()?;
     SendResult::read(&output)?.assert(TRIED_AGAIN);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -759,6 +784,30 @@ fn a_stored_urgent_message_with_too_few_bytes_has_no_claim_and_starts_one_pass()
     assert_eq!(event.get("delivery"), None, "{event}");
     // The admission starts the first timer, and the refusal starts one pass.
     assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn urgent_mail_arrives_while_the_only_routine_slot_is_in_use() -> io::Result<()> {
+    let machine = machine(&format!("{CLAUDE_ON}courier.slots.routine=1\n"))?;
+    let slot = take_slot(&machine, "routine-1.lock")?;
+    let routine = send(&machine, "reader", "routine", &[])?;
+    assert_eq!(routine.outcome, "KEPT", "{routine:?}");
+    let wake = machine.run(&["wake", "--mailbox", READER], b"")?;
+    assert!(wake.status.success(), "{wake:?}");
+    let pending = only_message(&machine, READER)?;
+    assert_eq!(pending["id"].as_str(), routine.id.as_deref());
+    let waiting = read_json(&machine.state().join(SLOTS).join("waiting.json"))?;
+    assert_eq!(
+        waiting["entries"],
+        json!([{ "mailbox": READER, "priority": "routine" }])
+    );
+
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "urgent");
+    let (result, _) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+    drop(slot);
+    Ok(())
 }
 
 #[test]
@@ -1175,6 +1224,8 @@ fn repeated_failures_of_direct_mail_give_one_alert_and_the_same_result() -> io::
     assert_nothing_stored(&machine)?;
 
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    let first_start = start_timer_programs(&machine)?;
+    let start = Instant::now();
     let mut ids = Vec::new();
     for _ in 0..2 {
         let result = SendResult::read(&urgent(&machine, "private").output()?)?;
@@ -1188,10 +1239,10 @@ fn repeated_failures_of_direct_mail_give_one_alert_and_the_same_result() -> io::
         );
         ids.extend(result.id);
     }
-    let alert = only_message(&machine, READER)?;
+    let alert = owner_alert(&machine, first_start, start)?;
     let body = alert["body"].as_str().unwrap_or_default();
-    let start = format!("The direct message {} to staff:s00000000001 failed", ids[0]);
-    assert!(body.starts_with(&start), "{body}");
+    let first_words = format!("The direct message {} to staff:s00000000001 failed", ids[0]);
+    assert!(body.starts_with(&first_words), "{body}");
     assert!(!body.contains("private"), "{body}");
     assert_eq!(alert["priority"], "urgent");
     assert_eq!(
@@ -1220,11 +1271,12 @@ fn a_failed_direct_message_prints_its_result_before_the_alert() -> io::Result<()
         before_alert.display()
     );
     machine.add_recorder(SYSTEMD_RUN, &copy)?;
-    let status = urgent(&machine, "a")
-        .stdout(File::create(&result)?)
-        .status()?;
+    let result_file = File::create(&result)?;
+    let first_start = start_timer_programs(&machine)?;
+    let start = Instant::now();
+    let status = urgent(&machine, "a").stdout(result_file).status()?;
     assert_eq!(status.code(), Some(3));
-    only_message(&machine, READER)?;
+    owner_alert(&machine, first_start, start)?;
     let result = fs::read_to_string(result)?;
     assert!(result.starts_with("FAILED: "), "{result}");
     assert_eq!(fs::read_to_string(before_alert)?, result);
@@ -1258,8 +1310,10 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     // The next failure stores the alert, and the caller gets the same result.
     fs::write(&settings, lines)?;
     machine.add_recorder(SYSTEMD_RUN, "")?;
+    let first_start = start_timer_programs(&machine)?;
+    let start = Instant::now();
     let in_time = urgent(&machine, "a").output()?;
-    only_message(&machine, READER)?;
+    owner_alert(&machine, first_start, start)?;
     for output in [late, in_time] {
         assert_eq!(output.status.code(), Some(3), "{output:?}");
         assert!(output.stdout.starts_with(b"FAILED: "), "{output:?}");
@@ -1273,12 +1327,14 @@ fn direct_and_stored_mail_share_the_alert_about_the_session_records() -> io::Res
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    let first_start = start_timer_programs(&machine)?;
     peers.add_large_records()?;
     let direct = urgent_to(&machine, "planner", "text");
     let stored = urgent_from_codex(&machine, "text");
     for mut command in [direct, stored] {
+        let start = Instant::now();
         command.output()?;
-        let alert = only_message(&machine, READER)?;
+        let alert = owner_alert(&machine, first_start, start)?;
         let body = alert["body"].as_str().unwrap_or_default();
         assert!(body.contains(" have more than 131072 bytes. "), "{body}");
         let marks = vec![format!("{SESSION_RECORDS}.sent")];
@@ -1301,11 +1357,13 @@ fn direct_mail_arrives_near_the_limit_of_the_session_records_and_gives_one_alert
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
+    let first_start = start_timer_programs(&machine)?;
     peers.add_records_near_limit()?;
     for text in ["first", "second"] {
+        let start = Instant::now();
         let (result, _) = send_through(&peers, urgent(&machine, text), Recording::Written)?;
         result.assert(RECORDED);
-        let alert = only_message(&machine, READER)?;
+        let alert = owner_alert(&machine, first_start, start)?;
         let body = alert["body"].as_str().unwrap_or_default();
         assert!(body.contains(" The limit is 131072 bytes. "), "{body}");
         assert!(!body.contains(" more than 131072 bytes"), "{body}");

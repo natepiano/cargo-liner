@@ -1,3 +1,6 @@
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::io::Error;
 use std::process::Command;
 use std::process::ExitStatus;
@@ -8,6 +11,8 @@ use super::hash::Parts;
 use crate::child_output::ChildError;
 use crate::child_output::{self};
 use crate::constants::CARGO;
+use crate::constants::FLAG_BUILD_INFO;
+use crate::constants::FLAG_VERSION;
 use crate::constants::TAPLO;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,19 +25,19 @@ pub(crate) enum LintTool {
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ToolError {
-    #[error("{tool:?}: PATH is absent")]
+    #[error("{tool}: PATH is absent")]
     MissingPath { tool: LintTool },
-    #[error("{tool:?}: {source}")]
+    #[error("{tool}: {source}")]
     Start { tool: LintTool, source: Error },
-    #[error("{tool:?}: {source}")]
+    #[error("{tool}: {source}")]
     Read { tool: LintTool, source: Error },
-    #[error("{tool:?} timed out")]
+    #[error("{tool} timed out")]
     Timeout { tool: LintTool },
-    #[error("{tool:?}: invalid text")]
+    #[error("{tool}: invalid text")]
     BadText { tool: LintTool },
-    #[error("{tool:?}: no version")]
+    #[error("{tool}: no version")]
     NoVersion { tool: LintTool },
-    #[error("{tool:?}: invalid {field}")]
+    #[error("{tool}: invalid {field}")]
     BadField {
         tool:  LintTool,
         field: &'static str,
@@ -71,10 +76,10 @@ impl LintTool {
             return Err(ToolError::MissingPath { tool });
         }
         let (program, args): (&str, &[&str]) = match self {
-            Self::Mend => (CARGO, &["mend", "--build-info"]),
-            Self::Taplo => (TAPLO, &["--version"]),
-            Self::Rustfmt => (CARGO, &["+nightly", "fmt", "--version"]),
-            Self::Clippy => (CARGO, &["clippy", "--version"]),
+            Self::Mend => (CARGO, &["mend", FLAG_BUILD_INFO]),
+            Self::Taplo => (TAPLO, &[FLAG_VERSION]),
+            Self::Rustfmt => (CARGO, &["+nightly", "fmt", FLAG_VERSION]),
+            Self::Clippy => (CARGO, &["clippy", FLAG_VERSION]),
         };
         let result = child_output::run(
             Command::new(program).args(args).env_clear().envs(env),
@@ -111,6 +116,17 @@ impl LintTool {
             }
         }
         Ok(text.into())
+    }
+}
+
+impl Display for LintTool {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Mend => "cargo mend",
+            Self::Taplo => TAPLO,
+            Self::Rustfmt => "rustfmt",
+            Self::Clippy => "clippy",
+        })
     }
 }
 
