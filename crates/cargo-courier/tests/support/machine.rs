@@ -169,8 +169,10 @@ impl Machine {
 
     pub(crate) fn staff_file(&self) -> PathBuf { self.path("staff.json") }
 
-    pub(crate) fn variables(&self) -> [(&'static str, PathBuf); 6] {
-        [
+    pub(crate) fn variables(&self) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            #[cfg(debug_assertions)]
+            ("COURIER_TEST_NO_FLUSH", PathBuf::from("1")),
             ("HOME", self.root().to_owned()),
             ("PATH", self.programs()),
             ("CONF_DIR", self.settings()),

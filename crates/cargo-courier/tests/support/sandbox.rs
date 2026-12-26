@@ -27,9 +27,11 @@ use rustix::fs::AtFlags;
 use rustix::fs::CWD;
 use rustix::fs::Timespec;
 use rustix::fs::Timestamps;
+use tempfile::Builder;
 
 use super::machine::SYSTEMCTL;
 use super::machine::SYSTEMD_RUN;
+use super::machine::THERE;
 use super::recorded_machine;
 use super::temporary_machine::TemporaryMachine;
 
@@ -142,7 +144,17 @@ pub(crate) struct Sandbox {
 impl Sandbox {
     /// A machine with `settings` and with the index of its staff record.
     pub(crate) fn new(settings: &str, writable: Writable) -> io::Result<Self> {
-        let machine = recorded_machine::new(PROGRAM, settings)?;
+        Self::with_machine(recorded_machine::new(PROGRAM, settings)?, writable)
+    }
+
+    /// Without `XDG_RUNTIME_DIR`, the socket path includes the state folder and must stay short.
+    pub(crate) fn with_short_root(settings: &str, writable: Writable) -> io::Result<Self> {
+        let root = Builder::new().tempdir_in(TEMPORARY)?;
+        let machine = TemporaryMachine::with_root(THERE, PROGRAM, root)?;
+        Self::with_machine(recorded_machine::prepare(machine, settings)?, writable)
+    }
+
+    fn with_machine(machine: TemporaryMachine, writable: Writable) -> io::Result<Self> {
         // `bwrap` can bind only a file that exists.
         for program in [SYSTEMCTL, SYSTEMD_RUN] {
             OpenOptions::new()
