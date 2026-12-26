@@ -21,19 +21,16 @@ use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
 use crate::identity::NativeId;
-use crate::process;
 use crate::process::Liveness;
-use crate::process::Pid;
 use crate::process::ProcessError;
-use crate::process::ProcessStart;
+use crate::process::ProcessIdentity;
 use crate::transport::SessionRecords;
 
 /// The running process of a conversation and the socket that accepts its messages.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct LiveSession {
-    pub(super) pid:    Pid,
-    pub(super) start:  ProcessStart,
-    pub(super) socket: PathBuf,
+    pub(super) process: ProcessIdentity,
+    pub(super) socket:  PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +39,8 @@ pub(super) enum SessionError {
     NotLive,
     #[error("more than one Claude process has this conversation")]
     Ambiguous,
+    #[error("another Claude process has this conversation now")]
+    OtherProcess,
     #[error("the folder has more than {MAX_RECORDS} session records")]
     TooManyRecords,
     /// The search did not read each record, so this says nothing about the conversation.
@@ -177,15 +176,14 @@ pub(super) fn find(
                 continue;
             },
         };
-        if process::liveness(record.pid, &record.proc_start, budget)? != Liveness::Alive {
+        let process = ProcessIdentity {
+            pid:   record.pid,
+            start: record.proc_start,
+        };
+        if process.liveness(budget)? != Liveness::Alive {
             continue;
         }
-        let live = LiveSession {
-            pid: record.pid,
-            start: record.proc_start,
-            socket,
-        };
-        if found.replace(live).is_some() {
+        if found.replace(LiveSession { process, socket }).is_some() {
             return Err(SessionError::Ambiguous);
         }
     }
@@ -250,7 +248,6 @@ mod tests {
     use std::fs;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
-    use std::process;
     use std::time::Duration;
 
     use serde_json::Value;
@@ -264,6 +261,7 @@ mod tests {
     use super::MAX_SEARCH_BYTES;
     use super::NEAR_LIMIT_BYTES;
     use super::NativeId;
+    use super::ProcessIdentity;
     use super::RECORD_EXTENSION;
     use super::RecordError;
     use super::SessionError;
@@ -275,8 +273,6 @@ mod tests {
     use crate::budget::Deadline;
     use crate::budget::ReadAllowance;
     use crate::budget::tests;
-    use crate::process as system_process;
-    use crate::process::Pid;
     use crate::shared_fixture;
     use crate::transport::claude::constants::RECORD_LIMITS;
 
@@ -315,9 +311,9 @@ mod tests {
         fn record(&self, changes: &Value) -> String {
             let live = self.live();
             let record = json!({
-                "pid": live.pid,
+                "pid": live.process.pid,
                 "sessionId": SESSION,
-                "procStart": live.start,
+                "procStart": live.process.start,
                 "messagingSocketPath": live.socket,
                 "name": "builder",
             });
@@ -325,11 +321,9 @@ mod tests {
         }
 
         fn live(&self) -> LiveSession {
-            let pid = Pid::from(process::id());
             LiveSession {
-                pid,
-                start: system_process::process_start(pid, &mut tests::ample()).unwrap(),
-                socket: self.folder.path().join(SOCKET),
+                process: ProcessIdentity::current(&mut tests::ample()).unwrap(),
+                socket:  self.folder.path().join(SOCKET),
             }
         }
 
@@ -480,7 +474,10 @@ mod tests {
     #[test]
     fn the_socket_of_the_courier_comes_only_from_the_record_of_its_process() {
         let fixture = Fixture::new();
-        let LiveSession { pid, start, socket } = fixture.live();
+        let LiveSession {
+            process: ProcessIdentity { pid, start },
+            socket,
+        } = fixture.live();
         let file = format!("{pid}.{RECORD_EXTENSION}");
         let endpoint = Endpoint {
             session: NativeId::Claude(SESSION.to_owned()),

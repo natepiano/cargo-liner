@@ -142,6 +142,7 @@ impl Machine {
             root: self.fixture.root(),
             mailbox: &scene.mailbox,
             route,
+            find_route: &|family, _| Err(RouteError::Off(family)),
             read_recipient,
             find_owner: &find_owner,
             find_sender: &find_sender,

@@ -6,6 +6,7 @@ use super::DeliveryError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::mailbox::claim::Cause;
 use crate::mailbox::claim::ClaimError;
@@ -24,7 +25,6 @@ use crate::mailbox::record::RecordError;
 use crate::mailbox::settlement;
 use crate::message::StoredMessage;
 use crate::transport::ReceiptCheck;
-use crate::transport::Submission;
 
 /// The text of a submission that can have reached the recipient.
 pub(super) enum SubmittedText {
@@ -143,7 +143,7 @@ impl DeliveryContext<'_> {
             },
             StoredClaim::Uncertain(claim) => (claim.facts, claim.sent),
             StoredClaim::Confirmed(_) => return self.finish(delivery, generation, budget),
-            StoredClaim::Prepared(_) | StoredClaim::Rejected(_) => {
+            StoredClaim::Prepared(_) | StoredClaim::Rejected(_) | StoredClaim::Direct(_) => {
                 return Err(ClaimError::NotReady(delivery).into());
             },
         };
@@ -194,13 +194,9 @@ impl DeliveryContext<'_> {
         let first_route = sent.route.clone();
         let reserve = self.claim_reserve(&facts)?;
         let found = match text {
-            SubmittedText::Lost => ReceiptCheck::NotFound,
-            SubmittedText::Found(text) => {
-                let submission = Submission {
-                    delivery: facts.delivery,
-                    text,
-                    checksum: sent.text_checksum.clone(),
-                };
+            // A text that is not the submitted one is never looked for.
+            SubmittedText::Found(text) if Checksum::of(&text) == sent.text_checksum => {
+                let expected = sent.route.expected_text(&text);
                 let spare = budget.reads.remaining().saturating_sub(reserve.hard());
                 let mut check_budget = Budget {
                     reads:    ReadAllowance::new(spare),
@@ -209,13 +205,14 @@ impl DeliveryContext<'_> {
                 let found = super::check_receipt(
                     self.transport,
                     &mut sent.route,
-                    &submission,
+                    &expected,
                     self.settings,
                     &mut check_budget,
                 );
                 budget.reads.debit(check_budget.reads.used());
                 found
             },
+            SubmittedText::Lost | SubmittedText::Found(_) => ReceiptCheck::NotFound,
         };
 
         // The claim counted the bytes of the check before it started.

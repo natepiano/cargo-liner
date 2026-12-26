@@ -18,6 +18,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -45,6 +46,29 @@ impl Display for Pid {
 /// Linux and the `lstart` text of `ps` on macOS. A `Pid` and its start name one process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ProcessStart(String);
+
+/// One process. Another process never has the same identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProcessIdentity {
+    pub(crate) pid:   Pid,
+    pub(crate) start: ProcessStart,
+}
+
+impl ProcessIdentity {
+    /// This process.
+    pub(crate) fn current(budget: &mut Budget) -> Result<Self, ProcessError> {
+        let pid = Pid::from(process::id());
+        Ok(Self {
+            pid,
+            start: process_start(pid, budget)?,
+        })
+    }
+
+    pub(crate) fn liveness(&self, budget: &mut Budget) -> Result<Liveness, ProcessError> {
+        liveness(self.pid, &self.start, budget)
+    }
+}
 
 /// Whether the process that had a `Pid` and a `ProcessStart` still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

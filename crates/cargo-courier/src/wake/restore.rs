@@ -44,6 +44,7 @@ use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
+use crate::constants::PROGRAM;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::mailbox;
@@ -385,7 +386,7 @@ pub(super) fn restore_again(
     settings: &Settings,
 ) -> Result<(), TimerError> {
     let mut unit = format!("{RESTORE_AGAIN_PREFIX}{owner}");
-    let mut command = vec![settings.program.clone(), RESTORE_COMMAND.to_owned()];
+    let mut command = vec![PROGRAM.to_owned(), RESTORE_COMMAND.to_owned()];
     if let Scope::One(id) = scope {
         let mailbox = id.to_string();
         unit = format!("{unit}-{mailbox}");

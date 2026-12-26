@@ -26,6 +26,7 @@ use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
 use super::constants::SETTLEMENT_TIME;
 use super::delivery::Selection;
+use super::direct::DirectStage;
 use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
@@ -41,7 +42,6 @@ use super::schedule::Deadlines;
 use super::schedule::DeliveryCondition;
 use super::schedule::MailboxCondition;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -50,6 +50,7 @@ use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Timestamp;
+use crate::process::ProcessIdentity;
 use crate::transport::Destination;
 
 /// What decides the times of a change.
@@ -80,6 +81,8 @@ impl Terms<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimWork {
     Check,
+    /// The next check of a direct message, or its notice.
+    Direct,
     /// The next attempt of the mail with this priority.
     Retry(Priority),
     /// The time when an attempt that is not submitted must be over. The recovery finds out whether
@@ -191,6 +194,21 @@ impl<'a> Books<'a> {
         Ok(self.schedule.commit(self.lock, self.version, budget)?)
     }
 
+    /// Ends the record of a direct message. It writes no receipt. The mailbox can exist only for
+    /// this record, so its cleanup is due now.
+    pub(super) fn end_direct(
+        mut self,
+        delivery: DeliveryId,
+        budget: &mut Budget,
+    ) -> Result<(), MailboxError> {
+        self.ended.push(delivery);
+        self.forget_claim_times(None)?;
+        schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, self.terms.now);
+        let lock = self.lock;
+        self.commit_schedule(budget)?;
+        Ok(claim::remove(lock, &[delivery])?)
+    }
+
     /// Keeps the stored wake for all work that these records have. The wake gets the version of the
     /// next commit, so a wake of an earlier version cannot replace it.
     pub(crate) fn keep_wake(&mut self) -> Result<(), MailboxError> {
@@ -213,7 +231,7 @@ impl<'a> Books<'a> {
             priority: selection.priority,
             destination,
             attempt: NonZeroU32::MIN,
-            owner: Writer::current(budget)?,
+            owner: ProcessIdentity::current(budget)?,
         };
         for id in &facts.messages {
             self.index
@@ -319,7 +337,7 @@ impl<'a> Books<'a> {
         else {
             return Err(ClaimError::NotReady(delivery).into());
         };
-        if claim.facts.owner != Writer::current(budget)? {
+        if claim.facts.owner != ProcessIdentity::current(budget)? {
             return Err(ClaimError::NotOwner(delivery).into());
         }
         let due = match give_back {
@@ -577,6 +595,13 @@ impl<'a> Books<'a> {
                 (ClaimWork::End, now)
             },
             StoredClaim::Rejected(_) => return None,
+            StoredClaim::Direct(claim) => {
+                let at = match &claim.direct.stage {
+                    DirectStage::Checking => claim.sent.next_check(settings),
+                    DirectStage::Ended { checked_at, .. } => *checked_at,
+                };
+                (ClaimWork::Direct, at)
+            },
         };
         Some(ClaimTime { delivery, work, at })
     }
@@ -628,7 +653,9 @@ impl ClaimTime {
     /// Keeps this time in `deadlines` when it is the earliest one of its kind.
     fn keep_in(&self, deadlines: &mut Deadlines) {
         let deadline = match self.work {
-            ClaimWork::Check | ClaimWork::Attempt | ClaimWork::End => &mut deadlines.receipt_check,
+            ClaimWork::Check | ClaimWork::Direct | ClaimWork::Attempt | ClaimWork::End => {
+                &mut deadlines.receipt_check
+            },
             ClaimWork::Retry(_) => &mut deadlines.retry,
         };
         schedule::keep_earliest(deadline, self.at);

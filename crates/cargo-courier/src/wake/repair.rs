@@ -43,6 +43,7 @@ use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
 use crate::constants::LONGEST_DEADLINE;
+use crate::constants::PROGRAM;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -404,7 +405,7 @@ impl Repair<'_> {
             at,
             &[],
             &[
-                &self.settings.program,
+                PROGRAM,
                 REPAIR_COMMAND,
                 OWNER_OPTION,
                 &self.owner.to_string(),

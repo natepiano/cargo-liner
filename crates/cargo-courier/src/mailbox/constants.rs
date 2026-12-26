@@ -81,14 +81,16 @@ pub(super) const CLAIM_LIMITS: ShapeLimits =
 /// The largest share of one message in a claim.
 pub(super) const CLAIM_MESSAGE_BYTES: usize = 40;
 pub(super) const CLAIM_MESSAGE_VALUES: usize = 1;
-/// The items that `damaged/` can hold. A later item stays in `pending/`.
-pub(super) const DAMAGED_ITEMS: usize = 64;
+/// The items that `damaged/` can hold. A later item stays in its folder.
+pub(crate) const DAMAGED_ITEMS: usize = 64;
 /// The largest share of one notice about a damaged message in the schedule.
 pub(super) const DAMAGED_NOTICE_BYTES: usize = 160;
 pub(super) const DAMAGED_NOTICE_VALUES: usize = 7;
 /// The notices about damaged messages that the schedule has room for: one for each item in
 /// `damaged/`, and one for each message whose item stays in `pending/`.
 pub(super) const DAMAGED_NOTICES: usize = DAMAGED_ITEMS + MAILBOX_MESSAGES;
+/// The records of direct mail that one mailbox can hold.
+pub(crate) const DIRECT_CLAIMS: usize = 16;
 /// The largest share of one entry in the index.
 pub(super) const INDEX_ENTRY_BYTES: usize = 512;
 pub(super) const INDEX_ENTRY_VALUES: usize = 9;

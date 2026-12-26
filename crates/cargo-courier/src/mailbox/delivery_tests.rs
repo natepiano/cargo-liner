@@ -71,7 +71,6 @@ use super::schedule::MailboxCondition;
 use super::schedule::Notice;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use super::settlement::Books;
 use super::settlement::Terms;
 use crate::bounded::file_tail;
@@ -88,11 +87,13 @@ use crate::message::QuietPeriod;
 use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::process::ProcessIdentity;
 use crate::process::ProcessStart;
 use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
 use crate::transport;
 use crate::transport::Destination;
+use crate::transport::ExpectedText;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
@@ -243,12 +244,12 @@ impl Transport for ScriptedTransport<'_> {
     fn check(
         &self,
         route: &mut ProvenRoute,
-        submission: &Submission,
+        expected: &ExpectedText,
         budget: &mut Budget,
     ) -> ReceiptCheck {
         let original = self.submitted.lock().unwrap().last().cloned();
         if let Some(original) = original {
-            assert_eq!(original, *submission);
+            assert_eq!(route.expected_text(&original.text), *expected);
         }
         let reservation = budget.reads.reserve(1).unwrap();
         budget.reads.settle(reservation, 1);
@@ -1453,6 +1454,7 @@ fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
     let start: ProvenRoute = serde_json::from_value(json!({
         "kind": "claude",
         "session": "session:a",
+        "process": ProcessIdentity::current(&mut fixture::budget()).unwrap(),
         "courier": {
             "staff_id": "s00000000001",
             "session": "session:courier",
@@ -1764,7 +1766,10 @@ fn a_smaller_prepared_retry_has_the_cause_of_its_first_attempt_in_its_file() {
             quiet:    QUIET,
         };
         let mut books = Books::open(&scene.mailbox, &lock, terms, budget).unwrap();
-        let retry = rejected.retry(destination("codex:a"), Writer::current(budget).unwrap());
+        let retry = rejected.retry(
+            destination("codex:a"),
+            ProcessIdentity::current(budget).unwrap(),
+        );
         books.save(retry.clone()).unwrap();
         let smaller = books.shrink(retry, 1, budget).unwrap();
         books.commit(budget).unwrap();
@@ -2298,7 +2303,7 @@ fn only_the_owner_of_a_claim_begins_its_submission() {
     let mut claim = scene.claim(&message, due());
     let budget = &mut fixture::budget();
     let lock = scene.mailbox.lock(budget).unwrap();
-    claim.facts.owner = Writer {
+    claim.facts.owner = ProcessIdentity {
         start: other_start(),
         ..claim.facts.owner
     };

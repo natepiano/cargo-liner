@@ -34,7 +34,6 @@ use super::receipts;
 use super::schedule::Notice;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use crate::bounded::fixture;
 use crate::budget::Budget;
 use crate::config::Settings;
@@ -46,6 +45,7 @@ use crate::identity::Priority;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process::Pid;
+use crate::process::ProcessIdentity;
 use crate::process::process_start;
 use crate::wake::constants::SYSTEMCTL;
 use crate::wake::constants::SYSTEMD_RUN;
@@ -215,7 +215,7 @@ pub(super) fn settings(root: &Path) -> Settings {
     settings
 }
 
-pub(super) fn open_at(
+pub(crate) fn open_at(
     root: &Path,
     settings: &Settings,
     budget: &mut Budget,
@@ -259,7 +259,7 @@ pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Res
         bytes,
         receipt_page: receipts::page_of(id, receipt_pages(settings)),
         expires: time("2026-02-28T10:15:00Z"),
-        writer: Writer {
+        writer: ProcessIdentity {
             pid,
             start: process_start(pid, &mut budget()).unwrap(),
         },

@@ -20,6 +20,7 @@ use super::constants::LINE_BYTES;
 use super::constants::LINE_LIMITS;
 use super::constants::OPTION_END;
 use super::constants::PROTOCOL_VERSION;
+use super::constants::SETTINGS_VERSION;
 use super::constants::SSH;
 use super::constants::SSH_OPTION;
 use super::line;
@@ -32,6 +33,7 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::RemainingBudget;
 use crate::config::Settings;
+use crate::constants::PROGRAM;
 use crate::constants::RECEIVE;
 use crate::identity::MachineName;
 use crate::identity::MessageId;
@@ -95,7 +97,7 @@ impl Ssh {
         expect_ready(&mut input, budget).map_err(SshError::NotSent)?;
         let id = action.id();
         let text = action.take_text();
-        let header = header(action, &deadline, budget, settings).map_err(SshError::NotSent)?;
+        let header = header(action, &deadline, budget).map_err(SshError::NotSent)?;
 
         let sent = connection.send(&[&header, text.as_bytes()], deadline);
         // The receiver can answer before it reads the whole request, so a reply counts also after
@@ -119,7 +121,7 @@ impl Ssh {
             .args([SSH_OPTION, BATCH_MODE, SSH_OPTION])
             .arg(format!("{CONNECT_TIMEOUT}{connect_timeout}"))
             .arg(machine.to_string())
-            .args([OPTION_END, &settings.program, RECEIVE])
+            .args([OPTION_END, PROGRAM, RECEIVE])
             .stdin(OwnedFd::from(other_end.try_clone()?))
             .stdout(OwnedFd::from(other_end))
             .spawn()?;
@@ -150,18 +152,13 @@ fn expect_ready(input: &mut BufReader<TimedStream<'_>>, budget: &mut Budget) -> 
     Ok(())
 }
 
-fn header(
-    action: Action,
-    deadline: &Deadline,
-    budget: &Budget,
-    settings: &Settings,
-) -> IoResult<Vec<u8>> {
+fn header(action: Action, deadline: &Deadline, budget: &Budget) -> IoResult<Vec<u8>> {
     let time_left = deadline
         .remaining()
         .map_err(|error| Error::new(ErrorKind::TimedOut, error))?;
     let header = protocol::to_line(&Request {
         version: PROTOCOL_VERSION,
-        settings_version: settings.version,
+        settings_version: SETTINGS_VERSION,
         sender_clock: Timestamp::now(),
         remaining: RemainingBudget::new(budget.reads.remaining(), time_left),
         action,

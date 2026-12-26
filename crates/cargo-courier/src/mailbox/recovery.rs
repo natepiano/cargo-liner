@@ -273,7 +273,7 @@ impl Books<'_> {
                         StoredClaim::Rejected(claim) => self.settle_rejection(&claim, pages)?,
                         StoredClaim::Uncertain(claim) => self.settle_doubt(claim.facts.delivery),
                         StoredClaim::Confirmed(claim) => self.complete(&claim, pages)?,
-                        StoredClaim::Submitting(_) => {},
+                        StoredClaim::Submitting(_) | StoredClaim::Direct(_) => {},
                     }
                 },
             }
@@ -307,7 +307,7 @@ impl Books<'_> {
                 },
                 StoredClaim::Uncertain(_) => !doubted,
                 StoredClaim::Confirmed(_) => true,
-                StoredClaim::Submitting(_) => false,
+                StoredClaim::Submitting(_) | StoredClaim::Direct(_) => false,
             },
         };
         Ok(if stopped {

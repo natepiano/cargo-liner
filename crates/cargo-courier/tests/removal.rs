@@ -23,6 +23,8 @@ mod request;
 mod request_replies;
 #[path = "support/sandbox.rs"]
 mod sandbox;
+#[path = "support/staff_record.rs"]
+mod staff_record;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 
@@ -53,6 +55,7 @@ use sandbox::Sandbox;
 use sandbox::Writable;
 use serde_json::Value;
 use serde_json::json;
+use staff_record::OWNER_DUTY;
 use uuid::Uuid;
 
 /// A mailbox whose recipient is not in the staff record.
@@ -1048,13 +1051,108 @@ fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
         sandbox.plant(&state(&sandbox, ""), &other)?,
     ];
     let before = names(&temporary)?;
-    let out = state(&sandbox, "measurement");
-    let text = out.display().to_string();
-    run(&sandbox, &["measure", "wake-not-live", "--out", &text])?;
-    assert_eq!(names(&temporary)?, before);
-    assert_eq!(
-        names(&out)?,
-        BTreeSet::from(["report.json", "report.md"].map(str::to_owned))
-    );
+    let limit = [sandbox.plant(&state(&sandbox, "send_limit"), &UNKNOWN)?];
+    // The second scenario also removes the send limit of its own machine.
+    for scenario in ["wake-not-live", "listen-short"] {
+        let out = state(&sandbox, scenario);
+        let text = out.display().to_string();
+        run(&sandbox, &["measure", scenario, "--out", &text])?;
+        assert_eq!(names(&temporary)?, before, "{scenario}");
+        assert_eq!(
+            names(&out)?,
+            BTreeSet::from(["report.json", "report.md"].map(str::to_owned)),
+            "{scenario}"
+        );
+    }
+    assert_all_kept(&limit)?;
+    assert_all_kept(&planted)
+}
+
+/// Sends the urgent `text` to builder direct, with a transcript that gives no proof. It gives the
+/// record for the later checks.
+fn leave_direct_record(
+    sandbox: &Sandbox,
+    peers: &ClaudePeers<'_>,
+    text: &str,
+) -> io::Result<PathBuf> {
+    // The transcript gets shorter during the delivery, so the first check ends the command.
+    let transcript = peers.scene.transcript();
+    fs::write(&transcript, claude_peers::SMALL_RECORD)?;
+    let output = sandbox.watch(|| {
+        let sender = sandbox
+            .command(&urgent(text))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        peers.deliver_next_with(|_| fs::write(&transcript, ""))?;
+        sender.wait_with_output()
+    })?;
+    assert!(output.stdout.starts_with(b"PENDING"), "{output:?}");
+    claim_file(sandbox)?.ok_or_else(|| io::Error::other("no record"))
+}
+
+/// A machine whose direct mail can leave a record, and the owner of its alerts.
+fn sandbox_with_owner() -> io::Result<Sandbox> {
+    let sandbox = Sandbox::new(CLAUDE_ON, Writable::StateAndSockets)?;
+    staff_record::set_duties(&sandbox.machine, &[("reader", &[OWNER_DUTY])])?;
+    let index = sandbox.machine.run(&["staff-index", "build"], b"")?;
+    assert!(index.status.success(), "{index:?}");
+    Ok(sandbox)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn the_end_of_a_direct_record_removes_only_its_own_file() -> io::Result<()> {
+    let sandbox = sandbox_with_owner()?;
+    let peers = start_peers(&sandbox)?;
+    let delivery = mailbox(&sandbox, "delivery");
+    let planted = [sandbox.plant(&delivery, &UNKNOWN)?];
+    let before = names(&delivery)?;
+
+    // The last check is due, and it gives a notice.
+    let record = leave_direct_record(&sandbox, &peers, "first")?;
+    let mut checked = read_json(&record)?;
+    checked["submitted_at"] = json!(PAST);
+    fs::write(&record, checked.to_string())?;
+    run(&sandbox, &WAKE)?;
+    assert_removed(&record);
+    assert_eq!(names(&delivery)?, before);
+    assert_all_kept(&planted)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_damaged_direct_record_moves_with_no_change_of_its_neighbours() -> io::Result<()> {
+    let sandbox = sandbox_with_owner()?;
+    let peers = start_peers(&sandbox)?;
+    let delivery = mailbox(&sandbox, "delivery");
+    let damaged = mailbox(&sandbox, "damaged");
+    let alerts = sandbox.machine.mailbox(READER).join("pending");
+    let planted = [
+        sandbox.plant(&delivery, &UNKNOWN)?,
+        sandbox.plant(&damaged, &UNKNOWN)?,
+    ];
+    let before = names(&delivery)?;
+
+    // A link in the place of a record moves too, and its target stays.
+    for (is_link, text) in [(false, "first"), (true, "second")] {
+        let record = leave_direct_record(&sandbox, &peers, text)?;
+        fs::write(&record, "{")?;
+        if is_link {
+            sandbox.move_outside(&record)?;
+        }
+        let target = fs::read_link(&record).ok();
+        // The first pass asks for the alert, and the second one sends it.
+        run(&sandbox, &WAKE)?;
+        run(&sandbox, &WAKE)?;
+        let kept = damaged.join(record.file_name().unwrap_or_default());
+        assert_removed(&record);
+        assert_eq!(names(&delivery)?, before, "{text}");
+        assert_eq!(fs::read_link(&kept).ok(), target);
+        assert_eq!(fs::read_to_string(&kept)?, "{");
+    }
+    assert_eq!(names(&alerts)?.len(), 2);
+    assert_eq!(names(&damaged)?.len(), before.len() + 2);
     assert_all_kept(&planted)
 }

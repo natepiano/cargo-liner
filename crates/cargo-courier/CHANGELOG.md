@@ -132,3 +132,9 @@
 - Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
 - Give all alerts of one `send` 1.5 seconds together after the result line. An alert that has no file at the end of this time is not stored, and the next failure tries again.
 - Name the facts of the stored messages that another program can read. They stay the same in each version.
+- Look for the proof of a direct message also after the end of `send`, at the times of `courier.receipt.check_offsets_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
+- Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.
+- Say in the `SEND_ACTION` line of a direct message if a later check follows.
+- Name the missing settings of one file in one line on stderr. Before, each missing setting had its own line.
+- Add the scenario `listen-short` to `measure`: the work of `listen-idle` with no idle time and with fewer messages.
+- Remove the settings `courier.helper.target_bytes`, `courier.helper.maximum_bytes`, `courier.program` and `courier.settings.version`. A line with one of these names in `send.conf` changes nothing.

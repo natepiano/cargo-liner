@@ -32,7 +32,6 @@ use super::log::LogSubject;
 use super::record::RecordError;
 use super::reserve::Reserve;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use super::settlement::AttemptKind;
 use super::settlement::Books;
 use super::settlement::Terms;
@@ -40,7 +39,6 @@ use crate::address::Address;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
-use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
 use crate::identity::Priority;
@@ -49,15 +47,16 @@ use crate::message::QuietPeriod;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
+use crate::process::ProcessIdentity;
 use crate::routing;
 use crate::routing::CurrentDestination;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
 use crate::routing::Scope;
+use crate::transport::ExpectedText;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
-use crate::transport::Submission;
 use crate::transport::Transport;
 use crate::wake::slots::SlotError;
 use crate::wake::slots::Slots;
@@ -291,17 +290,14 @@ impl DeliveryContext<'_> {
 }
 
 /// Reads at most the bytes of one check, and debits them from `budget`. An empty budget reads
-/// nothing, and a text that is not the submitted one is never looked for.
+/// nothing.
 pub(crate) fn check_receipt(
     transport: &dyn Transport,
     route: &mut ProvenRoute,
-    submission: &Submission,
+    expected: &ExpectedText,
     settings: &Settings,
     budget: &mut Budget,
 ) -> ReceiptCheck {
-    if Checksum::of(&submission.text) != submission.checksum {
-        return ReceiptCheck::NotFound;
-    }
     let receipts = &settings.receipts;
     let bytes = receipts.check_bytes.min(budget.reads.remaining());
     if bytes == 0 {
@@ -314,7 +310,7 @@ pub(crate) fn check_receipt(
         reads:    ReadAllowance::new(bytes),
         deadline: budget.deadline.within(receipts.check_timeout),
     };
-    let found = transport.check(route, submission, &mut limits);
+    let found = transport.check(route, expected, &mut limits);
     budget.reads.settle(reservation, limits.reads.used());
     found
 }
@@ -484,7 +480,7 @@ fn submit_again(
                 return Ok(delivered);
             },
         };
-        let claim = rejected.retry(destination, Writer::current(budget)?);
+        let claim = rejected.retry(destination, ProcessIdentity::current(budget)?);
         books.save(claim.clone())?;
         let attempt = Attempt {
             claim,
@@ -507,9 +503,10 @@ pub(crate) fn submitted_family(
     match StoredClaim::read(mailbox, delivery, budget)? {
         StoredClaim::Submitting(SubmittingClaim { sent, .. })
         | StoredClaim::Uncertain(UncertainClaim { sent, .. }) => Ok(sent.family()),
-        StoredClaim::Prepared(_) | StoredClaim::Rejected(_) | StoredClaim::Confirmed(_) => {
-            Err(ClaimError::NotReady(delivery).into())
-        },
+        StoredClaim::Prepared(_)
+        | StoredClaim::Rejected(_)
+        | StoredClaim::Confirmed(_)
+        | StoredClaim::Direct(_) => Err(ClaimError::NotReady(delivery).into()),
     }
 }
 
