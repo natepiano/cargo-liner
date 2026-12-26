@@ -38,10 +38,9 @@ pub(super) const GIT: GitDriver = GitDriver {
 /// The repository most tests here start from: a README committed on `main`, then
 /// `cargo-berth init` and its configuration committed.
 pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "liveness-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "liveness-initialized",
+    build:      build_initialized_repository,
 };
 
 /// The integration pair prepared by `recorded_templates` before tests start.
@@ -57,10 +56,9 @@ pub(super) const INITIAL_INTEGRATION_PAIR: LedgerTemplate = LedgerTemplate {
 
 /// Unclaimed terminal work and a separate rewritten source, before any recovery answer.
 pub(super) const RECOVERY_SOURCES: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "recovery-sources",
-    build:            build_recovery_sources,
+    executable: BERTH_EXECUTABLE,
+    name:       "recovery-sources",
+    build:      build_recovery_sources,
 };
 
 pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";

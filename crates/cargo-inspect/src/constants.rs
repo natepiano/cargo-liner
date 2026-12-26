@@ -34,6 +34,7 @@ pub(crate) const FLAG_ALLOW_STAGED: &str = "--allow-staged";
 pub(crate) const FLAG_ALL_FEATURES: &str = "--all-features";
 #[cfg(test)]
 pub(crate) const FLAG_ALL_TARGETS: &str = "--all-targets";
+pub(crate) const FLAG_ATTACHED: &str = "--attached";
 #[cfg(test)]
 pub(crate) const FLAG_BENCH: &str = "--bench";
 pub(crate) const FLAG_BIN: &str = "--bin";
@@ -48,6 +49,7 @@ pub(crate) const FLAG_CHECK: &str = "--check";
 pub(crate) const FLAG_DENY: &str = "-D";
 #[cfg(test)]
 pub(crate) const FLAG_DIRECTORY: &str = "--directory";
+pub(crate) const FLAG_ENV: &str = "--env";
 pub(crate) const FLAG_EXAMPLE: &str = "--example";
 #[cfg(test)]
 pub(crate) const FLAG_EXAMPLES: &str = "--examples";
@@ -56,6 +58,8 @@ pub(crate) const FLAG_EXCLUDE_STANDARD: &str = "--exclude-standard";
 #[cfg(test)]
 pub(crate) const FLAG_FAIL_ON_WARN: &str = "--fail-on-warn";
 pub(crate) const FLAG_FEATURES: &str = "--features";
+pub(crate) const FLAG_FETCH: &str = "--fetch";
+pub(crate) const FLAG_FILTER: &str = "--filter";
 #[cfg(test)]
 pub(crate) const FLAG_FILTER_EXPRESSION: &str = "-E";
 #[cfg(test)]
@@ -68,6 +72,7 @@ pub(crate) const FLAG_GET: &str = "--get";
 #[cfg(test)]
 pub(crate) const FLAG_GIT_PATH: &str = "--git-path";
 pub(crate) const FLAG_GPU_TESTS: &str = "--gpu-tests";
+pub(crate) const FLAG_HELP: &str = "--help";
 #[cfg(test)]
 pub(crate) const FLAG_IGNORED: &str = "--ignored";
 pub(crate) const FLAG_ITEM: &str = "--item";
@@ -76,11 +81,15 @@ pub(crate) const FLAG_JOBS: &str = "--jobs";
 pub(crate) const FLAG_KEEP_GOING: &str = "--keep-going";
 #[cfg(test)]
 pub(crate) const FLAG_LIB: &str = "--lib";
+pub(crate) const FLAG_LINUX_ONLY: &str = "--linux-only";
+pub(crate) const FLAG_LOCAL: &str = "--local";
+pub(crate) const FLAG_MAC: &str = "--mac";
 #[cfg(test)]
 pub(crate) const FLAG_MANIFEST_PATH: &str = "--manifest-path";
 #[cfg(test)]
 pub(crate) const FLAG_MESSAGE_FORMAT_JSON_RENDER_DIAGNOSTICS: &str =
     "--message-format=json-render-diagnostics";
+pub(crate) const FLAG_NAME: &str = "--name";
 pub(crate) const FLAG_NO_CACHE: &str = "--no-cache";
 pub(crate) const FLAG_NO_DEPS: &str = "--no-deps";
 #[cfg(test)]
@@ -99,6 +108,7 @@ pub(crate) const FLAG_NULL: &str = "--null";
 pub(crate) const FLAG_NUL_ENDED: &str = "-z";
 #[cfg(test)]
 pub(crate) const FLAG_OTHERS: &str = "--others";
+pub(crate) const FLAG_OUTSIDE_DAILY_LIMIT: &str = "--outside-daily-limit";
 #[cfg(test)]
 pub(crate) const FLAG_PACKAGE: &str = "-p";
 #[cfg(test)]
@@ -116,7 +126,7 @@ pub(crate) const FLAG_REPLACE: &str = "--replace";
 pub(crate) const FLAG_RUN_IGNORED: &str = "--run-ignored";
 pub(crate) const FLAG_SAVED: &str = "--saved";
 pub(crate) const FLAG_SESSION_DIR: &str = "--session-dir";
-#[cfg(test)]
+pub(crate) const FLAG_SHORT_HELP: &str = "-h";
 pub(crate) const FLAG_SHOW_TOPLEVEL: &str = "--show-toplevel";
 #[cfg(test)]
 pub(crate) const FLAG_STDIN: &str = "--stdin";
@@ -124,6 +134,7 @@ pub(crate) const FLAG_TARGET: &str = "--target";
 pub(crate) const FLAG_TEST: &str = "--test";
 #[cfg(test)]
 pub(crate) const FLAG_TESTS: &str = "--tests";
+pub(crate) const FLAG_TREE: &str = "--tree";
 #[cfg(test)]
 pub(crate) const FLAG_UNSET: &str = "-u";
 #[cfg(test)]

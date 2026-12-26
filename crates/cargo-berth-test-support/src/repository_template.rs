@@ -30,6 +30,7 @@ use uuid::Uuid;
 
 use crate::DirectorySnapshot;
 use crate::constants::JOURNAL_PATH;
+use crate::fixture_cache_root;
 use crate::fixture_tempdir;
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
@@ -42,47 +43,8 @@ const LEDGER_DIRECTORY: &str = ".git/cargo-berth";
 const RECORDED_TEMPLATE_LIFETIME: Duration = Duration::from_hours(12);
 /// The repository identity `cargo-berth init` writes, relative to the repository root.
 const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
-/// The fixture cache selected by the setup script or the test wrapper.
-pub const FIXTURE_CACHE_ROOT_ENV: &str = "CARGO_BERTH_FIXTURE_ROOT";
 /// The main worktree's identity, relative to the repository root.
 const WORKTREE_IDENTITY_PATH: &str = ".git/cargo-berth-worktree-id";
-
-/// The build-owned root shared by repositories and their executable fixtures.
-///
-/// # Panics
-/// Panics when the executable path or the fixture cache cannot be resolved.
-#[must_use]
-pub fn fixture_cache_root(executable: &Path) -> PathBuf {
-    let directory = executable
-        .parent()
-        .expect("fixture executable should have a directory");
-    let profile = if directory.ends_with("deps") {
-        directory
-            .parent()
-            .expect("test executable should have a profile directory")
-    } else if directory.ends_with("out")
-        && let Some(profile) = directory
-            .ancestors()
-            .nth(3)
-            .filter(|build| build.ends_with("build"))
-            .and_then(Path::parent)
-    {
-        profile
-    } else {
-        directory
-    };
-    let target = profile
-        .parent()
-        .expect("fixture profile should have a target directory");
-    fixture_cache_for_target_tmp(&target.join("tmp"))
-}
-
-fn fixture_cache_for_target_tmp(target_tmp: &Path) -> PathBuf {
-    let root = env::var_os(FIXTURE_CACHE_ROOT_ENV)
-        .map_or_else(|| target_tmp.join("cargo-berth-templates"), PathBuf::from);
-    fs::create_dir_all(&root).expect("fixture cache root should exist");
-    fs::canonicalize(root).expect("fixture cache root should resolve")
-}
 
 /// What journal state a repository template is allowed to keep.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,13 +137,11 @@ impl IdentityRenewal {
 /// test that starts from it.
 #[derive(Clone, Copy)]
 pub struct RepositoryTemplate {
-    /// The test crate's `env!("CARGO_TARGET_TMPDIR")`, which identifies the cache.
-    pub target_directory: &'static str,
     /// The test crate's `env!("CARGO_BIN_EXE_cargo-berth")`. A rebuilt binary
     /// starts a new build of every template.
-    pub executable:       &'static str,
+    pub executable: &'static str,
     /// Names this template among the test binary's templates.
-    pub name:             &'static str,
+    pub name:       &'static str,
     /// Builds the repository at the root it is given: its commits and
     /// configuration, and `cargo-berth init` when the fixture includes it. The
     /// build leaves the journal empty, so the only records that tie a ledger to
@@ -189,7 +149,7 @@ pub struct RepositoryTemplate {
     /// started still running in the root: every test copies the root without a
     /// lock once `.complete` exists. Start git through `git_command` or a
     /// `GitDriver`, and `cargo-berth` through `berth_command`.
-    pub build:            fn(&Path),
+    pub build:      fn(&Path),
 }
 
 impl RepositoryTemplate {
@@ -247,11 +207,9 @@ impl RepositoryTemplate {
     #[must_use]
     pub fn before_run_directory(self) -> PathBuf {
         let binary = env::current_exe().expect("builder path should resolve");
-        self.cache_root().join("before-run").join(self.key(&binary))
-    }
-
-    fn cache_root(self) -> PathBuf {
-        fixture_cache_for_target_tmp(Path::new(self.target_directory))
+        fixture_cache_root()
+            .join("before-run")
+            .join(self.key(&binary))
     }
 
     /// Names a build by the test binary and the `cargo-berth` it ran.
@@ -328,13 +286,11 @@ impl LedgerTemplate {
             return root;
         }
         // macOS can name the setup script's `builder` symlink here. Resolve it
-        // before using its file name beside that link as a cache directory.
+        // before using its file name in the cache.
         let test_binary =
             fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
                 .expect("test binary should canonicalize");
-        let builds = self
-            .repository
-            .cache_root()
+        let builds = fixture_cache_root()
             .join(
                 test_binary
                     .file_name()
@@ -473,6 +429,7 @@ mod tests {
 
     use super::*;
     use crate::CommandDeadlineExt as _;
+    use crate::FIXTURE_CACHE_ROOT_ENV;
     use crate::FixtureCommand as Command;
     use crate::git_driver;
 
@@ -520,6 +477,7 @@ mod tests {
         let empty_path = tempdir().expect("empty PATH directory should exist");
         let output = Command::new(env::current_exe().expect("test binary should resolve"))
             .args(["--exact", "repository_template::tests::template_restore_needs_no_git_and_preserves_clean_and_dirty_indexes", "--nocapture"])
+            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache_root())
             .env("PATH", empty_path.path())
             .env(RESTORE_PROBE_GIT, git)
             .bounded_output()
@@ -530,7 +488,6 @@ mod tests {
     fn index_template(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
         LedgerTemplate {
             repository:   RepositoryTemplate {
-                target_directory: concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"),
                 executable: "/bin/sh",
                 name,
                 build,
@@ -616,10 +573,9 @@ mod tests {
     fn before_run_template_builds_itself_when_setup_did_not_supply_it() {
         let template = LedgerTemplate {
             repository:   RepositoryTemplate {
-                target_directory: concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/tmp"),
-                executable:       "/bin/sh",
-                name:             "missing-before-run-build",
-                build:            |root| {
+                executable: "/bin/sh",
+                name:       "missing-before-run-build",
+                build:      |root| {
                     fs::write(root.join("history"), "the required setup")
                         .expect("setup should write");
                     fs::create_dir_all(root.join(".git/fixture-worktrees"))
@@ -635,9 +591,7 @@ mod tests {
         let test_binary =
             fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
                 .expect("test binary should canonicalize");
-        let builds = template
-            .repository
-            .cache_root()
+        let builds = fixture_cache_root()
             .join(
                 test_binary
                     .file_name()

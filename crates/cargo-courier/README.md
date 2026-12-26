@@ -657,6 +657,15 @@ When `--out` has a file or a link with the name of a report file at the end, it 
 | `wake-not-live` | Two `wake` passes over a mailbox with mail whose recipient has no process |
 | `restore-paused` | `restore` with stored mail for a paused recipient |
 | `limits` | Commands that reach a limit. Each case passes only when the command stops there and gives the correct result. |
+| `mailbox-full` | `send` until a mailbox has the largest number of messages that the default limits permit, and one `wake` over it. The mailbox also has 64 held prompts and the records of 16 direct messages with no proof of their arrival. |
+| `receipts-day` | The receipts of 3,072 messages in one day, and `status` of a message on the largest page. It takes several minutes. |
+| `cleanup` | The removal of expired temporary files: a pass that a signal stops after its removals, the pass after it, and two passes with no interruption |
+| `wake-empty` | One `wake` over a mailbox whose mail is not due |
+| `wake-batch` | One `wake` with the largest number of messages in a group, and one with the largest text |
+| `batches-20` | 20 mailboxes whose routine mail is due at one time, with one urgent message at the same time. `measure` starts each later pass at the time that the timer program got. |
+| `repair` | `repair` of a mailbox whose last pass failed |
+| `restore-130` | `restore` of 130 mailboxes whose timers all exist |
+| `traffic-day` | The mail of one day for 8 mailboxes. Each hour has four routine messages and one urgent message for each mailbox. It takes several minutes. |
 
 ### Report of `measure`
 
@@ -668,6 +677,10 @@ Each run has one row for each command and one row for the sum. The processor tim
 - The size of a notice is the size of the text that the recipient got, with the lines of the program.
 - The time of the first input ends at the approved request, before the command writes the message to the recipient.
 - The peak memory of a sum is the largest peak of one process.
+- `Settings` names each setting that the scenario changed. A run with the default settings has no such line, and `limits` does not give its settings. The direct messages of `mailbox-full` come from a machine with short time limits, which the report does not name.
+- The storage scenarios put all commands with the same name in one row of a second table. It has the number of the commands, the largest values of one command and the sums of all.
+- A third table shows what each part of a mailbox uses at the end: its files, their length, the largest file and the size on the disk. For `batches-20`, this is the mailbox of the urgent message. `restore-130` and `traffic-day` have no such table.
+- `Result` gives the numbers that belong to one scenario only, for example the calls of the timer programs.
 - `Read` and `Written` are the counts of the system. They include the line with which the command gives its own count to `measure`, but not the bytes that it took from a socket.
 - `Counted` is the count of the program itself. It also has the bytes from a socket and the text of `--text`. The bytes that no reader counts are the unused input of `listen`, the error text of a timer program that failed, and the data that macOS gives about a process.
 - `Started` is the number of processes that the command started. The timer programs of the machine are small fixtures that start no timer, so the report has no time and no memory of the real programs. Each fixture writes one line for this count, and `Written` includes it.

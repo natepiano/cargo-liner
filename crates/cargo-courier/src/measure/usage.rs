@@ -51,10 +51,16 @@ pub(super) enum Count {
 }
 
 impl Count {
-    const fn plus(self, other: Self) -> Self {
+    fn plus(self, other: Self) -> Self { self.combine(other, u64::saturating_add) }
+
+    /// The larger number.
+    fn largest(self, other: Self) -> Self { self.combine(other, u64::max) }
+
+    /// The result of `operation`. It is incomplete when one of both is incomplete.
+    fn combine(self, other: Self, operation: impl FnOnce(u64, u64) -> u64) -> Self {
         match (self, other) {
             (Self::Complete { value: first }, Self::Complete { value: second }) => Self::Complete {
-                value: first.saturating_add(second),
+                value: operation(first, second),
             },
             (Self::Incomplete { reason }, _) | (_, Self::Incomplete { reason }) => {
                 Self::Incomplete { reason }
@@ -84,6 +90,16 @@ pub(super) struct ByteCounts {
     pub(super) read:    Count,
     #[serde(rename = "written_bytes")]
     pub(super) written: Count,
+}
+
+impl ByteCounts {
+    /// The larger number of each count.
+    pub(super) fn largest(self, other: Self) -> Self {
+        Self {
+            read:    self.read.largest(other.read),
+            written: self.written.largest(other.written),
+        }
+    }
 }
 
 /// The counts that the processes of one command wrote in one file.
@@ -122,6 +138,9 @@ pub(super) struct ResourceUsage {
 }
 
 impl ResourceUsage {
+    /// The time of the processor for the program and for the system.
+    pub(super) const fn cpu(&self) -> Duration { self.user_cpu.saturating_add(self.system_cpu) }
+
     /// The usage of both together.
     pub(super) fn plus(self, other: &Self) -> Self {
         Self {

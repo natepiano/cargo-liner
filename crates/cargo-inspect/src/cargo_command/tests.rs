@@ -8,15 +8,14 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::CargoCommand;
-use super::CommandPlan;
 use super::DevFeatureUse;
 use super::EnvironmentChange::Artifact;
 use super::EnvironmentChange::Remove;
 use super::EnvironmentChange::Set;
-use super::Inputs;
+use super::LintPlan;
 use super::TestOptions;
 use super::WorkingTree;
-use super::commands;
+use crate::call::Command;
 use crate::cli::tests;
 use crate::constants::CARGO;
 use crate::constants::TAPLO;
@@ -29,15 +28,12 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const DEV: &str = "[workspace.metadata.dev]\nfeatures = ['trace','b/log']";
 
-fn inputs() -> Result<Inputs<'static>, Box<dyn Error>> {
-    Ok(Inputs {
-        doc_jobs: NonZeroUsize::try_from(8_usize)?,
-        tests:    TestOptions {
-            gpu_filter:   "test(draw) | test(render)",
-            platform:     Platform::Linux,
-            dev_features: DevFeatureUse::CommandAndTargets,
-        },
-    })
+const fn test_options() -> TestOptions<'static> {
+    TestOptions {
+        gpu_filter:   "test(draw) | test(render)",
+        platform:     Platform::Linux,
+        dev_features: DevFeatureUse::CommandAndTargets,
+    }
 }
 
 fn workspace(a: &Value, b: &Value) -> serde_json::Result<WorkspaceFacts> {
@@ -72,17 +68,36 @@ fn members() -> serde_json::Result<WorkspaceFacts> {
     )
 }
 
+impl CargoCommand {
+    pub(crate) fn build_or_example(
+        command: &Command,
+        facts: &WorkspaceFacts,
+        dev: &DevTable,
+    ) -> Result<Self, Box<dyn Error>> {
+        match command {
+            Command::Build(step) => Ok(super::build(step, facts, dev)?),
+            Command::Example(step) => Ok(super::example(step, facts, dev)?),
+            _ => Err("expected build or example".into()),
+        }
+    }
+}
+
 fn compare(
     facts: &WorkspaceFacts,
     manifest: &str,
-    options: &Inputs<'_>,
+    options: &TestOptions<'_>,
     cases: impl IntoIterator<Item = (&'static str, Vec<CargoCommand>)>,
 ) -> TestResult {
     let dev = DevTable::parse(manifest, DevUse::Tests)?;
     for (line, expected) in cases {
-        let CommandPlan::Complete(actual) = commands(&tests::command(line)?, facts, &dev, options)?
-        else {
-            return Err(format!("unexpected lint plan for {line}").into());
+        let actual = match &tests::command(line)? {
+            Command::Check(step) => vec![super::check(step, facts, &dev)],
+            step @ (Command::Build(_) | Command::Example(_)) => {
+                vec![CargoCommand::build_or_example(step, facts, &dev)?]
+            },
+            Command::Test(step) => super::test(step, facts, &dev, options)?,
+            Command::Final(step) => super::final_step(step, facts, &dev, options),
+            Command::Lint(_) | Command::Doc(_) => return Err(line.into()),
         };
         assert_eq!(actual, expected, "{line}");
     }
@@ -104,7 +119,7 @@ fn check() -> TestResult {
     compare(
         &members()?,
         "",
-        &inputs()?,
+        &test_options(),
         [
             ("check", vec![cargo("check --workspace --all-targets")]),
             (
@@ -120,7 +135,7 @@ fn check() -> TestResult {
 #[test]
 fn features() -> TestResult {
     let facts = members()?;
-    let options = inputs()?;
+    let options = test_options();
     for (manifest, line, expected) in [
         (
             "",
@@ -145,8 +160,8 @@ fn features() -> TestResult {
     ] {
         compare(&facts, manifest, &options, [(line, vec![cargo(expected)])])?;
     }
-    let mut pinned = inputs()?;
-    pinned.tests.dev_features = DevFeatureUse::TargetsOnly;
+    let mut pinned = test_options();
+    pinned.dev_features = DevFeatureUse::TargetsOnly;
     for (manifest, release, test) in [
         (
             DEV,
@@ -185,7 +200,7 @@ fn features() -> TestResult {
 #[test]
 fn build() -> TestResult {
     let facts = members()?;
-    let options = inputs()?;
+    let options = test_options();
     for (line, args, paths) in [
         (
             "build",
@@ -225,7 +240,7 @@ fn example() -> TestResult {
     compare(
         &members()?,
         DEV,
-        &inputs()?,
+        &test_options(),
         [
             (
                 "example",
@@ -264,6 +279,7 @@ fn private_jobs(words: &str) -> CargoCommand {
 #[test]
 fn doc() -> TestResult {
     let facts = members()?;
+    let dev = DevTable::parse(DEV, DevUse::Tests)?;
     for (jobs, line, args) in [
         (
             8_usize,
@@ -276,13 +292,15 @@ fn doc() -> TestResult {
             "doc --no-deps --jobs 2 --workspace --features a/more,a/trace,b/log",
         ),
     ] {
-        let mut options = inputs()?;
-        options.doc_jobs = NonZeroUsize::try_from(jobs)?;
+        let Command::Doc(step) = tests::command(line)? else {
+            return Err(line.into());
+        };
+        let actual = super::doc(&step, &facts, &dev, NonZeroUsize::try_from(jobs)?);
         let mut expected = private_jobs(args);
         expected
             .env
             .push(Set("RUSTDOCFLAGS".into(), "-D warnings".into()));
-        compare(&facts, DEV, &options, [(line, vec![expected])])?;
+        assert_eq!(actual, expected, "{line}");
     }
     Ok(())
 }
@@ -299,7 +317,7 @@ fn filtered(before: &str, filter: &str, after: &str) -> CargoCommand {
 #[test]
 fn test_filters() -> TestResult {
     let facts = members()?;
-    let mut options = inputs()?;
+    let mut options = test_options();
     compare(
         &facts,
         DEV,
@@ -345,7 +363,7 @@ fn test_filters() -> TestResult {
             ),
         ],
     )?;
-    options.tests.dev_features = DevFeatureUse::TargetsOnly;
+    options.dev_features = DevFeatureUse::TargetsOnly;
     compare(
         &facts,
         DEV,
@@ -376,7 +394,7 @@ fn test_targets() -> TestResult {
             {"name":"app","kind":["test"],"src_path":"tests/app.rs"}
         ]),
     )?;
-    let options = inputs()?;
+    let options = test_options();
     compare(
         &facts,
         "",
@@ -406,7 +424,10 @@ fn test_targets() -> TestResult {
     metadata.workspace_members.retain(|id| id.repr != "b");
     let remaining = WorkspaceFacts::from(metadata);
     let dev = DevTable::parse("", DevUse::Tests)?;
-    let result = commands(&tests::command("test a,b")?, &remaining, &dev, &options);
+    let Command::Test(step) = tests::command("test a,b")? else {
+        return Err("expected test a,b".into());
+    };
+    let result = super::test(&step, &remaining, &dev, &options);
     assert_eq!(
         result.err().map(|error| error.to_string()).as_deref(),
         Some("verify.sh: package b not found in workspace")
@@ -417,8 +438,8 @@ fn test_targets() -> TestResult {
         ]),
         &json!([]),
     )?;
-    let mut pinned = inputs()?;
-    pinned.tests.dev_features = DevFeatureUse::TargetsOnly;
+    let mut pinned = test_options();
+    pinned.dev_features = DevFeatureUse::TargetsOnly;
     compare(
         &gated,
         "[workspace.metadata.dev]\nfeatures = ['net']",
@@ -453,7 +474,7 @@ fn test_targets() -> TestResult {
 #[test]
 fn final_commands() -> TestResult {
     let facts = members()?;
-    let options = inputs()?;
+    let options = test_options();
     compare(
         &facts,
         "",
@@ -501,7 +522,7 @@ fn prebuilds() -> TestResult {
         a = { env='A_BIN', target='guest', for=['a'] }
     ";
     let facts = members()?;
-    let mut options = inputs()?;
+    let mut options = test_options();
     let first = || CargoCommand {
         env: vec![Artifact("A_BIN".into())],
         ..cargo(
@@ -528,7 +549,7 @@ fn prebuilds() -> TestResult {
             ],
         )],
     )?;
-    options.tests.platform = Platform::Macos;
+    options.platform = Platform::Macos;
     compare(
         &facts,
         manifest,
@@ -575,18 +596,16 @@ const TRACKED: &[&str] = &["Cargo.toml", "a b/[x]*?.toml"];
 #[test]
 fn lint_check() -> TestResult {
     let facts = members()?;
-    let options = inputs()?;
-    let dev = DevTable::parse(DEV, DevUse::Features)?;
     let fmt = || cargo("+nightly fmt --all --check");
     let clippy = || cargo("clippy --workspace --all-targets --all-features -- -D warnings");
     for (line, tracked_toml, expected) in [
         ("lint --check", &[][..], vec![fmt(), clippy()]),
         ("lint a --check", TRACKED, vec![fmt(), taplo(), clippy()]),
     ] {
-        let step = tests::command(line)?;
-        let CommandPlan::Lint(plan) = commands(&step, &facts, &dev, &options)? else {
+        let Command::Lint(step) = tests::command(line)? else {
             return Err(line.into());
         };
+        let plan = LintPlan::new(&step, &facts);
         assert_eq!(
             plan.mend(),
             mend("mend --all-targets --workspace --fail-on-warn"),
@@ -610,18 +629,16 @@ fn lint_check() -> TestResult {
 #[test]
 fn lint_repairs() -> TestResult {
     let facts = members()?;
-    let options = inputs()?;
-    let dev = DevTable::parse(DEV, DevUse::Features)?;
     let jobs = NonZeroUsize::try_from(3_usize)?;
     let changed = [tests::package("a")?, tests::package("b")?];
     for (line, fmt) in [
         ("lint", "+nightly fmt --all"),
         ("lint a", "+nightly fmt -p a -p b"),
     ] {
-        let step = tests::command(line)?;
-        let CommandPlan::Lint(plan) = commands(&step, &facts, &dev, &options)? else {
+        let Command::Lint(step) = tests::command(line)? else {
             return Err(line.into());
         };
+        let plan = LintPlan::new(&step, &facts);
         assert_eq!(
             plan.mend(),
             mend("mend --all-targets --workspace --fix --fail-on-warn"),

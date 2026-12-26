@@ -30,13 +30,16 @@ use crate::constants::FLAG_BIN;
 use crate::constants::FLAG_CHECK;
 use crate::constants::FLAG_EXAMPLE;
 use crate::constants::FLAG_FEATURES;
+use crate::constants::FLAG_FILTER;
 use crate::constants::FLAG_GPU_TESTS;
 use crate::constants::FLAG_KEEP_GOING;
+use crate::constants::FLAG_NAME;
 use crate::constants::FLAG_NO_CACHE;
 use crate::constants::FLAG_RELEASE;
 use crate::constants::FLAG_RUN_IGNORED;
 use crate::constants::FLAG_SAVED;
 use crate::constants::FLAG_TEST;
+use crate::constants::FLAG_TREE;
 use crate::constants::FLAG_WORKSPACE;
 
 pub(super) struct PendingStep<'a> {
@@ -143,7 +146,7 @@ fn command_words<'a>(verb: Verb, words: &[&'a str]) -> Result<CommandWords<'a>, 
             FLAG_GPU_TESTS => {
                 iter.next().ok_or(Refusal::Help(help))?;
             },
-            "--tree" => {
+            FLAG_TREE => {
                 if verb != Verb::Final {
                     return Err(Refusal::Usage);
                 }
@@ -164,7 +167,7 @@ fn command_words<'a>(verb: Verb, words: &[&'a str]) -> Result<CommandWords<'a>, 
                     .map_err(|_| Refusal::Help(help))?;
                 command.targets.push(name);
             },
-            "--name" if verb == Verb::Example => {
+            FLAG_NAME if verb == Verb::Example => {
                 let name = ExampleName::try_from(iter.next().ok_or(Refusal::Help(help))?)
                     .map_err(|_| Refusal::Help(help))?;
                 if command.examples != Examples::All {
@@ -172,7 +175,7 @@ fn command_words<'a>(verb: Verb, words: &[&'a str]) -> Result<CommandWords<'a>, 
                 }
                 command.examples = Examples::One(name);
             },
-            FLAG_WORKSPACE | FLAG_TEST | "--name" => return Err(Refusal::Help(help)),
+            FLAG_WORKSPACE | FLAG_TEST | FLAG_NAME => return Err(Refusal::Help(help)),
             _ if routing::takes_value(word) => command
                 .flags
                 .push(Flag::Value(word, iter.next().ok_or(Refusal::Help(help))?)),
@@ -253,7 +256,7 @@ fn selection(
     }
     let mut names = Vec::new();
     for &flag in flags {
-        let Flag::Value("--filter", value) = flag else {
+        let Flag::Value(FLAG_FILTER, value) = flag else {
             return Err(Refusal::Usage);
         };
         names.push(TestName::try_from(value)?);

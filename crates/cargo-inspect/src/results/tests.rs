@@ -106,6 +106,8 @@ pub(super) fn git(root: &Path, args: &[&str]) -> ResultOf<()> {
             "user.name=Tester",
             "-c",
             "user.email=test@example.invalid",
+            "-c",
+            "maintenance.auto=false",
         ])
         .args(args)
         .output()?;
@@ -124,17 +126,21 @@ fn commit(root: &Path) -> ResultOf<()> {
     git(root, &["commit", "-qm", "Save the test inputs"])
 }
 
-pub(super) fn repository() -> ResultOf<TempDir> {
+pub(super) fn repository() -> ResultOf<TempDir> { repository_with_workspace("") }
+
+pub(super) fn repository_with_workspace(relative: &str) -> ResultOf<TempDir> {
     let dir = TempDir::new()?;
     let root = dir.path();
     git(root, &["init", "-q"])?;
     fs::write(root.join(".gitignore"), "ignored/\n")?;
+    let workspace = root.join(relative);
+    fs::create_dir_all(&workspace)?;
     fs::write(
-        root.join("Cargo.toml"),
+        workspace.join("Cargo.toml"),
         "[workspace]\nmembers=['a','b','c']\n",
     )?;
     for name in ["a", "b", "c"] {
-        let folder = root.join(name);
+        let folder = workspace.join(name);
         fs::create_dir_all(folder.join("src"))?;
         let dependencies = if name == "a" {
             "[dependencies]\nb={path='../b'}\n"

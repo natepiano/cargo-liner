@@ -9,6 +9,7 @@ use gix::Repository;
 use gix::Tree;
 
 use super::constants::GIT_REV_LIST_COMMAND;
+use super::constants::REWRITE_OBJECT_CACHE_BYTES;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::CommitObjectResolution;
@@ -316,10 +317,11 @@ pub(super) fn rewrite_ranges(
     #[cfg(test)]
     test_work::record(Work::HistoryRead);
     let reader = CommitRepositoryReader::new(root);
-    let repository = match history_repository(&reader)? {
-        RepositoryRead::InProcess(repository) => repository,
+    let mut repository = match history_repository(&reader)? {
+        RepositoryRead::InProcess(repository) => repository.clone(),
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
+    repository.object_cache_size_if_unset(REWRITE_OBJECT_CACHE_BYTES);
     // gix takes ownership of each graph. Only reopen it if the repository has one.
     let mut graph = repository.commit_graph_if_enabled().ok().flatten();
     let has_graph = graph.is_some();

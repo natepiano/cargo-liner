@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
-use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -17,10 +16,7 @@ use super::WorkspaceFacts;
 use super::environment;
 use super::manifest::Checkout;
 use crate::call::OneOrMore;
-use crate::cargo_command;
-use crate::cargo_command::DevFeatureUse;
-use crate::cargo_command::Inputs;
-use crate::cargo_command::TestOptions;
+use crate::cargo_command::CargoCommand;
 use crate::cli::tests;
 use crate::constants::EXPIRING_LIMIT;
 use crate::constants::HANG_GUARD;
@@ -262,14 +258,6 @@ fn unknown_examples_and_build_targets() -> TestResult {
     let dir = TempDir::new()?;
     let facts = examples(dir.path())?;
     let dev = DevTable::parse("", DevUse::Features)?;
-    let options = Inputs {
-        doc_jobs: NonZeroUsize::MIN,
-        tests:    TestOptions {
-            gpu_filter:   "test(draw)",
-            platform:     Platform::Linux,
-            dev_features: DevFeatureUse::CommandAndTargets,
-        },
-    };
     for (line, expected) in [
         (
             "example a --name demo",
@@ -293,7 +281,7 @@ fn unknown_examples_and_build_targets() -> TestResult {
             "verify.sh: workspace has no binary; name an example with --example <name>",
         ),
     ] {
-        let result = cargo_command::commands(&tests::command(line)?, &facts, &dev, &options);
+        let result = CargoCommand::build_or_example(&tests::command(line)?, &facts, &dev);
         assert_eq!(
             result.err().map(|error| error.to_string()).as_deref(),
             Some(expected),

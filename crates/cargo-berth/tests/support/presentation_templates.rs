@@ -27,10 +27,9 @@ pub(super) const PHASE_STATE: &str = ".git/integration-phase-state.json";
 
 /// One scratch commit and `cargo-berth init`, with the berth policy left uncommitted.
 pub(super) const INITIALIZED: LedgerTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "presentation-initialized",
-    build:            build_initialized,
+    executable: BERTH_EXECUTABLE,
+    name:       "presentation-initialized",
+    build:      build_initialized,
 }
 .before_run();
 

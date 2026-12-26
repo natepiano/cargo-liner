@@ -75,7 +75,8 @@ pub use prepared_lock_tests::RetainedPredecessorHistory;
 pub use prepared_lock_tests::read_history;
 use reanchoring_templates::ABORTABLE_CHECKPOINT;
 use reanchoring_templates::ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT;
-use reanchoring_templates::ACCEPTED_FILE_CHECKPOINT;
+use reanchoring_templates::ACCEPTED_FILE_COMMIT_SKIPPED;
+use reanchoring_templates::ACCEPTED_FILE_RESOLVED_AFTER_SKIP;
 use reanchoring_templates::ACTIVE_BEFORE_OTHER_REBASE;
 use reanchoring_templates::APPLY_CONFLICTED_CHECKPOINT;
 use reanchoring_templates::APPLY_SIDE_BRANCH_CHECKPOINT;
@@ -95,7 +96,6 @@ use reanchoring_templates::INTERACTIVE_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::INTERACTIVE_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::LOWER_FIRST_SPLIT;
 use reanchoring_templates::ONE_HUNK_CHECKPOINT;
-use reanchoring_templates::REBASE_STOPPED_AFTER_SKIPPED_COMMIT;
 use reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
@@ -329,7 +329,7 @@ fn main() {
         )
         .expect("template directory should publish");
         if !cold_probe {
-            let cache = fixture_cache_root(Path::new(BERTH_EXECUTABLE));
+            let cache = fixture_cache_root();
             writeln!(environment, "{FIXTURE_CACHE_ROOT_ENV}={}", cache.display())
                 .expect("fixture cache root should publish");
         }
@@ -507,8 +507,8 @@ const fn round_two_histories() -> [LedgerTemplate; 84] {
         APPLY_UNINTERRUPTED_CHECKPOINT,
         APPLY_CONFLICTED_CHECKPOINT,
         APPLY_SIDE_BRANCH_CHECKPOINT,
-        ACCEPTED_FILE_CHECKPOINT,
-        REBASE_STOPPED_AFTER_SKIPPED_COMMIT,
+        ACCEPTED_FILE_COMMIT_SKIPPED,
+        ACCEPTED_FILE_RESOLVED_AFTER_SKIP,
         ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT,
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
@@ -623,10 +623,7 @@ fn assert_stalled_template_deadline() {
 }
 
 fn template_cache_directory() -> PathBuf {
-    env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(
-        || fixture_cache_root(Path::new(BERTH_EXECUTABLE)),
-        PathBuf::from,
-    )
+    env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(fixture_cache_root, PathBuf::from)
 }
 
 /// Start the suite's template cache through the wrapper with an explicit builder.

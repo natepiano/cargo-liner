@@ -15,7 +15,6 @@ const STATE: &str = ".git/tested-operation-state.json";
 pub(crate) const fn template(name: &'static str, build: fn(&Path)) -> LedgerTemplate {
     LedgerTemplate {
         repository:   RepositoryTemplate {
-            target_directory: env!("CARGO_TARGET_TMPDIR"),
             executable: EXECUTABLE,
             name,
             build,

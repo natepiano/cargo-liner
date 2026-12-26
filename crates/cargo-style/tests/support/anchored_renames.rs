@@ -13,14 +13,17 @@ use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
+use self::ExpectedAdmission::LocalRefusal;
+use self::ExpectedAdmission::Status;
 use super::NAMES_CASE;
 use super::commit_owner;
+use super::commit_sources;
+use super::copy_finding;
 use super::finding_command;
 use super::original_site_answers;
 use super::site_reply_at;
 use crate::support;
 use crate::support::TestResult;
-use crate::support::parity;
 
 const LOCAL: &str = "fn label() {\n    map(|g| g + 1)\n}\n";
 const PARAMETER: &str = "fn label(checkout_info: usize) {\n    map(|g| g + 1)\n}\n";
@@ -33,11 +36,18 @@ struct RenameFixture<'a> {
     id:   String,
 }
 
+struct RecordedRename<'a> {
+    id:     &'a str,
+    path:   &'a str,
+    judged: &'a str,
+    line:   usize,
+    text:   &'a str,
+    old:    &'a str,
+    new:    &'a str,
+}
+
 impl<'a> RenameFixture<'a> {
     fn prepare(root: &'a Path) -> TestResult<Self> {
-        let repo = root.join("repo");
-        std::fs::create_dir(&repo)?;
-        support::git(&repo, &["init", "-q", "--object-format=sha1"])?;
         let oracle = original_site_answers(root)?;
         let case = oracle
             .cases
@@ -60,64 +70,283 @@ impl<'a> RenameFixture<'a> {
     }
 
     fn check(&self, source: &str, current: &str, line: usize) -> TestResult<Value> {
-        let text = source.lines().nth(line - 1).ok_or("missing target")?;
-        self.recorded(source, current, line, text, "g", "checkout_info")
+        let batch = RenameBatch {
+            findings: vec![RenameFinding {
+                case: RenameCase::local(source, current, line, ExpectedAdmission::Blocked)?,
+                id:   self.id.clone(),
+                path: self.path.clone(),
+            }],
+        };
+        Ok(batch.check(self)?.pop().ok_or("missing admission")?)
     }
 
-    fn recorded(
+    fn admissions<'b>(
         &self,
-        source: &str,
-        current: &str,
-        line: usize,
-        text: &str,
-        old: &str,
-        new: &str,
+        tip: &str,
+        ids: impl IntoIterator<Item = &'b String>,
     ) -> TestResult<Value> {
-        let repo = self.root.join("repo");
-        let judged = commit_owner(&repo, &self.base, &self.path, source)?;
-        let tip = if current == source {
-            judged.clone()
-        } else {
-            commit_owner(&repo, &judged, &self.path, current)?
-        };
-        let ledger = self.root.join("ledger.sqlite");
-        let db = Connection::open(&ledger)?;
-        let count = db.execute(
-            "UPDATE held_findings SET kind='rename', line=?1, text=?2, anchor_commit=?3, before=?4, after=?5 WHERE finding_id=?6",
-            params![i64::try_from(line)?, text, judged, old, new, self.id],
-        )?;
-        assert_eq!(count, 1);
-        db.execute("UPDATE sync SET tip=?1", [&tip])?;
-        let output = parity::output_with_input(
+        let output = support::output_with_input(
             finding_command(self.root, "ledger.sqlite", "rules.json")
                 .arg("--rename-policy")
                 .arg(self.root.join("policy.toml"))
-                .arg(&self.id),
+                .args(ids),
             &[],
         )?;
-        let mut reply = site_reply_at(&output, &tip, &ledger)?;
-        let result = reply["findings"][0]["rename_admission"].take();
+        site_reply_at(&output, tip, &self.root.join("ledger.sqlite"))
+    }
+}
+
+impl RecordedRename<'_> {
+    fn check(&self, result: &Value, source: &str, current: &str) -> TestResult<()> {
+        let Self {
+            judged,
+            line,
+            text,
+            old,
+            new,
+            ..
+        } = self;
         if result["status"] == "admitted" {
+            let case = format!("{}: {source} -> {current} ({old} -> {new})", self.id);
             assert_eq!(
                 result["anchor"],
-                json!({"commit": judged,"path": self.path,"line":line})
+                json!({"commit": judged,"path": self.path,"line":line}),
+                "{case}"
             );
             assert_eq!(
                 result["rename"],
-                json!({"line":line,"text":text,"old":old,"new":new})
+                json!({"line":line,"text":text,"old":old,"new":new}),
+                "{case}"
             );
-            assert_eq!(result["current_path"], self.path);
+            assert_eq!(result["current_path"], self.path, "{case}");
             let mut fingerprint = String::with_capacity(64);
             for byte in Sha256::digest(current) {
                 write!(fingerprint, "{byte:02x}")?;
             }
-            assert_eq!(result["source_fingerprint"], fingerprint);
+            assert_eq!(result["source_fingerprint"], fingerprint, "{case}");
             let version = result["finding_version"]
                 .as_str()
-                .ok_or("missing version")?;
-            assert!(version.starts_with(&format!("{}:", self.id)));
+                .ok_or_else(|| format!("{case}: missing version"))?;
+            assert!(version.starts_with(&format!("{}:", self.id)), "{case}");
         }
-        Ok(result)
+        Ok(())
+    }
+}
+
+enum ExpectedAdmission {
+    Status(&'static str),
+    Blocked,
+    LocalRefusal,
+    UnreadBody,
+    UnresolvedAttribute,
+}
+
+struct RenameCase {
+    source:   String,
+    current:  String,
+    line:     usize,
+    text:     String,
+    old:      &'static str,
+    new:      &'static str,
+    expected: ExpectedAdmission,
+}
+
+impl RenameCase {
+    fn local(
+        source: &str,
+        current: &str,
+        line: usize,
+        expected: ExpectedAdmission,
+    ) -> TestResult<Self> {
+        Ok(Self {
+            source: source.to_owned(),
+            current: current.to_owned(),
+            line,
+            text: source
+                .lines()
+                .nth(line - 1)
+                .ok_or("missing target")?
+                .to_owned(),
+            old: "g",
+            new: "checkout_info",
+            expected,
+        })
+    }
+
+    fn check(&self, result: &Value) -> TestResult<()> {
+        let case = format!(
+            "{} -> {} ({}, {} -> {})",
+            self.source, self.current, self.text, self.old, self.new
+        );
+        match self.expected {
+            Status(status) => assert_eq!(result["status"], status, "{case}: {result}"),
+            ExpectedAdmission::Blocked => {
+                assert_eq!(result["status"], "blocked", "{case}: {result}");
+                assert_eq!(result["name"], "checkout_info", "{case}");
+                assert_eq!(result["line"], 1, "{case}");
+                assert_eq!(
+                    result["text"],
+                    self.current.lines().next().unwrap_or_default(),
+                    "{case}"
+                );
+                assert_eq!(
+                    result["reason"], "rename blocked by outer binding 'checkout_info' at line 1",
+                    "{case}"
+                );
+            },
+            LocalRefusal => assert!(
+                matches!(result["status"].as_str(), Some("blocked" | "unproved")),
+                "{case}: {result}"
+            ),
+            ExpectedAdmission::UnreadBody => {
+                assert_eq!(result["status"], "unproved", "{case}: {result}");
+                assert_eq!(result["reason"], "containing item body unread", "{case}");
+            },
+            ExpectedAdmission::UnresolvedAttribute => {
+                assert_eq!(result["status"], "unproved", "{case}: {result}");
+                let reason = result["reason"]
+                    .as_str()
+                    .ok_or_else(|| format!("{case}: missing reason"))?;
+                assert!(
+                    reason.contains("unresolved attribute macro 'inject'"),
+                    "{case}: {reason}"
+                );
+            },
+        }
+        Ok(())
+    }
+}
+
+struct RenameFinding {
+    case: RenameCase,
+    id:   String,
+    path: String,
+}
+
+impl RenameFinding {
+    fn rename<'a>(&'a self, judged: &'a str) -> RecordedRename<'a> {
+        RecordedRename {
+            id: &self.id,
+            path: &self.path,
+            judged,
+            line: self.case.line,
+            text: &self.case.text,
+            old: self.case.old,
+            new: self.case.new,
+        }
+    }
+}
+
+struct RenameCommits {
+    judged: String,
+    tip:    String,
+}
+
+struct RenameBatch {
+    findings: Vec<RenameFinding>,
+}
+
+impl RenameBatch {
+    fn new(cases: Vec<RenameCase>) -> Self {
+        let findings = cases
+            .into_iter()
+            .enumerate()
+            .map(|(index, case)| RenameFinding {
+                case,
+                id: format!("face{index:012x}"),
+                path: format!("crates/alpha/src/owner_{index}.rs"),
+            })
+            .collect();
+        Self { findings }
+    }
+
+    fn add_version_control(&mut self) -> TestResult<()> {
+        self.findings.push(RenameFinding {
+            case: RenameCase {
+                new: "number",
+                ..RenameCase::local(LOCAL, LOCAL, 2, Status("admitted"))?
+            },
+            id:   "feed000000000000".to_owned(),
+            path: self.findings[0].path.clone(),
+        });
+        Ok(())
+    }
+
+    fn ids(&self) -> impl Iterator<Item = &String> {
+        self.findings.iter().map(|finding| &finding.id)
+    }
+
+    fn check(&self, fixture: &RenameFixture<'_>) -> TestResult<Vec<Value>> {
+        let commits = self.write_findings(fixture)?;
+        self.check_admissions(fixture, &commits)
+    }
+
+    fn write_findings(&self, fixture: &RenameFixture<'_>) -> TestResult<RenameCommits> {
+        let repo = fixture.root.join("repo");
+        let judged = commit_sources(
+            &repo,
+            &fixture.base,
+            self.findings
+                .iter()
+                .map(|finding| (finding.path.as_str(), finding.case.source.as_str())),
+        )?;
+        let mut edits = self
+            .findings
+            .iter()
+            .filter(|finding| finding.case.current != finding.case.source)
+            .map(|finding| (finding.path.as_str(), finding.case.current.as_str()))
+            .peekable();
+        let tip = if edits.peek().is_some() {
+            commit_sources(&repo, &judged, edits)?
+        } else {
+            judged.clone()
+        };
+        let mut db = Connection::open(fixture.root.join("ledger.sqlite"))?;
+        let transaction = db.transaction()?;
+        for finding in &self.findings {
+            let rename = finding.rename(&judged);
+            if rename.id != fixture.id {
+                copy_finding(
+                    &transaction,
+                    &fixture.id,
+                    rename.id,
+                    rename.path,
+                    rename.line,
+                    rename.text,
+                    &judged,
+                )?;
+            }
+            let count = transaction.execute(
+                "UPDATE held_findings SET kind='rename', line=?1, text=?2, anchor_commit=?3, before=?4, after=?5 WHERE finding_id=?6",
+                params![i64::try_from(rename.line)?, rename.text, judged, rename.old, rename.new, rename.id],
+            )?;
+            assert_eq!(count, 1, "{}", finding.case.source);
+        }
+        transaction.execute("UPDATE sync SET tip=?1", [&tip])?;
+        transaction.commit()?;
+        Ok(RenameCommits { judged, tip })
+    }
+
+    fn check_admissions(
+        &self,
+        fixture: &RenameFixture<'_>,
+        commits: &RenameCommits,
+    ) -> TestResult<Vec<Value>> {
+        let mut reply = fixture.admissions(&commits.tip, self.ids())?;
+        let rows = reply["findings"].as_array_mut().ok_or("missing findings")?;
+        assert_eq!(rows.len(), self.findings.len());
+        let mut results = Vec::new();
+        for (finding, row) in self.findings.iter().zip(rows) {
+            let case = &finding.case;
+            assert_eq!(row["id"], finding.id, "{} -> {}", case.source, case.current);
+            let result = row["rename_admission"].take();
+            finding
+                .rename(&commits.judged)
+                .check(&result, &case.source, &case.current)?;
+            case.check(&result)?;
+            results.push(result);
+        }
+        Ok(results)
     }
 }
 
@@ -125,43 +354,53 @@ fn apply_first(source: &str) -> String {
     source.replacen("|g| g", "|checkout_info| checkout_info", 1)
 }
 
-fn assert_blocked(result: &Value, current: &str) {
-    assert_eq!(result["status"], "blocked", "{result}");
-    assert_eq!(result["name"], "checkout_info");
-    assert_eq!(result["line"], 1);
-    assert_eq!(result["text"], current.lines().next().unwrap_or_default());
-    assert_eq!(
-        result["reason"],
-        "rename blocked by outer binding 'checkout_info' at line 1"
-    );
+fn version_digest(result: &Value) -> TestResult<&str> {
+    let version = result["finding_version"]
+        .as_str()
+        .ok_or("missing version")?;
+    Ok(version.split_once(':').ok_or("missing version digest")?.1)
 }
 
 #[test]
 fn only_current_parameters_block_the_recorded_local() -> TestResult<()> {
     let directory = fixture_tempdir("current-parameters-");
     let fixture = RenameFixture::prepare(directory.path())?;
-    let original = fixture.check(LOCAL, LOCAL, 2)?;
-    let changed = fixture.recorded(LOCAL, LOCAL, 2, "    map(|g| g + 1)", "g", "number")?;
-    assert_eq!(original["status"], "admitted");
-    assert_eq!(changed["status"], "admitted");
-    assert_ne!(original["finding_version"], changed["finding_version"]);
-    assert_eq!(
-        original["source_fingerprint"],
-        changed["source_fingerprint"]
-    );
+    let original = RenameCase::local(LOCAL, LOCAL, 2, Status("admitted"))?;
+    let mut cases = vec![original];
     for (source, current) in [(PARAMETER, LOCAL), (LOCAL, LOCAL)] {
         for edited in [current, &apply_first(current)] {
-            let result = fixture.check(source, edited, 2)?;
-            assert_eq!(result["status"], "admitted", "{result}");
+            cases.push(RenameCase::local(source, edited, 2, Status("admitted"))?);
         }
     }
     let repeated = "fn first() {\n    map(|g| g + 1)\n}\nfn second() {\n    map(|g| g + 1)\n}\n";
     for source in [LOCAL, &LOCAL.replace("    ", ""), repeated] {
         let pending = source.replacen("()", "(checkout_info: usize)", 1);
         for current in [&pending, &apply_first(&pending)] {
-            assert_blocked(&fixture.check(source, current, 2)?, current);
+            cases.push(RenameCase::local(
+                source,
+                current,
+                2,
+                ExpectedAdmission::Blocked,
+            )?);
         }
     }
+    let mut batch = RenameBatch::new(cases);
+    // finding_version includes RenameFinding::path.
+    // Use the same path, so that only the new name changes the digest.
+    // Compare the digests in finding_version without the finding ids.
+    batch.add_version_control()?;
+    let results = batch.check(&fixture)?;
+    let original = &results[0];
+    let changed = results.last().ok_or("missing version control")?;
+    assert_eq!(
+        original["source_fingerprint"],
+        changed["source_fingerprint"]
+    );
+    assert_ne!(
+        version_digest(original)?,
+        version_digest(changed)?,
+        "checkout_info and number"
+    );
     Ok(())
 }
 
@@ -169,21 +408,26 @@ fn only_current_parameters_block_the_recorded_local() -> TestResult<()> {
 fn unread_bodies_exempt_only_proved_item_names() -> TestResult<()> {
     let directory = fixture_tempdir("unread-body-");
     let fixture = RenameFixture::prepare(directory.path())?;
+    let mut cases = Vec::new();
     for expression in ["async move { 1 }", "|| -> usize { 1 }"] {
         let item = format!("// Header remains readable.\nfn g() {{ let task = {expression}; }}\n");
-        assert_eq!(fixture.check(&item, &item, 2)?["status"], COMPANION);
+        cases.push(RenameCase::local(&item, &item, 2, Status(COMPANION))?);
         let source = item
             .replace("fn g()", "fn label()")
             .replace("; }", "; map(|g| g + 1) }");
         let pending = source.replace("label()", "label(extra: usize)");
         for current in [&source, &pending, &apply_first(&pending)] {
-            let result = fixture.check(&source, current, 2)?;
-            assert_eq!(result["status"], "unproved", "{result}");
-            assert_eq!(result["reason"], "containing item body unread");
+            cases.push(RenameCase::local(
+                &source,
+                current,
+                2,
+                ExpectedAdmission::UnreadBody,
+            )?);
         }
     }
     let header = "fn g(value: impl Trait { fn hidden() {} }) {}\n";
-    assert_eq!(fixture.check(header, header, 1)?["status"], "unproved");
+    cases.push(RenameCase::local(header, header, 1, Status("unproved"))?);
+    RenameBatch::new(cases).check(&fixture)?;
     Ok(())
 }
 
@@ -191,20 +435,31 @@ fn unread_bodies_exempt_only_proved_item_names() -> TestResult<()> {
 fn enclosing_inner_attributes_prevent_admission() -> TestResult<()> {
     let directory = fixture_tempdir("inner-attributes-");
     let fixture = RenameFixture::prepare(directory.path())?;
+    let mut cases = Vec::new();
     for source in [
         "impl X { #![inject] fn label() {\nmap(|g| g + 1)\n} }\n",
         "trait X { #![inject] fn label() {\nmap(|g| g + 1)\n} }\n",
         "fn label() { #![inject]\nmap(|g| g + 1)\n}\n",
         "fn label() { { #![inject]\nmap(|g| g + 1)\n} }\n",
     ] {
-        let result = fixture.check(source, source, 2)?;
-        assert_eq!(result["status"], "unproved", "{result}");
-        let reason = result["reason"].as_str().ok_or("missing reason")?;
-        assert!(
-            reason.contains("unresolved attribute macro 'inject'"),
-            "{reason}"
-        );
-        assert_eq!(fixture.check(source, &apply_first(source), 2)?, result);
+        for current in [source, &apply_first(source)] {
+            cases.push(RenameCase::local(
+                source,
+                current,
+                2,
+                ExpectedAdmission::UnresolvedAttribute,
+            )?);
+        }
+    }
+    let batch = RenameBatch::new(cases);
+    let results = batch.check(&fixture)?;
+    let (result_pairs, remaining_results) = results.as_chunks::<2>();
+    let (finding_pairs, remaining_findings) = batch.findings.as_chunks::<2>();
+    assert_eq!(remaining_results, [] as [Value; 0]);
+    assert!(remaining_findings.is_empty());
+    assert_eq!(result_pairs.len(), finding_pairs.len());
+    for ([original, renamed], [finding, _]) in result_pairs.iter().zip(finding_pairs) {
+        assert_eq!(original, renamed, "{}", finding.case.source);
     }
     Ok(())
 }
@@ -213,7 +468,7 @@ fn enclosing_inner_attributes_prevent_admission() -> TestResult<()> {
 fn only_true_fields_and_items_receive_the_exemption() -> TestResult<()> {
     let directory = fixture_tempdir("field-expressions-");
     let fixture = RenameFixture::prepare(directory.path())?;
-    for source in [
+    let locals = [
         "fn label<const checkout_info: usize,\nconst g: usize>() {}\n",
         "impl<const checkout_info: usize,\nconst g: usize> X<checkout_info, g> {}\n",
         "struct X<const checkout_info: usize,\nconst g: usize> {}\n",
@@ -222,12 +477,9 @@ fn only_true_fields_and_items_receive_the_exemption() -> TestResult<()> {
         "struct X { f: Value<{ let checkout_info=2;\nlet g: usize=1; g }> }\n",
         "enum X { V { f: [u8; { let checkout_info=2;\nlet g: usize=1; g }] } }\n",
         "struct X { f: [u8; { let checkout_info=2;\nmap(|g: usize| g + 1) }] }\n",
-    ] {
-        assert_local_refusal(&fixture.check(source, source, 2)?, source);
-    }
+    ];
     let field = "struct X {\n    g: usize,\n}\n";
-    assert_eq!(fixture.check(field, field, 2)?["status"], COMPANION);
-    for source in [
+    let items = [
         "pub const g: usize = 1;\n",
         "#[allow(dead_code)] pub(crate) fn g() {}\n",
         "struct g;\n",
@@ -242,27 +494,27 @@ fn only_true_fields_and_items_receive_the_exemption() -> TestResult<()> {
         "mod outer { pub const g: usize = 1; }\n",
         "impl X { const g: usize = 1; }\n",
         "trait X { const g: usize = 1; }\n",
-    ] {
-        assert_eq!(
-            fixture.check(source, source, 1)?["status"],
-            COMPANION,
-            "{source}"
-        );
-    }
+    ];
+    let cases = locals
+        .into_iter()
+        .map(|source| (source, 2, LocalRefusal))
+        .chain([(field, 2, Status(COMPANION))])
+        .chain(
+            items
+                .into_iter()
+                .map(|source| (source, 1, Status(COMPANION))),
+        )
+        .map(|(source, line, expected)| RenameCase::local(source, source, line, expected))
+        .collect::<TestResult<Vec<_>>>()?;
+    RenameBatch::new(cases).check(&fixture)?;
     Ok(())
-}
-
-fn assert_local_refusal(result: &Value, source: &str) {
-    assert!(
-        matches!(result["status"].as_str(), Some("blocked" | "unproved")),
-        "{source}: {result}"
-    );
 }
 
 #[test]
 fn stale_local_text_still_requires_admission() -> TestResult<()> {
     let directory = fixture_tempdir("stale-locals-");
     let fixture = RenameFixture::prepare(directory.path())?;
+    let mut cases = Vec::new();
     for body in [
         "map(|g| g + 1);",
         "let g = input; consume(g);",
@@ -273,26 +525,17 @@ fn stale_local_text_still_requires_admission() -> TestResult<()> {
         "while let Some(g) = next() { consume(g); }",
     ] {
         let source = format!("fn label(checkout_info: usize) {{\n{body}\n}}\n");
-        let result = fixture.recorded(
-            &source,
-            &source,
-            2,
-            &format!("{body} // stale"),
-            "g",
-            "checkout_info",
-        )?;
-        assert_local_refusal(&result, &source);
+        cases.push(RenameCase {
+            text: format!("{body} // stale"),
+            ..RenameCase::local(&source, &source, 2, LocalRefusal)?
+        });
     }
     let source = "fn label(checkout_info: usize, g: usize) { consume(g); }";
-    let result = fixture.recorded(
-        source,
-        source,
-        1,
-        &format!("{source} // stale"),
-        "g",
-        "checkout_info",
-    )?;
-    assert_local_refusal(&result, source);
+    cases.push(RenameCase {
+        text: format!("{source} // stale"),
+        ..RenameCase::local(source, source, 1, LocalRefusal)?
+    });
+    RenameBatch::new(cases).check(&fixture)?;
     Ok(())
 }
 
@@ -300,15 +543,10 @@ fn stale_local_text_still_requires_admission() -> TestResult<()> {
 fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
     let directory = fixture_tempdir("stale-companions-");
     let fixture = RenameFixture::prepare(directory.path())?;
-    let blocked = fixture.recorded(
-        PARAMETER,
-        PARAMETER,
-        2,
-        "map(|g| g + 2)",
-        "g",
-        "checkout_info",
-    )?;
-    assert_blocked(&blocked, PARAMETER);
+    let mut cases = vec![RenameCase {
+        text: "map(|g| g + 2)".to_owned(),
+        ..RenameCase::local(PARAMETER, PARAMETER, 2, ExpectedAdmission::Blocked)?
+    }];
     for (source, line, text, old, new, status) in [
         (
             "fn old() {}\n",
@@ -344,9 +582,17 @@ fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
         ),
         ("inject!();", 1, "rename", "g", "checkout_info", "unproved"),
     ] {
-        let result = fixture.recorded(source, source, line, text, old, new)?;
-        assert_eq!(result["status"], status, "{source}: {result}");
+        cases.push(RenameCase {
+            source: source.to_owned(),
+            current: source.to_owned(),
+            line,
+            text: text.to_owned(),
+            old,
+            new,
+            expected: Status(status),
+        });
     }
+    RenameBatch::new(cases).check(&fixture)?;
     Ok(())
 }
 
@@ -357,39 +603,62 @@ fn ticket_refuse_reads_current_blockers_without_a_build_base() -> TestResult<()>
     let fixture = RenameFixture::prepare(root)?;
     let database = root.join("ledger.sqlite");
     let db = Connection::open(&database)?;
+    let cases = vec![
+        RenameCase::local(LOCAL, PARAMETER, 2, ExpectedAdmission::Blocked)?,
+        RenameCase::local(PARAMETER, LOCAL, 2, Status("admitted"))?,
+        RenameCase::local(
+            LOCAL,
+            "#[inject] fn label() {\n    map(|g| g + 1)\n}\n",
+            2,
+            Status("unproved"),
+        )?,
+    ];
+    let batch = RenameBatch::new(cases);
+    let ids = batch.ids().collect::<Vec<_>>();
     db.execute("INSERT INTO tickets (id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,state,branch,checkpoint,base,created_at,updated_at,finding_ids)
-        VALUES ('bulk','unit','proposal','names','','.','[]','[]','[]','{}','assigned','main','','','','',?)",[json!([fixture.id]).to_string()])?;
-    db.execute("UPDATE held_findings SET build_ticket='bulk',state='filed',proposal='decision.md' WHERE finding_id=?",[&fixture.id])?;
-    for (source, current) in [
-        (LOCAL, PARAMETER),
-        (PARAMETER, LOCAL),
-        (LOCAL, "#[inject] fn label() {\n    map(|g| g + 1)\n}\n"),
-    ] {
-        let expected = fixture.check(source, current, 2)?;
-        let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
-        support::git(&root.join("repo"), &["update-ref", "HEAD", &tip])?;
-        let request = json!({"operation":"ticket_refuse","id":"bulk","policy":root.join("policy.toml"),
-            "findings":[fixture.id],"by":"person","reason":"execution failed"});
-        let output = parity::output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
-                .args(["ticket", "checkpoint", "--repo"])
-                .arg(root.join("repo"))
-                .arg("--ledger")
-                .arg(&database),
-            &serde_json::to_vec(&request)?,
+        VALUES ('bulk','unit','proposal','names','','.','[]','[]','[]','{}','assigned','main','','','','',?)",[json!(ids).to_string()])?;
+    let commits = batch.write_findings(&fixture)?;
+    for id in &ids {
+        let count = db.execute(
+            "UPDATE held_findings SET build_ticket='bulk',state='filed',proposal='decision.md' WHERE finding_id=?",
+            [id],
         )?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let reply: Value = serde_json::from_slice(&output.stdout)?;
-        let disposition = &reply["edit"]["entries"][0]["disposition"];
+        assert_eq!(count, 1, "{id}");
+    }
+    let answers = batch.check_admissions(&fixture, &commits)?;
+    std::fs::write(
+        root.join("repo/.git/refs/heads/main"),
+        format!("{}\n", commits.tip),
+    )?;
+    let request = json!({"operation":"ticket_refuse","id":"bulk","policy":root.join("policy.toml"),
+            "findings":ids,"by":"person","reason":"execution failed"});
+    let output = support::output_with_input(
+        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            .args(["ticket", "checkpoint", "--repo"])
+            .arg(root.join("repo"))
+            .arg("--ledger")
+            .arg(&database),
+        &serde_json::to_vec(&request)?,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    let entries = reply["edit"]["entries"]
+        .as_array()
+        .ok_or("missing entries")?;
+    assert_eq!(entries.len(), answers.len());
+    for ((entry, expected), finding) in entries.iter().zip(answers).zip(&batch.findings) {
+        let current = &finding.case.current;
+        assert_eq!(entry["identity"], finding.id, "{current}");
+        let disposition = &entry["disposition"];
         if expected["status"] == "admitted" {
-            assert_eq!(disposition, &Value::Null);
+            assert_eq!(disposition, &Value::Null, "{current}");
         } else {
-            assert_eq!(disposition["kind"], expected["status"]);
-            assert_eq!(disposition["reason"], expected["reason"]);
+            assert_eq!(disposition["kind"], expected["status"], "{current}");
+            assert_eq!(disposition["reason"], expected["reason"], "{current}");
         }
     }
     Ok(())
@@ -411,7 +680,7 @@ fn merged_recheck_requires_current_admission() -> TestResult<()> {
         [&fixture.id],
     )?;
     let request = json!({"operation":"recheck_merged","policy":root.join("policy.toml")});
-    let output = parity::output_with_input(
+    let output = support::output_with_input(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .args(["ticket", "checkpoint", "--repo"])
             .arg(root.join("repo"))
@@ -438,7 +707,7 @@ fn merged_recheck_requires_current_admission() -> TestResult<()> {
 
 impl RenameFixture<'_> {
     fn build_decision(&self, decision: &Value) -> TestResult<Output> {
-        parity::output_with_input(
+        support::output_with_input(
             FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .args(["ticket", "checkpoint", "--repo"])
                 .arg(self.root.join("repo"))
