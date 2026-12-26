@@ -216,14 +216,17 @@ These sums give the largest number of bytes that one command reads with the defa
 - The recovery reads the schedule and the index: 270,337 + 532,481 = 802,818 bytes.
 - The other reads of `move stop` are the schedule, the index and 264 messages: 5 × 270,337 + 2 × 532,481 + 256 + 264 × 131,073 = 37,020,175 bytes.
 - The other reads of `move start` are the schedule and the index: 4 × 270,337 + 532,481 + 256 = 1,614,085 bytes.
-- One claim uses 290,817 bytes. A mailbox has a claim for each of the 264 messages at most, and 16 claims of direct mail. `move stop` reads each claim three times, and `move start` four times.
+- One claim uses 290,817 bytes. The sums have one claim for each of the 264 messages, and 16 claims of direct mail. `move stop` reads each claim three times, and `move start` four times.
 - One receipt page uses 401,409 bytes. `move start` reads 136 pages at most.
 
-The sums do not include folder entries.
-They apply to a mailbox with no unfinished change of a stopped process.
-Such a change needs more reads, and the number of its files has no limit.
-Each recovery step can then read 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes and its claims.
-A step repairs `courier.wake.cleanup_entries` files at most. All steps together end after 30 seconds.
+The sums apply to an existing mailbox that always had the default settings.
+The mailbox has no other claim files, no open reservation, no prepared claim and no unfinished change of a stopped process.
+The sums do not include folder entries and the metadata of files.
+
+In each other case, a command can read more, and the code has no limit for the number of claim files.
+Each recovery step then has 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes for its reads. The reads of claims, receipt pages and the repeat record are not in this number.
+One step repairs `courier.wake.cleanup_entries` reservations and claims at most.
+No new step starts after 30 seconds.
 
 ## `wake`
 
