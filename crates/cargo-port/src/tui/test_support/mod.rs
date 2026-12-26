@@ -68,6 +68,7 @@ use crate::http::HttpClient;
 use crate::project::AbsolutePath;
 use crate::project::DiskMeasurement;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::WorkspaceMetadataStore;
@@ -79,7 +80,7 @@ use crate::themes::ThemesDirOverrideGuard;
 pub(super) fn make_package(name: &str, path: &Path) -> RootItem {
     RootItem::Rust(RustProject::Package(Package {
         path: AbsolutePath::from(path),
-        name: Some(name.to_string()),
+        name: PackageDeclaredName::Named(name.to_string()),
         ..Package::default()
     }))
 }
@@ -379,7 +380,7 @@ pub(crate) fn draw_disk_refresh_for_test(
     message: BackgroundMsg,
 ) -> anyhow::Result<Buffer> {
     let mut package = Package {
-        name: Some("alpha".to_string()),
+        name: PackageDeclaredName::Named("alpha".to_string()),
         path: path.clone(),
         ..crate::project::Package::default()
     };
@@ -409,7 +410,7 @@ pub(super) fn draw_disk_loading_transition_for_test(
     width: u16,
 ) -> anyhow::Result<(Buffer, Buffer)> {
     let package = Package {
-        name: Some("alpha".to_string()),
+        name: PackageDeclaredName::Named("alpha".to_string()),
         path: path.clone(),
         ..Package::default()
     };
@@ -436,7 +437,7 @@ mod tests {
     fn test_project() -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
             path: AbsolutePath::from("/tmp/cargo-port-test-project"),
-            name: Some("demo".to_string()),
+            name: PackageDeclaredName::Named("demo".to_string()),
             ..Package::default()
         }))
     }

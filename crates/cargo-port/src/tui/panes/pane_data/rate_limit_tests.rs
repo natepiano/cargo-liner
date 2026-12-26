@@ -21,6 +21,7 @@ use crate::http::GitHubRateLimit;
 use crate::http::RateLimitQuota;
 use crate::project::Comparison;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::tui::app::OverlayRenderInputs;
@@ -37,7 +38,7 @@ fn non_git_pane_keeps_its_title_when_quotas_arrive() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
     let item = RootItem::Rust(RustProject::Package(Package {
         path: root.path().into(),
-        name: Some("without-git".to_string()),
+        name: PackageDeclaredName::Named("without-git".to_string()),
         ..Package::default()
     }));
     for width in [80, 95] {
@@ -97,7 +98,7 @@ fn quota_rows_wait_for_each_bucket_and_keep_data_after_failure() -> anyhow::Resu
     )?;
     let item = RootItem::Rust(RustProject::Package(Package {
         path: root.path().into(),
-        name: Some("quota-display".to_string()),
+        name: PackageDeclaredName::Named("quota-display".to_string()),
         ..crate::project::Package::default()
     }));
     let quota = |remaining| RateLimitQuota {

@@ -18,6 +18,7 @@ pub(crate) use cargo::CargoParseResult;
 pub(crate) use cargo::CheckoutMetadataCoverage;
 pub(crate) use cargo::CratesIoRelease;
 pub(crate) use cargo::CratesIoReleaseState;
+pub(crate) use cargo::CratesIoVersion;
 #[cfg(test)]
 pub(crate) use cargo::ExampleGroup;
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub(crate) use cargo::ManifestTargets;
 pub(crate) use cargo::MemberGroup;
 // `Package`, `RustProject`, `Workspace` and related cargo types represent project-list nodes.
 pub(crate) use cargo::Package;
+pub(crate) use cargo::PackageDeclaredName;
 pub(crate) use cargo::PackageMetadataLookup;
 pub(crate) use cargo::PackageRecord;
 pub(crate) use cargo::ProjectType;

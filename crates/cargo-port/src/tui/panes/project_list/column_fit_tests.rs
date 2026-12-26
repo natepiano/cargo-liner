@@ -11,6 +11,7 @@ use crate::project::AbsolutePath;
 use crate::project::DiskMeasurement;
 use crate::project::MemberGroup;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::project::VendoredPackage;
@@ -87,7 +88,7 @@ fn package(root: &Path, name: &str, bytes: u64) -> anyhow::Result<Package> {
     )?;
     let mut package = Package {
         path: AbsolutePath::from(root),
-        name: Some(name.to_string()),
+        name: PackageDeclaredName::Named(name.to_string()),
         ..Package::default()
     };
     package.disk = DiskMeasurement::TotalOnly(bytes);
