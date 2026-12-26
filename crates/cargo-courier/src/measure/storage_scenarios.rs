@@ -225,7 +225,12 @@ fn fill_mailbox(attempt: &Attempt, planner: &Recipient) -> Result<u64, StepError
         let output = attempt.run(SEND_URGENT, &words, b"")?;
         step::require_result(SEND_URGENT, &output, Outcome::Kept, DeliveryState::Saved)?;
     }
-    let schedule = read_json(&attempt.machine().mailbox(&planner.mailbox).join(SCHEDULE_FILE))?;
+    let schedule = read_json(
+        &attempt
+            .machine()
+            .mailbox(&planner.mailbox)
+            .join(SCHEDULE_FILE),
+    )?;
     let bytes = &schedule["counts"]["routine"]["bytes"];
     let limit = limits.routine.bytes;
     let minimum = limit - limit / TENTHS_PER_WHOLE;

@@ -73,7 +73,10 @@ pub(super) fn record_calls(machine: &Machine) -> io::Result<TimerCalls> {
     let path = machine.root().join(TIMER_CALLS);
     fs::write(&path, "")?;
     // The fixture sets HOME to the root of this machine.
-    peers::add_timer_programs(machine, &format!("echo \"$*\" >> \"$HOME/{TIMER_CALLS}\"\n"))?;
+    peers::add_timer_programs(
+        machine,
+        &format!("echo \"$*\" >> \"$HOME/{TIMER_CALLS}\"\n"),
+    )?;
     Ok(TimerCalls { path, read: 0 })
 }
 
