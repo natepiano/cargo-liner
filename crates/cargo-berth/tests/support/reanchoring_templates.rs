@@ -20,6 +20,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::json as json_output;
+use cargo_berth_test_support::pending_markers;
 use cargo_berth_test_support::reservation_row;
 use serde::Deserialize;
 use serde::Serialize;
@@ -40,7 +41,6 @@ const GIT: GitDriver = GitDriver {
     optional_locks:      OptionalLocks::Taken,
     cleared_environment: &[],
 };
-pub(super) const PENDING_PREFIX: &str = "cargo-berth-pending-bypass-";
 const HUNK_SEPARATOR: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
 pub(super) const STATE_PATH: &str = ".git/rewrite-fixture.json";
 
@@ -72,7 +72,7 @@ pub(super) const SPLIT_OUTSTANDING_PHASE: LedgerTemplate = LedgerTemplate {
     ..TWO_REBASE_HISTORY
 };
 
-/// The reservation and original tip shared by both split workflows.
+/// The reservation of a recorded phase and the tip of its holder checkout before a rewrite.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SplitPhaseState {
     pub(super) id:      String,
@@ -111,6 +111,83 @@ pub(super) const ONE_HUNK_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     },
     ..TWO_REBASE_HISTORY
 };
+
+/// The same checkpoint after an amend that added `new.txt`. The `post-commit` hook moved the
+/// checkpoint to the new commit.
+pub(super) const CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-amended-with-unreserved-file",
+        build: |root| build_amended_checkpoint(root, "new.txt"),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// The same checkpoint after an amend that added a file with a name that no reservation can hold.
+/// The rewrite marker is pending.
+pub(super) const CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-amended-with-unholdable-file",
+        build: |root| build_amended_checkpoint(root, r"bad\name.txt"),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn build_amended_checkpoint(root: &Path, unreserved_file: &str) {
+    ONE_HUNK_CHECKPOINT.restore_into(root);
+    let fixture = RewriteRepository::at_root(root);
+    fixture.stage_unreserved_file(unreserved_file);
+    GIT.run(
+        &fixture.holder,
+        ["commit", "--amend", "--quiet", "--no-edit"],
+    );
+}
+
+/// The same checkpoint after a rebase that put a later commit of `new.txt` below the released
+/// commit. The rewrite marker is pending.
+pub(super) const CHECKPOINT_ABOVE_LATER_COMMIT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-above-later-commit",
+        build: build_checkpoint_above_later_commit,
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn build_checkpoint_above_later_commit(root: &Path) {
+    ONE_HUNK_CHECKPOINT.restore_into(root);
+    let fixture = RewriteRepository::at_root(root);
+    fixture.stage_unreserved_file("new.txt");
+    GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+    let editor_directory = cargo_berth_test_support::fixture_tempdir("reverse-editor-");
+    let editor = editor_directory.path().join("sequence-editor");
+    DirectorySnapshot::write_shared_shell_script(
+        &editor,
+        r#"#!/bin/sh
+{
+    IFS= read -r first
+    IFS= read -r second
+} < "$1"
+printf '%s\n' "$second" "$first" > "$1"
+"#,
+    );
+    let rebased = git_command(BERTH_EXECUTABLE)
+        .args(["rebase", "--quiet", "-i", "main"])
+        .env("GIT_SEQUENCE_EDITOR", &editor)
+        .current_dir(&fixture.holder)
+        .bounded_output()
+        .expect("rebase should run");
+    assert!(
+        rebased.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebased.stderr)
+    );
+    assert_eq!(
+        GIT.stdout(&fixture.holder, ["diff", "--name-only", "HEAD~2", "HEAD~1"]),
+        "new.txt"
+    );
+}
 
 /// Two holder commits and conflicting trunk work before a live rebase starts.
 pub(super) const ABORTABLE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
@@ -609,6 +686,13 @@ impl RewriteRepository {
         );
     }
 
+    /// Write `file`, which no reservation holds, and add it to the index.
+    fn stage_unreserved_file(&self, file: &str) {
+        fs::write(self.holder.join(file), "work without a reservation\n")
+            .expect("unreserved file should write");
+        GIT.run(&self.holder, ["--literal-pathspecs", "add", file]);
+    }
+
     pub(super) fn checkpoint(&self, id: &str) {
         let checkpoint = run_berth(&self.holder, &["release", id, "--json"]);
         assert_reservation_open(&checkpoint);
@@ -796,21 +880,6 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
 
 pub(super) fn snapshot<'board>(board: &'board Value, id: &str) -> &'board Value {
     reservation_row(board, id)
-}
-
-pub(super) fn pending_markers(root: &Path) -> Vec<PathBuf> {
-    fs::read_dir(root.join(".git"))
-        .expect("common git directory should read")
-        .map(|entry| {
-            entry
-                .expect("common git directory entry should read")
-                .path()
-        })
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
-        })
-        .collect()
 }
 
 pub(super) fn assert_latest_anchors(fixture: &RewriteRepository, id: &str, tip: &str) {

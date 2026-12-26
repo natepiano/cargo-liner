@@ -1,6 +1,7 @@
 //! Rank work by structure cells, blocked cells and family.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -35,6 +36,9 @@ pub(crate) enum RankAdmission {
     Ready,
     WaitFor(Family),
 }
+
+/// The higher family that each path and waiting family waits for.
+pub(crate) type RankNotes = BTreeMap<(String, Family), Family>;
 
 #[derive(Clone, Copy)]
 pub(super) struct RankInputs<'a> {
@@ -121,7 +125,7 @@ impl RankedWork {
     pub(crate) fn admits(&self, family: Family, path: &str) -> RankAdmission {
         if family != Family::Modules
             && let Some(&higher) = self.0.get(path)
-            && family_rank(higher) < family_rank(family)
+            && higher < family
         {
             return RankAdmission::WaitFor(higher);
         }
@@ -130,7 +134,7 @@ impl RankedWork {
 
     fn record(&mut self, path: &str, family: Family) {
         let current = self.0.entry(path.to_owned()).or_insert(family);
-        if family_rank(family) < family_rank(*current) {
+        if family < *current {
             *current = family;
         }
     }
@@ -208,15 +212,6 @@ pub(super) fn in_scope(scopes: &HashMap<Family, PilotScope>, family: Family, mem
         .is_some_and(|scope| scope.includes(member))
 }
 
-pub(crate) const fn family_rank(family: Family) -> u8 {
-    match family {
-        Family::Types => 0,
-        Family::Values => 1,
-        Family::Names => 2,
-        Family::Modules => 3,
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct BlockedCellCounts(HashMap<String, usize>);
 
@@ -240,14 +235,14 @@ impl BlockedCellCounts {
         kind: TicketKind,
         family: Family,
         member: &str,
-    ) -> (bool, Reverse<usize>, u8) {
+    ) -> (bool, Reverse<usize>, Family) {
         let structure = kind == TicketKind::Structure;
         let blocked = if structure {
             self.0.get(member).copied().unwrap_or_default()
         } else {
             0
         };
-        (!structure, Reverse(blocked), family_rank(family))
+        (!structure, Reverse(blocked), family)
     }
 
     pub(super) fn sort(&self, tickets: &mut [Ticket]) {

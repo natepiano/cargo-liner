@@ -22,6 +22,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub(crate) use self::constants::RECORD_BYTES;
 pub(crate) use self::error::ProcessError;
 #[cfg(target_os = "linux")]
 use self::linux as platform;

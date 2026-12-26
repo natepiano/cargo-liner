@@ -30,16 +30,27 @@ pub(super) struct HeldFolder {
 }
 
 impl HeldFolder {
-    /// Creates and locks the folder `path`, and removes the `files` of a process that ended.
+    /// Creates and locks the folder `path` below `base`, and removes the `files` of a process that
+    /// ended. A link below `base` is an error.
     ///
     /// Another process can hold the folder for a short time: `remove_left`, `is_held` and the drop
     /// of an earlier holder do so. This takes the folder again until `REMOVAL_LIMIT` passes.
-    pub(super) fn take(path: &Path, files: &'static [&'static str]) -> Result<Self, HoldError> {
-        retry(REMOVAL_LIMIT, || Self::try_take(path.to_owned(), files))
+    pub(super) fn take(
+        base: &Path,
+        path: &Path,
+        files: &'static [&'static str],
+    ) -> Result<Self, HoldError> {
+        retry(REMOVAL_LIMIT, || {
+            Self::try_take(base, path.to_owned(), files)
+        })
     }
 
-    fn try_take(path: PathBuf, files: &'static [&'static str]) -> Result<Self, HoldError> {
-        stream::create_folder(&path)?;
+    fn try_take(
+        base: &Path,
+        path: PathBuf,
+        files: &'static [&'static str],
+    ) -> Result<Self, HoldError> {
+        stream::create_folder(base, &path)?;
         let lock = open(&path)?;
         Self::hold(path, files, lock)
     }
@@ -97,9 +108,12 @@ impl HeldFolder {
 
 impl Drop for HeldFolder {
     fn drop(&mut self) {
-        self.remove_files();
-        // The folder stays when it holds a file of another program.
-        let _ = fs::remove_dir(&self.path);
+        // Another folder can be at the path now, also behind a link in the place of a parent.
+        if file_place::is_at(&self.lock, &self.path).unwrap_or(false) {
+            self.remove_files();
+            // The folder stays when it holds a file of another program.
+            let _ = fs::remove_dir(&self.path);
+        }
         let _ = self.lock.unlock();
     }
 }
@@ -145,6 +159,7 @@ fn open(path: &Path) -> Result<File, HoldError> {
 )]
 mod tests {
     use std::fs;
+    use std::os::unix::fs as unix_fs;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -161,7 +176,7 @@ mod tests {
     fn one_process_holds_the_folder_until_the_drop() {
         let parent = TempDir::new().unwrap();
         let path = parent.path().join(FOLDER);
-        let take = || HeldFolder::try_take(path.clone(), &[FILE]);
+        let take = || HeldFolder::try_take(parent.path(), path.clone(), &[FILE]);
         assert!(!HeldFolder::is_held(&path).unwrap());
         let first = take().unwrap();
         fs::write(path.join(FILE), "").unwrap();
@@ -192,15 +207,33 @@ mod tests {
     }
 
     #[test]
+    fn a_link_in_the_place_of_a_parent_changes_nothing_behind_it() {
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let parent = base.path().join("parent");
+        let path = parent.join(FOLDER);
+        let file = outside.path().join(FOLDER).join(FILE);
+        fs::create_dir(outside.path().join(FOLDER)).unwrap();
+        fs::write(&file, "").unwrap();
+        let take = || HeldFolder::try_take(base.path(), path.clone(), &[FILE]);
+        let held = take().unwrap();
+        fs::rename(&parent, base.path().join("moved")).unwrap();
+        unix_fs::symlink(outside.path(), &parent).unwrap();
+        assert!(matches!(take(), Err(HoldError::Io(_))));
+        drop(held);
+        assert!(file.exists());
+    }
+
+    #[test]
     fn a_process_waits_for_the_removal_of_its_folder() {
         let parent = TempDir::new().unwrap();
         let path = parent.path().join(FOLDER);
-        let mut earlier = Some(HeldFolder::take(&path, &[FILE]).unwrap());
+        let mut earlier = Some(HeldFolder::take(parent.path(), &path, &[FILE]).unwrap());
         for (limit, tries) in [(Duration::ZERO, 1), (WAIT_LIMIT, 2)] {
             let mut count = 0;
             let result = super::retry(limit, || {
                 count += 1;
-                let result = HeldFolder::try_take(path.clone(), &[FILE]);
+                let result = HeldFolder::try_take(parent.path(), path.clone(), &[FILE]);
                 // The earlier holder removes its folder after the first try of the long wait.
                 if limit == WAIT_LIMIT {
                     drop(earlier.take());

@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::iter;
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -26,6 +28,7 @@ use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
+use super::reserve;
 use super::schedule::Schedule;
 use crate::budget::Budget;
 use crate::budget::Deadline;
@@ -89,6 +92,18 @@ pub(crate) enum ReceiptError {
     Durable(#[from] DurableError),
 }
 
+impl ReceiptError {
+    /// Whether the page exists and its content gives no entries, or whether a folder of its path is
+    /// no folder.
+    pub(super) fn is_damaged(&self) -> bool {
+        match self {
+            Self::Read(_, RecordError::Open(error)) => error.kind() == ErrorKind::NotADirectory,
+            Self::Read(_, error) => error.is_damaged(),
+            Self::PageFull(_) | Self::Form(_) | Self::Durable(_) => false,
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -115,7 +130,9 @@ impl ReceiptEntry {
             delivery,
             result,
             at,
-            expires: at.plus(settings.receipts.keep),
+            // A message can have a time a little after the clock. The receipt must stay as long as
+            // the mailbox accepts the message, or a repeat stores a second copy.
+            expires: at.max(message.sent_at).plus(settings.receipts.keep),
         }
     }
 }
@@ -187,13 +204,12 @@ pub(super) fn has_room(
 
 /// Stores each entry in place of the entry with the same ID, and gives the number of new IDs. The
 /// last one of several entries with one ID stays. It writes each page one time, and no page when
-/// one of them would pass `RECEIPT_PAGE_ENTRIES` with a new ID. The pages have a read allowance of
-/// their own, so the reads before this call cannot stop the end of a delivery.
+/// one of them would pass `RECEIPT_PAGE_ENTRIES` with a new ID.
 pub(super) fn record(
     lock: &MailboxLock,
     entries: &[ReceiptEntry],
     pages: NonZeroU64,
-    deadline: Deadline,
+    budget: &mut Budget,
 ) -> Result<usize, ReceiptError> {
     let mut batches: BTreeMap<String, Vec<&ReceiptEntry>> = BTreeMap::new();
     for entry in entries {
@@ -202,16 +218,10 @@ pub(super) fn record(
         batch.retain(|earlier| earlier.id != entry.id);
         batch.push(entry);
     }
-    // A read needs one more byte to find the end of a file.
-    let allowance = batches.len() * (RECEIPT_PAGE_LIMITS.bytes + 1);
-    let mut budget = Budget {
-        reads: ReadAllowance::new(allowance as u64),
-        deadline,
-    };
     let mut added = 0;
     let mut files = Vec::with_capacity(batches.len());
     for (file, batch) in batches {
-        let mut page = Page::read(lock.folder(), &file, &mut budget)?;
+        let mut page = Page::read(lock.folder(), &file, budget)?;
         let new = batch
             .iter()
             .filter(|entry| page.entries.iter().all(|stored| stored.id != entry.id))
@@ -229,6 +239,33 @@ pub(super) fn record(
         durable::replace(lock, &file, &json)?;
     }
     Ok(added)
+}
+
+/// The budget for the pages of one claim with `messages` messages.
+pub(super) const fn claim_budget(messages: usize, deadline: Deadline) -> Budget {
+    // A read needs one more byte to find the end of a file.
+    let allowance = messages * (RECEIPT_PAGE_LIMITS.bytes + 1);
+    Budget {
+        reads: ReadAllowance::new(allowance as u64),
+        deadline,
+    }
+}
+
+/// The bytes of the different pages that hold the receipts of `messages`.
+pub(super) fn page_bytes(
+    folder: &Path,
+    messages: &[MessageId],
+    priority: Priority,
+    pages: NonZeroU64,
+) -> Result<u64, DurableError> {
+    let files: BTreeSet<_> = messages
+        .iter()
+        .map(|id| file_name(page_of(*id, pages), priority))
+        .collect();
+    files
+        .iter()
+        .map(|file| reserve::length(&folder.join(file)))
+        .sum()
 }
 
 /// The receipt of `id`. It reads the page of each priority and needs no lock.
@@ -249,7 +286,6 @@ pub(super) fn find(
 }
 
 /// Removes each entry of a page that expired and is not in `referenced`, and gives their number.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the cleanup"))]
 pub(super) fn expire(
     lock: &MailboxLock,
     page: PageNumber,
@@ -270,8 +306,45 @@ pub(super) fn expire(
     Ok(removed)
 }
 
+/// Each page of one priority in a mailbox with `pages` pages.
+pub(super) fn pages(pages: NonZeroU64) -> impl Iterator<Item = PageNumber> {
+    (0..pages.get()).map(PageNumber)
+}
+
+/// The ID and the end of each entry of a page.
+pub(super) fn expiries(
+    folder: &Path,
+    page: PageNumber,
+    priority: Priority,
+    budget: &mut Budget,
+) -> Result<Vec<(MessageId, Timestamp)>, ReceiptError> {
+    let page = Page::read(folder, &file_name(page, priority), budget)?;
+    Ok(page
+        .entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.expires))
+        .collect())
+}
+
+/// Whether `file` in the folder of the mailbox has the name of a page. The number of the page can
+/// be above the pages that the mailbox has now.
+pub(super) fn is_page(file: &Path) -> bool {
+    let page = file
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
+        .and_then(|number| number.parse().ok())
+        .map(PageNumber);
+    // Another text can have the same number, for example `0001`.
+    page.is_some_and(|page| {
+        [Priority::Routine, Priority::Urgent]
+            .into_iter()
+            .any(|priority| file == Path::new(&file_name(page, priority)))
+    })
+}
+
 /// The file of a page in the folder of the mailbox.
-fn file_name(PageNumber(page): PageNumber, priority: Priority) -> String {
+pub(super) fn file_name(PageNumber(page): PageNumber, priority: Priority) -> String {
     let area = match priority {
         Priority::Routine => ROUTINE_RECEIPTS_FOLDER,
         Priority::Urgent => URGENT_RECEIPTS_FOLDER,

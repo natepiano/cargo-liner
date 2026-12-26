@@ -7,7 +7,7 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {

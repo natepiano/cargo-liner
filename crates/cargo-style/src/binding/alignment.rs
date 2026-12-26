@@ -12,7 +12,6 @@ use super::declaration::Declaration;
 use super::pairs::PairIndex;
 use super::pairs::RenamePairs;
 use super::patterns::BindingScope;
-use super::patterns::PatternKind;
 use super::presence;
 use super::presence::Presence;
 use super::presence::PresenceRefusal;
@@ -315,11 +314,11 @@ pub(super) fn binding_alignment(
     while old_index < before.words.len() && new_index < after.words.len() {
         let old = before.word(old_index);
         let new = after.word(new_index);
-        if old == ")" && wrapped_parameter_comma(after, new_index) {
+        if list_closer(old) && wrapped_list_comma(after, new_index) {
             new_index += 1;
             continue;
         }
-        if new == ")" && wrapped_parameter_comma(before, old_index) {
+        if list_closer(new) && wrapped_list_comma(before, old_index) {
             locations.push(None);
             old_index += 1;
             continue;
@@ -388,17 +387,45 @@ pub(super) fn binding_alignment(
     }
 }
 
-fn wrapped_parameter_comma(scan: &BindingScan, index: usize) -> bool {
+fn list_closer(word: &str) -> bool { matches!(word, ")" | "]" | "}") }
+
+/// Whether rustfmt can add this comma when it wraps a list, or drop it when it joins the list.
+fn wrapped_list_comma(scan: &BindingScan, index: usize) -> bool {
     scan.word(index) == ","
-        && scan.word(index + 1) == ")"
+        && list_closer(scan.word(index + 1))
         && scan.tokens[index].line != scan.tokens[index + 1].line
-        && scan.parents.get(&index).is_some_and(|opening| {
-            scan.ends.get(opening) == Some(&(index + 1))
-                && scan.sites.iter().any(|site| {
-                    site.kind == PatternKind::FunctionParameter
-                        && scan.parents.get(&site.pattern.start) == Some(opening)
-                })
+        && scan.parents.get(&index).is_some_and(|&opening| {
+            scan.ends.get(&opening) == Some(&(index + 1))
+                && !scan.in_macro(index)
+                && !scan
+                    .attributes
+                    .iter()
+                    .any(|(&start, &end)| (start..end).contains(&index))
+                && (scan.word(opening) != "(" || argument_list(scan, opening))
         })
+}
+
+/// Whether the parens hold arguments or parameters.
+///
+/// Any other paren list can be a tuple, where `(x,)` and `(x)` differ.
+fn argument_list(scan: &BindingScan, opening: usize) -> bool {
+    let Some(lead) = opening.checked_sub(1) else {
+        return false;
+    };
+    match scan.word(lead) {
+        ">" => word_syntax::closes_named_generics(&scan.words, &scan.openers(), lead),
+        "?" => true,
+        "]" => !scan.attributes.values().any(|&end| end == opening),
+        ")" => scan
+            .openers()
+            .get(&lead)
+            .is_some_and(|&open| scan.lead(open) != "pub"),
+        // `gen` is a name before edition 2024. From 2024, `gen (` is not valid Rust.
+        name => {
+            (scan::local_name(name) || matches!(name, "self" | "Self" | "gen"))
+                && scan.lead(lead) != "'"
+        },
+    }
 }
 
 fn capture_alignment(left: &str, right: &str, pairs: &RenamePairs<'_>) -> Option<Vec<PairIndex>> {
@@ -540,11 +567,18 @@ fn restored_presence(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fs;
 
     use super::AlignmentProof;
+    use super::AppliedCompanions;
+    use super::BindingRename;
     use super::BindingScan;
+    use super::CurrentAdmission;
+    use super::Declaration;
+    use super::PolicyInput;
     use super::RenamePairs;
     use super::binding_alignment;
+    use super::map_current_rename;
 
     const COMPACT: &str = "fn normalize(commands: &[Config]) -> usize {\n    commands.len()\n}\n";
     const WRAPPED: &str =
@@ -553,39 +587,14 @@ mod tests {
     const NEW_NAME: &str = "lint_command_configs";
 
     #[test]
-    fn aligns_an_added_or_removed_wrapped_parameter_comma() -> Result<(), Box<dyn Error>> {
-        let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
-        for (original, edited) in [(COMPACT, WRAPPED), (WRAPPED, COMPACT)] {
-            let before = BindingScan::read(original.to_owned())?;
-            let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
-            let AlignmentProof::Proved(alignment) = binding_alignment(&before, &after, &pairs)
-            else {
-                return Err(format!("Could not align {original:?} and {edited:?}").into());
-            };
-            assert_eq!(alignment.edits.len(), 2);
-            assert_eq!(alignment.locations.len(), before.words.len());
-            assert_eq!(
-                alignment.locations.iter().flatten().count(),
-                before.words.len().min(after.words.len())
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn refuses_other_token_changes() -> Result<(), Box<dyn Error>> {
         let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
         let tuple = "fn normalize(commands: (First, Second)) { consume(commands); }";
-        let call = "fn normalize(commands: Config) { consume(commands); }";
         for (original, edited) in [
             (COMPACT, WRAPPED.replace("Config", "Other")),
             (COMPACT, WRAPPED.replace(".len()", ".count()")),
             (COMPACT, COMPACT.replace("[Config])", "[Config],)")),
             (tuple, tuple.replace("Second))", "Second,\n))")),
-            (
-                call,
-                call.replace("consume(commands)", "consume(commands,\n)"),
-            ),
         ] {
             let before = BindingScan::read(original.to_owned())?;
             let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
@@ -597,6 +606,154 @@ mod tests {
                 "Accepted {edited:?}"
             );
         }
+        Ok(())
+    }
+
+    fn in_function(statement: &str) -> String {
+        format!("fn run(commands: Config) {{ {statement}; }}")
+    }
+
+    #[test]
+    fn aligns_the_wrapped_comma_of_a_list() -> Result<(), Box<dyn Error>> {
+        let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
+        let generic = COMPACT.replace("normalize", "normalize<T: Copy>");
+        let generic_wrapped = WRAPPED.replace("normalize", "normalize<T: Copy>");
+        let statements = [
+            ("consume(commands)", "consume(\ncommands,\n)"),
+            ("self(commands)", "self(\ncommands,\n)"),
+            ("gen(commands)", "gen(\ncommands,\n)"),
+            ("handler()?(commands)", "handler()?(\ncommands,\n)"),
+            ("sink.push(commands)", "sink.push(\ncommands,\n)"),
+            (
+                "consume::<Config>(commands)",
+                "consume::<Config>(\ncommands,\n)",
+            ),
+            ("Self(commands)", "Self(\ncommands,\n)"),
+            (
+                "let Wrapper(commands) = value",
+                "let Wrapper(\ncommands,\n) = value",
+            ),
+            ("build(1)(commands)", "build(1)(\ncommands,\n)"),
+            ("handlers[0](commands)", "handlers[0](\ncommands,\n)"),
+            ("consume([commands])", "consume([\ncommands,\n])"),
+            (
+                "Wrapper { value: commands }",
+                "Wrapper {\nvalue: commands,\n}",
+            ),
+            (
+                "consume((commands, 1), 2)",
+                "consume(\n(commands, 1),\n2,\n)",
+            ),
+        ]
+        .map(|(compact, wrapped)| (in_function(compact), in_function(wrapped)));
+        let functions = [
+            (COMPACT.to_owned(), WRAPPED.to_owned()),
+            (generic, generic_wrapped),
+        ];
+        for (compact, wrapped) in statements.into_iter().chain(functions) {
+            for (original, edited) in [(&compact, &wrapped), (&wrapped, &compact)] {
+                let before = BindingScan::read(original.clone())?;
+                let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
+                let AlignmentProof::Proved(alignment) = binding_alignment(&before, &after, &pairs)
+                else {
+                    return Err(format!("Could not align {original:?} and {edited:?}").into());
+                };
+                assert_eq!(alignment.edits.len(), 2, "{edited:?}");
+                assert_eq!(alignment.locations.len(), before.words.len());
+                assert_eq!(
+                    alignment.locations.iter().flatten().count(),
+                    before.words.len().min(after.words.len())
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_a_comma_that_can_change_the_code() -> Result<(), Box<dyn Error>> {
+        let pairs: RenamePairs<'_> = std::iter::once((OLD_NAME, NEW_NAME)).collect();
+        for (compact, changed) in [
+            ("let value = (commands)", "let value = (\ncommands,\n)"),
+            ("consume((commands))", "consume((\ncommands,\n))"),
+            ("return (commands)", "return (\ncommands,\n)"),
+            (
+                "let value = #[inert] (commands)",
+                "let value = #[inert] (\ncommands,\n)",
+            ),
+            (
+                "let value = limit > (commands)",
+                "let value = limit > (\ncommands,\n)",
+            ),
+            (
+                "'outer: loop { break 'outer (commands) }",
+                "'outer: loop { break 'outer (\ncommands,\n) }",
+            ),
+            (
+                "struct Wrapper(pub(crate) (Config))",
+                "struct Wrapper(pub(crate) (\nConfig,\n))",
+            ),
+            ("vec![commands]", "vec![\ncommands,\n]"),
+            (
+                "check!(consume(commands))",
+                "check!(consume(\ncommands,\n))",
+            ),
+            (
+                "#[allow(dead_code)] let value = commands",
+                "#[allow(\ndead_code,\n)] let value = commands",
+            ),
+            ("consume(commands)", "consume(commands,)"),
+        ] {
+            let (compact, changed) = (in_function(compact), in_function(changed));
+            for (original, edited) in [(&compact, &changed), (&changed, &compact)] {
+                let before = BindingScan::read(original.clone())?;
+                let after = BindingScan::read(edited.replace(OLD_NAME, NEW_NAME))?;
+                assert!(
+                    matches!(
+                        binding_alignment(&before, &after, &pairs),
+                        AlignmentProof::Unproved
+                    ),
+                    "Accepted {edited:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shorthand_pattern_maps_to_the_new_binding() -> Result<(), Box<dyn Error>> {
+        let source = "fn f() {\n    let Foo { old } = input;\n    consume(old);\n}\n";
+        let edited = "fn f() {\n    let Foo { old: fresh } = input;\n    consume(fresh);\n}\n";
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), "inert_attributes = []\nstd_macros = []\n")?;
+        let policy = PolicyInput::from(file.path().to_owned());
+        let rename = BindingRename {
+            line: 2,
+            text: "    let Foo { old } = input;",
+            old:  "old",
+            new:  "fresh",
+        };
+        let previous = BindingScan::read(source.to_owned())?;
+        let Ok(Declaration::Local(scope)) = previous.declare(&rename) else {
+            return Err("the shorthand pattern is not a local binding".into());
+        };
+        let CurrentAdmission::Mapped(mapped) = map_current_rename(
+            edited,
+            &rename,
+            &previous,
+            &scope,
+            &policy,
+            &AppliedCompanions::NoTicketProof,
+        ) else {
+            return Err("the rename of the shorthand pattern was refused".into());
+        };
+        assert_eq!(mapped.declaration_position, 23);
+        // Offset 23 is the field `old` in the edited pattern, and offset 28 is `fresh`.
+        let declaration: Vec<_> = mapped
+            .edit_mapping
+            .into_iter()
+            .filter(|&(before, _)| before == 23)
+            .collect();
+        assert_eq!(declaration, [(23, 28)]);
         Ok(())
     }
 }

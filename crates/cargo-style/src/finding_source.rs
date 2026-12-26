@@ -28,7 +28,6 @@ use crate::commit_ancestry::Ancestry;
 use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
-use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationOwner;
 use crate::declarations::DeclaredFile;
@@ -530,9 +529,6 @@ impl<'a> FindingSource<'a> {
             NamingSearch::DeclarationProof => SearchFiles::Rust,
             NamingSearch::Footprint(files) => files,
         };
-        if matches!(search, NamingSearch::DeclarationProof) {
-            refill::search(commit, name);
-        }
         tip_reads::name(commit, name, files);
         if matches!(search, NamingSearch::DeclarationProof)
             && !name.is_empty()
@@ -1302,7 +1298,6 @@ impl<'a> FindingSource<'a> {
             self.ancestors.insert(key, answer);
             answer
         };
-        refill::ancestor(base, tip, answer);
         tip_reads::ancestor(base, tip, answer);
         Ok(answer)
     }
@@ -1678,6 +1673,19 @@ mod tests {
         };
         assert!(!Rc::ptr_eq(&original, reloaded));
         assert!(std::ptr::eq(syntax, reloaded.parsed_syntax()));
+        Ok(())
+    }
+
+    #[test]
+    fn line_count_refuses_a_blob_that_is_not_utf8() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-line-count-encoding-");
+        let repository = gix::init(directory.path())?;
+        let blob = repository.write_blob(b"valid\n\xff\n")?.to_string();
+        let mut source = FindingSource::open(directory.path())?;
+        assert!(matches!(
+            source.line_count(&blob),
+            Err(FindingSourceFailure::SourceEncoding(refused)) if refused == blob
+        ));
         Ok(())
     }
 

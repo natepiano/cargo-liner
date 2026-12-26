@@ -42,9 +42,7 @@ pub(crate) fn scan_selection(
             continue;
         }
         let dependency_names = selection
-            .packages
-            .iter()
-            .find(|package| &package.root == package_root)
+            .package_at(package_root)
             .map_or(&empty_dependency_names, |package| &package.dependency_names);
         let module_map = parsed_sources.module_map(&source_root);
         for entry in WalkDir::new(&source_root)
@@ -85,6 +83,9 @@ fn scan_file(
     parsed_sources: &ParsedSources,
     dependency_names: &BTreeSet<String>,
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
+    if parsed_sources.is_included(path) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let Some(base_module_path) = module_map.scannable_module_path(source_root, path)? else {
         return Ok((Vec::new(), Vec::new()));
     };
@@ -181,7 +182,6 @@ mod tests {
     use std::process::Command;
     use std::process::Output;
 
-    use anyhow::Context as _;
     use anyhow::anyhow;
     use tempfile::TempDir;
 
@@ -194,6 +194,7 @@ mod tests {
     use crate::rust_syntax::ParsedSources;
     use crate::selection::Selection;
     use crate::selection::SelectionScope;
+    use crate::support;
 
     const ABSOLUTE_SHADOWED_SOURCE: &str = "use other::std;\nfn f(_: ::std::time::Duration) {}\n";
     const ABSOLUTE_DURATION_PATH: &str = "::std::time::Duration";
@@ -465,11 +466,7 @@ mod tests {
         scan_path: &str,
     ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
         let directory = tempfile::tempdir()?;
-        for (relative_path, text) in fixture_sources {
-            let path = directory.path().join(relative_path);
-            fs::create_dir_all(path.parent().context("fixture file has no parent")?)?;
-            fs::write(path, text)?;
-        }
+        support::write_fixture_files(directory.path(), fixture_sources)?;
         let path = directory.path().join(scan_path);
         let sources = ParsedSources::default();
         let module_map = sources.module_map(directory.path());
@@ -480,6 +477,45 @@ mod tests {
             &module_map,
             &sources,
             &BTreeSet::new(),
+        )
+    }
+
+    #[test]
+    fn included_file_gets_no_import() -> anyhow::Result<()> {
+        let shared = "fn timeout(_: std::time::Duration) {}\n";
+        let outer = "include!(\"shared.rs\");\n";
+        for library in [
+            "include!(\"shared.rs\");\n",
+            "use std::time::Duration;\ninclude!(\"shared.rs\");\n",
+            "include!(\"outer.rs\");\n",
+            "mod shared;\nmod other { include!(\"shared.rs\"); }\n",
+        ] {
+            let (findings, fixes) = scan_inline_type_fixture(
+                &[
+                    ("lib.rs", library),
+                    ("outer.rs", outer),
+                    ("shared.rs", shared),
+                ],
+                "shared.rs",
+            )?;
+            assert!(findings.is_empty(), "{library}");
+            assert!(fixes.is_empty(), "{library}");
+        }
+        // An included expression does not parse as a file, and it must not stop the scan.
+        let (findings, fixes) = scan_inline_type_fixture(
+            &[
+                ("lib.rs", "const LIMIT: u32 = include!(\"limit.rs\");\n"),
+                ("limit.rs", "7\n"),
+            ],
+            "limit.rs",
+        )?;
+        assert!(findings.is_empty());
+        assert!(fixes.is_empty());
+        assert_inline_type_fix(
+            &[("lib.rs", "mod shared;\n"), ("shared.rs", shared)],
+            "shared.rs",
+            "use std::time::Duration;",
+            "Duration",
         )
     }
 

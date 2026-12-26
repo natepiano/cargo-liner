@@ -25,10 +25,7 @@ pub(super) struct NextState {
     pub(super) production_id:    String,
     /// The catalog rule names of `mechanical_classes.toml`.
     pub(super) mechanical_rules: BTreeSet<String>,
-    #[serde(default)]
-    second_board:                SecondBoard,
-    #[serde(default)]
-    pub(super) wait_registered:  bool,
+    board_pass:                  BoardPass,
 }
 
 #[derive(Default, Deserialize)]
@@ -39,12 +36,12 @@ pub(super) enum ProposalsFolder {
     Absent,
 }
 
-#[derive(Default, Deserialize)]
-#[serde(untagged)]
-enum SecondBoard {
-    Read(Board),
-    #[default]
-    ReuseFirst,
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BoardPass {
+    /// The second board can be unavailable until the caller commits the wait.
+    First(Board),
+    AfterWait,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,10 +59,12 @@ impl NextState {
         Ok(state)
     }
 
-    pub(super) const fn refreshed_board(&self) -> &Board {
-        match &self.second_board {
-            SecondBoard::Read(board) => board,
-            SecondBoard::ReuseFirst => &self.queue.board,
-        }
+    pub(super) fn boards(&self) -> impl Iterator<Item = (usize, &Board)> {
+        let current = &self.queue.board;
+        let (second, start) = match &self.board_pass {
+            BoardPass::First(board) => (board, 0),
+            BoardPass::AfterWait => (current, 1),
+        };
+        [current, second].into_iter().enumerate().skip(start)
     }
 }

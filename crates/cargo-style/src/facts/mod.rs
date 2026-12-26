@@ -33,6 +33,7 @@ use crate::name_sites::BodyTokens;
 use crate::name_sites::NameSiteReading;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
+use crate::support::digest_encoding;
 use crate::tokenizer;
 use crate::tokenizer::CommentSpan;
 use crate::tokenizer::Token;
@@ -287,7 +288,7 @@ fn append_line(lines: &mut String, value: &impl Serialize) -> Result<(), Error> 
     Ok(())
 }
 
-/// Port `_rust_code`: retain each token and each inner doc at its token position.
+/// Retain each token and each inner doc at its token position.
 pub(crate) fn rust_code(
     text: &[char],
     tokens: &[Token],
@@ -323,16 +324,9 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
     )?)?))
 }
 
-pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|nibble| char::from(HEX_DIGITS[usize::from(nibble)]))
-        .collect()
+pub(crate) fn source_digest(text: &str) -> String {
+    digest_encoding::hexadecimal(&Sha256::digest(text.as_bytes()))
 }
-
-pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
 
 #[allow(
     unsafe_code,
@@ -382,6 +376,10 @@ mod tests {
             ("a\r\nb", 2),
             ("\r\r\n", 2),
             ("a\u{1c}b\u{2028}", 2),
+            ("a\u{1d}b", 2),
+            ("a\u{1e}b", 2),
+            ("a\u{85}b", 2),
+            ("a\u{2029}b", 2),
             ("a\tb", 1),
         ] {
             assert_eq!(line_count(&characters(text)), expected, "{text:?}");

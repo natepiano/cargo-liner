@@ -44,6 +44,7 @@ use super::peer::Program;
 use super::request::Decision;
 use super::request::SendFolder;
 use super::request::ToolCallFacts;
+use crate::bounded;
 use crate::bounded::json_shape;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
@@ -103,11 +104,13 @@ enum CheckError {
 fn check(other_check: &OtherCheck) -> Result<ExitCode, CheckError> {
     // The other program gets each byte, so the input is complete in memory before its check.
     let mut input = Vec::new();
-    io::stdin()
+    let result = io::stdin()
         .lock()
         .take(HOOK_INPUT_BYTES as u64 + 1)
-        .read_to_end(&mut input)
-        .map_err(CheckError::Input)?;
+        .read_to_end(&mut input);
+    // After an error, the input has the bytes that came before it.
+    bounded::count_read(input.len());
+    result.map_err(CheckError::Input)?;
     let decision = match HookInput::read(&input)? {
         HookInput::Other => return other_check.run(&input),
         HookInput::Invalid(error) => Err(error.into()),

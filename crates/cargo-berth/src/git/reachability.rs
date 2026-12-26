@@ -36,6 +36,8 @@ use super::child::ChildProcess;
 use super::command;
 use super::command::GitReply;
 use super::constants::GIT_ANCESTOR_RANGE_INFIX;
+use super::constants::GIT_BRANCHES_ARG;
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_HEAD_REVISION;
@@ -50,6 +52,7 @@ use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NO_MESSAGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NOT_ANCESTOR_EXIT_CODE;
+use super::constants::GIT_NOT_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PARENTS_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
@@ -1069,11 +1072,8 @@ impl MergeTreeProcess {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<MergeTreeReply, GitError> {
-        let deadline = ChildDeadline::new(
-            self.child.command(),
-            "batch reply",
-            child::GIT_COMMAND_DEADLINE,
-        );
+        let deadline =
+            ChildDeadline::new(self.child.command(), "batch reply", GIT_COMMAND_DEADLINE);
         let response = self
             .requests
             .send(format!("{trunk} {head}"))
@@ -1089,7 +1089,7 @@ impl MergeTreeProcess {
             {
                 let status = self
                     .child
-                    .wait(child::GIT_COMMAND_DEADLINE)
+                    .wait(GIT_COMMAND_DEADLINE)
                     .map_err(|error| self.child.git_error(error))?;
                 self.child.stop();
                 let diagnostics = self
@@ -1218,6 +1218,36 @@ pub(crate) fn newly_reachable_commits(
     let reply = command::query(repository_root, arguments)?.success()?;
     let output = reply.output;
     GitOutputSource::Child(&reply.source).commits(output.stdout)
+}
+
+/// Return the commits of `commits` that no local branch and no commit of `worktree_heads` reaches.
+///
+/// One Git process answers for all commits.
+pub(crate) fn commits_without_branch(
+    repository_root: &Path,
+    commits: Vec<GitObjectId>,
+    worktree_heads: &[GitObjectId],
+) -> Result<Vec<GitObjectId>, GitError> {
+    if commits.is_empty() {
+        return Ok(commits);
+    }
+    // A removed worktree can name a HEAD that Git no longer has.
+    let arguments = [
+        GIT_REV_LIST_COMMAND.to_owned(),
+        GIT_IGNORE_MISSING_ARG.to_owned(),
+    ]
+    .into_iter()
+    .chain(commits.iter().map(ToString::to_string))
+    .chain([GIT_NOT_ARG.to_owned(), GIT_BRANCHES_ARG.to_owned()])
+    .chain(worktree_heads.iter().map(ToString::to_string))
+    .collect::<Vec<_>>();
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let output = reply.output;
+    let unreachable = GitOutputSource::Child(&reply.source).commits(output.stdout)?;
+    Ok(commits
+        .into_iter()
+        .filter(|commit| unreachable.contains(commit))
+        .collect())
 }
 
 /// Return every commit reachable from a proposed initial trunk object.

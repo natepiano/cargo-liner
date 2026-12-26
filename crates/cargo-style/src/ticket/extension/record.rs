@@ -10,11 +10,13 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::create::TicketDraft;
+use super::held;
+use super::held::VerdictBefore;
 use super::paths;
 use super::schema::RuleCatalog;
 use super::schema::cell_scope;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -23,7 +25,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 serde_json::from_str(input)?;
             super::candidate::record(db, &ticket, &path, line, &idea)
         },
-        "decide-record-latest-held" => latest_held(db),
         "decide-record-source" => source(db, input),
         "decide-record-begin" => begin(input),
         "decide-record-deletion-scope" => deletion_scope(input),
@@ -31,14 +32,13 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-record-components" => components(input),
         "decide-record-proposal-cells" => proposal_cells(db, input),
         "decide-record-conflicts" => conflicts(input),
-        "decide-record-correctable" => correctable(input),
+        "decide-record-correctable" => correctable(db, input),
         "decide-record-listing" => super::candidates::plan(input),
         "decide-record-listed" => {
             let (tier, has): (String, bool) = serde_json::from_str(input)?;
             Ok(json!(super::candidates::listed(&tier, has)))
         },
         "decide-record-draft" => draft_fields(input),
-        "decide-record-site-paths" => site_paths(input),
         "decide-record-paths" => check_paths(input),
         "decide-record-rules" => select_rules(input),
         "decide-record-pins" => record_pins(input),
@@ -138,6 +138,35 @@ fn yielded(db: &Connection, ticket: &str, path: &str) -> rusqlite::Result<bool> 
     )
 }
 
+struct CellJudgment {
+    id:        i64,
+    verdict:   String,
+    /// The finding ids of its correction to held, as stored.
+    corrected: Option<String>,
+}
+
+fn latest_judgment(
+    db: &Connection,
+    ticket: &str,
+    rule: &str,
+    path: &str,
+) -> rusqlite::Result<Option<CellJudgment>> {
+    db.query_row(
+        "SELECT j.id,j.verdict,c.finding_ids FROM judgments j
+         LEFT JOIN held_cell_corrections c ON c.judgment_id=j.id
+         WHERE j.ticket=? AND j.rule=? AND j.path=? ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1",
+        [ticket, rule, path],
+        |row| {
+            Ok(CellJudgment {
+                id:        row.get(0)?,
+                verdict:   row.get(1)?,
+                corrected: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
 fn correction(db: &Connection, ticket: &str, rule: &str, path: &str) -> Result<Value, WriteError> {
     let state = db
         .query_row("SELECT state FROM tickets WHERE id=?", [ticket], |r| {
@@ -150,11 +179,12 @@ fn correction(db: &Connection, ticket: &str, rule: &str, path: &str) -> Result<V
             "{ticket}: clean-to-held correction requires a merged ticket"
         )));
     }
-    let (id,verdict,event)=db.query_row("SELECT j.id,j.verdict,c.finding_ids FROM judgments j LEFT JOIN held_cell_corrections c ON c.judgment_id=j.id WHERE j.ticket=? AND j.rule=? AND j.path=? ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1",[ticket,rule,path],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?.ok_or_else(||Refused(format!("{ticket}: no recorded cell for {rule} {path}")))?;
-    match (verdict.as_str(), event) {
-        ("held", Some(ids)) => Ok(json!([id, ids])),
-        ("clean", _) => Ok(json!([id, null])),
-        _ => Err(Refused(format!(
+    let judgment = latest_judgment(db, ticket, rule, path)?
+        .ok_or_else(|| Refused(format!("{ticket}: no recorded cell for {rule} {path}")))?;
+    match (judgment.verdict.as_str(), judgment.corrected) {
+        ("held", Some(ids)) => Ok(json!([judgment.id, ids])),
+        ("clean", _) => Ok(json!([judgment.id, null])),
+        (verdict, _) => Err(Refused(format!(
             "{ticket}: {rule} {path}: correction requires clean, found {verdict}"
         ))),
     }
@@ -357,17 +387,6 @@ fn cell_revision(
 }
 
 type Component = (String, String, String, String, bool);
-type SitePath = (String, String, bool);
-fn latest_held(db: &Connection) -> Result<Value, WriteError> {
-    let mut query=db.prepare(r#"SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict='held'
-                AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path
-                ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1)"#)?;
-    let rows = query
-        .query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?]))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(rows))
-}
-
 fn source(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (rule, repo, stack): (String, String, Vec<String>) = serde_json::from_str(input)?;
     if rule.starts_with("global:") {
@@ -470,15 +489,22 @@ fn conflicts(input: &str) -> Result<Value, WriteError> {
     Ok(Value::Null)
 }
 
-fn correctable(input: &str) -> Result<Value, WriteError> {
-    let (ticket, rule, path, ids): (String, String, String, Vec<String>) =
+/// Name each finding of a correction to held: the open findings of the caller, and the
+/// findings that the ticket withdrew for this cell. Refuse a correction without a finding.
+fn correctable(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (ticket, rule, path, mut ids): (String, String, String, Vec<String>) =
         serde_json::from_str(input)?;
+    if let Some(judgment) = latest_judgment(db, &ticket, &rule, &path)?
+        && judgment.verdict == "clean"
+    {
+        ids.extend(held::opened_by_held(db, judgment.id, VerdictBefore::Other)?);
+    }
     if ids.is_empty() {
         return Err(Refused(format!(
             "{ticket}: {rule} {path}: cannot correct clean to held without open held rows"
         )));
     }
-    Ok(Value::Null)
+    Ok(json!(ids))
 }
 
 fn draft_fields(input: &str) -> Result<Value, WriteError> {
@@ -488,27 +514,6 @@ fn draft_fields(input: &str) -> Result<Value, WriteError> {
         &serde_json::from_str::<Vec<String>>(&draft.rules)?,
         showrunner
     )?))
-}
-
-fn site_paths(input: &str) -> Result<Value, WriteError> {
-    let (paths, mut patterns, dirs, reach): (Vec<SitePath>, Vec<String>, Vec<String>, String) =
-        serde_json::from_str(input)?;
-    let mut owners = Vec::with_capacity(paths.len());
-    let mut ignored = None;
-    for (raw, path, exists) in paths {
-        super::create::check_path(&raw)?;
-        if !exists {
-            owners.push(None);
-            continue;
-        }
-        let filters = match &ignored {
-            Some(filters) => filters,
-            None => ignored.insert(super::schema::Ignore::new(std::mem::take(&mut patterns))?),
-        };
-        let include = !filters.matches(&path) && paths::under(&path, &reach);
-        owners.push(include.then(|| super::schema::owner(&dirs, &path).to_owned()));
-    }
-    Ok(json!(owners))
 }
 
 fn check_paths(input: &str) -> Result<Value, WriteError> {

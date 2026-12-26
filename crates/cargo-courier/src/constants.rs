@@ -46,6 +46,8 @@ pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
+/// The bytes of an ID after its time.
+pub(crate) const UUID_RANDOM_BYTES: usize = 10;
 
 // message options
 pub(crate) const FROM: &str = "--from";
@@ -81,6 +83,12 @@ pub(crate) const SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") {
     108
 };
 
+// result
+/// The label of the line with the ID of the message.
+pub(crate) const SEND_ID: &str = "SEND_ID";
+/// The label of the line with the state of the delivery.
+pub(crate) const SEND_STATE: &str = "SEND_STATE";
+
 // text
 /// Each character that a reader can take as a line break.
 pub(crate) const LINE_BREAKS: [char; 10] = [
@@ -89,6 +97,8 @@ pub(crate) const LINE_BREAKS: [char; 10] = [
 
 // variables
 const HOME: &str = "HOME";
+/// The file that gets the count of the bytes that a command read. `measure` sets this variable.
+pub(crate) const MEASURE_FILE: &str = "COURIER_MEASURE_FILE";
 const RUNTIME_DIRECTORY: &str = "XDG_RUNTIME_DIR";
 const SESSIONS_DIRECTORY: &str = "NOTIFIER_SESSIONS_DIR";
 const SETTINGS_DIRECTORY: &str = "CONF_DIR";
@@ -103,6 +113,7 @@ pub(crate) const ZONE_FILE_BYTES: usize = 65_536;
 const ZONE_FOLDERS: [&str; 2] = ["/etc/zoneinfo", "/usr/share/zoneinfo"];
 /// The labels of the rule in a zone file: the standard time and the summer time.
 pub(crate) const ZONE_RULE_LABELS: usize = 2;
+pub(crate) const ZONE_SECOND_FORMAT: &str = "%Y-%m-%d %H:%M:%S";
 pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 /// The bytes of the shortest transition in a zone file: a time of 4 bytes and the index of its
 /// label.
@@ -137,6 +148,9 @@ pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
         |runtime| Ok(runtime.join(PROGRAM)),
     )
 }
+
+/// The file of `MEASURE_FILE`. A command that `measure` does not start has none.
+pub(crate) fn measure_file() -> Option<PathBuf> { path_variable(MEASURE_FILE) }
 
 /// The staff record: `$STAFF_FILE` or `~/.local/state/staff/staff.json`.
 pub(crate) fn staff_record() -> Result<PathBuf, HomeError> {

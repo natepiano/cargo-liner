@@ -13,7 +13,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::peers;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 enum Failure {
     Refused(String),

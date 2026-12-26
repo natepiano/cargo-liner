@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::time::Duration;
 
+use crate::mailbox::MAILBOX_MESSAGES;
 use crate::message::QuietPeriod;
 use crate::transport::RouteState;
 use crate::zone::ZoneError;
@@ -35,6 +36,8 @@ pub(crate) enum SettingError {
     DecimalOutOfRange(Limits<f64>),
     #[error("the numbers are not in ascending order")]
     NotAscending,
+    #[error("the numbers are not a geometric series that stays equal or increases")]
+    NotGeometric,
     #[error("the value is not `off` or `on`")]
     NotRouteState,
     #[error("the value is not `linux` or `darwin`")]
@@ -50,34 +53,26 @@ pub(crate) enum SettingError {
 }
 
 /// A rule between several settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RelatedRule {
+    #[error("courier.batch.bytes is at most courier.mailbox.routine_bytes")]
     BatchFitsMailbox,
+    #[error("courier.message.body_bytes is at most courier.batch.bytes")]
     BodyFitsBatch,
+    #[error("courier.helper.target_bytes is at most courier.helper.maximum_bytes")]
     HelperTargetBelowMaximum,
-    ReceiptChecksFitAttempt,
+    #[error(
+        "the sum of courier.mailbox.routine_messages and courier.mailbox.urgent_messages is at \
+         most {MAILBOX_MESSAGES}"
+    )]
+    MessagesFitMailbox,
+    #[error("courier.receipt.check_bytes is at most courier.attempt.read_bytes")]
+    ReceiptCheckFitsAttempt,
+    #[error(
+        "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and the last \
+         number of courier.receipt.check_offsets_seconds"
+    )]
     ReceiptsOutlastRetries,
-}
-
-impl Display for RelatedRule {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::BatchFitsMailbox => {
-                "courier.batch.bytes is at most courier.mailbox.routine_bytes"
-            },
-            Self::BodyFitsBatch => "courier.message.body_bytes is at most courier.batch.bytes",
-            Self::HelperTargetBelowMaximum => {
-                "courier.helper.target_bytes is at most courier.helper.maximum_bytes"
-            },
-            Self::ReceiptChecksFitAttempt => {
-                "three times courier.receipt.check_bytes is at most courier.attempt.read_bytes"
-            },
-            Self::ReceiptsOutlastRetries => {
-                "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and \
-                 the last number of courier.receipt.check_offsets_seconds"
-            },
-        })
-    }
 }
 
 /// The smallest and the largest value of a number.
@@ -197,6 +192,9 @@ impl Rule for Seconds {
 pub(super) enum ListOrder {
     Any,
     Ascending,
+    /// Each number is at least 1 and not smaller than the one before it, and the ratio between
+    /// neighbors is the same.
+    Geometric,
 }
 
 /// Whole seconds with white space between them.
@@ -229,9 +227,21 @@ impl Rule for SecondsList {
             ListOrder::Ascending if !seconds.is_sorted_by(|left, right| left < right) => {
                 Err(SettingError::NotAscending)
             },
-            ListOrder::Any | ListOrder::Ascending => Ok(seconds),
+            ListOrder::Geometric if !is_geometric(&seconds) => Err(SettingError::NotGeometric),
+            ListOrder::Any | ListOrder::Ascending | ListOrder::Geometric => Ok(seconds),
         }
     }
+}
+
+/// Whether `ListOrder::Geometric` admits the list. A product that is too large refuses it.
+fn is_geometric(delays: &[Duration]) -> bool {
+    let product = |left: Duration, right: Duration| left.as_secs().checked_mul(right.as_secs());
+    delays.first().is_some_and(|first| !first.is_zero())
+        && delays.is_sorted()
+        && delays.windows(3).all(|neighbors| {
+            let outer = product(neighbors[0], neighbors[2]);
+            outer.is_some() && outer == product(neighbors[1], neighbors[1])
+        })
 }
 
 /// The state of the route to one agent family. Each route is off by default.
@@ -290,4 +300,36 @@ fn decimal(text: &str, limits: Limits<f64>) -> Result<f64, SettingError> {
     limits
         .admit(value)
         .ok_or(SettingError::DecimalOutOfRange(limits))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::ListOrder;
+    use super::Rule;
+    use super::SecondsList;
+    use super::SettingError;
+
+    #[test]
+    fn a_geometric_list_stays_equal_or_increases_with_one_ratio() {
+        let rule = SecondsList {
+            key:     "delays",
+            order:   ListOrder::Geometric,
+            default: &[],
+        };
+        for (text, numbers) in [("30 60 120", vec![30, 60, 120]), ("30", vec![30])] {
+            let delays: Vec<_> = numbers.into_iter().map(Duration::from_secs).collect();
+            assert!(
+                matches!(rule.parse(text), Ok(parsed) if parsed == delays),
+                "{text}"
+            );
+        }
+        for text in ["30 60 100", "120 60 30", "0 0"] {
+            assert!(
+                matches!(rule.parse(text), Err(SettingError::NotGeometric)),
+                "{text}"
+            );
+        }
+    }
 }

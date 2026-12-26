@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use super::publication;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +48,7 @@ struct Decision {
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {
         "fold" => fold(db, serde_json::from_str(input)?)?,
-        "unfold" => unfold(db, serde_json::from_str(input)?)?,
+        "unfold" => unfold(db, &serde_json::from_str(input)?)?,
         "move-issue" | "duplicate" => {
             let row: Decision = serde_json::from_str(input)?;
             publication::check_revision(db, row.revision)?;
@@ -90,22 +90,24 @@ fn fold(db: &Connection, plan: Fold) -> Result<(), WriteError> {
     Ok(())
 }
 
-fn unfold(db: &Connection, plan: Unfold) -> Result<(), WriteError> {
+fn unfold(db: &Connection, plan: &Unfold) -> Result<(), WriteError> {
     publication::check_revision(db, plan.revision)?;
-    for id in plan.restored {
-        db.execute("UPDATE main.held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,
-            duplicate_of='',updated_at=? WHERE finding_id=?", [&plan.recorded_at,&id])?;
-    }
-    for id in &plan.withdrawn {
+    for id in &plan.restored {
         db.execute(
-            "UPDATE main.held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
+            "UPDATE main.held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,
+             duplicate_of='',updated_at=? WHERE finding_id=?",
             [&plan.recorded_at, id],
         )?;
     }
-    for id in plan.withdrawn {
+    for id in &plan.withdrawn {
+        // The ledger accepts the withdrawal only after its record.
         db.execute(
             "INSERT OR REPLACE INTO main.fold_withdrawals VALUES (?,?)",
-            [&id, &plan.recorded_at],
+            [id, &plan.recorded_at],
+        )?;
+        db.execute(
+            "UPDATE main.held_findings SET state='withdrawn',updated_at=? WHERE finding_id=?",
+            [&plan.recorded_at, id],
         )?;
     }
     Ok(())

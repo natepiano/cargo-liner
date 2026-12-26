@@ -1,12 +1,15 @@
 use std::collections::BTreeSet;
+use std::mem;
 
 use proc_macro2::LineColumn;
+use syn::Block;
 use syn::File;
 use syn::ItemMod;
 use syn::ItemUse;
 use syn::Visibility;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
+use syn::visit::visit_block;
 use syn::visit::visit_item_mod;
 
 use super::support;
@@ -16,6 +19,7 @@ use super::support::ImportNameCase;
 use super::support::ModuleResolution;
 use crate::fixes::imports::ConditionalAttributes;
 use crate::fixes::imports::ImportSource;
+use crate::fixes::imports::ScopeKind;
 use crate::rust_syntax::PathAnchor;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +56,10 @@ pub(super) struct ImportDetector<'a> {
 
 /// Function-import analysis borrowing the file scan's checked index.
 struct FunctionImportVisitor<'visit, 'source> {
-    detector: &'visit mut ImportDetector<'source>,
-    source:   &'visit ImportSource<'source>,
+    detector:   &'visit mut ImportDetector<'source>,
+    source:     &'visit ImportSource<'source>,
+    /// The kind of the scope that holds the visited `use` item.
+    scope_kind: ScopeKind,
 }
 
 impl<'source> ImportDetector<'source> {
@@ -61,6 +67,7 @@ impl<'source> ImportDetector<'source> {
         FunctionImportVisitor {
             detector: self,
             source,
+            scope_kind: ScopeKind::Module,
         }
         .visit_file(node);
     }
@@ -74,14 +81,22 @@ impl Visit<'_> for FunctionImportVisitor<'_, '_> {
             &self.detector.current_module_path,
             &self.detector.inline_scope,
             self.detector.declared_modules,
+            self.scope_kind,
             node,
         ) {
             self.detector.candidates.push(candidate);
         }
     }
 
+    fn visit_block(&mut self, node: &Block) {
+        let outer_scope_kind = mem::replace(&mut self.scope_kind, ScopeKind::Block);
+        visit_block(self, node);
+        self.scope_kind = outer_scope_kind;
+    }
+
     fn visit_item_mod(&mut self, node: &ItemMod) {
         if node.content.is_some() {
+            let outer_scope_kind = mem::replace(&mut self.scope_kind, ScopeKind::Module);
             self.detector
                 .current_module_path
                 .push(node.ident.to_string());
@@ -89,6 +104,7 @@ impl Visit<'_> for FunctionImportVisitor<'_, '_> {
             visit_item_mod(self, node);
             self.detector.inline_scope.pop();
             self.detector.current_module_path.pop();
+            self.scope_kind = outer_scope_kind;
         } else {
             visit_item_mod(self, node);
         }
@@ -101,6 +117,7 @@ fn analyze_function_import(
     current_module_path: &[String],
     inline_scope: &[String],
     declared_modules: &BTreeSet<String>,
+    scope_kind: ScopeKind,
     node: &ItemUse,
 ) -> Option<RawCandidate> {
     // `analyze_function_import` rejects `node.vis` other than `Visibility::Inherited`: a `use` with
@@ -161,6 +178,13 @@ fn analyze_function_import(
 
     let shortened_module_segments =
         support::shorten_module_path(current_module_path, module_segments);
+    // In a `ScopeKind::Block`, a different binding of the block can hide the first name of a
+    // child path. `module_segments` starts with `crate` or `super`, which no binding hides.
+    let shortened_module_segments =
+        match (scope_kind, PathAnchor::first(&shortened_module_segments)) {
+            (ScopeKind::Block, Some(PathAnchor::Name)) => module_segments.clone(),
+            _ => shortened_module_segments,
+        };
     let import_target = match shortened_module_segments.as_slice() {
         [segment] if PathAnchor::from(segment.as_str()) == PathAnchor::Super => {
             ImportTarget::ParentModule
@@ -219,6 +243,7 @@ mod tests {
             &[],
             &[],
             &std::collections::BTreeSet::new(),
+            super::ScopeKind::Module,
             &node,
         )
         .ok_or_else(|| anyhow::anyhow!("expected a function import"))?;
@@ -234,6 +259,7 @@ mod tests {
                 &[],
                 &[],
                 &std::collections::BTreeSet::new(),
+                super::ScopeKind::Module,
                 &syn::parse_str(text)?,
             )
             .is_some(),
@@ -253,6 +279,7 @@ mod tests {
                     &[],
                     &[],
                     &std::collections::BTreeSet::new(),
+                    super::ScopeKind::Module,
                     &syn::parse_str(text)?,
                 )
                 .is_none()

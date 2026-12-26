@@ -104,6 +104,11 @@
     "./crates/alpha/src/other.rs\u0000./crates/alpha/src/keep.rs\u0000",
     ""
   ],
+  "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"7d5632d23ded2dca6a5ea0e2c8481bb1d81dbfac704764046e93c0c85e1eaf08\"]": [
+    0,
+    "./crates/alpha/src/lib.rs\u0000./crates/alpha/src/other.rs\u0000./crates/gamma/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000",
+    ""
+  ],
   "[[\"--files\", \"--null\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"--\", \".\"], \"\", \"86ccc36928709e9f9953df4bc083d9f5d948d49fdc663182a10826a3073d0639\"]": [
     0,
     "./r\u00e9serve.rs\u0000./crates/alpha/src/comment.rs\u0000./crates/alpha/src/ignored.rs\u0000./crates/alpha/src/comments/lib.rs\u0000./crates/alpha/src/explicit.rs\u0000./crates/alpha/src/stale.rs\u0000./crates/alpha/src/branch.rs\u0000./crates/alpha/src/inactive.rs\u0000./crates/alpha/src/branch-removed.rs\u0000./crates/alpha/src/removed.rs\u0000./crates/alpha/src/removed-site.rs\u0000./crates/alpha/src/inner.rs\u0000./crates/alpha/src/lib.rs\u0000./crates/alpha/src/missing.rs\u0000./crates/alpha/nested/src/lib.rs\u0000./crates/beta/src/lib.rs\u0000./vendor/sample/lib.rs\u0000",
@@ -412,6 +417,11 @@
   "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"464b715d6320cb876ba0455c440069d5a9d414c20a91c3b826d5fce972bbba73\"]": [
     0,
     "./crates/alpha/src/lib.rs:2:pub fn structure_probe() {}\n",
+    ""
+  ],
+  "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"71775ffce797b0ac0e00ce1c231616abca915575436fe75347951c6eb6e1d2a3\"]": [
+    0,
+    "./crates/gamma/src/lib.rs:1:pub fn structure_probe() {}\n",
     ""
   ],
   "[[\"--line-number\", \"--no-heading\", \"--color\", \"never\", \"--glob\", \"!target/**\", \"--glob=*.rs\", \"-e\", \"structure_probe\", \"--\", \".\"], \"\", \"dd24e75e459a294f335bd486783c4209dd3d0543e3b1569104f9a4e471274e2e\"]": [

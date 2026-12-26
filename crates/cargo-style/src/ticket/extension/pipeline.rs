@@ -8,9 +8,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::peers;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
 use super::sync::git_read;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {

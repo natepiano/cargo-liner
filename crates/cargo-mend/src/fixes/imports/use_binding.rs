@@ -42,6 +42,11 @@ impl UseBinding {
     }
 }
 
+/// The segments of a path that `UseBinding` holds.
+pub(in crate::fixes) fn path_segments(path: &str) -> Vec<String> {
+    path.split("::").map(str::to_owned).collect()
+}
+
 pub(super) fn collect_use_bindings(tree: &UseTree) -> Vec<UseBinding> {
     let mut use_bindings = Vec::new();
     collect(tree, &mut Vec::new(), &mut use_bindings);

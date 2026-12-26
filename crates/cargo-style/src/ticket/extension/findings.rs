@@ -13,8 +13,8 @@ use serde_json::json;
 
 use super::build_marks::Marks;
 use super::fold::Member;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -31,7 +31,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .map_err(|error| Refused(error.to_string()))?;
             Ok(json!({"effects":effects}))
         },
-        "decide-finding-origin" => origin(db, input),
         "decide-finding-build" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             held_rows(db, HeldSelection::Build(id))
@@ -59,12 +58,10 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let [selection]: [HeldSelection; 1] = serde_json::from_str(input)?;
             held_rows(db, selection)
         },
-        "decide-finding-indices" => indices(input),
         "decide-finding-restore-cells" => restore_cells(input),
         "decide-finding-restore-check" => restore_check(db, input),
         "decide-finding-actor" => actor(input),
         "decide-finding-decline-cells" => decline_cells(db, input),
-        "decide-finding-newest" => newest(db, input),
         "decide-finding-decline" => decline(db, input),
         "decide-finding-replace" | "decide-finding-waive" => {
             waiver(db, action, &serde_json::from_str::<Vec<String>>(input)?)
@@ -249,7 +246,9 @@ fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
     if !missing.is_empty() {
         return Ok(json!({"pins":missing}));
     }
+    // A held judgment says that the cell still has a fault, so it settles no older finding.
     if latest.is_null()
+        || latest[1] == "held"
         || latest[2] == request.ticket
         || holder.contains(&latest[3])
         || (holder.is_empty() && !followed)
@@ -690,14 +689,6 @@ const NEWEST: &str = r#"SELECT json_array(id,rule,path,"commit",ticket,worker,ru
  (SELECT id FROM active_judgments WHERE rule=?1 AND path=?2 ORDER BY recorded_at DESC,id DESC LIMIT 1))
  FROM active_judgments WHERE rule=?1 AND path=?2 AND verdict='held' ORDER BY recorded_at DESC,id DESC LIMIT 1"#;
 
-fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let cell: [String; 2] = serde_json::from_str(input)?;
-    let row = db
-        .query_row(NEWEST, cell, |r| r.get::<_, String>(0))
-        .optional()?;
-    Ok(serde_json::from_str(row.as_deref().unwrap_or("null"))?)
-}
-
 fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (groups, ids, unknown, revision, commit, findings): (
         Vec<DeclineCell>,
@@ -990,37 +981,6 @@ fn recheck(db: &Connection) -> Result<Value, WriteError> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!(ids))
-}
-
-fn origin(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let [id]: [String; 1] = serde_json::from_str(input)?;
-    let origin = db
-        .query_row(
-            "SELECT checkpoint,base FROM main.tickets WHERE id=?",
-            [id],
-            |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
-        )
-        .optional()?;
-    Ok(json!(origin))
-}
-
-fn indices(input: &str) -> Result<Value, WriteError> {
-    let (selection, rows): (HeldSelection, Vec<[String; 2]>) = serde_json::from_str(input)?;
-    let indices = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, [state, ticket])| match &selection {
-            HeldSelection::All => Some(index),
-            HeldSelection::State(wanted) if wanted == state => Some(index),
-            HeldSelection::Open
-                if state == "unfiled" && matches!(ticket.as_str(), "assigned" | "checkpointed") =>
-            {
-                Some(index)
-            },
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    Ok(json!(indices))
 }
 
 fn restore_cells(input: &str) -> Result<Value, WriteError> {

@@ -24,11 +24,17 @@ pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
     "cargo-berth detected drift that requires an immediate stop.";
 
-// `OVERLAP_WHY_ARGUMENT`, `OVERLAP_WHY_ARGUMENT_ID` and `OVERLAP_WHY_VALUE_NAME` name claim-overlap
-// arguments.
-pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";
-pub(crate) const OVERLAP_WHY_ARGUMENT_ID: &str = "overlap_why";
-pub(crate) const OVERLAP_WHY_VALUE_NAME: &str = "REASON";
+// kept work
+/// The `--why` value of each `release --keep-work` command that a refusal proposes.
+pub(crate) const KEEP_WORK_REASON: &str = "Keep the saved work";
+/// File in the ledger directory with the judgments and the messages of the kept commits.
+pub(crate) const KEPT_WORK_RECORD_FILE_NAME: &str = "kept-work.json";
+/// Summary of each message about kept commits.
+pub(crate) const KEPT_WORK_SUMMARY: &str =
+    "cargo-berth keeps commits that have no proof on the target.";
+/// Most kept commits that one full pass judges, and also most proofs that it gives. Each commit of
+/// a range needs its own proof. The next pass continues after the proved commits.
+pub(crate) const MAXIMUM_KEPT_WORK_PROOFS: usize = 8;
 
 // orphan retirement
 /// The explanation `OrphanRetirementReason::derived` records when reconciliation, rather than the
@@ -42,6 +48,11 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
 /// Summary shared by all renderers of deferred retention maintenance.
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
+
+// overlap arguments
+pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";
+pub(crate) const OVERLAP_WHY_ARGUMENT_ID: &str = "overlap_why";
+pub(crate) const OVERLAP_WHY_VALUE_NAME: &str = "REASON";
 
 // refusal recovery
 pub(crate) const LIST_RESERVATIONS: &str = "Run `cargo-berth board --json` to list reservations.";

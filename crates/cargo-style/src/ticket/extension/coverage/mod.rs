@@ -17,7 +17,7 @@ use super::completion;
 use super::paths;
 use super::schema;
 use super::schema::RuleCatalog;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 mod split;
 

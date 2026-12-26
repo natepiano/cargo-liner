@@ -2,18 +2,30 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
+// The extension is a separate workspace. cargo fmt follows this module,
+// so it checks the extension files. Nothing compiles it.
+#[cfg(false)]
+#[path = "../src/ticket/extension/extension.rs"]
+mod extension;
 #[path = "support/git_command.rs"]
 mod git_command;
+#[path = "support/host.rs"]
+mod host;
+#[path = "support/ledger_schema.rs"]
+mod ledger_schema;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/test_files.rs"]
 mod test_files;
+#[path = "support/ticket_fixture.rs"]
+mod ticket_fixture;
+#[path = "support/ticket_writer.rs"]
+mod ticket_writer;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
 #[path = "support/yield_decisions.rs"]
 mod yield_decisions;
 
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
@@ -22,84 +34,21 @@ use std::time::Duration;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_output_with_deadline;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_schema::SCHEMA;
 use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
-
-// The extension is a separate workspace. cargo fmt follows the module in this macro,
-// so it checks the extension files. The macro drops the module, so nothing compiles it.
-macro_rules! cfg_if {
-    ($($module:tt)*) => {};
-}
-cfg_if! {
-    if #[cfg(false)] {
-        #[path = "../src/ticket/extension/extension.rs"]
-        mod extension;
-    }
-}
-
-const SCHEMA: &str = "
-    CREATE TABLE schema_version(version INTEGER NOT NULL);
-    INSERT INTO schema_version VALUES(54);
-    CREATE TABLE ticket_counter(id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-    INSERT INTO ticket_counter VALUES(1, 0);
-    CREATE TABLE tickets(id TEXT PRIMARY KEY, unit TEXT, kind TEXT, family TEXT, rule TEXT,
-        crate TEXT, files TEXT, sites TEXT, rules TEXT, rule_blobs TEXT, state TEXT,
-        branch TEXT, checkpoint TEXT, created_at TEXT, updated_at TEXT, proposal TEXT,
-        cells TEXT, finding_ids TEXT, base TEXT DEFAULT '');
-    CREATE TABLE ticket_proposals(ticket TEXT, proposal TEXT, PRIMARY KEY(ticket, proposal));
-    CREATE TABLE ticket_reservations(ticket TEXT PRIMARY KEY, plan TEXT);
-    CREATE TABLE ticket_publications(ticket TEXT PRIMARY KEY);
-    CREATE TABLE ticket_predecessors(ticket TEXT, predecessor TEXT, PRIMARY KEY(ticket,predecessor));
-    CREATE TABLE blocked_finding_needs(finding_id TEXT, path TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE ticket_batch_owners(ticket TEXT PRIMARY KEY, batch TEXT);
-    CREATE TABLE rule_texts(blob TEXT PRIMARY KEY, text BLOB);
-    CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY, rule TEXT, path TEXT, state TEXT,
-        proposal TEXT, build_ticket TEXT, updated_at TEXT);
-    INSERT INTO held_findings VALUES('finding','rule','src/lib.rs','filed','proposal.md','','');
-    CREATE TABLE ledger_revision(revision INTEGER);
-    INSERT INTO ledger_revision VALUES(0);
-    CREATE TRIGGER ticket_revision AFTER INSERT ON tickets BEGIN
-        UPDATE ledger_revision SET revision=revision+1;
-    END;";
-
-fn draft() -> Value {
-    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    json!({
-        "id": "1", "unit": "names", "kind": "proposal", "family": "names", "member": ".",
-        "files": "[\"src/lib.rs\"]", "rules": "[\"rule\"]", "rule": "", "sites": "[]",
-        "cells": "[]", "proposal": "proposal.md", "decisions": ["proposal.md"],
-        "batch": "batch", "recorded_at": "stamp", "finding_ids": "[\"finding\"]",
-        "pins": [{"rule": "rule", "text": [], "blob": blob}],
-        "rule_blobs": format!("{{\"rule\": \"{blob}\"}}")
-    })
-}
-
-fn call(database: &Path, action: &str, request: &Value) -> TestResult<Output> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .args(["ticket", action, "--repo", ".", "--ledger"])
-        .arg(database);
-    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
-}
-
-fn successful(output: &Output) -> TestResult<Value> {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
+use ticket_fixture::draft;
+use ticket_writer::call;
+use ticket_writer::fixture_ledger;
+use ticket_writer::successful;
 
 #[test]
 fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
     let root = fixture_tempdir("ticket-add-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     let mut request = draft();
     assert_eq!(
         successful(&call(&database, "add", &request)?)?["status"],
@@ -142,8 +91,7 @@ fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<(
 fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> TestResult<()> {
     let root = fixture_tempdir("ticket-counter-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .args(["ticket", "reserve-id", "--repo", ".", "--ledger"])
@@ -167,28 +115,17 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     Ok(())
 }
 
-// Cargo locks this directory while either test builds the separate workspace.
 fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
 
-// The merge test compares both ticket writers. Remove this test with the Python writer.
 #[test]
-fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
-    let launcher =
-        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
-    if !launcher.try_exists()? {
-        if std::env::var_os("GITHUB_ACTIONS").is_some() {
-            eprintln!(
-                "GitHub Actions lacks ~/.claude/scripts/lib/py. Skip the ticket writer proof."
-            );
-            return Ok(());
-        }
-        return Err(format!("Missing Python launcher at {}", launcher.display()).into());
+fn installed_extension_respects_host_transactions() -> TestResult<()> {
+    if let Some(root) = std::env::var_os(host::CLAIM_ROOT_ENV) {
+        return host::hold_claim(Path::new(&root));
     }
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
     {
-        let ledger = Connection::open(&database)?;
-        ledger.execute_batch(SCHEMA)?;
+        let ledger = fixture_ledger(&database, SCHEMA)?;
         ledger.execute_batch(
             "CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at,
                 PRIMARY KEY(ticket,path,line,idea));
@@ -218,14 +155,17 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
     let library = extension_target().join("debug").join(&filename);
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut install = FixtureCommand::new(&launcher);
+    let mut install = FixtureCommand::new("python3");
     install
+        .args(["-I", "-B", "-S"])
+        .env("HOME", root.path())
+        // The build stages hard links here. A folder on another disk needs copies.
+        .env("TMPDIR", root.path())
         .arg(manifest.join("tests/ticket_install.py"))
         .arg(manifest.join("../.."))
         .arg(env!("CARGO_BIN_EXE_cargo-style"))
         .arg(&library)
         .arg(&database)
-        .arg(draft().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1");
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
     println!("{}", String::from_utf8_lossy(&installed.stdout));
@@ -234,21 +174,262 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         "{}",
         String::from_utf8_lossy(&installed.stderr)
     );
-    let script = root.path().join("host_proof.py");
-    fs::write(&script, HOST_PROOF)?;
-    let mut python = FixtureCommand::new(launcher);
-    python
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .arg(script)
-        .arg("--prepare")
-        .arg(root.path().join("cargo/bin").join(filename))
-        .arg(database)
-        .arg(draft().to_string());
-    let output = fixture_output_with_deadline(&mut python, Duration::from_secs(120))?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    host::check(root.path())?;
+    check_guards(root.path(), &filename)?;
+    check_held_judgments(root.path(), &filename)
+}
+
+/// Open a ledger with the installed extension, and call the extension.
+const LEDGER_EXTENSION: &str = r#"
+import json
+import sqlite3
+import sys
+
+library, database = sys.argv[1:]
+
+
+def opened(path):
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("PRAGMA synchronous=OFF")
+    db.enable_load_extension(True)
+    db.load_extension(library, entrypoint="sqlite3_styleticket_init")
+    db.enable_load_extension(False)
+    db.execute("BEGIN IMMEDIATE")
+    call(db, "schema", {})
+    db.execute("COMMIT")
+    return db
+
+
+def call(db, action, request):
+    row = db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(request))).fetchone()
+    return json.loads(row[0])
+"#;
+
+/// Run a script after `LEDGER_EXTENSION` and read its reply.
+fn run_script(root: &Path, library: &str, script: &str) -> TestResult<Value> {
+    let mut command = FixtureCommand::new("python3");
+    command
+        .args(["-I", "-c", &format!("{LEDGER_EXTENSION}{script}")])
+        .arg(root.join("cargo/bin").join(library))
+        .arg(root.join("guards.sqlite"));
+    successful(&fixture_output_with_deadline(
+        &mut command,
+        Duration::from_secs(60),
+    )?)
+}
+
+/// Open a new ledger, a ledger without the guards, and that ledger a second time.
+const OPEN_LEDGERS: &str = r#"
+
+def guarded():
+    db = opened(database)
+    rows = db.execute("SELECT type,name,sql FROM sqlite_schema WHERE name GLOB 'guard_*' ORDER BY name").fetchall()
+    version = db.execute("PRAGMA schema_version").fetchone()
+    return db, rows, version
+
+
+db, new, _ = guarded()
+for _, name, _ in new:
+    db.execute(f"DROP TRIGGER {name}")
+db.close()
+db, old, first = guarded()
+db.close()
+db, again, second = guarded()
+db.close()
+print(json.dumps({"new": new, "old": old, "again": again, "unchanged": first == second}))
+"#;
+
+fn check_guards(root: &Path, library: &str) -> TestResult<()> {
+    let ledgers = run_script(root, library, OPEN_LEDGERS)?;
+    let triggers: Vec<_> = ledgers["new"]
+        .as_array()
+        .ok_or("missing the guards")?
+        .iter()
+        .map(|guard| (&guard[0], &guard[1]))
+        .collect();
+    let kind = json!("trigger");
+    let names = [
+        "guard_finding_delete",
+        "guard_finding_withdrawal",
+        "guard_ticket_decision",
+        "guard_withdrawing_judgment_delete",
+    ]
+    .map(|name| json!(name));
+    assert_eq!(triggers, names.each_ref().map(|name| (&kind, name)));
+    assert_eq!(ledgers["old"], ledgers["new"]);
+    assert_eq!(ledgers["again"], ledgers["new"]);
+    assert_eq!(ledgers["unchanged"], true);
+    Ok(())
+}
+
+/// Change a clean judgment that withdrew findings to held, by a correction and by a new record.
+const HELD_JUDGMENTS: &str = r#"
+WITHDRAWN = "state='withdrawn',withdrawn_by=1"
+# A second clean judgment of ticket 1, and a clean judgment of ticket 2.
+LATER_ROWS = (("later", "1"), ("base", "2"))
+TWO_ROWS = {"first": WITHDRAWN, "second": "state='withdrawn',withdrawn_by=2",
+            "other_ticket": "state='withdrawn',withdrawn_by=3"}
+# Judgment 1 is an exception, judgment 2 already says held, and judgment 3 is clean.
+OTHER_VERDICTS = ({"exception": WITHDRAWN, "held": "state='withdrawn',withdrawn_by=2",
+                   "clean": "state='withdrawn',withdrawn_by=3"},
+                  (("later", "1"), ("latest", "1")), ((1, "exception"), (2, "held")))
+
+
+def record(db, verdict, commit="base", ticket="1"):
+    call(db, "record", {
+        "rule": "rule", "blob": "blob", "scope": "file", "fingerprint": "inputs", "path": "a.rs",
+        "commit": commit, "verdict": verdict, "detail": "", "ticket": ticket, "worker": "worker",
+        "recorded_at": "then", "declared": "rule", "reads": "null", "generation": 0})
+
+
+def judged(findings, later_rows=(), verdicts=()):
+    db = opened(":memory:")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("""INSERT INTO tickets(id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
+        state,branch,checkpoint,created_at,updated_at,proposal,finding_ids)
+        VALUES('1','names','read','names','','.','["a.rs"]','[]','["rule"]','{"rule":"blob"}',
+        'merged','refs/heads/test','tip','then','then','','[]')""")
+    record(db, "clean")
+    for commit, ticket in later_rows:
+        record(db, "clean", commit, ticket)
+    for identity, change in findings.items():
+        db.execute("""INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,
+            rule_blob,ticket,state,proposal,created_at,updated_at)
+            VALUES(?,'rule','a.rs',1,'text','rename','','','blob','reader','unfiled','','then',
+            'then')""", (identity,))
+        if change:
+            db.execute(f"UPDATE held_findings SET {change} WHERE finding_id=?", (identity,))
+    for judgment, verdict in verdicts:
+        db.execute("UPDATE judgments SET verdict=? WHERE id=?", (verdict, judgment))
+    return db
+
+
+def rows(db):
+    findings = dict(db.execute("SELECT finding_id,state FROM held_findings"))
+    return {"findings": findings,
+            "judgments": db.execute("SELECT id,verdict FROM judgments").fetchall(),
+            "named": db.execute("SELECT finding_ids FROM held_cell_corrections").fetchall()}
+
+
+def corrected(sent, findings, judgment=1, later_rows=(), verdicts=()):
+    db = judged(findings, later_rows, verdicts)
+    before = db.total_changes, rows(db)
+    decision = call(db, "decide-record-correctable", ["1", "rule", "a.rs", sent])
+    unchanged = before == (db.total_changes, rows(db))
+    if "result" in decision:
+        call(db, "correct", {"judgment": judgment, "ticket": "1", "rule": "rule", "path": "a.rs",
+                             "identities": json.dumps(sent), "now": "now"})
+    return {"decision": decision, "unchanged": unchanged, **rows(db)}
+
+
+def recorded(verdict):
+    db = judged({"closed": WITHDRAWN})
+    record(db, verdict)
+    return rows(db)
+
+
+def recorded_at_a_new_commit():
+    db = judged(TWO_ROWS, LATER_ROWS)
+    record(db, "held", "newest")
+    return rows(db)
+
+
+def recorded_again():
+    db = judged(*OTHER_VERDICTS)
+    record(db, "held", "later")
+    return rows(db)
+
+
+def recorded_outside(commit):
+    db = judged({"earlier": "state='withdrawn',withdrawn_by=2",
+                 "changed": "state='withdrawn',withdrawn_by=3"},
+                (("base", "outside"), ("later", "outside")))
+    record(db, "held", commit, "outside")
+    return rows(db)["findings"]
+
+
+print(json.dumps({
+    "only": corrected([], {"closed": WITHDRAWN}),
+    "one_of_two": corrected(["open"], {
+        "open": "", "closed": WITHDRAWN, "equal": WITHDRAWN + ",duplicate_of='open'"}),
+    "without_finding": corrected([], {}),
+    "recorded_held": recorded("held"),
+    "recorded_clean": recorded("clean"),
+    "two_rows": corrected([], TWO_ROWS, 2, LATER_ROWS),
+    "two_rows_and_open": corrected(["open"], {"open": "", **TWO_ROWS}, 2, LATER_ROWS),
+    "recorded_at_a_new_commit": recorded_at_a_new_commit(),
+    "other_verdicts": corrected([], OTHER_VERDICTS[0], 3, *OTHER_VERDICTS[1:]),
+    "recorded_again": recorded_again(),
+    "outside": [recorded_outside("later"), recorded_outside("newest")],
+}))
+"#;
+
+fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
+    let cells = run_script(root, library, HELD_JUDGMENTS)?;
+    let held = json!([[1, "held"]]);
+    let clean = json!([[1, "clean"]]);
+    assert_eq!(
+        cells["only"],
+        json!({"decision":{"result":["closed"]},"unchanged":true,"judgments":held,
+            "findings":{"closed":"unfiled"},"named":[["[\"closed\"]"]]})
+    );
+    assert_eq!(
+        cells["one_of_two"],
+        json!({"decision":{"result":["open","closed"]},"unchanged":true,"judgments":held,
+            "findings":{"open":"unfiled","closed":"unfiled","equal":"withdrawn"},
+            "named":[["[\"open\", \"closed\"]"]]})
+    );
+    let refusal = "1: rule a.rs: cannot correct clean to held without open held rows";
+    assert_eq!(
+        cells["without_finding"],
+        json!({"decision":{"refused":refusal},"unchanged":true,"judgments":clean,
+            "findings":{},"named":[]})
+    );
+    assert_eq!(
+        cells["recorded_held"],
+        json!({"judgments":held,"findings":{"closed":"unfiled"},"named":[]})
+    );
+    assert_eq!(
+        cells["recorded_clean"],
+        json!({"judgments":clean,"findings":{"closed":"withdrawn"},"named":[]})
+    );
+    // Ticket 1 opens what each of its clean rows withdrew. Ticket 2 keeps its own.
+    let corrected = json!([[1, "clean"], [2, "held"], [3, "clean"]]);
+    assert_eq!(
+        cells["two_rows"],
+        json!({"decision":{"result":["first","second"]},"unchanged":true,"judgments":corrected,
+            "findings":{"first":"unfiled","second":"unfiled","other_ticket":"withdrawn"},
+            "named":[["[\"first\", \"second\"]"]]})
+    );
+    assert_eq!(
+        cells["two_rows_and_open"],
+        json!({"decision":{"result":["open","first","second"]},"unchanged":true,
+            "judgments":corrected,"findings":{"open":"unfiled","first":"unfiled",
+                "second":"unfiled","other_ticket":"withdrawn"},
+            "named":[["[\"open\", \"first\", \"second\"]"]]})
+    );
+    assert_eq!(
+        cells["recorded_at_a_new_commit"],
+        json!({"judgments":[[1,"clean"],[2,"clean"],[3,"clean"],[4,"held"]],"named":[],
+            "findings":{"first":"unfiled","second":"unfiled","other_ticket":"withdrawn"}})
+    );
+    // An exception stays correct, and only the restore opens what an earlier held row withdrew.
+    let findings = json!({"exception":"withdrawn","held":"withdrawn","clean":"unfiled"});
+    assert_eq!(
+        cells["other_verdicts"],
+        json!({"decision":{"result":["clean"]},"unchanged":true,"findings":findings,
+            "judgments":[[1,"exception"],[2,"held"],[3,"held"]],"named":[["[\"clean\"]"]]})
+    );
+    assert_eq!(
+        cells["recorded_again"],
+        json!({"findings":findings,"judgments":[[1,"exception"],[2,"held"],[3,"clean"]],
+            "named":[]})
+    );
+    // Unrelated judgments share the ticket name "outside", so only the changed row counts.
+    assert_eq!(
+        cells["outside"],
+        json!([{"earlier":"withdrawn","changed":"unfiled"},
+            {"earlier":"withdrawn","changed":"withdrawn"}])
     );
     Ok(())
 }
@@ -276,422 +457,6 @@ fn ticket_extension_clippy() -> TestResult<()> {
     Ok(())
 }
 
-const HOST_PROOF: &str = r#"
-"""Verify the ticket writer with the real selection transaction and ledger schema."""
-
-from __future__ import annotations
-
-from collections.abc import Generator
-from contextlib import closing, contextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
-import hashlib
-import json
-from pathlib import Path
-import os
-import subprocess
-import resource
-import signal
-import sqlite3
-import sys
-import unittest
-from unittest import mock
-
-root = Path(__file__).resolve().parent
-if sys.argv[1] == "--prepare":
-    checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude")).resolve()
-    if checkout == (Path.home() / ".claude").resolve():
-        checkout = root / "python"
-        subprocess.run(["git", "clone", "--quiet", "--shared", "--single-branch", "--no-tags",
-                        "--config", "core.hooksPath=/dev/null", "--config", "maintenance.auto=false",
-                        "--", Path.home() / ".claude", checkout], check=True)
-    os.chdir(checkout)
-    os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root))
-    launcher = str(checkout / "scripts/lib/py")
-    # The fixture can start child processes. Keep their output in the private directory.
-    with (root / "proof.log").open("w+b") as log:
-        result = subprocess.run([launcher, __file__, *sys.argv[2:]], stdout=log, stderr=subprocess.STDOUT)
-        log.seek(0)
-        sys.stderr.buffer.write(log.read())
-    sys.exit(result.returncode)
-
-from scripts.production import staff
-from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, unit_files
-from scripts.style import rules
-from scripts.style.style_plan_test_support import PYTHON_LAUNCHER, REAL_RUN, StylePlanFixture
-
-
-def load_ticket_extension(connection: sqlite3.Connection, extension: Path) -> None:
-    connection.enable_load_extension(True)
-    try:
-        connection.load_extension(str(extension), entrypoint="sqlite3_styleticket_init")
-    finally:
-        connection.enable_load_extension(False)
-
-
-@dataclass(frozen=True)
-class ProposalTicketDraft:
-    reserved_id: str
-    finding_id: str
-    unit: str
-    crate_path: str
-    rule_blob: str
-    rule_path: Path
-
-    def add(self, connection: sqlite3.Connection) -> None:
-        rule, path, proposal = connection.execute(
-            "SELECT rule,path,proposal FROM held_findings WHERE finding_id=?", (self.finding_id,)
-        ).fetchone()
-        draft = dict(id=self.reserved_id, unit=self.unit, member=self.crate_path, family="names",
-                     kind="proposal", rule="", proposal=proposal, decisions=[proposal],
-                     files=json.dumps([path]), rules=json.dumps([rule]), sites="[]", cells="[]",
-                     finding_ids=json.dumps([self.finding_id]), recorded_at=datetime.now(UTC).isoformat(),
-                     pins=[dict(rule=rule, blob=self.rule_blob, text=list(self.rule_path.read_bytes()))],
-                     rule_blobs=json.dumps({rule: self.rule_blob}))
-        reply, = connection.execute("SELECT style_ticket_write('add',?)", (json.dumps(draft),)).fetchone()
-        assert json.loads(reply)["status"] == "queued", reply
-
-
-
-@dataclass(frozen=True)
-class ProposalTicketRows:
-    tickets: list[tuple[object, ...]]
-    proposals: list[tuple[object, ...]]
-    findings: list[tuple[object, ...]]
-    pins: list[tuple[object, ...]]
-
-
-def ticket_rows(connection: sqlite3.Connection) -> ProposalTicketRows:
-    return ProposalTicketRows(
-        connection.execute("SELECT * FROM tickets ORDER BY id").fetchall(),
-        connection.execute("SELECT * FROM ticket_proposals ORDER BY ticket,proposal").fetchall(),
-        connection.execute("SELECT * FROM held_findings ORDER BY finding_id").fetchall(),
-        connection.execute("SELECT * FROM rule_texts ORDER BY blob").fetchall(),
-    )
-
-
-def counter(connection: sqlite3.Connection) -> int:
-    return connection.execute("SELECT value FROM ticket_counter WHERE id=1").fetchone()[0]
-
-
-def competing_write(database: Path) -> None:
-    with closing(sqlite3.connect(database, timeout=0)) as writer:
-        writer.execute("BEGIN IMMEDIATE")
-        writer.rollback()
-
-
-def crash_after_insert(extension: Path, repo: Path, earlier_issue: Path, draft: ProposalTicketDraft) -> None:
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    with style_ledger.open_ledger(repo) as ledger:
-        connection = ledger._connection
-        load_ticket_extension(connection, extension)
-        context = style_next_adapter.EffectContext(ledger, repo)
-        with ledger.selection_write():
-            style_next_adapter.apply_effects(context, [
-                {"kind": "advance_ticket_counter", "value": int(draft.reserved_id)},
-                {"kind": "close", "issue": str(earlier_issue), "reason": "Earlier external effect"},
-            ])
-            with ledger.selection_effect():
-                draft.add(connection)
-                claim = connection.execute(
-                    "SELECT build_ticket FROM held_findings WHERE finding_id=?", (draft.finding_id,),
-                ).fetchone()
-                if claim != (draft.reserved_id,) or counter(connection) != int(draft.reserved_id):
-                    raise AssertionError(f"Expected both uncommitted effects, found claim {claim}")
-                try:
-                    competing_write(ledger.database)
-                except sqlite3.OperationalError as locked:
-                    if locked.sqlite_errorcode != sqlite3.SQLITE_BUSY:
-                        raise
-                else:
-                    raise AssertionError("The second connection acquired the write lock")
-                print("Child sees the reserved ID and the claim before abort. The second writer is busy.", flush=True)
-                os.abort()
-                raise AssertionError("The native abort returned")
-
-
-class SharedConnectionTests(StylePlanFixture):
-    extension: Path
-
-    def prepare_draft(self, ledger: style_ledger.Ledger) -> tuple[ProposalTicketDraft, style_ledger.HeldFinding, Path]:
-        rule = self.rule("prototype")
-        self.sync()
-        issue = self.held_proposal(rule, self.sources[0])
-        self.proposals_field(issue.parent)
-        finding, = ledger.held_findings(style_ledger.AllHeldFindings())
-        definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == rule)
-        owner = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
-        return ProposalTicketDraft(str(counter(ledger._connection) + 1), finding.finding_id,
-                                   str(owner.staff_id), "crates/alpha", definition.blob, definition.path), finding, issue
-
-    def publish(self, ledger: style_ledger.Ledger, draft: ProposalTicketDraft, finding: style_ledger.HeldFinding,
-                issue: Path, expected_pin: str) -> style_plan.NextPhase:
-        config = style_config.config_for_unit("names", staff.snapshot())
-        owner = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
-        observed = style_next_adapter.live_observation(self.repo, ledger, config.route.branch_point, owner.branch)
-        refill = style_plan.RustRefill(ledger, owner, config, self.doc, self.plan, self.repo,
-                                     self.plan.read_text(), frozenset(), 1)
-        reads: list[style_next_adapter.DecisionInput] = []
-        style_plan._refill_decisions(style_config.proposals_folder(self.doc), ledger.unit_name(draft.unit), reads=reads)
-        self.assertIn(issue, [decision.path for decision in reads])
-        reply = {
-            "status": "selected",
-            "decisions_read": [
-                {"path": str(decision.path), "store": None if decision.store is None else str(decision.store),
-                 "production": None if decision.production is None else str(decision.production),
-                 "source": decision.source, "sha256": hashlib.sha256(decision.path.read_bytes()).hexdigest()}
-                for decision in reads
-            ],
-            "ticket": {"id": draft.reserved_id, "phase": {
-                "rule_texts": [{"rule": finding.rule, "blob": expected_pin}],
-                "read_windows": {}, "proposal_cells": [{"rule": finding.rule, "path": finding.path}],
-                "held_findings": [{"finding_id": finding.finding_id, "path": finding.path, "line": finding.line}],
-                "waived_findings": [], "finding_needs": {}, "crate_targets": "library", "review_scope": "production",
-            }},
-            "effects": [
-                {"kind": "advance_ticket_counter", "value": int(draft.reserved_id)},
-                {"kind": "ticket_add", "row": {
-                    "id": draft.reserved_id, "unit": draft.unit, "kind": "proposal", "family": "names",
-                    "crate": draft.crate_path, "files": [finding.path], "rules": [finding.rule], "rule": "",
-                    "sites": [], "cells": [], "proposal": str(issue), "finding_ids": [finding.finding_id],
-                    "rule_blobs": {finding.rule: expected_pin},
-                }},
-                {"kind": "ticket_assign", "ticket": draft.reserved_id, "branch": owner.branch},
-            ],
-        }
-        # The move of the proposals to the List adds this argument.
-        proposals = (style_plan.live_proposals(),) if hasattr(style_plan, "live_proposals") else ()
-        with mock.patch.object(ledger, "ticket_add", side_effect=lambda *_args, **_kwargs: draft.add(ledger._connection)):
-            return style_plan._publish_rust_reply(refill, reply, observed, *proposals)
-
-    def assert_writer_busy(self, database: Path) -> None:
-        with self.assertRaises(sqlite3.OperationalError) as locked:
-            competing_write(database)
-        self.assertEqual(locked.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
-
-    def test_pin_refusal_rolls_back_only_the_add(self) -> None:
-        ledger = self.ledger()
-        draft, finding, issue = self.prepare_draft(ledger)
-        connection = ledger._connection
-        load_ticket_extension(connection, self.extension)
-        self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone(), ("delete",))
-        self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone(), (1,))
-        before = ticket_rows(connection)
-        plan_before = self.plan.read_bytes()
-        revision_before = ledger.selection_revision()
-        pin_texts = ledger.pinned_rule_texts
-        check_current = style_next_adapter.check_current
-        effect = ledger.selection_effect
-        stages: list[str] = []
-
-        def confirm_lock(stage: str) -> None:
-            self.assert_writer_busy(ledger.database)
-            stages.append(stage)
-
-        def check_observation(expected: style_next_adapter.Observation, live: style_next_adapter.Observation) -> None:
-            check_current(expected, live)
-            confirm_lock("observation")
-
-        def probe_claim() -> None:
-            confirm_lock("native claim")
-
-        def read_pins(identity: str) -> tuple[style_ledger.PinnedRuleText, ...]:
-            confirm_lock("pin check")
-            self.assertEqual(ledger.ticket_proposals(identity), (issue,))
-            claimed, = ledger.named_held([finding.finding_id])
-            self.assertEqual(claimed.build_ticket, style_ledger.BuildTicket(identity))
-            return pin_texts(identity)
-
-        @contextmanager
-        def check_rollback() -> Generator[None]:
-            try:
-                with effect():
-                    yield
-            except style_next_adapter.StaleSelection:
-                confirm_lock("after savepoint rollback")
-                self.assertEqual(ticket_rows(connection), before)
-                self.assertEqual(counter(connection), int(draft.reserved_id))
-                raise
-
-        connection.create_function("probe_claim", 0, probe_claim)
-        connection.execute(
-            "CREATE TEMP TRIGGER probe_claim AFTER UPDATE OF build_ticket ON held_findings "
-            "BEGIN SELECT probe_claim(); END"
-        )
-        with (mock.patch.object(style_next_adapter, "check_current", side_effect=check_observation),
-              mock.patch.object(ledger, "selection_effect", side_effect=check_rollback),
-              mock.patch.object(ledger, "pinned_rule_texts", side_effect=read_pins),
-              self.assertRaisesRegex(style_next_adapter.StaleSelection, "pinned")):
-            self.publish(ledger, draft, finding, issue, "0" * 40)
-
-        self.assertEqual(stages, ["observation", "native claim", "pin check", "after savepoint rollback"])
-        competing_write(ledger.database)
-        with closing(sqlite3.connect(ledger.database)) as reopened:
-            self.assertEqual(counter(reopened), int(draft.reserved_id))
-            self.assertEqual(ticket_rows(reopened), before)
-            self.assertNotEqual(reopened.execute("SELECT revision FROM ledger_revision").fetchone()[0], revision_before)
-        self.assertEqual(self.plan.read_bytes(), plan_before)
-        self.assertEqual(tuple(self.plan.parent.parent.glob("rules/**/*")), ())
-
-    def test_native_abort_releases_lock_and_restart_reuses_id(self) -> None:
-        ledger = self.ledger()
-        draft, finding, issue = self.prepare_draft(ledger)
-        connection = ledger._connection
-        before = ticket_rows(connection)
-        revision_before = ledger.selection_revision()
-        plan_before = self.plan.read_bytes()
-        earlier_issue = self.root / "earlier-proposal.md"
-        earlier_issue.write_text("---\nstatus: open\n---\n")
-        result = REAL_RUN(
-            [PYTHON_LAUNCHER, str(Path(__file__).resolve()), str(self.extension), "--crash",
-             str(self.repo), str(earlier_issue), draft.reserved_id, draft.finding_id,
-             draft.unit, draft.crate_path, draft.rule_blob, str(draft.rule_path)],
-            capture_output=True, text=True, check=False, timeout=30,
-        )
-        self.assertEqual(result.returncode, -signal.SIGABRT, result.stdout + result.stderr)
-        self.assertIn("The second writer is busy.", result.stdout)
-        self.assertIn("status: closed\n", earlier_issue.read_text())
-        self.assertEqual(self.plan.read_bytes(), plan_before)
-        self.assertEqual(tuple(self.plan.parent.parent.glob("rules/**/*")), ())
-        competing_write(ledger.database)
-        restarted = self.ledger()
-        self.assertEqual(counter(restarted._connection), int(draft.reserved_id) - 1)
-        self.assertEqual(ticket_rows(restarted._connection), before)
-        self.assertEqual(restarted.selection_revision(), revision_before)
-        self.assertEqual(restarted._connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-        load_ticket_extension(restarted._connection, self.extension)
-        self.assertEqual(self.publish(restarted, draft, finding, issue, draft.rule_blob),
-                         style_plan.PhaseWritten(draft.reserved_id))
-        self.assertNotEqual(self.plan.read_bytes(), plan_before)
-        self.assertTrue(tuple(self.plan.parent.parent.glob("rules/**/*")))
-        self.assertEqual(restarted.ticket_get(draft.reserved_id)["state"], "assigned")
-        self.assertEqual(restarted.ticket_proposals(draft.reserved_id), (issue,))
-        claimed, = restarted.named_held([finding.finding_id])
-        self.assertEqual(claimed.build_ticket, style_ledger.BuildTicket(draft.reserved_id))
-        self.assertEqual(counter(restarted._connection), int(draft.reserved_id))
-        self.assertIn("status: closed\n", earlier_issue.read_text())
-
-
-def check_ledger():
-    library, ledger, draft = sys.argv[1:]
-    db = sqlite3.connect(ledger)
-    db.enable_load_extension(True)
-    try:
-        db.load_extension(library, entrypoint="sqlite3_styleticket_init")
-    finally:
-        db.enable_load_extension(False)
-
-    def write(action, request):
-        return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
-
-    assert db.execute("SELECT style_ticket_protocol()").fetchone() == (4,)
-    assert write("decide-reservation-base", json.dumps(["", "", "saved"])) == {
-        "result": {"candidates": ["saved"], "required": "HEAD"}}
-
-    try:
-        write("reserve-id", "{}")
-    except sqlite3.OperationalError as error:
-        assert "write transaction" in str(error), error
-    else:
-        raise AssertionError("The extension accepted a write outside the caller's transaction")
-    db.execute("BEGIN IMMEDIATE")
-    def refused(action, request, reason):
-        before = tuple(db.iterdump())
-        try:
-            write(action, json.dumps(request))
-        except sqlite3.Error as error:
-            assert reason in str(error), error
-        else:
-            raise AssertionError((action, request))
-        assert tuple(db.iterdump()) == before
-
-    cell = dict(path="a.rs", tier="C", family=None, state="open", **{"crate": "alpha"})
-    entry = dict(cell=cell, pin="", judgment="", blob=None)
-    refused("save-history", ["store", "tip", ["ancestor"], "catalog", 7,
-            [dict(entry, scope="file", ids=[], verdict="")]], "missing field `rule`")
-    refused("lookup-lint", ["catalog", "store", 7, [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
-    proof = [{"mark_built_at_merge": {"names": ["absent"], "merge": "tip"}}]
-    db.execute("SAVEPOINT proof_errors")
-    db.execute("ALTER TABLE ledger_revision ADD COLUMN id INTEGER DEFAULT 1")
-    db.execute("CREATE TABLE sync(id INTEGER, tip TEXT)")
-    db.execute("INSERT INTO sync VALUES(1,'tip')")
-    assert write("decide-build-inputs", json.dumps(proof)) == {"result": {"status": "full_proof"}}
-    refused("decide-build-inputs", [{"mark_built_at_merge": {"merge": "tip"}}], "missing field")
-    db.execute("DROP TABLE sync")
-    refused("decide-build-inputs", proof, "no such table")
-    db.execute("ROLLBACK TO proof_errors")
-    db.execute("RELEASE proof_errors")
-    empty = dict(revision=0, recorded_at="now", effects=[])
-    assert write("build-change", json.dumps(empty)) == {"status": "applied"}
-    refused("build-change", dict(empty, revision=1), "ledger changed during verification")
-    refused("build-change", dict(empty, revision=1, effects=[{"recheck": []}]), "ledger changed during verification")
-    db.execute("UPDATE schema_version SET version=53")
-    refused("build-change", empty, "ticket writes require ledger schema 54")
-    db.execute("UPDATE schema_version SET version=54")
-    assert write("reserve-id", "{}")["id"] == "1"
-    db.execute("SAVEPOINT add_ticket")
-    assert write("add", draft)["status"] == "queued"
-    assert write("add", draft)["status"] == "matching"
-    assert db.execute("SELECT build_ticket FROM held_findings").fetchone() == ("1",)
-    candidate = dict(ticket="1", unit="names", path="a.rs", line=1, idea="test", now="now")
-    write("candidate", json.dumps(candidate))
-    write("candidate", json.dumps(candidate))
-    assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
-    listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
-    write("listed-sites", json.dumps(listing))
-    assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
-    paths = [(path, path, True) for path in ("src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs")]
-    sites = write("decide-record-site-paths", json.dumps([paths, ["src/generated"], ["src"], "."]))
-    assert sites == {"result": ["src", None, None, "src"]}
-    catalog = [["listed", "B", "partial"], ["module", "D", ""]]
-    names = ["module", "listed#uncovered", "listed"]
-    assert write("decide-record-rules", json.dumps([names, catalog])) == {"result": [[1, "D"], [0, "C"], [0, "B"]]}
-    metadata = [["file", ".", True], ["module", ".", False]]
-    components = write("decide-record-components", json.dumps([names + ["missing"], catalog, metadata]))
-    assert components == {"result": [True, [["module", "D", "module", ".", False],
-                                           ["listed#uncovered", "C", "file", ".", False],
-                                           ["listed", "B", "file", ".", True]]]}
-    for declared, path, expected in (("file", "src/a.rs", "module"), ("file", "src", "crate"),
-                                     ("manifest", "src/a.rs", "manifest"), ("file", "src/a.txt", "file")):
-        scope = write("decide-record-deletion-scope", json.dumps(["D", declared, path, ["src"]]))
-        assert scope == {"result": expected}
-    other = sqlite3.connect(ledger, timeout=0)
-    try:
-        other.execute("BEGIN IMMEDIATE")
-    except sqlite3.OperationalError as error:
-        assert error.sqlite_errorcode == sqlite3.SQLITE_BUSY
-    else:
-        raise AssertionError("A second writer acquired the write lock")
-    db.execute("ROLLBACK TO add_ticket")
-    db.execute("RELEASE add_ticket")
-    db.commit()
-    assert other.execute("SELECT value FROM ticket_counter").fetchone() == (1,)
-    assert other.execute("SELECT revision FROM ledger_revision").fetchone() == (0,)
-    assert other.execute("SELECT build_ticket FROM held_findings").fetchone() == ("",)
-    for table in ("tickets", "ticket_proposals", "ticket_batch_owners", "rule_texts"):
-        assert not other.execute("SELECT * FROM " + table).fetchall(), table
-    for table in ("rule_candidates", "listed_rules", "listed_sites"):
-        assert not other.execute("SELECT * FROM " + table).fetchall(), table
-    other.close()
-    db.close()
-
-
-if __name__ == "__main__":
-    if "--crash" not in sys.argv:
-        check_ledger()
-        del sys.argv[2:]
-    extension = Path(sys.argv.pop(1)).resolve(strict=True)
-    if sys.argv[1:2] == ["--crash"]:
-        _, _, repo, earlier, ticket, finding_id, unit, crate_path, blob, path = sys.argv
-        crash_after_insert(extension, Path(repo), Path(earlier),
-                           ProposalTicketDraft(ticket, finding_id, unit, crate_path, blob, Path(path)))
-    else:
-        print(f"Python {sys.version.split()[0]} at {sys.executable}, SQLite {sqlite3.sqlite_version}", flush=True)
-        SharedConnectionTests.extension = extension
-        unittest.main()
-
-"#;
-
 fn assignment(branch: &str) -> Value {
     json!({
         "id":"1", "branch":branch, "tip":"", "recorded_at":"now",
@@ -705,8 +470,7 @@ fn assignment(branch: &str) -> Value {
 fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()> {
     let root = fixture_tempdir("ticket-assignment-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
     ledger.execute_batch(
         "INSERT INTO blocked_finding_needs VALUES('finding','src/other.rs');
@@ -778,8 +542,7 @@ fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()>
 fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     let root = fixture_tempdir("ticket-race-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let _ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
@@ -819,16 +582,53 @@ fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     Ok(())
 }
 
+/// The ticket that holds a finding again.
+const READER: &str = "2";
+
+const HOLD_COLUMNS: &str = "
+    ALTER TABLE held_findings ADD COLUMN moved_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN anchor_commit TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 1;
+    ALTER TABLE held_findings ADD COLUMN text TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_line INTEGER DEFAULT 0;
+    ALTER TABLE held_findings ADD COLUMN followed_at TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_commit TEXT DEFAULT '';
+";
+
+/// The columns and tables that record why a finding is withdrawn.
+const WITHDRAWAL_RECORDS: &str = "
+    ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
+    ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
+    CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
+    CREATE TABLE fold_withdrawals(finding_id TEXT PRIMARY KEY,unfolded_at TEXT NOT NULL);
+";
+
+/// Hold a stored finding again for the ticket `READER` at the current revision.
+fn take_over(database: &Path, identity: &str, anchor: &str) -> TestResult<Output> {
+    let revision: i64 = Connection::open(database)?.query_row(
+        "SELECT revision FROM ledger_revision",
+        [],
+        |row| row.get(0),
+    )?;
+    let request = json!({
+        "revision": revision, "identity": identity, "ticket": READER, "anchor": anchor,
+        "path": "src/lib.rs", "line": 5, "text": "", "recorded_at": "now",
+        "change": "take_over"
+    });
+    call(database, "hold", &request)
+}
+
 fn edit_fixture(database: &Path) -> TestResult<Connection> {
-    let db = Connection::open(database)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(database, SCHEMA)?;
     successful(&call(database, "add", &draft())?)?;
     successful(&call(database, "assign", &assignment("refs/heads/test"))?)?;
     db.execute_batch(r#"
         CREATE TABLE ticket_yields(ticket,path,recorded_at,PRIMARY KEY(ticket,path));
         CREATE TABLE ticket_finding_yields(ticket,finding_id,reason,recorded_at,PRIMARY KEY(ticket,finding_id));
         CREATE TABLE ticket_widened_paths(ticket,path,reason,widened_by,widened_at,PRIMARY KEY(ticket,path));
-        CREATE TABLE judgments(ticket,path);
+        CREATE TABLE judgments(id INTEGER PRIMARY KEY,ticket,rule,path,verdict);
         CREATE TABLE bulk_refusals(finding_id,ticket,reason,at,PRIMARY KEY(finding_id,ticket));
         CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
         ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
@@ -838,6 +638,7 @@ fn edit_fixture(database: &Path) -> TestResult<Connection> {
         UPDATE tickets SET finding_ids='["finding","b","c","d"]', rules='["rule","other"]',
             rule_blobs='{"rule":"one","other":"two"}';
     "#)?;
+    db.execute_batch(WITHDRAWAL_RECORDS)?;
     Ok(db)
 }
 
@@ -885,6 +686,34 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
 }
 
 #[test]
+fn ticket_edit_refuses_an_old_revision_without_writes() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-revision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
+        "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["z"]}}));
+    request["revision"] = json!(0);
+    // SQLite changes this value when another connection commits a write.
+    let data_version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = data_version()?;
+    let refused = call(&path, "yield-findings", &request)?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("1: ledger changed before edit"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(data_version()?, before);
+    request["revision"] = json!(1);
+    assert_eq!(
+        successful(&call(&path, "yield-findings", &request)?)?["status"],
+        "applied"
+    );
+    assert_ne!(data_version()?, before);
+    Ok(())
+}
+
+#[test]
 fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
     let root = fixture_tempdir("ticket-widen-");
     let path = root.path().join("db");
@@ -914,7 +743,7 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     let root = fixture_tempdir("ticket-refuse-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
-    db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
+    db.execute_batch("INSERT INTO judgments(ticket,path) VALUES('1','b.rs');")?;
     let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
     successful(&call(&path, "yield-path", &request)?)?;
     let remaining: String = db.query_row("SELECT finding_ids FROM tickets", [], |r| r.get(0))?;
@@ -933,12 +762,121 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     }
     let rows:(i64,i64,String)=db.query_row("SELECT (SELECT count(*) FROM judgments),(SELECT count(*) FROM held_findings WHERE build_ticket='1'),(SELECT group_concat(finding_id) FROM (SELECT finding_id FROM bulk_refusals ORDER BY finding_id))",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     assert_eq!(rows, (0, 1, "c,finding".into()));
+    // A decision goes with its last finding, and the ticket gets a new primary decision.
+    let decisions: (String, String) = db.query_row(
+        "SELECT proposal,(SELECT group_concat(proposal) FROM ticket_proposals) FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(decisions, ("other.md".into(), "other.md".into()));
+    Ok(())
+}
+
+#[test]
+fn path_yield_drops_a_decision_without_findings() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-decision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let request = edit(&json!({"action":"yield-path","path":"d.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let kept: (String, String, String) = db.query_row(
+        "SELECT rules,rule_blobs,(SELECT group_concat(proposal) FROM ticket_proposals)
+         FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(
+        kept,
+        (
+            r#"["rule"]"#.into(),
+            r#"{"rule": "one"}"#.into(),
+            "proposal.md".into()
+        )
+    );
+    // The refusal checks each decision that the ticket still lists.
+    let refusal = edit(
+        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"}],
+        "decision_rules":{"proposal.md":"rule"}}),
+    );
+    successful(&call(&path, "refuse", &refusal)?)?;
+    Ok(())
+}
+
+#[test]
+fn path_yield_that_keeps_only_waived_findings_names_the_drop_command() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-waived-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("UPDATE held_findings SET state='waived' WHERE finding_id!='b'")?;
+    let request = json!({"operation":"yield_path","id":"1","path":"b.rs"});
+    let output = call(&path, "yield-path", &request)?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "1: b.rs holds every finding the ticket has left; drop the ticket with style_ledger.py ticket drop"
+    );
+    Ok(())
+}
+
+#[test]
+fn path_yield_keeps_each_finding_and_its_fold() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-fold-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        r#"
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        UPDATE tickets SET kind='read',files='["a_tests.rs"]',finding_ids='[]';
+        INSERT INTO judgments(ticket,path) VALUES('1','a_tests.rs');
+        INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,ticket,duplicate_of)
+        VALUES('fold','rule','a_tests.rs','unfiled','','','old','1',''),
+        ('earlier-fold','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('own','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('other-ticket','rule','a_tests.rs','withdrawn','','','old','3','fold'),
+        ('other-ticket-filed','rule','a_tests.rs','withdrawn','proposal.md','','old','3','fold'),
+        ('other-ticket-earlier','rule','a_tests.rs','withdrawn','','','old','3','earlier-fold'),
+        ('other-path','rule','moved_tests.rs','withdrawn','','','old','1','fold');
+    "#,
+    )?;
+    let findings = || -> TestResult<Value> {
+        let rows: String = db.query_row(
+            "SELECT json_group_array(json_array(finding_id,state,ticket,duplicate_of,updated_at))
+             FROM (SELECT * FROM held_findings WHERE updated_at='old' OR ticket='2'
+             ORDER BY finding_id)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&rows)?)
+    };
+    let before = findings()?;
+    let request = edit(&json!({"action":"yield-path","path":"a_tests.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    assert_eq!(findings()?, before);
+    let judgments: i64 = db.query_row("SELECT count(*) FROM judgments", [], |r| r.get(0))?;
+    assert_eq!(judgments, 0);
+
+    // The next reader takes over the live finding. A member stays in its fold.
+    successful(&take_over(&path, "fold", "base")?)?;
+    let refused = take_over(&path, "own", "base")?;
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8(refused.stderr)?.trim(),
+        "own: the finding stays withdrawn: it is equal to finding fold"
+    );
+    let mut after = before;
+    let fold = after
+        .as_array_mut()
+        .and_then(|rows| rows.iter_mut().find(|row| row[0] == "fold"))
+        .ok_or("missing the fold")?;
+    fold[2] = json!(READER);
+    fold[4] = json!("now");
+    assert_eq!(findings()?, after);
     Ok(())
 }
 
 fn publication_fixture(path: &Path) -> TestResult<Connection> {
-    let db = Connection::open(path)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(path, SCHEMA)?;
     successful(&call(path, "add", &draft())?)?;
     successful(&call(path, "assign", &assignment("refs/heads/test"))?)?;
     db.execute_batch("
@@ -946,16 +884,134 @@ fn publication_fixture(path: &Path) -> TestResult<Connection> {
         CREATE TABLE ticket_publications(ticket PRIMARY KEY,branch UNIQUE,parent,candidate,index_paths,session_dir,phase);
         ALTER TABLE tickets ADD COLUMN reservation_session_dir TEXT DEFAULT '';
         ALTER TABLE tickets ADD COLUMN reservation_phase TEXT DEFAULT '';
-        ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
-        ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
-        ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
         ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
-        CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
         CREATE TRIGGER publication_revision AFTER INSERT ON ticket_publications BEGIN
             UPDATE ledger_revision SET revision=revision+1;
         END;
     ")?;
+    db.execute_batch(WITHDRAWAL_RECORDS)?;
     Ok(db)
+}
+
+/// Findings that are withdrawn for each recorded reason, also through a fold.
+fn withdrawn_fixture(path: &Path) -> TestResult<Connection> {
+    let db = publication_fixture(path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        "ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
+         CREATE TABLE judgments(id INTEGER PRIMARY KEY,ticket,rule,path,verdict);
+         INSERT INTO judgments VALUES(7,'3','rule','src/lib.rs','exception');
+         INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,
+             withdrawn_by,duplicate_of,declaration_gone_at,ticket) VALUES
+             ('judged','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('judged-no-base','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone','rule','src/lib.rs','withdrawn','','','old',0,'','tip','1'),
+             ('gone-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('gone-same-ticket','rule','src/lib.rs','withdrawn','','','old',0,'','tip','2'),
+             ('missing-fold','rule','src/lib.rs','withdrawn','','','old',0,'removed','','1'),
+             ('missing-fold-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'removed','','1'),
+             ('judged-fold','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone-fold','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('judged-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('gone-fold-member','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'gone-fold','','1'),
+             ('inner-fold','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('inner-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'inner-fold','','1'),
+             ('rule-text-fold','rule','src/lib.rs','withdrawn','','','old',0,'','','1'),
+             ('rule-text-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'rule-text-fold','','1'),
+             ('waived-fold','rule','src/lib.rs','waived','','','old',0,'','','1'),
+             ('waived-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'waived-fold','','1'),
+             ('built-fold','rule','src/lib.rs','built','proposal.md','','old',0,'','','1'),
+             ('built-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'built-fold','','1'),
+             ('exception-member','rule','src/lib.rs','withdrawn','','','old',0,'exception','','1'),
+             ('unfolded-member','rule','src/lib.rs','withdrawn','','','old',0,'unfolded','','1'),
+             ('rule-text','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('duplicate','rule','src/lib.rs','withdrawn','','','old',7,'judged','tip','1'),
+             ('exception','rule','src/lib.rs','withdrawn','proposal.md','','old',7,'','','1'),
+             ('unfolded','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('no-reason','rule','src/lib.rs','withdrawn','','','old',0,'','','1');
+         INSERT INTO rule_body_withdrawals VALUES('rule-text','blob'),('rule-text-fold','blob');
+         INSERT INTO fold_withdrawals VALUES('unfolded','old');",
+    )?;
+    Ok(db)
+}
+
+fn finding_row(db: &Connection, identity: &str) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT json_array(state,ticket,proposal,withdrawn_by,declaration_gone_at,duplicate_of,
+         line,updated_at) FROM held_findings WHERE finding_id=?",
+        [identity],
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn hold_reopens_only_a_finding_without_a_standing_withdrawal() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-hold-again-");
+    let path = root.path().join("db");
+    let db = withdrawn_fixture(&path)?;
+    // A ticket without a base keeps the proved line.
+    for (identity, anchor, line) in [
+        ("judged", "base", 5),
+        ("judged-no-base", "", 1),
+        ("gone", "base", 5),
+        ("gone-filed", "base", 5),
+        ("gone-same-ticket", "base", 5),
+        ("missing-fold", "base", 5),
+        ("missing-fold-filed", "base", 5),
+        ("judged-fold-member", "base", 5),
+        ("gone-fold-member", "base", 5),
+        ("inner-fold-member", "base", 5),
+        ("rule-text-fold-member", "base", 5),
+    ] {
+        assert_eq!(
+            successful(&take_over(&path, identity, anchor)?)?["status"],
+            "applied"
+        );
+        assert_eq!(
+            finding_row(&db, identity)?,
+            json!(["unfiled", "2", "", 0, "", "", line, "now"]).to_string(),
+            "{identity}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hold_refuses_a_finding_that_stays_withdrawn() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-hold-refused-");
+    let path = root.path().join("db");
+    let db = withdrawn_fixture(&path)?;
+    // The duplicate stays withdrawn because its finding is live again.
+    successful(&take_over(&path, "judged", "base")?)?;
+    // Each other withdrawal stands. The refusal names its recorded reason.
+    for (identity, reason) in [
+        ("rule-text", "its rule text changed"),
+        ("rule-text-fold", "its rule text changed"),
+        ("duplicate", "it is equal to finding judged"),
+        ("exception", "judgment 7 closed its decision"),
+        ("unfolded", "its members are separate again"),
+        ("no-reason", "the ledger has no reason for it"),
+        ("waived-fold-member", "it is equal to finding waived-fold"),
+        ("built-fold-member", "it is equal to finding built-fold"),
+        ("exception-member", "it is equal to finding exception"),
+        ("unfolded-member", "it is equal to finding unfolded"),
+    ] {
+        let before = finding_row(&db, identity)?;
+        let refused = take_over(&path, identity, "base")?;
+        assert!(!refused.status.success(), "{identity}");
+        assert_eq!(
+            String::from_utf8(refused.stderr)?.trim(),
+            format!("{identity}: the finding stays withdrawn: {reason}")
+        );
+        assert_eq!(finding_row(&db, identity)?, before, "{identity}");
+    }
+    let unknown = take_over(&path, "missing", "base")?;
+    assert!(!unknown.status.success());
+    assert_eq!(
+        String::from_utf8(unknown.stderr)?.trim(),
+        "missing: unknown held finding"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1051,6 +1107,11 @@ fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     )?;
     assert_eq!(result, ("checkpointed".into(), "filed".into(), "1".into()));
+    // The record goes, so it cannot permit a later withdrawal.
+    let records: i64 = db.query_row("SELECT count(*) FROM rule_body_withdrawals", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(records, 0);
     Ok(())
 }
 
@@ -1263,8 +1324,7 @@ fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResu
 fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestResult<()> {
     let root = fixture_tempdir("recheck-");
     let path = root.path().join("db");
-    let db = Connection::open(&path)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(&path, SCHEMA)?;
     db.execute_batch("CREATE TABLE rename_gate_refusals(ticket,finding_id,reason,PRIMARY KEY(ticket,finding_id));
         CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
         ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
@@ -1379,8 +1439,8 @@ fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
 fn candidate_decisions_preserve_legacy_and_matching_listings() -> TestResult<()> {
     let root = fixture_tempdir("candidate-cache-");
     let path = root.path().join("db");
-    let db = Connection::open(&path)?;
-    db.execute_batch(
+    let db = fixture_ledger(
+        &path,
         "CREATE TABLE listed_rules(rule,rule_blob,tip); CREATE TABLE refill_candidates(catalog);",
     )?;
     let mut current = json!({"commit":"tip","catalog":"rules","pins":[],"regex_tool":"tool"});

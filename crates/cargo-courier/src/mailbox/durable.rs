@@ -18,8 +18,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
 use super::constants::BLOCK_BYTES;
+use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
 use super::constants::TEMPORARY_FOLDER;
 use super::constants::TEMPORARY_SUFFIX;
@@ -27,12 +29,15 @@ use super::constants::TEMPORARY_SUFFIX;
 use super::fixture;
 use super::lock::MailboxLock;
 use crate::constants::PRIVATE_FOLDER_MODE;
+use crate::message::Timestamp;
 
 /// Why a change of the disk is not proved.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DurableError {
     #[error("`{0}` exists and is never replaced")]
     Exists(PathBuf),
+    #[error("`{0}` is a link or a file in the place of a folder")]
+    NoFolder(PathBuf),
     #[error("`{path}` cannot be stored")]
     Io { path: PathBuf, source: Error },
 }
@@ -46,26 +51,50 @@ impl DurableError {
     }
 }
 
+/// Checks that `folder` and each folder between it and `base` is a real folder. A link there leads
+/// a change out of `base`. An absent folder is no error, and `base` itself can be a link.
+pub(crate) fn require_folders(base: &Path, folder: &Path) -> Result<(), DurableError> {
+    if folder == base {
+        return Ok(());
+    }
+    // The path of a lower folder follows a link in the place of a higher one.
+    if let Some(parent) = folder.parent() {
+        require_folders(base, parent)?;
+    }
+    match fs::symlink_metadata(folder) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(DurableError::NoFolder(folder.to_owned())),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(DurableError::at(folder)(error)),
+    }
+}
+
+/// The same as `require_folders` for the folder that holds the name of `path`.
+fn require_parent(base: &Path, path: &Path) -> Result<(), DurableError> {
+    require_folders(base, path.parent().unwrap_or(base))
+}
+
 /// Puts `bytes` in the place of the file `target` of the locked folder. A reader sees the old file
 /// or the new one.
 pub(crate) fn replace(lock: &MailboxLock, target: &str, bytes: &[u8]) -> Result<(), DurableError> {
-    let target = lock.folder().join(target);
-    let temporary = temporary_path(lock.folder(), target.file_name().unwrap_or_default());
-    write_flushed(&temporary, bytes)
+    let folder = lock.folder();
+    let target = folder.join(target);
+    require_parent(folder, &target)?;
+    let temporary = temporary_path(folder, target.file_name().unwrap_or_default());
+    write_flushed(folder, &temporary, bytes)
         .and_then(|()| rename(&temporary, &target))
-        .inspect_err(|_| {
-            // The first error is the cause. The next write of this file replaces what stays.
-            let _ = fs::remove_file(&temporary);
-        })
+        .inspect_err(|_| remove_temporary(folder, &temporary))
 }
 
-/// Moves the flushed file `temporary` to `target` of the locked folder, which must not exist.
+/// Moves the flushed file `temporary` of the locked folder to `target`, which must not exist.
 pub(super) fn publish(
     lock: &MailboxLock,
     temporary: &Path,
     target: &str,
 ) -> Result<(), DurableError> {
     let target = lock.folder().join(target);
+    require_parent(lock.folder(), temporary)?;
+    require_parent(lock.folder(), &target)?;
     if target.try_exists().map_err(DurableError::at(&target))? {
         return Err(DurableError::Exists(target));
     }
@@ -80,6 +109,9 @@ pub(super) fn remove(lock: &MailboxLock, targets: &[String]) -> Result<u64, Dura
         .iter()
         .map(|target| lock.folder().join(target))
         .collect();
+    for target in &targets {
+        require_parent(lock.folder(), target)?;
+    }
     let mut freed = 0_u64;
     for target in &targets {
         match fs::symlink_metadata(target) {
@@ -104,15 +136,34 @@ pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
         .map_err(DurableError::at(path))
 }
 
-pub(super) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
+pub(crate) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
 
-/// Creates `folder` with the folder of its temporary files, so that `replace` can write in it.
-pub(crate) fn create_record_folder(folder: &Path) -> Result<(), DurableError> {
-    create_folder(&folder.join(TEMPORARY_FOLDER))
+/// The time when the age of the file `path` is `keep`. An absent file has none.
+pub(super) fn expiry(path: &Path, keep: Duration) -> Result<Option<Timestamp>, DurableError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        metadata => metadata
+            .and_then(|metadata| metadata.modified())
+            .and_then(|modified| jiff::Timestamp::try_from(modified).map_err(Error::other))
+            .map(|modified| Some(Timestamp::from(modified).plus(keep)))
+            .map_err(DurableError::at(path)),
+    }
+}
+
+/// Creates `folder` below `base` with the folder of its temporary files, so that `replace` can
+/// write in it. `folder` can be `base` itself. A link below `base` is an error.
+pub(crate) fn create_record_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+    create_folder_below(base, &folder.join(TEMPORARY_FOLDER))
+}
+
+/// Creates `folder` below `base` as `create_folder` does. A link between the two is an error.
+pub(crate) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+    require_folders(base, folder)?;
+    create_folder(folder)
 }
 
 /// Creates `folder` and each missing parent for this user only.
-pub(super) fn create_folder(folder: &Path) -> Result<(), DurableError> {
+fn create_folder(folder: &Path) -> Result<(), DurableError> {
     if folder.is_dir() {
         return Ok(());
     }
@@ -135,19 +186,31 @@ pub(super) fn temporary_path(folder: &Path, name: &OsStr) -> PathBuf {
     folder.join(TEMPORARY_FOLDER).join(name)
 }
 
-/// Writes a private file and flushes it. It replaces what an earlier process left at `path`.
-pub(super) fn write_flushed(path: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+/// Writes the private temporary file `path` of `folder` and flushes it. It replaces a file that an
+/// earlier process left there, and a link there is an error.
+pub(super) fn write_flushed(folder: &Path, path: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+    require_parent(folder, path)?;
     OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(PRIVATE_FILE_MODE)
+        .custom_flags(NO_FOLLOW)
         .open(path)
         .and_then(|mut file| {
             file.write_all(bytes)?;
             flush(&file)
         })
         .map_err(DurableError::at(path))
+}
+
+/// Removes the temporary file `path` of `folder`, or the link in its place. The next write replaces
+/// a file that stays, and the cleanup removes it later.
+pub(super) fn remove_temporary(folder: &Path, path: &Path) {
+    if require_parent(folder, path).is_ok() {
+        // The caller has the first error, which is the cause.
+        let _ = fs::remove_file(path);
+    }
 }
 
 fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {

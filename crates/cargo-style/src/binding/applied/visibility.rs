@@ -61,12 +61,7 @@ impl BindingScan {
         }
         let mut locals = BTreeMap::<usize, Vec<BindingScope>>::new();
         occurrences.iter().all(|&index| {
-            if scan::contains(&target.ranges, index)
-                || self
-                    .macros
-                    .iter()
-                    .any(|&(start, end)| (start..end).contains(&index))
-            {
+            if scan::contains(&target.ranges, index) || self.in_macro(index) {
                 return false;
             }
             let owners = presence::owners(items, index);

@@ -1,0 +1,551 @@
+[
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "c14c08ca9b961821f3672bd1efd38ec69c1a57a4",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/allows.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/allows.rs",
+          "line": 1,
+          "site_id": "35b0f59229af43aa2fb76648b29cdbe5359cc592dc83d46a93e92e19ac918af1",
+          "text": "#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 5,
+          "site_id": "c00878c9e42bd15d856b42b23e467d544eb81c01106b72830ed4c76f3052a7f6",
+          "text": "#[allow("
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 14,
+          "site_id": "a1688d550dd175d432f37c79f58f0731d378480a2e612313fb72219e9280bad1",
+          "text": "#[allow(clippy::unwrap_used, clippy::expect_used)]"
+        },
+        {
+          "file": "src/include.rs",
+          "line": 1,
+          "site_id": "67bd52a7efe33044acf32efc10ff3ba9c19b649c13d76f70f06607995bb4a880",
+          "text": "#[allow(clippy::expect_used)]"
+        },
+        {
+          "file": "src/macro.rs",
+          "line": 2,
+          "site_id": "b4761672e16e6ceaf49215cb5fdc8ed1cbdd9696f5e06493e7fa969a7210cbee",
+          "text": "#[allow(clippy::unwrap_used)]"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "global:rust/allows.md",
+    "rule": "global:rust/allows.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "bb359a51e0275726c0e4a83cbb2152be410537f9",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/test-allows.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/allows.rs",
+          "line": 1,
+          "site_id": "1bac27e690fa02da60a9cedcaeae8c6a6645a8af109ac9d2dfa16a8fbc415139",
+          "text": "strip clippy::expect_used \u2014 0 matches of `.expect(` in scope"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 1,
+          "site_id": "9b9d674616cde9e7b212a40e94f3978b21278f27c1a3537f01125ecf911fd1c5",
+          "text": "strip clippy::panic \u2014 0 matches of `panic!` in scope"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 5,
+          "site_id": "d6bad4dbab33147f8b36015508020dcc5f2bd1448297f2c72af196e9016afdb9",
+          "text": "strip clippy::panic \u2014 0 matches of `panic!` in scope"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 9,
+          "site_id": "fea32dcdf72cf27c566c63a09c571d676d007da331d8e3a3224fbd89900371f5",
+          "text": "strip clippy::expect_used \u2014 0 matches of `.expect(` in scope"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 14,
+          "site_id": "e840e39dea241b4c637c903bca49e171a6b1e7756476c84f0c2fa69767a9e168",
+          "text": "strip clippy::expect_used \u2014 0 matches of `.expect(` in scope"
+        },
+        {
+          "file": "src/include.rs",
+          "line": 1,
+          "site_id": "537ee0442748b6514768a237df666821be042439a075ea6f24f8e1e7b077de43",
+          "text": "strip clippy::expect_used \u2014 0 matches of `.expect(` in scope"
+        },
+        {
+          "file": "src/macro.rs",
+          "line": 2,
+          "site_id": "850caceaa7026eea518672d3b89cf7c1bd9138653543fc32ba64af1cf0fcade6",
+          "text": "strip clippy::unwrap_used \u2014 0 matches of `.unwrap(` in scope"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "global:rust/test-allows.md",
+    "rule": "global:rust/test-allows.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "ec01b1c3ee1170e1222bcc756cc957a9c8d63bf0",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/observer-guards.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "src/observers.rs",
+          "line": 1,
+          "site_id": "804c243ac688378b6826f72ea491091b84491745abae8187670003ac6cd1e2c8",
+          "text": "observer fn starts_now opens with an early return"
+        },
+        {
+          "file": "src/observers.rs",
+          "line": 2,
+          "site_id": "5bcdaf6959fd4c5431283881de48732079037de821858abc880631011d243a5b",
+          "text": "observer fn at_window_end opens with an early return"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "global:rust/observer-guards.md",
+    "rule": "global:rust/observer-guards.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "5afc4d7dc6922de2f7bd6a65209a3467f506279f",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/literals.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 6,
+          "site_id": "daa1073080df5f82d4ba8f202fc2f36ecca4041958d95ee955b167cc8ffe1d56",
+          "text": "let padded_zero = 0_0;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 8,
+          "site_id": "e62a8f0dbe85393561e16d1e05713d4a7e88c8dcecfe8ce6ca335c8813f1ed49",
+          "text": "let underscored = 2_000;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 9,
+          "site_id": "45acb44bfc34afe8e5d1cb185d5cfb50a4c17120a3b570f427061d153ad5a9f7",
+          "text": "let ratio = 3.75;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 10,
+          "site_id": "1a8c5bcae61cf11b88b2929b371b4b9b083dc242e4941472ea3852b3dd91b4b2",
+          "text": "let exponent = 7e-3;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 13,
+          "site_id": "73be82d06354d560db9a0c68bda97768d7e5b2e44501c7878637cab34a448820",
+          "text": "let decimal = \uff11\uff12;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 14,
+          "site_id": "e2ad1e580b41b50f6733a037354ed46a371d989725595691d041f081241dee0a",
+          "text": "let plain = \"caf\u00e9\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 15,
+          "site_id": "3b4d06e07dda58ddaa99ca94a54cc819aeb3c2059799600c6c251f7681dd8ccf",
+          "text": "let escaped = \"a\\\"b\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 16,
+          "site_id": "999f89dcb79939074265963e27d2523fa11e70592b731cb3d752cec745b4cf6f",
+          "text": "let two_strings = (\"left\", \"right\");"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 17,
+          "site_id": "7294bd0d0b462bd4326e4e5b6fb7db1f9c2d493f1393acbaadfda4380c85a4d4",
+          "text": "let bytes = b\"bytes\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 18,
+          "site_id": "cf138c302148efb44e30ee18109b7fc1b2f6263e9ddf202bddc1dd38676cc7fe",
+          "text": "let raw = r##\"a \"# b"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 21,
+          "site_id": "3c93c1db89a6d195a5b33b4a4147e86218fe4644b6f5253646077efe56f1ca1e",
+          "text": "let raw_bytes = br#\"raw bytes\"#;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 47,
+          "site_id": "e7b6ebf3027180f35c4f5bd5c389b4f193fe91a7e5d41db02443b429ec60aee7",
+          "text": "fn after_external_test() { assert_eq!(got, 57); }"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 6,
+          "site_id": "0d69859d56052a04ea3119f33c9e16566f5547209ed503074d8582cacbe4a796",
+          "text": "let padded_zero = 0_0;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 8,
+          "site_id": "02d1d83ea3bd2a467afb0773fc50e6d7c06722d8ce326f62049e647c4069fb2d",
+          "text": "let underscored = 2_000;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 9,
+          "site_id": "b3135b211fd8d0ef424b49fae5ca175e18b71b443f6381aa4eed84b91082a058",
+          "text": "let ratio = 3.75;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 10,
+          "site_id": "4f2c1936927c4fd0d311e313d39ec170fbb21edf57bd61b21594e75c9569aa04",
+          "text": "let exponent = 7e-3;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 13,
+          "site_id": "27e60d88acd7d09ba2ce4fa2bed6c29b8c1c4e69c2bbb17391cd2696b702beec",
+          "text": "let decimal = \uff11\uff12;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 14,
+          "site_id": "d13f573e7d822876e49f66d92698436034ffebb0678f30ced0800a407862e7b0",
+          "text": "let plain = \"caf\u00e9\";"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 15,
+          "site_id": "6b831f7eef7b06a3b8da6cce1c67cebab3d22f9fad5ccfe8c82924eedd6b2f05",
+          "text": "let escaped = \"a\\\"b\";"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 16,
+          "site_id": "eb2a112b7c501a2866e0f05bbec7adca24951547b20455a79da45a6f9c6b51d0",
+          "text": "let two_strings = (\"left\", \"right\");"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 17,
+          "site_id": "fdf84cb667f42c10c11523a2e77b304fc82580ede6b00d2788ec42265e670d8a",
+          "text": "let bytes = b\"bytes\";"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 18,
+          "site_id": "0bbbdb425b9ebbe10dcabfe1ffd71299c00838e6fd2f1aab53516132f183e76e",
+          "text": "let raw = r##\"a \"# b"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 21,
+          "site_id": "009e510097e7b580a3402525bf80266d1370a0405f67f720e15ef91b57fed050",
+          "text": "let raw_bytes = br#\"raw bytes\"#;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 47,
+          "site_id": "23665069e409071f292173aef7c1562599c859490e2b1002cf897f08acefe84d",
+          "text": "fn after_external_test() { assert_eq!(got, 57); }"
+        },
+        {
+          "file": "src/allows.rs",
+          "line": 11,
+          "site_id": "a1d3cc17402b653fa8303b51965acfcb939d3e4bacad720dd865822f6b557e0b",
+          "text": "reason = \"the example uses a fallback\","
+        },
+        {
+          "file": "src/check.rs",
+          "line": 1,
+          "site_id": "19cf6eb9f577f757ab02e1ac863ac0c0b8157e2ba2efa189a3bbae5ddc0f5786",
+          "text": "fn check() { assert_eq!(actual, 42); }"
+        },
+        {
+          "file": "src/include.rs",
+          "line": 2,
+          "site_id": "e67de42e61277b27493a653049c4a147f1e5dab2c4896cfca2b54f928a79e929",
+          "text": "fn includes_other_code() { include!(\"other.rs\"); }"
+        },
+        {
+          "file": "src/observers.rs",
+          "line": 22,
+          "site_id": "8ebf9b65bfdd1b01c6af6f024a9eff363fba60baea413a15d5f7e36f6beb63fd",
+          "text": "log(\"return\");"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "global:rust/literals.md",
+    "rule": "global:rust/literals.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "662f5c96785b428ef43e58594f4829c2ce379174",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/test-literals.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 38,
+          "site_id": "38166136bdf7133979fea391f34cdefe76ba014958e40b6651f36ab58024d56a",
+          "text": "assert_eq!(got, 2_000);"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 39,
+          "site_id": "4fce75805a8a87d8d5392c9e0c26e2208f3bfdbd0be6be1fdcb2c508e7b95775",
+          "text": "let below = got <= 2.75;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 40,
+          "site_id": "bd23812aa0a8543efd247a7c3636a1caa7f1dc4e9f19c34a6cf1febc81482fc6",
+          "text": "let fits = matches!(got, 3e1);"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 38,
+          "site_id": "8bfe60c7fbad5cbdc3faef307b6845df126f72cccf197823767df4a89b4e7e88",
+          "text": "assert_eq!(got, 2_000);"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 39,
+          "site_id": "5cb19ba1fb04b67228fe47e20ec201f79e316dfcb63693030cb1070b3788c083",
+          "text": "let below = got <= 2.75;"
+        },
+        {
+          "file": "crates/beta/src/values.rs",
+          "line": 40,
+          "site_id": "9dfe73a7f055d077c754a4a24b751256396e3dc299cd11c3adc9d320993be481",
+          "text": "let fits = matches!(got, 3e1);"
+        },
+        {
+          "file": "src/integration_tests.rs",
+          "line": 2,
+          "site_id": "38de1c9fd45cd56206d501fa678370ddfa221fa4d7a16a06c534d38579466662",
+          "text": "assert_ne!(seen, 61);"
+        },
+        {
+          "file": "src/integration_tests.rs",
+          "line": 4,
+          "site_id": "4a6de717d0b84d0051139b81eefe0755a7a50c085eaef5ab0ca663272f9f3716",
+          "text": "if seen != 62 { check(); }"
+        },
+        {
+          "file": "tests/check.rs",
+          "line": 1,
+          "site_id": "599b5fd0023d98de3632d56ebc3e0d0823f7c0c48007745e37e24888e8f2d53e",
+          "text": "fn check() { assert_eq!(actual, 42); }"
+        },
+        {
+          "file": "tests/unit.rs",
+          "line": 2,
+          "site_id": "588df07db84e659029543038a663cb77849939203ed652240f54952b33854202",
+          "text": "assert_ne!(seen, 61);"
+        },
+        {
+          "file": "tests/unit.rs",
+          "line": 4,
+          "site_id": "28ed7f59963aeee37cf316669205a7f1efafc8d12a381bd341027028cbab97d2",
+          "text": "if seen != 62 { check(); }"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "global:rust/test-literals.md",
+    "rule": "global:rust/test-literals.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "3b4e7e4c586edc1f3e6f38f7ecd368fca1c862e7",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "local:docs/focus/style/literals.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 6,
+          "site_id": "dc1f227867a068a16897b3991f8b522684c7caa192e56f51ceaf5de862f222eb",
+          "text": "let padded_zero = 0_0;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 8,
+          "site_id": "2f941710428047c40b63b69558eb7968883479bad2793dfd33816323e2ec185c",
+          "text": "let underscored = 2_000;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 9,
+          "site_id": "4049e83c4d6ef89fee08187d8dc39d654cd843685c9ff8e477a50eb1bde627d1",
+          "text": "let ratio = 3.75;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 10,
+          "site_id": "fdd4230f28494b4be76c7081a15460a6032a81b4cc3b4f48cc4b4bfc8143e796",
+          "text": "let exponent = 7e-3;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 13,
+          "site_id": "1934b9583c0716bc65d9d454d56196770134dcf926c848a4951de44c5269b607",
+          "text": "let decimal = \uff11\uff12;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 14,
+          "site_id": "c1610533eca9f10b403ea4f1eb2f5fb359ef1439c6e5c8835b0cd9a0ee12cfe4",
+          "text": "let plain = \"caf\u00e9\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 15,
+          "site_id": "ac6280c1550dc569776f4e85c681ba88a4e972e0c057414bec51a996f9720591",
+          "text": "let escaped = \"a\\\"b\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 16,
+          "site_id": "3368565ec4c3532375275cff6fd89a98dc6b411993e616bdcd4d2ddc72713c50",
+          "text": "let two_strings = (\"left\", \"right\");"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 17,
+          "site_id": "daa7792fd684e134b06069138e5d6a7406b5b76d2d9155e5b199a59ebe1dd90a",
+          "text": "let bytes = b\"bytes\";"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 18,
+          "site_id": "e5f6cfe8f2971a5039e2a472683411e23f8fa840b1fa356757dfdcb93264f280",
+          "text": "let raw = r##\"a \"# b"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 21,
+          "site_id": "1bbe27b416dbc3bd2dca230c08ce04c62d205c74fe7386a4634090a0b1b84dff",
+          "text": "let raw_bytes = br#\"raw bytes\"#;"
+        },
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 47,
+          "site_id": "668d04497f2ffd93ac0d922607f9c268e3626cd20a4e064089e0927e4fc9fe6d",
+          "text": "fn after_external_test() { assert_eq!(got, 57); }"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "source.sqlite",
+    "name": "local:docs/focus/style/literals.md",
+    "rule": "local:docs/focus/style/literals.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "5afc4d7dc6922de2f7bd6a65209a3467f506279f",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/literals.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 21,
+          "site_id": "3c93c1db89a6d195a5b33b4a4147e86218fe4644b6f5253646077efe56f1ca1e",
+          "text": "let raw_bytes = br#\"raw bytes\"#;"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "legacy source.sqlite",
+    "name": "schema 51 preserves the legacy literal marker",
+    "rule": "global:rust/literals.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "5afc4d7dc6922de2f7bd6a65209a3467f506279f",
+        "tip": "646ff86b290a32e21985c6039130672374a9d96d"
+      },
+      "rule": "global:rust/literals.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/values.rs",
+          "line": 21,
+          "site_id": "3c93c1db89a6d195a5b33b4a4147e86218fe4644b6f5253646077efe56f1ca1e",
+          "text": "let raw_bytes = br#\"raw bytes\"#;"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "schema 47 source.sqlite",
+    "name": "schema 47 preserves the legacy literal marker",
+    "rule": "global:rust/literals.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "candidate input object is unavailable",
+        "ffffffffffffffffffffffffffffffffffffffff"
+      ]
+    },
+    "ledger": "missing source.sqlite",
+    "name": "literals refuses an unavailable object",
+    "rule": "global:rust/literals.md"
+  }
+]

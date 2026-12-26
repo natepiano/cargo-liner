@@ -1,0 +1,149 @@
+[
+  {
+    "exit_code": 0,
+    "name": "non-open-proposals-open",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/held.rs",
+          "reason": {
+            "kind": "held_unchanged_site"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "unit_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "non-open-proposals-closed",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "unit_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/held.rs",
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "non-open-proposals-approved",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "unit_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/held.rs",
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "non-open-proposals-declined",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd",
+        "unit_tip": "bbeed8bb40d352f5ba6f7e1ec8ec640ffdd78abd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/held.rs",
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

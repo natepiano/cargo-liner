@@ -145,21 +145,24 @@ pub(super) fn count(
 /// other than its text. It has a budget of its own, because that reason can be the end of the
 /// budget. After an error the text only has one copy more.
 pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) {
-    let Ok(mut record) = RepeatRecord::read(lock, &mut settlement::budget(settings)) else {
+    take_back_all(lock, &[id], &mut settlement::budget(settings));
+}
+
+/// Does the same as `take_back` for all of `ids`, with one read and one store of the record.
+pub(super) fn take_back_all(lock: &MailboxLock, ids: &[MessageId], budget: &mut Budget) {
+    let Ok(mut record) = RepeatRecord::read(lock, budget) else {
         return;
     };
-    if record
-        .entries
-        .iter()
-        .all(|entry| entry.number_of(id).is_none())
-    {
-        return;
-    }
+    let mut removed = 0;
     for entry in &mut record.entries {
-        if let Some(position) = entry.copies.iter().position(|copy| copy.id == id) {
-            entry.copies.remove(position);
-            entry.count = entry.count.saturating_sub(1);
-        }
+        let before = entry.copies.len();
+        entry.copies.retain(|copy| !ids.contains(&copy.id));
+        let taken = before - entry.copies.len();
+        entry.count = entry.count.saturating_sub(taken as u64);
+        removed += taken;
+    }
+    if removed == 0 {
+        return;
     }
     record.entries.retain(|entry| !entry.copies.is_empty());
     // The text with the oldest last copy stays the first one.
@@ -167,6 +170,24 @@ pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) 
         .entries
         .sort_by_key(|entry| entry.copies.last().map(|copy| copy.at));
     record.save(lock);
+}
+
+/// The time when the last text leaves its window. It is absent when each text is outside its window
+/// at `now`.
+pub(super) fn window_end(
+    lock: &MailboxLock,
+    now: Timestamp,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Option<Timestamp>, RecordError> {
+    let record = RepeatRecord::read(lock, budget)?;
+    Ok(record
+        .entries
+        .iter()
+        .filter(|entry| entry.is_recent(now, settings))
+        .filter_map(|entry| entry.copies.last())
+        .map(|last| last.at.plus(settings.repeats.window))
+        .max())
 }
 
 fn fingerprint(message: &StoredMessage) -> Checksum {

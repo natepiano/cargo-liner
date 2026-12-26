@@ -24,6 +24,7 @@ use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
 use crate::sites::Catalog;
+use crate::support::digest_encoding;
 
 fn lead(members: &[Member]) -> Option<&Member> {
     members
@@ -141,7 +142,7 @@ fn plan(
         anchor,
     ])?;
     let digest = Sha256::digest(facts::python_ascii_json(&fields)?);
-    let identity = facts::hexadecimal(&digest[..8]);
+    let identity = digest_encoding::hexadecimal(&digest[..8]);
     if !available(&identity)? || members.len() == 1 && first.id == identity {
         return Ok(None);
     }

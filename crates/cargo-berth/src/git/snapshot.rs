@@ -293,6 +293,27 @@ impl RepositorySnapshot {
         })
     }
 
+    /// Whether the history of `trunk` has `commit`. The read starts no Git process.
+    ///
+    /// `false` is no proof, because a history that needs Git also gives it.
+    pub(crate) fn trunk_history_has(
+        &self,
+        checkout: &Path,
+        trunk: &GitObjectId,
+        commit: &GitObjectId,
+    ) -> Result<bool, GitError> {
+        let key = TrunkAncestryKey {
+            checkout: canonical_checkout(checkout)?,
+            trunk:    trunk.clone(),
+        };
+        let fact = RepositoryFact::shared(&self.trunk_ancestry, key);
+        let ancestry = fact.read(|| ResolvedTrunkAncestry::read(checkout, trunk))?;
+        Ok(matches!(
+            ancestry,
+            ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(commit)
+        ))
+    }
+
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
     /// object pair, and across calls through [`SavedMerges`]. Return the actual Git queries
     /// this caller started, excluding cache hits.
@@ -313,14 +334,7 @@ impl RepositorySnapshot {
         let fact = RepositoryFact::shared(&self.branch_paths, key);
         let mut queries = 0;
         let paths = fact.read(|| {
-            let ancestry_key = TrunkAncestryKey {
-                checkout: canonical_checkout(checkout)?,
-                trunk:    trunk.clone(),
-            };
-            let ancestry = RepositoryFact::shared(&self.trunk_ancestry, ancestry_key);
-            let ancestry =
-                ancestry.read(|| ResolvedTrunkAncestry::read(checkout, trunk))?;
-            if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
+            if self.trunk_history_has(checkout, trunk, head)? {
                 return Ok(Vec::new());
             }
             let observation =

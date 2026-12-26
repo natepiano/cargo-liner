@@ -12,10 +12,10 @@ use std::sync::OnceLock;
 
 use gix::open::Options;
 
-use super::child;
 use super::child::ChildProcess;
 use super::command;
 use super::constants::GIT_BINARY;
+use super::constants::GIT_COMMAND_DEADLINE;
 
 static INSTALLATION_CONFIGURATION: OnceLock<GitInstallationConfiguration> = OnceLock::new();
 
@@ -142,7 +142,7 @@ fn probe(show_scope: bool) -> io::Result<Output> {
 
 fn run_probe(command: &mut Command) -> io::Result<Output> {
     ChildProcess::spawn(command)
-        .and_then(|process| process.output(Vec::new(), child::GIT_COMMAND_DEADLINE, |_| {}))
+        .and_then(|process| process.output(Vec::new(), GIT_COMMAND_DEADLINE, |_| {}))
         .map_err(|error| command::command_error(command, error))
 }
 

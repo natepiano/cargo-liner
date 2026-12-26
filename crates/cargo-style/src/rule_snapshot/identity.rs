@@ -7,8 +7,8 @@ use regex::Regex;
 use sha2::Digest as _;
 use sha2::Sha256;
 
-use crate::facts;
 use crate::source_lines;
+use crate::support::digest_encoding;
 
 struct AdministrativeFields {
     line: Regex,
@@ -67,7 +67,7 @@ pub(crate) fn judgment_identity(text: &str) -> Result<String, &'static Error> {
     digest.update((header.len() as u64).to_be_bytes());
     digest.update(header);
     digest.update(body.as_bytes());
-    Ok(facts::hexadecimal(&digest.finalize()))
+    Ok(digest_encoding::hexadecimal(&digest.finalize()))
 }
 
 fn retained_header(lines: &[&str], fields: &AdministrativeFields) -> String {

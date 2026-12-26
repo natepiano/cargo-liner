@@ -1,61 +1,21 @@
-//! Keep the ledger cell and its dependency edges in the caller's transaction.
+//! Read and publish the coverage cells in the caller's transaction.
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::fmt::Write;
 
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 use rusqlite::params;
-use rusqlite::params_from_iter;
-use rusqlite::types::Value as SqlValue;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest;
 use sha2::Sha256;
 
+use super::digest_encoding;
 use super::facts;
-use super::store::WriteError;
-
-pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
-    let mut query =
-        db.prepare("SELECT source_table,version FROM refill_tables ORDER BY source_table")?;
-    Ok(query
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-        .collect::<Result<_, _>>()?)
-}
-
-fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
-    let (store, blobs, available): (String, Vec<String>, HashSet<String>) =
-        serde_json::from_str(request)?;
-    let mut query = db.prepare(
-        "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
-         AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
-    )?;
-    let mut counts = BTreeMap::new();
-    let mut required = Vec::new();
-    let mut missing = Vec::new();
-    let mut seen = HashSet::new();
-    for blob in &blobs {
-        if !seen.insert(blob) {
-            continue;
-        }
-        if let Some(count) = query
-            .query_row([&store, blob], |row| row.get::<_, i64>(0))
-            .optional()?
-        {
-            counts.insert(blob, count);
-            if available.contains(blob) {
-                continue;
-            }
-        } else {
-            missing.push(blob);
-        }
-        required.push(blob);
-    }
-    Ok(json!([counts, required, missing]))
-}
+use super::refill_rows;
+use super::refill_rows::Publication;
+use super::write_error::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
@@ -64,199 +24,9 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 serde_json::from_str(request)?;
             lint_misses(db, &catalog, &store, version, cells)
         },
-        "lookup-versions" => Ok(json!(versions(db)?)),
-        "lookup-counts" => count_plan(db, request),
-        "lookup-cell" => {
-            let key: [String; 1] = serde_json::from_str(request)?;
-            let row = db
-                .query_row(
-                    "SELECT input_identity,state,verdict,objects,tip_reads FROM refill_cells
-                 WHERE consumer_key=? AND dirty_version=0",
-                    key,
-                    |row| {
-                        Ok([
-                            row.get::<_, String>(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ])
-                    },
-                )
-                .optional()?;
-            Ok(json!(row))
-        },
-        "lookup-cells" => {
-            let (catalog, view, rule, owner): (String, String, String, Option<String>) =
-                serde_json::from_str(request)?;
-            let mut query = db.prepare("SELECT consumer_key,input_identity,state,verdict,objects,tip_reads
-                FROM refill_cells WHERE catalog=? AND view=? AND rule=? AND (? IS NULL OR crate=?) AND dirty_version=0")?;
-            let rows = query.query_map(params![catalog, view, rule, owner, owner], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    [
-                        row.get::<_, String>(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ],
-                ))
-            })?;
-            Ok(json!(rows.collect::<Result<BTreeMap<_, _>, _>>()?))
-        },
+        "lookup-versions" => Ok(json!(refill_rows::versions(db)?)),
         _ => Err(WriteError::Refused("unknown refill lookup".into())),
     }
-}
-
-#[derive(Deserialize)]
-pub(super) struct Publication {
-    pub(super) versions: Vec<(String, i64)>,
-    pub(super) values:   BTreeMap<String, Value>,
-    pub(super) edges:    Vec<[String; 3]>,
-}
-
-fn publish(db: &Connection, publication: &Publication) -> Result<(), WriteError> {
-    if versions(db)? != publication.versions {
-        return Ok(());
-    }
-    replace(db, "refill_cells", publication)
-}
-
-pub(super) fn replace(
-    db: &Connection,
-    table: &str,
-    publication: &Publication,
-) -> Result<(), WriteError> {
-    let columns = match table {
-        "refill_cells" => &[
-            "consumer_key",
-            "catalog",
-            "rule",
-            "path",
-            "view",
-            "input_identity",
-            "state",
-            "verdict",
-            "dirty_version",
-            "objects",
-            "crate",
-            "family",
-            "tier",
-            "tip_reads",
-        ][..],
-        "refill_findings" => &[
-            "consumer_key",
-            "catalog",
-            "finding_id",
-            "view",
-            "input_identity",
-            "dirty_version",
-            "result",
-            "objects",
-            "approvals",
-            "crate",
-            "old_name",
-            "new_name",
-            "owner",
-            "footprint",
-        ][..],
-        _ => return Err(WriteError::Refused("unknown refill table".into())),
-    };
-    let mut values = Vec::new();
-    for &column in columns {
-        values.push(match publication.values.get(column) {
-            Some(Value::String(text)) => SqlValue::Text(text.clone()),
-            Some(Value::Null) if column == "family" => SqlValue::Null,
-            Some(value) if column == "dirty_version" && value.as_i64() == Some(0) => {
-                SqlValue::Integer(0)
-            },
-            _ => {
-                return Err(WriteError::Refused(format!(
-                    "invalid refill cell column {column}"
-                )));
-            },
-        });
-    }
-    let key = &values[0];
-    let names = columns.join(",");
-    let old = db
-        .query_row(
-            &format!("SELECT {names} FROM {table} WHERE consumer_key=?"),
-            [key],
-            |row| {
-                (0..columns.len())
-                    .map(|index| row.get::<_, SqlValue>(index))
-                    .collect::<Result<Vec<_>, _>>()
-            },
-        )
-        .optional()?;
-    if let Some(previous) = old {
-        let mut changes = Vec::new();
-        let mut arguments = Vec::new();
-        for ((column, value), stored) in columns.iter().zip(&values).zip(previous) {
-            if *value != stored {
-                changes.push(format!("{column}=?"));
-                arguments.push(value);
-            }
-        }
-        if !changes.is_empty() {
-            arguments.push(key);
-            db.execute(
-                &format!(
-                    "UPDATE {table} SET {} WHERE consumer_key=?",
-                    changes.join(",")
-                ),
-                params_from_iter(arguments),
-            )?;
-        }
-    } else {
-        db.execute(
-            &format!("INSERT INTO {table} ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
-            params_from_iter(&values),
-        )?;
-    }
-    replace_dependencies(db, table, key, publication)
-}
-fn replace_dependencies(
-    db: &Connection,
-    table: &str,
-    key: &SqlValue,
-    publication: &Publication,
-) -> Result<(), WriteError> {
-    let mut query = db.prepare(
-        "SELECT source_kind,source_key,source_identity FROM refill_dependencies
-        WHERE consumer_table=? AND consumer_key=?",
-    )?;
-    let stored = query
-        .query_map(params![table, key], |row| {
-            Ok((
-                (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-                row.get::<_, String>(2)?,
-            ))
-        })?
-        .collect::<Result<BTreeMap<_, _>, _>>()?;
-    let edges = publication
-        .edges
-        .iter()
-        .filter(|edge| edge[0] != "git_object");
-    let wanted = edges
-        .clone()
-        .map(|[kind, source, identity]| ((kind.clone(), source.clone()), identity.clone()))
-        .collect::<BTreeMap<_, _>>();
-    if wanted != stored {
-        db.execute(
-            "DELETE FROM refill_dependencies WHERE consumer_table=? AND consumer_key=?",
-            params![table, key],
-        )?;
-        for [kind, source, identity] in edges {
-            db.execute(
-                "INSERT OR REPLACE INTO refill_dependencies VALUES (?,?,?,?,?)",
-                params![table, key, kind, source, identity],
-            )?;
-        }
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -379,7 +149,7 @@ impl LockedCell {
             .into_iter()
             .map(|id| ["judgments".into(), id.to_string(), String::new()])
             .collect();
-        replace(
+        refill_rows::replace(
             db,
             "refill_cells",
             &Publication {
@@ -397,13 +167,13 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
         "save-lint" => {
             let (observed, misses): (Vec<(String, i64)>, LintMisses) =
                 serde_json::from_str(request)?;
-            if versions(db)? == observed {
+            if refill_rows::versions(db)? == observed {
                 for mut values in misses {
                     let tool = values
                         .remove("tool")
                         .ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
                     let tool = serde_json::from_value::<String>(tool)?;
-                    replace(
+                    refill_rows::replace(
                         db,
                         "refill_cells",
                         &Publication {
@@ -436,10 +206,6 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 cell.publish(db, &catalog, &tip, &store, version)?;
             }
         },
-        "save-cell" => {
-            let [publication]: [Publication; 1] = serde_json::from_str(request)?;
-            publish(db, &publication)?;
-        },
         "save-domain" => {
             let [domain]: [Domain; 1] = serde_json::from_str(request)?;
             finish(db, &domain)?;
@@ -449,14 +215,6 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 "UPDATE refill_tables SET applied_version=version WHERE applied_version<>version",
                 [],
             )?;
-        },
-        "save-counts" => {
-            let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
-            let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
-                (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
-            for (blob, count) in counts {
-                insert.execute(params![store, blob, count])?;
-            }
         },
         "save-result" => {
             if !db.query_row(
@@ -478,14 +236,12 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
     Ok(Value::Null)
 }
 
-// Match cell_identity and JUDGMENT_READER_VERSION in refill_cells.py.
+// The version is JUDGMENT_READER_VERSION in refill_cells.py.
 fn identity(version: u64, inputs: Value) -> Result<String, WriteError> {
     let encoded = facts::python_ascii_json(&serde_json::to_string(&(version, inputs))?)?;
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(encoded.as_bytes()) {
-        write!(digest, "{byte:02x}").map_err(|error| WriteError::Refused(error.to_string()))?;
-    }
-    Ok(digest)
+    Ok(digest_encoding::hexadecimal(&Sha256::digest(
+        encoded.as_bytes(),
+    )))
 }
 
 #[derive(Deserialize)]

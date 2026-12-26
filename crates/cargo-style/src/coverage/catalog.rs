@@ -10,7 +10,6 @@ use sha2::Sha256;
 
 use super::CoverageError;
 use super::lint::LintTool;
-use crate::facts;
 use crate::outside_reads;
 use crate::rule_snapshot::CandidateSurface;
 use crate::rule_snapshot::Family;
@@ -22,6 +21,7 @@ use crate::sites::Reach;
 use crate::sites::Rule;
 use crate::sites::RulePolicy;
 use crate::sites::Tier;
+use crate::support::digest_encoding;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(untagged)]
@@ -111,7 +111,7 @@ impl CoverageCatalog {
         Ok(RuleInputs {
             catalog,
             pins,
-            digest: facts::hexadecimal(&Sha256::digest(&bytes)),
+            digest: digest_encoding::hexadecimal(&Sha256::digest(&bytes)),
         })
     }
 }

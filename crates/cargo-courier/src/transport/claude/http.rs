@@ -67,6 +67,7 @@ impl IncomingMessage {
             result.as_ref().map_or(0, |count| *count as u64),
         );
         let count = result.map_err(ReadError::Io)?;
+        bounded::count_read(count);
         if count == 0 {
             return Err(HttpError::Incomplete);
         }

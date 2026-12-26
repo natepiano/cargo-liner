@@ -186,11 +186,15 @@ The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE
 
 The local copy of the upstream also decides which paths a reservation protects.
 A merge that is only in the local target branch therefore keeps its files
-reserved. A refused `check`, `claim` or edit adds the reason:
+reserved. When the merged work is a commit of the holder, a refused `check`,
+`claim` or edit adds the reason:
 
 ```text
 Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If <remote> already has the merge, run `git fetch <remote>`. Then try again.
 ```
+
+The text gives the configured name of the remote. The name of the copy comes
+from the fetch refspec, so it can start with a different name.
 
 If this repository has no copy of the remote branch, the answer is:
 
@@ -200,9 +204,28 @@ Reservation <id>: a merge into <name> is not confirmed, because this repository 
 
 After the push or the fetch, the files are free without an additional command.
 
-Known limit: a remote can lose a commit after this repository read it, for
-example through a force push. The local copy still contains the commit until the
-next fetch. Until then, the files of that work are free.
+The refusal has neither line when one of the requested files that the
+reservation blocks has an uncommitted or untracked change in the holder's
+worktree. A push or a fetch is then not sufficient. A change in a different file
+does not remove the line. A holder with no commit after its claim also gets no
+line. The refusal always names the reservation that holds the files.
+
+Known limits:
+
+- When a holder has no commit after its claim, the line is also absent for a file
+  of the unpushed commits below its claim, although a push frees that file.
+- When a holder moves forward to a newer unpushed target commit, the push line can
+  appear without a commit of the holder, because Git does not show who
+  made the commits.
+- When the holder has a later commit that the local target branch does not
+  contain, the push line is absent for each file, although a push can free some
+  of them.
+- When a checkpointed holder makes a later commit on its claim branch and then
+  changes to a branch without the checkpoint, the push line can appear, although
+  a push does not free the files of the later commit.
+- A remote can lose a commit after this repository read it, for example through a
+  force push. The local copy still contains the commit until the next fetch.
+  Until then, the files of that work are free.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -439,6 +462,17 @@ end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
 that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
 branch other than the claim branch is not found.
 
+After its release, a reservation can also stay open for a file that it does not
+hold. The released commit can have such a file. If the release accepts the file, the
+reservation stays open until the target has it. This is true also when a different
+reservation holds the file. It is also true after an amend or a squash that adds the
+file later, and after a rebase that puts a later commit with the file below the
+released commit. A rebase does not add the files of a commit that only other
+reservations of the worktree protect. The answer of `release` names each accepted
+file that the target does not have. When the files are there, run `cargo-berth release <id>`.
+Each file can land in its own commit. If the owner dropped the work, run
+`cargo-berth release <id> --abandon --why <why>`.
+
 A live holder can change to a different branch before its claim branch is on the
 target. The unmerged paths of the reservation on the claim branch then stay in
 its merge extent. `check`, `claim` and the edit hook refuse them to other
@@ -517,7 +551,10 @@ or outstanding:
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
   stays on its branch for a later phase. The branch and files stay unchanged.
-  A ref keeps one commit. If the claim branch can have other work of the
+  The ref `refs/cargo-berth/kept-work/<id>` keeps the kept tip. The protected
+  commit and each recorded commit also keep a ref until the kept tip contains
+  them or the target has them.
+  If the claim branch can have other work of the
   reservation, the message names the branch. Do not delete that branch until the
   integration target has the work.
 - `release <id> --abandon --why <text>` records `abandoned` for work that the owner
@@ -573,6 +610,27 @@ ten-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
 
+### Kept commits
+
+When a reservation ends, `cargo-berth` keeps a ref for each of its commits that
+has no proof on the target. If no branch has such a commit, the owner gets one
+message with the commit and the commands. A later `board`, `claim` or `release`
+by hand removes the ref after the target has the work.
+
+- List the kept commits: `git for-each-ref refs/cargo-berth/kept-work/`.
+- Get a commit back: `git branch <name> <commit>`.
+- Drop a commit: `git update-ref -d <ref>`. The message and the list give the
+  name of the ref. Git records no reason for the drop.
+
+A name without a commit, `refs/cargo-berth/kept-work/<id>`, comes from
+`release --keep-work`. The other commits of that reservation are then below
+`refs/cargo-berth/heads/<id>/`. Do not delete a ref below `heads/` of an open
+reservation. `--abandon` and `--retire-orphan` keep no ref.
+
+If Git cannot write the ref, the reservation does not end. Correct the cause that
+the message names. Then run the command again. The rules and the cost are in
+[worktree-coordination.md](worktree-coordination.md#kept-commits).
+
 ### Known limit: a write during a drift check
 
 A drift check reads Git first and then waits for the ledger lock. It can remove
@@ -595,8 +653,8 @@ Compaction runs on its own after an ordinary mutating command when a rewrite can
 free 16 MiB or more. The count includes superseded observations and expired
 finished history; the expiry check runs at most once per minute. The hooks
 and `drift` do not compact. The next ordinary command does it. A rewrite waits
-at most 250 ms for the ledger lock. If it cannot publish, it tries again after
-10 minutes. A failed automatic
+at most 250 ms for the ledger lock. If it cannot publish, or if the command is
+killed during the compaction, the next try waits 10 minutes. A failed automatic
 compaction never fails the command that triggered it, and the journal stays
 unchanged.
 
@@ -635,6 +693,50 @@ complete plan writes the file again. `rewrite` is `too_few_bytes` when the journ
 as it was. `removed` then shows what a rewrite could remove. Records that a
 command appended after the plan are not in the counts. No command reads the file.
 
+`kept_history` shows which rule keeps the records that stay. A reservation that a
+rule keeps is a root, and the rule is its cause. The causes have this order:
+
+| Cause | Rule |
+| --- | --- |
+| `active` | The reservation is active. |
+| `outstanding` | A checkpoint waits for its integration, or an orphan alert can need it. |
+| `recently_finished` | The reservation finished at most 24 hours ago. |
+| `open_incursion` | An incident without a resolution names the reservation. |
+| `unproven_integration` | The evidence of the release is lost, not integrated or not readable. |
+| `kept_work` | The release kept work that cannot expire. |
+| `final_record` | The last record names the reservation. This record keeps the generation. |
+| `session_receipt` | A rebind receipt or a phase delegation names the reservation. |
+| `last_selection` | The reservation is the last selection of a session. |
+
+Only `recently_finished` has a time limit.
+
+Each cause gets the kept records that its roots reach, but only the records that no
+earlier cause has. A record is `direct` when it names its root. It is `chained`
+when it does not name its root. Other records then connect a reservation that it
+names to the root. A `chained` record can also name a different root, also an
+`active` one. This occurs when an earlier root, by cause and then by id, reached
+another reservation of the record. `without_reservation` counts the kept records
+that name no reservation of the journal. Thus each kept record is in exactly one
+count, and this check gives `true`:
+
+```sh
+jq '(.kept_history | .without_reservation.bytes + ([.causes[] | .direct.bytes + .chained.bytes] | add))
+    == ([.operations[].remaining.bytes] | add // 0)' \
+  "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
+```
+
+`largest_roots` names at most 10 roots by reservation id and cause, the root that
+keeps the most bytes first. Each entry has the keys `cause`, `reservation_id`,
+`direct` and `chained`. `direct` and `chained` each have `records` and `bytes`. The
+counts hold no file name and no message text.
+
+The bytes of a cause are not all removable when that cause ends, because a later
+cause can also keep them. The same is true for one root. The count of
+`last_selection` is the smallest number of bytes that become removable without that
+rule. For example, a superseded observation can stay only because it records the end
+of a selection. An earlier cause, for example `recently_finished`, can count that
+observation.
+
 Compaction writes the kept records to its own `journal.ndjson.compact.tmp.<uuid>`
 file, holds a lock on it, replays it, and replaces the journal only when both
 replays agree. A compaction that does not publish deletes its file. A file left
@@ -666,7 +768,9 @@ the journal: the journal file's device and inode, its length then as
 automatic compaction waits until 16 MiB more is appended, so a defect costs one
 attempt per 16 MiB instead of one per command. Read `cause` to see why. The
 marker clears itself on the next successful compaction; `init
---repair-projection` deletes it, and `init --compact-journal` ignores it.
+--repair-projection` deletes it, and `init --compact-journal` ignores it. After you
+delete it, the next automatic try can still wait until 10 minutes after the start
+of the refused try.
 
 Tools that read `journal.ndjson` directly identify records by `event_id`, which
 compaction never changes. Line numbers and byte offsets change, the file gets a

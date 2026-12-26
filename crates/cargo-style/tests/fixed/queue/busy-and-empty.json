@@ -1,0 +1,134 @@
+[
+  {
+    "exit_code": 0,
+    "name": "busy-holders",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/board/blocked.rs",
+          "reason": {
+            "holder": "board_reservation",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/alpha/src/worktree.rs",
+          "reason": {
+            "holder": "worktree",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/alpha/src/ticket.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/beta/src/child.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/beta/src/root.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "5a0c4494f84f257b52b23cb4b9770ea84a94bade",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "5a0c4494f84f257b52b23cb4b9770ea84a94bade",
+        "unit_tip": "5a0c4494f84f257b52b23cb4b9770ea84a94bade"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/board-sibling.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 4,
+    "name": "board-unavailable",
+    "reply": {
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": null,
+        "rule_pins": {},
+        "synced_tip": null,
+        "unit_tip": null
+      },
+      "prerequisite": {
+        "kind": "board",
+        "reason": "fixture board read failed"
+      },
+      "schema": 1,
+      "status": "unavailable"
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "no-assignment",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "db3c14fad0214ebed5e7bdc7e0c9ec7d32960acd",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "db3c14fad0214ebed5e7bdc7e0c9ec7d32960acd",
+        "unit_tip": "db3c14fad0214ebed5e7bdc7e0c9ec7d32960acd"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "no-pending-cells",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "8fbf7902212e1374e280188e336249d13191b4c3",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "8fbf7902212e1374e280188e336249d13191b4c3",
+        "unit_tip": "8fbf7902212e1374e280188e336249d13191b4c3"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  }
+]

@@ -1,15 +1,12 @@
 //! Ask the host for Git facts in the order that a judgment needs them.
 use std::collections::HashMap;
 
-use rusqlite::Connection;
-use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
 use super::WriteError;
 
 type Entry = (String, String, String);
-type Row = (String, String);
 
 pub(crate) fn pin_matches(pin: &str, target: &str, identities: &HashMap<String, String>) -> bool {
     identities
@@ -17,18 +14,8 @@ pub(crate) fn pin_matches(pin: &str, target: &str, identities: &HashMap<String, 
         .is_some_and(|id| !id.is_empty() && Some(id) == identities.get(target))
 }
 
-pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-rule-pin" => {
-            let (pin, other, current, identities): (
-                String,
-                String,
-                String,
-                HashMap<String, String>,
-            ) = serde_json::from_str(request)?;
-            let target = if other.is_empty() { current } else { other };
-            Ok(json!(pin_matches(&pin, &target, &identities)))
-        },
         "decide-rule-missing" => {
             let [status]: [i32; 1] = serde_json::from_str(request)?;
             Ok(json!(status == 1))
@@ -67,47 +54,8 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 json!(new == old)
             })
         },
-        "decide-rule-survivors" => survivors(request),
-        "decide-rule-state" => {
-            let [state]: [State; 1] = serde_json::from_str(request)?;
-            if state.rows.is_empty() {
-                let inactive: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM judgments j WHERE j.rule=? AND j.path=? AND j.verdict!='removed'
-                     AND NOT EXISTS (SELECT 1 FROM active_judgments active WHERE active.id=j.id))",
-                    [&state.rule, &state.path],
-                    |row| row.get(0),
-                )?;
-                return Ok(json!(["done", if inactive { "stale" } else { "open" }, ""]));
-            }
-            Ok(state.evaluate())
-        },
         _ => Err(WriteError::Refused("unknown rule operation".into())),
     }
-}
-
-#[derive(Deserialize)]
-struct Judgment {
-    verdict:     String,
-    policy:      String,
-    pin:         String,
-    scope:       String,
-    files:       bool,
-    fingerprint: String,
-    facts:       HashMap<String, Value>,
-}
-
-#[derive(Deserialize)]
-struct State {
-    rows:        Vec<Judgment>,
-    filtered:    bool,
-    rule:        String,
-    pin:         String,
-    identity:    String,
-    path:        String,
-    directories: Vec<String>,
-    blob:        Value,
-    tier:        String,
-    scope:       String,
 }
 
 pub(crate) fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &str) -> &'a str {
@@ -120,103 +68,6 @@ pub(crate) fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &st
     }
 }
 
-impl State {
-    fn evaluate(&self) -> Value {
-        if !self.filtered && self.rows.iter().any(|row| row.verdict == "removed") {
-            return json!(["survivors", 0, ""]);
-        }
-        let directory = super::inventory::owner(&self.directories, &self.path);
-        let scope = cell_scope(&self.tier, &self.scope, &self.path, directory);
-        let declared = self
-            .rows
-            .iter()
-            .find(|row| row.verdict != "removed")
-            .map(|row| &row.policy);
-        let mut pending = "";
-        for (index, row) in self.rows.iter().enumerate() {
-            let verdict = &row.verdict;
-            let facts = &row.facts;
-            let ask = |kind: &str| json!([kind, index, scope]);
-            if verdict == "removed" {
-                if pending.is_empty() {
-                    let Some(found) = facts.get("removed") else {
-                        return ask("removed");
-                    };
-                    if found == true {
-                        let Some(absent) = facts.get("absent") else {
-                            return ask("absent");
-                        };
-                        if absent != true {
-                            continue;
-                        }
-                        pending = verdict;
-                    }
-                }
-                continue;
-            }
-            if Some(&row.policy) != declared {
-                continue;
-            }
-            if row.pin == self.pin {
-                if self.identity.is_empty() {
-                    continue;
-                }
-            } else {
-                let Some(pin) = facts.get("pin") else {
-                    return ask("pin");
-                };
-                if pin != true {
-                    continue;
-                }
-            }
-            let same_file = !row.files
-                && row.scope == "file"
-                && (row.policy == "file" || scope == "file")
-                && self.blob == row.fingerprint;
-            let Some(ancestor) = facts.get("ancestor") else {
-                return ask(if same_file {
-                    "file_ancestor"
-                } else {
-                    "ancestor"
-                });
-            };
-            if ancestor == true {
-                if same_file {
-                    return json!(["done", "current", verdict]);
-                }
-                let Some(current) = facts.get("inputs") else {
-                    return ask("inputs");
-                };
-                if current == true {
-                    return json!(["done", "current", verdict]);
-                }
-            } else if ancestor == false {
-                let Some(found) = facts.get("branch") else {
-                    return ask("branch");
-                };
-                if found == true {
-                    let Some(matched) = facts.get("branch_inputs") else {
-                        return ask("branch_inputs");
-                    };
-                    if matched != true || !pending.is_empty() {
-                        continue;
-                    }
-                    pending = verdict;
-                }
-            }
-        }
-        let state = if !pending.is_empty() {
-            "awaiting merge"
-        } else if declared.is_some() {
-            "stale"
-        } else {
-            "open"
-        };
-        json!(["done", state, pending])
-    }
-}
-
-type KnownAncestors = HashMap<String, HashMap<String, bool>>;
 fn changes(request: &str) -> Result<Value, WriteError> {
     let (before, after): (Vec<(String, Entry)>, HashMap<String, Entry>) =
         serde_json::from_str(request)?;
@@ -239,44 +90,4 @@ fn changes(request: &str) -> Result<Value, WriteError> {
         pairs.push(json!([old.2, new.2]));
     }
     Ok(json!(pairs))
-}
-
-fn survivors(request: &str) -> Result<Value, WriteError> {
-    let (rows, checks, known): (Vec<Row>, Vec<(String, bool)>, KnownAncestors) =
-        serde_json::from_str(request)?;
-    if checks.is_empty() {
-        let removals = rows
-            .iter()
-            .filter(|row| row.1 == "removed")
-            .map(|row| &row.0)
-            .collect::<Vec<_>>();
-        if !removals.is_empty() {
-            return Ok(json!({"removals":removals}));
-        }
-        return Ok(json!({"retained":(0..rows.len()).collect::<Vec<_>>()}));
-    }
-    let mut retained = Vec::new();
-    for (i, (commit, verdict)) in rows.iter().enumerate() {
-        if verdict == "removed" && checks.iter().any(|(id, present)| *present && id == commit) {
-            continue;
-        }
-        let mut keep = true;
-        for (id, present) in &checks {
-            if !present {
-                continue;
-            }
-            match known.get(commit).and_then(|map| map.get(id)) {
-                Some(true) => (),
-                Some(false) => {
-                    keep = false;
-                    break;
-                },
-                None => return Ok(json!({"ancestor":[id,commit]})),
-            }
-        }
-        if keep {
-            retained.push(i);
-        }
-    }
-    Ok(json!({"retained":retained}))
 }

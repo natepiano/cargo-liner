@@ -1,0 +1,63 @@
+[
+  {
+    "exit_code": 0,
+    "name": "shell-sites",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "a50bea8c70d96fc762056e38b527efc03eb7de66",
+        "rule_pins": {
+          "local:docs/style/shell.md": "04ae9231d585824163dca019c2cc43bacbcb3586",
+          "local:docs/style/words.md": "2ea14c6d23cdb4cc82e8ec111c653ce20e8639db"
+        },
+        "synced_tip": "a50bea8c70d96fc762056e38b527efc03eb7de66",
+        "unit_tip": "a50bea8c70d96fc762056e38b527efc03eb7de66"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": ".",
+          "family": "names",
+          "files": [
+            "scripts/test.sh"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/shell.md",
+          "rules": [
+            "local:docs/style/shell.md"
+          ],
+          "sites": [
+            {
+              "line": 2,
+              "path": "scripts/test.sh",
+              "text": "cargo test -p sample # forbidden_marker"
+            }
+          ]
+        },
+        {
+          "cells": [],
+          "crate": ".",
+          "family": "names",
+          "files": [
+            "scripts/test.sh"
+          ],
+          "kind": "listed",
+          "rule": "local:docs/style/words.md",
+          "rules": [
+            "local:docs/style/words.md"
+          ],
+          "sites": [
+            {
+              "line": 2,
+              "path": "scripts/test.sh",
+              "text": "cargo test -p sample # forbidden_marker"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

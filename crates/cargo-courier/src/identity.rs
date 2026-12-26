@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 
 use sha2::Digest;
 use sha2::Sha256;
+use uuid::Builder;
 use uuid::Uuid;
 use uuid::Version;
 
@@ -18,6 +19,8 @@ use crate::constants::CONVERSATION_MARK;
 use crate::constants::STAFF_ID_LENGTH;
 use crate::constants::STAFF_ID_LETTER;
 use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::constants::UUID_RANDOM_BYTES;
+use crate::message::Timestamp;
 
 /// Serializes a type as its `Display` text and reads it back with `TryFrom<&str>`.
 macro_rules! serde_through_text {
@@ -75,6 +78,25 @@ pub(crate) struct MessageId(Uuid);
 
 impl MessageId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
+
+    /// The time of the ID, in milliseconds since 1970.
+    pub(crate) const fn milliseconds(self) -> u64 {
+        // The time is in the first 48 bits.
+        let [first, second, third, fourth, fifth, sixth, ..] = *self.0.as_bytes();
+        u64::from_be_bytes([0, 0, first, second, third, fourth, fifth, sixth])
+    }
+
+    /// The ID of the notice `notice` about a condition that started at `start`. The same start and
+    /// words give the same ID, so a second try finds the notice of the first one. A later condition
+    /// has another start.
+    pub(crate) fn of_notice(start: Timestamp, notice: &str) -> Self {
+        let digest = Sha256::digest(format!("{start} {notice}"));
+        let mut random = [0; UUID_RANDOM_BYTES];
+        for (byte, other) in random.iter_mut().zip(digest) {
+            *byte = other;
+        }
+        Self(Builder::from_unix_timestamp_millis(start.unix_millis(), &random).into_uuid())
+    }
 }
 
 impl TryFrom<&str> for MessageId {
@@ -355,7 +377,7 @@ impl Display for Checksum {
 }
 
 /// Reads the lower-case form with hyphens, which is the one form that the crate writes.
-fn canonical_uuid(text: &str) -> Option<Uuid> {
+pub(crate) fn canonical_uuid(text: &str) -> Option<Uuid> {
     Uuid::try_parse(text)
         .ok()
         .filter(|uuid| uuid.to_string() == text)
@@ -393,9 +415,9 @@ mod tests {
     use super::Priority;
     use super::StaffId;
     use crate::constants::CONVERSATION_LENGTH;
-
-    const VERSION_4: &str = "0b0e5c1a-8d5f-4c55-9a3e-2f1d6c7b8a90";
-    const VERSION_7: &str = "01900000-0000-7000-8000-00000000000a";
+    use crate::message::Timestamp;
+    use crate::shared_fixture::VERSION_4;
+    use crate::shared_fixture::VERSION_7;
 
     fn reads_only<T>(accepted: &[&str], refused: &[&str])
     where
@@ -413,6 +435,19 @@ mod tests {
     }
 
     #[test]
+    fn the_time_of_an_id_is_its_milliseconds() {
+        for (id, milliseconds) in [
+            (VERSION_7, 0x0190_0000_0000),
+            // The example of RFC 9562 for 2022-02-22T19:22:22Z.
+            ("017f22e2-79b0-7cc3-98c4-dc0c0c07398f", 1_645_557_742_000),
+            ("00000000-0000-7000-8000-000000000000", 0),
+        ] {
+            let id = MessageId::try_from(id).unwrap();
+            assert_eq!(id.milliseconds(), milliseconds, "{id}");
+        }
+    }
+
+    #[test]
     fn a_delivery_id_has_one_compact_text() {
         let simple = VERSION_7.replace('-', "");
         let delivery = DeliveryId::try_from(VERSION_7).unwrap();
@@ -425,6 +460,20 @@ mod tests {
             &simple.to_uppercase(),
         ] {
             assert_eq!(DeliveryId::from_compact(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_notice_id_comes_from_the_start_and_the_words_of_the_notice() {
+        let start = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
+        let id = MessageId::of_notice(start, "full");
+        assert_eq!(MessageId::of_notice(start, "full"), id);
+        assert_eq!(MessageId::try_from(id.to_string().as_str()), Ok(id));
+        assert_ne!(MessageId::of_notice(start, "stalled"), id);
+        // The first of these times is in the same millisecond.
+        for later in ["2026-02-28T10:00:00.000001Z", "2026-02-28T10:00:01Z"] {
+            let later = Timestamp::try_from(later).unwrap();
+            assert_ne!(MessageId::of_notice(later, "full"), id, "{later}");
         }
     }
 

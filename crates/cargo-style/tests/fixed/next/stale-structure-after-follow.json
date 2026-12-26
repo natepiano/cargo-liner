@@ -1,0 +1,419 @@
+[
+  {
+    "after": {
+      "decision_commands": [
+        [
+          "refresh",
+          "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+          "--parent",
+          "fixture parent"
+        ],
+        [
+          "start",
+          "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md"
+        ]
+      ],
+      "decision_files": {
+        "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md": "---\nstatus: open\ntags: [proposal, style]\nunit: 519c25c8-ef68-5f96-9d3b-e397387e64cd\nplan: approved\nproduction_id: 82ce8cdb-1170-56f9-9ac6-e4b02f07f61d\nstyle_rule: local:docs/style/structure.md\nstyle_crate: crates/alpha\nstyle_rule_blob: 48dba070b9b8548df3fbcf9cb5b0cd0b997be170\nproject: \"[[sample]]\"\nstyle_count: \"1\"\ndate_modified: \"[[2026-12-22]]\"\n---\n<!-- style-decision:start -->\n# Style decision: structure in crates/alpha\n\nParent: fixture parent\n\nKind: restructure\nRule: local:docs/style/structure.md\nRule link: https://github.com/example/nate_style/blob/main/docs/style/structure.md\nFindings: 1; files: 1\n\nThe After text replaces the whole Before span. Supply the full replacement, never the old wording with a new line added. Rewrite a comment to name the constructs and keep every reason.\n\n## Example 1\nSite: crates/alpha/src/other.rs:2\nLive units holding file: none\nBefore:\n```\nu32\n```\nAfter:\n```\nu64\n```\n\nRecommended answer: approve the described changes under this rule text.\n<!-- style-decision:end -->\n"
+      },
+      "findings": {
+        "1eb95da6b81b2e46": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "1eb95da6b81b2e46",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/other.rs",
+          "person_read_by": "",
+          "state": "waived",
+          "updated_at": "2026-12-23T04:44:49.584930+00:00",
+          "waive_provenance": "ledger",
+          "waived_by": "ledger"
+        },
+        "98ea7daac3b8f3b7": {
+          "build_ticket": "2",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "98ea7daac3b8f3b7",
+          "followed_at": "6c279f8d0fe505ba57b06cf5759a0020979cef61",
+          "followed_from": "crates/alpha/src/keep.rs",
+          "followed_from_commit": "09a28c1e70d7cf33e9136442fad629fa7bffdb2c",
+          "followed_from_line": 2,
+          "line": 2,
+          "path": "crates/alpha/src/other.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {
+        "1": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:49.555302+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "held",
+          "verdict_detail": ""
+        }
+      },
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 2,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/keep.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        },
+        "2": {
+          "branch": "refs/heads/style-unit",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "98ea7daac3b8f3b7"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "state": "assigned",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "before": {
+      "decision_commands": [],
+      "decision_files": {
+        "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md": "---\nstatus: open\ntags: [proposal, style]\nunit: 519c25c8-ef68-5f96-9d3b-e397387e64cd\nplan: approved\nproduction_id: 82ce8cdb-1170-56f9-9ac6-e4b02f07f61d\nstyle_rule: local:docs/style/structure.md\nstyle_crate: crates/alpha\nstyle_rule_blob: 48dba070b9b8548df3fbcf9cb5b0cd0b997be170\nproject: \"[[sample]]\"\n---\n<!-- style-decision:start -->\nParent: fixture parent\n<!-- style-decision:end -->\n"
+      },
+      "findings": {
+        "1eb95da6b81b2e46": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "1eb95da6b81b2e46",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/other.rs",
+          "person_read_by": "",
+          "state": "waived",
+          "updated_at": "2026-12-23T04:44:49.584930+00:00",
+          "waive_provenance": "ledger",
+          "waived_by": "ledger"
+        },
+        "98ea7daac3b8f3b7": {
+          "build_ticket": "",
+          "built_at": "",
+          "declaration_gone_at": "",
+          "finding_id": "98ea7daac3b8f3b7",
+          "followed_at": "",
+          "followed_from": "",
+          "followed_from_commit": "",
+          "followed_from_line": 0,
+          "line": 2,
+          "path": "crates/alpha/src/keep.rs",
+          "person_read_by": "",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:49.603295+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
+        }
+      },
+      "judgments": {
+        "1": {
+          "path": "crates/alpha/src/other.rs",
+          "recorded_at": "2026-12-23T04:44:49.555302+00:00",
+          "rule": "local:docs/style/structure.md",
+          "verdict": "held",
+          "verdict_detail": ""
+        }
+      },
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 1,
+      "tickets": {
+        "1": {
+          "branch": "refs/heads/style/main",
+          "cells": [],
+          "checkpoint": "",
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/keep.rs"
+          ],
+          "finding_ids": [],
+          "id": "1",
+          "kind": "read",
+          "proposal": "",
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "state": "dropped",
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      }
+    },
+    "board_reads": 1,
+    "effects": [
+      {
+        "finding_ids": [
+          "98ea7daac3b8f3b7"
+        ],
+        "kind": "follow_declarations",
+        "outcomes": [
+          {
+            "anchor": {
+              "commit": "09a28c1e70d7cf33e9136442fad629fa7bffdb2c",
+              "line": 2,
+              "path": "crates/alpha/src/keep.rs",
+              "status": "anchored"
+            },
+            "approvals": [],
+            "declaration": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "Parent",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "status": "declaration_moved"
+            },
+            "finding_id": "98ea7daac3b8f3b7",
+            "site_evidence": {
+              "anchor": {
+                "commit": "09a28c1e70d7cf33e9136442fad629fa7bffdb2c",
+                "line": 2,
+                "path": "crates/alpha/src/keep.rs"
+              },
+              "site": {
+                "line": 2,
+                "path": "crates/alpha/src/other.rs"
+              },
+              "status": "unchanged"
+            }
+          }
+        ],
+        "tip": "6c279f8d0fe505ba57b06cf5759a0020979cef61"
+      },
+      {
+        "issue": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+        "kind": "refresh",
+        "parent": "fixture parent"
+      },
+      {
+        "kind": "advance_ticket_counter",
+        "value": 2
+      },
+      {
+        "kind": "ticket_add",
+        "row": {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/other.rs"
+          ],
+          "finding_ids": [
+            "98ea7daac3b8f3b7"
+          ],
+          "id": "2",
+          "kind": "proposal",
+          "proposal": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+          "proposals": [
+            "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md"
+          ],
+          "rule": "",
+          "rule_blobs": {
+            "local:docs/style/structure.md": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170"
+          },
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [],
+          "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+        }
+      },
+      {
+        "branch": "refs/heads/style-unit",
+        "kind": "ticket_assign",
+        "ticket": "2"
+      },
+      {
+        "issue": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+        "kind": "start"
+      },
+      {
+        "kind": "clear_sync_wait",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "follow-holds-stale-structure-cell",
+    "notes": [
+      {
+        "finding_id": "98ea7daac3b8f3b7",
+        "kind": "follow",
+        "line": 2,
+        "outcome": {
+          "approvals": [],
+          "declaration": {
+            "declaration": {
+              "keyword": "struct",
+              "name": "Parent",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "line": 2,
+            "path": "crates/alpha/src/other.rs",
+            "status": "declaration_moved"
+          },
+          "site_evidence": {
+            "anchor": {
+              "commit": "09a28c1e70d7cf33e9136442fad629fa7bffdb2c",
+              "line": 2,
+              "path": "crates/alpha/src/keep.rs"
+            },
+            "site": {
+              "line": 2,
+              "path": "crates/alpha/src/other.rs"
+            },
+            "status": "unchanged"
+          }
+        },
+        "outside_refusal": {
+          "status": "none"
+        },
+        "path": "crates/alpha/src/keep.rs",
+        "rule": "local:docs/style/structure.md",
+        "tip": "6c279f8d0fe505ba57b06cf5759a0020979cef61"
+      }
+    ],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "6c279f8d0fe505ba57b06cf5759a0020979cef61",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/structure.md": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170"
+      },
+      "synced_tip": "6c279f8d0fe505ba57b06cf5759a0020979cef61",
+      "unit_tip": "6c279f8d0fe505ba57b06cf5759a0020979cef61"
+    },
+    "outcome": {
+      "status": "selected",
+      "ticket": {
+        "base": "6c279f8d0fe505ba57b06cf5759a0020979cef61",
+        "cells": [],
+        "crate": "crates/alpha",
+        "family": "modules",
+        "files": [
+          "crates/alpha/src/other.rs"
+        ],
+        "finding_ids": [
+          "98ea7daac3b8f3b7"
+        ],
+        "id": "2",
+        "kind": "proposal",
+        "origin": "new",
+        "phase": {
+          "crate_targets": "binary-only",
+          "finding_needs": {
+            "98ea7daac3b8f3b7": []
+          },
+          "held_findings": [
+            {
+              "after": "u64",
+              "before": "u32",
+              "finding_id": "98ea7daac3b8f3b7",
+              "kind": "type",
+              "line": 2,
+              "path": "crates/alpha/src/other.rs",
+              "proposal": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+              "rename_block": null,
+              "rule": "local:docs/style/structure.md",
+              "text": "old: u32,"
+            }
+          ],
+          "proposal_cells": [
+            {
+              "path": "crates/alpha/src/other.rs",
+              "rule": "local:docs/style/structure.md"
+            }
+          ],
+          "read_windows": {},
+          "review_scope": "production",
+          "rule_texts": [
+            {
+              "blob": "48dba070b9b8548df3fbcf9cb5b0cd0b997be170",
+              "rule": "local:docs/style/structure.md",
+              "text": "---\ntier: D\nfamily: modules\ninput_scope: file\ncandidates:\n  kind: regex\n  surface: whole\n  pattern: 'struct Parent'\n  globs: ['*.rs']\n---\n\nUse the fixture rule structure.\n"
+            }
+          ],
+          "waived_findings": [],
+          "widened": []
+        },
+        "proposal": "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md",
+        "proposals": [
+          "@FIXTURE@/follow-holds-stale-structure-cell/proposals/decision.md"
+        ],
+        "rule": "",
+        "rules": [
+          "local:docs/style/structure.md"
+        ],
+        "sites": []
+      }
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

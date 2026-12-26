@@ -54,7 +54,7 @@ enum RecipientMachine {
 /// The current conversation of a recipient.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
-enum CurrentConversation {
+pub(crate) enum CurrentConversation {
     Known(NativeId),
     /// The staff member has no conversation yet.
     None,
@@ -83,7 +83,7 @@ pub(crate) struct Recipient {
     pub(crate) role:         RecipientRole,
     pub(crate) hold:         Hold,
     pub(crate) quiet_period: QuietPeriod,
-    current:                 CurrentConversation,
+    pub(crate) current:      CurrentConversation,
 }
 
 impl Recipient {
@@ -186,6 +186,33 @@ pub(crate) fn current_member(
     let rows = staff_index::lookup(&staff, &IndexKey::from(native_id), budget)?;
     let member = StaffRow::member(native_id, rows)?;
     Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
+}
+
+/// Finds the holder of the duty `name` on this machine as the recipient of a message. It compares
+/// no family with the duty and needs no `delivery_generation`. An index that does not fit the staff
+/// record is built again one time.
+pub(crate) fn duty_recipient(
+    name: &str,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Recipient, RoutingError> {
+    let holder = match duty_member(name, budget) {
+        Err(error @ (RoutingError::NoIndex | RoutingError::StaleIndex)) => {
+            rebuild_index(error, budget)?;
+            duty_member(name, budget)
+        },
+        holder => holder,
+    }?;
+    resolve_here(&Address::Staff(holder), settings, budget)
+}
+
+/// The one staff member that holds the duty `name`.
+fn duty_member(name: &str, budget: &mut Budget) -> Result<StaffId, RoutingError> {
+    let staff = constants::staff_record()?;
+    let rows = staff_index::lookup(&staff, &IndexKey::Duty(name.to_owned()), budget)?;
+    StaffRow::only(name, rows)?
+        .map(|row| row.id)
+        .ok_or_else(|| RoutingError::Unknown(name.to_owned()))
 }
 
 impl From<&MailboxId> for Address {
@@ -347,9 +374,11 @@ mod tests {
     use crate::shared_fixture::LAPTOP;
     use crate::shared_fixture::SERVER;
 
-    const CLAUDE_ADDRESS: &str = "session:c-1";
-    const CODEX_ADDRESS: &str = "codex:c-1";
     const STAFF_ADDRESS: &str = "staff:s00000000001";
+
+    fn claude_address() -> String { format!("session:{SESSION}") }
+
+    fn codex_address() -> String { format!("codex:{SESSION}") }
 
     fn resolve(address: &str, scope: &Scope, rows: &[Value]) -> Result<Recipient, RoutingError> {
         recipient(
@@ -367,9 +396,9 @@ mod tests {
             assert_eq!(recipient.mailbox.to_string(), format!("staff-{STAFF_ID}"));
             assert_eq!(
                 recipient.current,
-                CurrentConversation::Known(NativeId::try_from(CLAUDE_ADDRESS).unwrap())
+                CurrentConversation::Known(NativeId::Claude(SESSION.to_owned()))
             );
-            let native_id = NativeId::try_from(CLAUDE_ADDRESS).unwrap();
+            let native_id = NativeId::Claude(SESSION.to_owned());
             assert_eq!(
                 recipient.destination(),
                 CurrentDestination::Known(Destination::new(native_id, &recipient.bound))
@@ -388,12 +417,12 @@ mod tests {
     #[test]
     fn a_conversation_keeps_its_own_mailbox() {
         let rows = [fixture::row(&json!({ "worktree": { "machine": LAPTOP } }))];
-        let member = resolve(CLAUDE_ADDRESS, &Scope::Any, &rows).unwrap();
+        let member = resolve(&claude_address(), &Scope::Any, &rows).unwrap();
         assert_eq!(member.mailbox.to_string(), format!("session-{SESSION}"));
         assert_eq!(member.role, RecipientRole::Director);
         assert_eq!(member.machine, RecipientMachine::Recorded(machine(LAPTOP)));
 
-        let other = resolve(CODEX_ADDRESS, &Scope::Machine(machine("book")), &[]).unwrap();
+        let other = resolve(&codex_address(), &Scope::Machine(machine("book")), &[]).unwrap();
         assert_eq!(other.mailbox.to_string(), format!("codex-{SESSION}"));
         assert_eq!(other.family, Family::Codex);
         assert_eq!(other.machine, RecipientMachine::Assumed(machine(LAPTOP)));
@@ -407,22 +436,23 @@ mod tests {
 
     #[test]
     fn a_member_of_the_other_family_says_nothing_about_a_conversation() {
-        let alone = resolve(CODEX_ADDRESS, &Scope::Any, &[]).unwrap();
+        let alone = resolve(&codex_address(), &Scope::Any, &[]).unwrap();
         for changes in [
             json!({ "worktree": { "machine": LAPTOP }, "paused": { "since": "" } }),
             json!({ "kind": "worker" }),
         ] {
             let member = fixture::row(&changes);
-            let recipient = resolve(CODEX_ADDRESS, &Scope::Any, slice::from_ref(&member)).unwrap();
+            let recipient =
+                resolve(&codex_address(), &Scope::Any, slice::from_ref(&member)).unwrap();
             assert_eq!(recipient, alone, "{changes}");
 
             let codex = fixture::row(&json!({ "id": SECOND_ID, "family": "codex" }));
-            let recipient = resolve(CODEX_ADDRESS, &Scope::Any, &[member, codex]).unwrap();
+            let recipient = resolve(&codex_address(), &Scope::Any, &[member, codex]).unwrap();
             assert_eq!(recipient.role, RecipientRole::Director, "{changes}");
         }
 
         let no_family = fixture::row(&json!({ "home": null }));
-        let recipient = resolve(CODEX_ADDRESS, &Scope::Any, &[no_family]).unwrap();
+        let recipient = resolve(&codex_address(), &Scope::Any, &[no_family]).unwrap();
         assert_eq!(recipient.role, RecipientRole::Director);
     }
 
@@ -540,7 +570,7 @@ mod tests {
     #[test]
     fn a_worker_is_refused_in_each_address_form() {
         for kind in ["worker", "test_worker"] {
-            for address in [NAME, STAFF_ADDRESS, CLAUDE_ADDRESS] {
+            for address in [NAME, STAFF_ADDRESS, &claude_address()] {
                 assert!(matches!(
                     resolve(
                         address,

@@ -1,16 +1,32 @@
-//! The option names of `send` and the interval of its direct delivery.
+//! The option names of `send`, the interval of its direct delivery and the marks of its alerts.
 
 use std::time::Duration;
 
 use crate::cli::arguments::OptionForm;
 use crate::constants::FROM;
 use crate::constants::HERE;
+use crate::constants::ID;
 use crate::constants::MACHINE;
 use crate::constants::TO;
+
+// command line
+pub(super) const SEND_COMMAND: &str = "send";
 
 // direct delivery
 /// The time between two tries to take a slot, and between two receipt checks.
 pub(super) const DIRECT_INTERVAL: Duration = Duration::from_secs(1);
+
+// failure alerts
+/// The folder in the state root with a mark for each recipient whose deliveries fail.
+pub(crate) const DIRECT_FAILURES_FOLDER: &str = "direct-failures";
+/// The folder in the state root with the marks of the conditions of the machine.
+pub(crate) const MACHINE_FAILURES_FOLDER: &str = "machine-failures";
+/// The ending of a mark whose alert is not stored yet.
+pub(super) const OPEN_SUFFIX: &str = ".open";
+/// The ending of a mark whose alert is stored.
+pub(super) const SENT_SUFFIX: &str = ".sent";
+/// The name of the mark of the session records.
+pub(super) const SESSION_RECORDS_MARK: &str = "session-records";
 
 // handled options
 pub(super) const FILE: &str = "--file";
@@ -20,6 +36,7 @@ pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (FROM, OptionForm::Value),
     (HERE, OptionForm::Flag),
     (HUMAN, OptionForm::Flag),
+    (ID, OptionForm::Value),
     (MACHINE, OptionForm::Value),
     (SUMMARY, OptionForm::Value),
     (TEXT, OptionForm::Text),
@@ -31,9 +48,9 @@ pub(super) const HUMAN: &str = "--human";
 /// The `--file` value that names the standard input.
 pub(super) const STANDARD_INPUT: &str = "-";
 pub(super) const SUMMARY: &str = "--summary";
-pub(super) const TEXT: &str = "--text";
+pub(crate) const TEXT: &str = "--text";
 pub(super) const TIMEOUT: &str = "--timeout";
-pub(super) const URGENT: &str = "--urgent";
+pub(crate) const URGENT: &str = "--urgent";
 
 // refused options
 /// Each option of `send.py` that `send` knows and refuses.

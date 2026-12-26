@@ -53,11 +53,7 @@ impl BindingScan {
         let mut sites = Vec::new();
         let mut closure_ends = BTreeSet::new();
         for (index, word) in self.words.iter().enumerate() {
-            if self
-                .macros
-                .iter()
-                .any(|&(start, end)| (start..end).contains(&index))
-            {
+            if self.in_macro(index) {
                 continue;
             }
             let end = self.block_end(index);

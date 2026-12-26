@@ -453,6 +453,20 @@ impl Reservation {
         ReservationScopeSet::try_from(self.accepted_files.clone()).ok()
     }
 
+    /// The files of `scopes` that this reservation accepted at a checkpoint and did not hold at
+    /// that time.
+    pub(super) fn accepted_files_in(
+        &self,
+        scopes: &ReservationScopeSet,
+    ) -> Vec<ReservationScopePath> {
+        scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| self.accepted_files.contains(scope))
+            .map(|scope| scope.path.clone())
+            .collect()
+    }
+
     /// Add the files that a checkpoint accepts to `accepted_files`.
     pub(super) fn accept_files(&mut self, paths: &[ReservationScopePath]) {
         for path in paths {
