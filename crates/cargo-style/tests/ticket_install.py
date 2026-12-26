@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,8 @@ case "$*" in
         else
             stage_artifact "$LIBRARY" "${LIBRARY##*/}"
         fi ;;
-    *"-p cargo-style"*) stage_artifact "$BINARY" cargo-style ;;
+    *"-p cargo-style"*)
+        stage_artifact "$BINARY" cargo-style ;;
     *) exit 2 ;;
 esac
 """)
@@ -48,13 +50,21 @@ if [[ ${@: -2:1} == */cargo-style ]]; then
     library=$CARGO_HOME/bin/${LIBRARY##*/}
     case "$FAIL" in
         missing) rm "$library" ;;
-        mismatch) cp "$OTHER_LIBRARY" "$library" ;;
+        mismatch) ln -f "$OTHER_LIBRARY" "$library" ;;
     esac
 fi
 """)
     move.chmod(0o755)
     # Simulate another build without compiling a second library.
-    protocol, build = subprocess.check_output([binary, "ticket", "--protocol", "--version"]).split()
+    identity = subprocess.check_output([binary, "ticket", "--protocol", "--version"])
+    protocol, build = identity.split()
+    assert identity == protocol + b" " + build + b"\n", identity
+    fault_program = tools / "fault-program"
+    _ = fault_program.write_text(f"""#!/bin/sh
+[ "$#" = 3 ] && [ "$1" = ticket ] && [ "$2" = --protocol ] && [ "$3" = --version ] || exit 2
+printf '%s %s\\n' {shlex.quote(protocol.decode())} {shlex.quote(build.decode())}
+""")
+    fault_program.chmod(0o755)
     other_library = tools / library.name
     _ = other_library.write_bytes(library.read_bytes().replace(build, b"0" * 64))
     original_move = shutil.which("mv")
@@ -75,7 +85,8 @@ fi
             ("missing", f"Missing ticket library {extension}".encode()),
             ("mismatch", f"{extension} does not contain the build ID of {program}".encode()),
         ):
-            failed = subprocess.run(command, env=dict(env, FAIL=fault), capture_output=True)
+            fault_env = dict(env, FAIL=fault, BINARY=str(fault_program))
+            failed = subprocess.run(command, env=fault_env, capture_output=True)
             assert failed.returncode and cause in failed.stderr, failed
             assert b"Unexpected publication" not in failed.stderr, failed
             if previous:
@@ -83,6 +94,7 @@ fi
                 assert extension.read_bytes() == b"previous extension"
             else:
                 assert not list(directory.iterdir())
+    move.unlink()
     _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
     assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == protocol
     return extension
