@@ -351,13 +351,11 @@ fn disk_fixture_cache_ends_with_its_shell_owner() -> Result<(), Box<dyn Error>> 
         set -eu
         . "$1"
         FIXTURE_OWNER_CHECK_SECONDS=0.01
-        fixture_memory_cache() { printf 'no memory'; return 1; }
         CARGO_BERTH_FIXTURE_ROOT=$2/supplied
-        fixture_select_storage "$2/target/debug/deps/test" "$3"
+        fixture_select_storage "$3"
         test "$CARGO_BERTH_FIXTURE_ROOT" = "$2/supplied"
         unset CARGO_BERTH_FIXTURE_ROOT
-        fixture_select_storage "$2/target/debug/deps/test" "$3"
-        test "$storage_reason" = 'no memory'
+        fixture_select_storage "$3"
         printf active > "$CARGO_BERTH_FIXTURE_ROOT/state"
         mkdir "$CARGO_BERTH_FIXTURE_ROOT/read-only"
         printf active > "$CARGO_BERTH_FIXTURE_ROOT/read-only/state"
