@@ -157,7 +157,8 @@ impl Pipeline {
                     .arg("-C")
                     .arg(&self.repo)
                     .args(&args)
-                    .output()?;
+                    .output()
+                    .map_err(RequestError::Git)?;
                 if !output.status.success() {
                     return Ok(
                         json!({"git": args, "status": output.status.code().unwrap_or(-1),

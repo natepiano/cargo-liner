@@ -351,7 +351,7 @@ fn stale_sites_preserve_blockers_and_companions() -> TestResult<()> {
 }
 
 #[test]
-fn bulk_release_reads_current_blockers_without_a_build_base() -> TestResult<()> {
+fn ticket_refuse_reads_current_blockers_without_a_build_base() -> TestResult<()> {
     let directory = fixture_tempdir("bulk-rename-");
     let root = directory.path();
     let fixture = RenameFixture::prepare(root)?;
@@ -368,8 +368,8 @@ fn bulk_release_reads_current_blockers_without_a_build_base() -> TestResult<()> 
         let expected = fixture.check(source, current, 2)?;
         let tip: String = db.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
         support::git(&root.join("repo"), &["update-ref", "HEAD", &tip])?;
-        let request = json!({"operation":"bulk_release","id":"bulk","policy":root.join("policy.toml"),
-            "entries":[{"identity":fixture.id,"reason":"execution failed"}]});
+        let request = json!({"operation":"ticket_refuse","id":"bulk","policy":root.join("policy.toml"),
+            "findings":[fixture.id],"by":"person","reason":"execution failed"});
         let output = parity::output_with_input(
             FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .args(["ticket", "checkpoint", "--repo"])

@@ -39,7 +39,7 @@ enum Edit {
     },
     Refuse {
         entries:        Vec<Refusal>,
-        decision_rules: Option<BTreeMap<String, String>>,
+        decision_rules: BTreeMap<String, String>,
     },
     Widen(Widening),
 }
@@ -145,9 +145,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
             if released.is_empty() {
                 return Ok(Reply::Matching);
             }
-            if let Some(rules) = decision_rules {
-                check_decisions(db, id, &kept, &released, &rules)?;
-            }
+            check_decisions(db, id, &kept, &released, &decision_rules)?;
         },
         ("widen", Edit::Widen(change))
             if proposal && (assigned || state == "checkpointed" || state == "queued") =>

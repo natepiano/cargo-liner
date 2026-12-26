@@ -1,4 +1,4 @@
-//! Compare the SQLite rows with FindingResults.store at 21e700fb72.
+//! Check footprint proofs and their dependencies in a temporary ledger.
 
 #[path = "../src/footprint/footprint_paths.rs"]
 mod footprint_paths;
@@ -13,13 +13,10 @@ use rusqlite::Connection;
 use serde_json::json;
 use write_error::WriteError;
 
-const VIEWS: [&str; 6] = [
-    "built",
-    "synced",
-    "follow_quiet",
-    "follow_unchanged",
-    "follow_outcome",
+const VIEWS: [&str; 3] = [
+    "footprint:recorded",
     "footprint:synced",
+    "footprint:synced-and-unit",
 ];
 
 fn save(db: &Connection, view: &str) -> Result<(), WriteError> {
@@ -27,22 +24,11 @@ fn save(db: &Connection, view: &str) -> Result<(), WriteError> {
 }
 
 fn save_proof(db: &Connection, view: &str, digest: &str, proof: &str) -> Result<(), WriteError> {
-    let searches = [["group", "commit"]];
-    let edges = match view {
-        "footprint:synced" => json!([["search_domain", "group", "commit"]]),
-        "follow_unchanged" => json!([["held_findings", "f", ""], ["tickets", "t", ""]]),
-        _ => {
-            let source = json!({
-                "finding":"f", "ticket":"t", "build_tickets":["b"], "rule_blob":"blob",
-                "rule":"rule#uncovered", "built":view == "built"
-            });
-            footprints::read(
-                db,
-                "lookup-footprint-edges",
-                &json!([[source], searches]).to_string(),
-            )?
-        },
-    };
+    let edges = footprints::read(
+        db,
+        "lookup-footprint-edges",
+        &json!([[], [["group", "commit"]]]).to_string(),
+    )?;
     let request = json!([{
         "versions": refill_rows::versions(db)?, "edges": edges,
         "values": {
@@ -67,24 +53,25 @@ fn ledger() -> Result<Connection, WriteError> {
 #[test]
 fn refill_views_store_the_python_edges() -> Result<(), WriteError> {
     let db = ledger()?;
+    let sources = json!([[{"finding":"f"}], []]);
+    assert!(matches!(
+        footprints::read(&db, "lookup-footprint-edges", &sources.to_string()),
+        Err(WriteError::Refused(message)) if message == "footprint sources must be empty"
+    ));
     let mut query = db.prepare(
         "SELECT source_kind || '/' || source_key || '/' || source_identity AS edge
          FROM refill_dependencies WHERE consumer_table='refill_findings' AND consumer_key=?
          ORDER BY edge",
     )?;
-    let follow = "built_membership/built/ held_findings/f/ judgment_rule/rule#uncovered/ judgment_rule/rule/ rule_texts/blob/ search_domain/group/commit tickets/b/ tickets/t/";
-    for (view, expected) in VIEWS.into_iter().zip([
-        "held_findings/f/ rule_texts/blob/ search_domain/group/commit tickets/b/ tickets/t/",
-        follow,
-        follow,
-        "held_findings/f/ tickets/t/",
-        follow,
-        "finding_needs_membership/f/ search_domain/group/commit",
-    ]) {
+    for view in VIEWS {
         let rows = query
             .query_map([view], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(rows.join(" "), expected, "{view}");
+        assert_eq!(
+            rows.join(" "),
+            "finding_needs_membership/f/ search_domain/group/commit",
+            "{view}"
+        );
     }
     Ok(())
 }
@@ -93,16 +80,7 @@ fn refill_views_store_the_python_edges() -> Result<(), WriteError> {
 fn refill_views_clear_only_the_saved_dirty_mark() -> Result<(), WriteError> {
     let db = ledger()?;
     db.execute("UPDATE refill_findings SET dirty_version=1", [])?;
-    // Column order: built, follow_outcome, follow_quiet, follow_unchanged, footprint:synced,
-    // synced.
-    for (view, expected) in VIEWS.into_iter().zip([
-        "0,1,1,1,1,1",
-        "0,1,1,1,1,0",
-        "0,1,0,1,1,0",
-        "0,1,0,0,1,0",
-        "0,0,0,0,1,0",
-        "0,0,0,0,0,0",
-    ]) {
+    for (view, expected) in VIEWS.into_iter().zip(["0,1,1", "0,0,1", "0,0,0"]) {
         save(&db, view)?;
         let rows: String = db.query_row(
             "SELECT group_concat(dirty_version) FROM (SELECT dirty_version FROM refill_findings ORDER BY view)",
@@ -132,17 +110,17 @@ fn refill_repeated_save_keeps_the_row_ids() -> Result<(), WriteError> {
     let db = ledger()?;
     let stored = row_ids(&db)?;
     assert!(
-        stored.contains(&"finding/2/synced".to_owned()),
+        stored.contains(&"finding/2/footprint:synced".to_owned()),
         "{stored:?}"
     );
     assert!(stored.contains(&"proof/1/digest".to_owned()), "{stored:?}");
-    save(&db, "synced")?;
+    save(&db, "footprint:synced")?;
     assert_eq!(row_ids(&db)?, stored);
     db.execute(
-        "UPDATE refill_findings SET dirty_version=1 WHERE view='synced'",
+        "UPDATE refill_findings SET dirty_version=1 WHERE view='footprint:synced'",
         [],
     )?;
-    save(&db, "synced")?;
+    save(&db, "footprint:synced")?;
     assert_eq!(row_ids(&db)?, stored);
     Ok(())
 }
@@ -154,9 +132,6 @@ fn refill_changed_proof_leaves_no_unused_row() -> Result<(), WriteError> {
     for (view, expected) in VIEWS.into_iter().zip([
         "changed=new proof,digest=proof",
         "changed=new proof,digest=proof",
-        "changed=new proof,digest=proof",
-        "changed=new proof,digest=proof",
-        "changed=new proof,digest=proof",
         "changed=new proof",
     ]) {
         save_proof(&db, view, "changed", "new proof")?;
@@ -165,6 +140,32 @@ fn refill_changed_proof_leaves_no_unused_row() -> Result<(), WriteError> {
             [], |row| row.get(0),
         )?;
         assert_eq!(rows, expected, "{view}");
+    }
+    Ok(())
+}
+
+#[test]
+fn refill_refuses_old_views_without_writing() -> Result<(), WriteError> {
+    let db = ledger()?;
+    db.execute(
+        "INSERT INTO refill_findings VALUES
+         ('built','catalog','f','built','identity',1,'digest','[]','[]','','','','','[]')",
+        [],
+    )?;
+    for view in [
+        "built",
+        "synced",
+        "follow_quiet",
+        "follow_unchanged",
+        "follow_outcome",
+    ] {
+        let before = db.total_changes();
+        let result = save_proof(&db, view, "changed", "new proof");
+        assert!(matches!(
+            result,
+            Err(WriteError::Refused(message)) if message == "footprint view must start with footprint:"
+        ));
+        assert_eq!(db.total_changes(), before, "{view}");
     }
     Ok(())
 }
