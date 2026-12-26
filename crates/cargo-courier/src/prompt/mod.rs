@@ -9,14 +9,17 @@ use std::process::ExitCode;
 
 pub(crate) use codex::settle_pass;
 pub(crate) use constants::AT;
-use constants::HOLD;
-use constants::HOLD_COMMAND;
+pub(crate) use constants::DIGEST;
+pub(crate) use constants::HOLD;
+pub(crate) use constants::HOLD_COMMAND;
 pub(crate) use constants::NATIVE;
 pub(crate) use constants::RECORD;
 use constants::RECORD_COMMAND;
 pub(crate) use constants::RECORD_TIMEOUT;
-use constants::SETTLE;
-use constants::SETTLE_COMMAND;
+pub(crate) use constants::SETTLE;
+pub(crate) use constants::SETTLE_COMMAND;
+pub(crate) use constants::THREAD;
+pub(crate) use constants::TURN;
 
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;

@@ -46,6 +46,13 @@ pub(super) const BUILDER_NAME: &str = "builder";
 /// The Codex conversation of a sender. Urgent mail from it to a Claude conversation goes through
 /// the mailbox.
 pub(super) const CODEX_CONVERSATION: &str = "c-1";
+/// The account folder below the runtime folder of the private machine.
+pub(super) const CODEX_HOME: &str = ".codex";
+/// The history record for the start of a Codex turn.
+pub(super) const CODEX_STARTED: &str =
+    include_str!("../../tests/fixtures/codex_history/started.jsonl");
+/// The staff name of the member that delivers mail.
+pub(super) const COURIER_NAME: &str = "courier";
 /// The conversation that holds the duty of the Claude delivery.
 pub(super) const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 /// The conversation and the turn of a prompt that a mailbox holds.
@@ -62,7 +69,7 @@ pub(super) const RECIPIENT_SESSION: &str = "00000000-0000-4000-8000-000000000001
 pub(super) const SLEEPER: &str = "staff-s00000000008";
 /// The staff name of sleeper.
 pub(super) const SLEEPER_NAME: &str = "sleeper";
-/// The staff name of the sender of the mail to planner.
+/// The staff name of the sender of mail to planner and builder.
 pub(super) const TESTER_NAME: &str = "tester";
 
 // folder
@@ -197,6 +204,10 @@ pub(super) const TABLE_HEAD: &str = "\
 
 // settings
 pub(super) const CLAUDE_ON: &str = "courier.route.claude=on\n";
+/// The Codex route with the default time limits.
+pub(super) const CODEX_ON: &str = "courier.route.codex=on\n";
+/// The Codex route with a quiet period of 60 milliseconds.
+pub(super) const CODEX_SHORT_QUIET: &str = "courier.route.codex=on\nsession_batch_minutes=0.001\n";
 /// The Claude route with a quiet period of 60 milliseconds.
 pub(super) const SHORT_QUIET: &str = "courier.route.claude=on\nsession_batch_minutes=0.001\n";
 /// The Claude route with a deadline of 1 second for urgent mail.
@@ -209,9 +220,17 @@ pub(super) const EACH_WAKE: [&str; 2] = ["the first wake", "the second wake"];
 pub(super) const EXHAUSTED_CHECK: &str = "the check with too few bytes left";
 pub(super) const FIRST_CHECK: &str = "the first check";
 pub(super) const LAST_CHECK: &str = "the last check";
+/// The name of the fact with the size of the long Codex notice and its headers.
+pub(super) const LONG_NOTICE_FACT: &str = "long notice bytes";
 pub(super) const SECOND_CHECK: &str = "the second check";
+/// The name of the command that sends the long Codex message.
+pub(super) const SEND_LONG_TEXT: &str = "send long text";
+/// The name of the command that sends the short Codex message.
+pub(super) const SEND_SHORT_TEXT: &str = "send short text";
 pub(super) const SEND_WITH_LARGE_MESSAGE: &str = "send with a large message";
 pub(super) const SEND_WITHOUT_LARGE_MESSAGE: &str = "send without a large message";
+/// The name of the fact with the size of the short Codex notice and its headers.
+pub(super) const SHORT_NOTICE_FACT: &str = "short notice bytes";
 pub(super) const STATUS_WITH_MANY_VALUES: &str = "status with too many values";
 pub(super) const STATUS_WITH_NO_VALUE: &str = "status with no value";
 pub(super) const WARM_START: &str = "warm start";
@@ -252,7 +271,7 @@ pub(super) const SHORT_TEXT: &str = "text";
 pub(super) const SMALL_TEXT_BYTES: usize = 512;
 
 // time
-/// Longer than the quiet period of `SHORT_QUIET`.
+/// Longer than the quiet period of both `SHORT_QUIET` and `CODEX_SHORT_QUIET`.
 pub(super) const QUIET_WAIT: Duration = Duration::from_millis(100);
 /// The time between two looks at the calls of the timer programs.
 pub(super) const TIMER_INTERVAL: Duration = Duration::from_millis(1);

@@ -5,6 +5,7 @@ mod attempt;
 mod child;
 mod claim;
 mod claude_scenarios;
+mod codex_scenarios;
 mod constants;
 mod disk_use;
 mod limits;

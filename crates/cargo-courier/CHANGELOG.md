@@ -4,6 +4,7 @@
 
 - Refuse delivery when a possible Codex owner conflicts with a loaded thread or a proven client.
 - Raise the Codex history search limit to 16,384 entries.
+- Add `codex-stored`, `send-direct-codex`, `codex-receipt-late` and `prompt-hold-settle` to `measure`.
 - Add `prompt hold` and `prompt settle` so a proven Codex queue turn does not delay routine mail.
 - Check the owner of a Codex thread and confirm delivery from its completed user input.
 - Show the current result after `review --action retry` in `status` and repeated `send --id` commands.

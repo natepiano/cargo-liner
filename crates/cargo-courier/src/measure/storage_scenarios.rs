@@ -144,13 +144,18 @@ fn add_recipients(attempt: &Attempt, count: u32) -> Result<Vec<Recipient>, StepE
             recipients.push(Recipient::new(&name, &format!("staff-{id}")));
         }
     }
-    fs::write(path, staff.to_string())?;
-    let output = attempt.machine().run(&STAFF_INDEX_BUILD, b"")?;
-    step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)?;
+    index_staff(attempt.machine(), &staff)?;
     Ok(recipients)
 }
 
-fn read_json(path: &Path) -> Result<Value, StepError> {
+/// Saves the staff record and builds its index. Nothing measures this command.
+pub(super) fn index_staff(machine: &Machine, staff: &Value) -> Result<(), StepError> {
+    fs::write(machine.staff_file(), staff.to_string())?;
+    let output = machine.run(&STAFF_INDEX_BUILD, b"")?;
+    step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)
+}
+
+pub(super) fn read_json(path: &Path) -> Result<Value, StepError> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 

@@ -4,6 +4,7 @@ use std::io::ErrorKind;
 
 use super::attempt::Attempt;
 use super::claude_scenarios;
+use super::codex_scenarios;
 use super::constants::COLD_START;
 use super::constants::FILL;
 use super::constants::HOOK_CHARACTER;
@@ -70,10 +71,14 @@ pub(super) enum Scenario {
     Repair,
     Restore,
     TrafficDay,
+    CodexStored,
+    SendDirectCodex,
+    CodexReceiptLate,
+    PromptHoldSettle,
 }
 
 impl Scenario {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 27] = [
         Self::Startup,
         Self::SendStored,
         Self::SendDirectClaude,
@@ -97,6 +102,10 @@ impl Scenario {
         Self::Repair,
         Self::Restore,
         Self::TrafficDay,
+        Self::CodexStored,
+        Self::SendDirectCodex,
+        Self::CodexReceiptLate,
+        Self::PromptHoldSettle,
     ];
 
     pub(super) fn find(word: &str) -> Option<Self> {
@@ -130,6 +139,10 @@ impl Scenario {
             Self::Repair => "repair",
             Self::Restore => "restore-130",
             Self::TrafficDay => "traffic-day",
+            Self::CodexStored => "codex-stored",
+            Self::SendDirectCodex => "send-direct-codex",
+            Self::CodexReceiptLate => "codex-receipt-late",
+            Self::PromptHoldSettle => "prompt-hold-settle",
         }
     }
 
@@ -163,6 +176,10 @@ impl Scenario {
             Self::Repair => storage_scenarios::repair(workspace),
             Self::Restore => storage_scenarios::restore(workspace),
             Self::TrafficDay => storage_scenarios::traffic_day(workspace),
+            Self::CodexStored => codex_scenarios::stored(workspace),
+            Self::SendDirectCodex => codex_scenarios::send_direct(workspace),
+            Self::CodexReceiptLate => codex_scenarios::receipt_late(workspace),
+            Self::PromptHoldSettle => codex_scenarios::prompt_hold_settle(workspace),
         }?;
         report.runs.push(run);
         Ok(())

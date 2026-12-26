@@ -4,6 +4,8 @@
 mod claude_peers;
 #[path = "../../tests/support/claude_recording.rs"]
 mod claude_recording;
+#[path = "../../tests/support/codex_server.rs"]
+mod codex_server;
 #[path = "../../tests/support/live_process.rs"]
 mod live_process;
 #[path = "../../tests/support/machine.rs"]
@@ -18,6 +20,10 @@ use std::io;
 pub(super) use claude_peers::ClaudePeers;
 pub(super) use claude_peers::Scene;
 pub(super) use claude_recording::Recording;
+pub(super) use codex_server::Behavior;
+pub(super) use codex_server::CodexServer;
+pub(super) use codex_server::QUEUE_ADD;
+pub(super) use codex_server::append_input;
 pub(super) use live_process::poll;
 pub(super) use machine::BUILDER;
 pub(super) use machine::Folders;

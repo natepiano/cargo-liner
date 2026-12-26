@@ -40,9 +40,12 @@ pub(super) const USER_HOME: &[u8] = b"HOME=";
 pub(super) const ARCHIVE: &str = "archived_sessions";
 /// The total number of entries in all folders of one search.
 pub(super) const HISTORY_ENTRIES: usize = 16_384;
-pub(super) const HISTORY_PREFIX: &str = "rollout-";
-pub(super) const HISTORY_SUFFIX: &str = ".jsonl";
-pub(super) const SESSIONS: &str = "sessions";
+/// The start of a history file name.
+pub(crate) const HISTORY_PREFIX: &str = "rollout-";
+/// The end of a history file name.
+pub(crate) const HISTORY_SUFFIX: &str = ".jsonl";
+/// The folder of active histories in the account.
+pub(crate) const SESSIONS: &str = "sessions";
 #[cfg(target_os = "linux")]
 pub(super) const THREAD_LENGTH: usize = 36;
 
@@ -50,7 +53,7 @@ pub(super) const THREAD_LENGTH: usize = 36;
 /// What the connection for a submission can read before its request.
 pub(super) const CONNECT_BYTES: u64 = 16_384;
 /// The socket of the server in the folder of its account.
-pub(super) const CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
+pub(crate) const CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
 /// The cursor, process records, flags, arguments, environment and server replies share this limit.
 /// The environment of one client can exceed 50,000 bytes.
 pub(super) const PROOF_BYTES: u64 = 79_872;
