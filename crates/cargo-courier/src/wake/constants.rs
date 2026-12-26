@@ -38,6 +38,10 @@ pub(super) const WAKE_OPTIONS: [(&str, OptionForm); 2] = [
     (SCHEDULE_VERSION_OPTION, OptionForm::Value),
 ];
 
+// notices
+/// A notice gives a shorter time in seconds, and a longer one in full minutes.
+pub(super) const NOTICE_SECONDS_LIMIT: u64 = 120;
+
 // pass
 /// The wait for a writer that has a reservation and no message yet.
 pub(super) const RESERVATION_WAIT: Duration = Duration::from_secs(1);

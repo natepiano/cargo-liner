@@ -2,7 +2,6 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::process;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -38,12 +37,7 @@ use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Timestamp;
-use crate::process::Liveness;
-use crate::process::Pid;
-use crate::process::ProcessError;
-use crate::process::ProcessStart;
-use crate::process::liveness;
-use crate::process::process_start;
+use crate::process::ProcessIdentity;
 use crate::support::regular_file;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::WakeState;
@@ -101,29 +95,7 @@ pub(crate) struct Reservation {
     pub(super) bytes:        u64,
     pub(super) receipt_page: PageNumber,
     pub(super) expires:      Timestamp,
-    pub(super) writer:       Writer,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Writer {
-    pub(super) pid:   Pid,
-    pub(super) start: ProcessStart,
-}
-
-impl Writer {
-    /// This process.
-    pub(super) fn current(budget: &mut Budget) -> Result<Self, ProcessError> {
-        let pid = Pid::from(process::id());
-        Ok(Self {
-            pid,
-            start: process_start(pid, budget)?,
-        })
-    }
-
-    pub(super) fn liveness(&self, budget: &mut Budget) -> Result<Liveness, ProcessError> {
-        liveness(self.pid, &self.start, budget)
-    }
+    pub(super) writer:       ProcessIdentity,
 }
 
 /// What the mailbox holds. Each count of mail includes the reservations and the claimed mail.
@@ -955,6 +927,7 @@ mod tests {
     use super::Notice;
     use super::NoticeRecord;
     use super::PageNumber;
+    use super::ProcessIdentity;
     use super::ReceiptUsage;
     use super::RequestedNotice;
     use super::Reservation;
@@ -962,7 +935,6 @@ mod tests {
     use super::Schedule;
     use super::Usage;
     use super::WakeState;
-    use super::Writer;
     use super::json_shape;
     use crate::identity::DeliveryId;
     use crate::identity::MessageId;
@@ -970,6 +942,7 @@ mod tests {
     use crate::mailbox::constants::CAUSE_BYTES;
     use crate::mailbox::constants::DAMAGED_ITEMS;
     use crate::mailbox::constants::DAMAGED_NOTICES;
+    use crate::mailbox::constants::DIRECT_CLAIMS;
     use crate::mailbox::constants::MAILBOX_MESSAGES;
     use crate::mailbox::constants::TEMPORARY_FOLDER;
     use crate::mailbox::damaged::ItemPlace;
@@ -1039,6 +1012,11 @@ mod tests {
         ] {
             schedule.request_notice(condition, now);
         }
+        // No message of the mailbox belongs to a damaged record of direct mail.
+        for _ in 0..DIRECT_CLAIMS {
+            let delivery = DeliveryId::new();
+            schedule.request_notice(DeliveryCondition::Uncertain { delivery }, now);
+        }
         schedule
     }
 
@@ -1065,7 +1043,7 @@ mod tests {
         // A message with a reservation has no claim, so it has no notice about a delivery.
         let largest = Reservation {
             receipt_page: largest_page(),
-            writer: Writer {
+            writer: ProcessIdentity {
                 pid:   Pid::from(u32::MAX),
                 start: serde_json::from_value(json!(LONGEST_START)).unwrap(),
             },

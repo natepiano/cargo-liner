@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 
 use super::MailboxError;
+use super::claim;
 use super::claim::ClaimContent;
 use super::claim::ClaimError;
 use super::claim::LastCheck;
@@ -14,11 +15,13 @@ use super::claim::RejectedClaim;
 use super::claim::StoredClaim;
 use super::claim::UncertainClaim;
 use super::constants::NOTICE_MESSAGES;
+use super::damaged;
 use super::index::EntryState;
 use super::index::IndexEntry;
 use super::pending;
 use super::receipts;
 use super::record::RecordError;
+use super::schedule;
 use super::schedule::DeliveryCondition;
 use super::schedule::DeliveryNoticeState;
 use super::schedule::MailboxCondition;
@@ -57,6 +60,12 @@ impl From<&RequestedNotice> for OpenNotice {
 #[derive(Debug)]
 pub(crate) enum NoticeFacts {
     Delivery(DeliveryFacts),
+    /// The claim gives no content, and no message of the mailbox belongs to it.
+    DamagedClaim {
+        delivery: DeliveryId,
+        /// The present place of the claim.
+        path:     PathBuf,
+    },
     /// The file of the message gave no message.
     Damaged {
         message: MessageId,
@@ -148,7 +157,8 @@ impl Books<'_> {
         }
     }
 
-    /// What the text of `notice` names, or `None` when its condition ended.
+    /// What the text of `notice` names, or `None` when its condition ended. A damaged claim that no
+    /// message belongs to first moves to `damaged/`.
     pub(crate) fn notice_facts(
         &self,
         notice: OpenNotice,
@@ -165,9 +175,20 @@ impl Books<'_> {
         Ok(Some(match stored {
             RequestedNotice::Delivery(stored) => {
                 let delivery = stored.condition.delivery();
+                let claim = self.claim_content(delivery, budget)?;
+                // The index names the mail of each delivery, but no message of direct mail.
+                if matches!(stored.condition, DeliveryCondition::Uncertain { .. })
+                    && matches!(claim, ClaimContent::Damaged)
+                    && self.claimed(delivery).next().is_none()
+                {
+                    return Ok(Some(NoticeFacts::DamagedClaim {
+                        delivery,
+                        path: damaged::keep_claim(self.lock, delivery)?,
+                    }));
+                }
                 NoticeFacts::Delivery(DeliveryFacts {
                     delivery,
-                    end: self.delivery_end(stored.condition, budget)?,
+                    end: delivery_end(stored.condition, claim),
                     state: stored.state.clone(),
                     mail: self
                         .claimed(delivery)
@@ -193,35 +214,16 @@ impl Books<'_> {
         }))
     }
 
-    /// The end that the claim of the delivery shows. A claim that cannot be read shows only what
-    /// `condition` says.
-    fn delivery_end(
+    /// The content of the claim `delivery`. An absent file gives no content, as a damaged one.
+    fn claim_content(
         &self,
-        condition: DeliveryCondition,
+        delivery: DeliveryId,
         budget: &Budget,
-    ) -> Result<DeliveryEnd, MailboxError> {
-        let delivery = condition.delivery();
-        let claim = match StoredClaim::read_content(self.mailbox, delivery, budget.deadline) {
-            Err(ClaimError::Record(_, RecordError::Missing)) => ClaimContent::Damaged,
-            claim => claim?,
-        };
-        let ClaimContent::Readable(claim) = claim else {
-            return Ok(match condition {
-                DeliveryCondition::Failed { .. } => DeliveryEnd::FailedUnread,
-                DeliveryCondition::Uncertain { .. } => DeliveryEnd::Uncertain,
-            });
-        };
-        Ok(match *claim {
-            StoredClaim::Rejected(RejectedClaim { facts, cause, .. }) => DeliveryEnd::Failed {
-                tries: facts.attempt,
-                cause: cause.to_string(),
-            },
-            StoredClaim::Uncertain(UncertainClaim {
-                last_check: LastCheck::Stopped(cause),
-                ..
-            }) => DeliveryEnd::Stopped(cause.to_string()),
-            _ => DeliveryEnd::Uncertain,
-        })
+    ) -> Result<ClaimContent, MailboxError> {
+        match StoredClaim::read_content(self.mailbox, delivery, budget.deadline) {
+            Err(ClaimError::Record(_, RecordError::Missing)) => Ok(ClaimContent::Damaged),
+            claim => Ok(claim?),
+        }
     }
 
     /// Reads who sent the message of `entry`. An absent or damaged file is no error.
@@ -334,6 +336,23 @@ impl Books<'_> {
         self.schedule.end_notice_deadline();
     }
 
+    /// Ends `notice` about the damaged claim `delivery` after its alert. A claim that stays in
+    /// `delivery/` keeps the sent notice, so no later pass sends the alert again.
+    pub(crate) fn end_damaged_claim(
+        &mut self,
+        notice: OpenNotice,
+        delivery: DeliveryId,
+    ) -> Result<(), MailboxError> {
+        if damaged::is_present(&self.mailbox.folder.join(claim::file_name(delivery)))? {
+            self.mark_notice_sent(notice);
+        } else {
+            self.schedule
+                .clear_notice(DeliveryCondition::Uncertain { delivery });
+            schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, self.terms.now);
+        }
+        Ok(())
+    }
+
     fn stored_notice(&mut self, notice: OpenNotice) -> Option<&mut RequestedNotice> {
         self.schedule
             .notices
@@ -381,5 +400,27 @@ impl Books<'_> {
             .take(NOTICE_MESSAGES)
             .map(|entry| self.noticed_mail(entry, budget))
             .collect()
+    }
+}
+
+/// The end that the content `claim` shows. A claim that cannot be read shows only what `condition`
+/// says.
+fn delivery_end(condition: DeliveryCondition, claim: ClaimContent) -> DeliveryEnd {
+    let ClaimContent::Readable(claim) = claim else {
+        return match condition {
+            DeliveryCondition::Failed { .. } => DeliveryEnd::FailedUnread,
+            DeliveryCondition::Uncertain { .. } => DeliveryEnd::Uncertain,
+        };
+    };
+    match *claim {
+        StoredClaim::Rejected(RejectedClaim { facts, cause, .. }) => DeliveryEnd::Failed {
+            tries: facts.attempt,
+            cause: cause.to_string(),
+        },
+        StoredClaim::Uncertain(UncertainClaim {
+            last_check: LastCheck::Stopped(cause),
+            ..
+        }) => DeliveryEnd::Stopped(cause.to_string()),
+        _ => DeliveryEnd::Uncertain,
     }
 }
