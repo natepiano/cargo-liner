@@ -853,7 +853,10 @@ The proof of one commit (`commit_proof_on`) obeys these rules:
 
 - It needs a net change in each file that one of the commits up to it changed. If a later commit removed a file, or gave it back its first content, there is no proof. The proof covers all files, not only the reserved files.
 - If no commit changed a file, a merge of the commit into the target must change nothing. This is the case for a merge that takes each file from one of its parents.
-- If a merge of the commit changes a file of the target, cargo-berth merges the commit again and keeps the target lines at each conflict (`replayed_change`). A line that the target edited again stays as it is. A part that the target gave back, or never had, changes the file, so there is no proof and the ref stays. A file that the target removed or moved also gives no proof. This check comes before the search of the target history, so a missing part starts no such search.
+- If the merge changes nothing on the target, the proof succeeds even after a file or folder move.
+- Otherwise, each path that the merge names must belong to the change. If the target moved a file or folder, the merge can name a new path. If no commit in the range changed that path, the ref stays.
+- The replay (`replayed_change`) checks every original path and keeps the target lines at each line conflict. It does not follow moves. A missing part or a conflict between an edit and a deletion stops the proof before the history search. For example, the target takes both edits and moves one file. If it then edits the same or adjacent lines in the other file, the ref stays.
+- If the replay finds no missing part, cargo-berth checks only the files that the merge names on the target and in its history.
 
 If the target history has the commit itself, a later revert does not matter, because that history keeps the commit. After the proof, the refs go.
 
@@ -875,8 +878,8 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 
 - One proof starts at most approximately 24 Git processes. The number depends on the step that gives the answer (`commit_proof_on`):
   - 3, if a later commit removed a file or gave it back its first content.
-  - 4, if a merge of the commit changes nothing on the target.
-  - 5 or 6, if the target does not have a part of the change.
+  - 4 if the merge changes nothing on the target or names a path outside the change. The path check needs no Git process.
+  - 5 or 6 if the replay finds a missing part.
   - 12 to 24, if the target changed the same lines and the proof reads the target history. A target commit that has the full change adds a second comparison of up to 10 processes.
 
   All proofs of one pass use one `git merge-tree --stdin` process, so a later proof starts one process less. If Git must read the history, each proof can start a few more. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If that read needs Git, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
@@ -1047,10 +1050,16 @@ before it takes the lock. Under the lock, drift checks current protection with c
 from the first read can block the file after reconciliation updates its extent. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
 represent the same worktree under the lock without causing a collision. Drift checks the evidence
-for each blocker. A new blocker causes no collision if every change is older than its claim or is
-already on the integration target. If a write enters a holder's scope, drift reports an incursion
-for a holder from the first read. For a new blocker, drift reports a collision even if another
-worktree already held the file.
+for each blocker. If no holder held the file at the first read, drift has no history for it.
+A new blocker then causes a collision. If a holder held the file, drift checks the history of
+committed changes. A new blocker causes no collision if all changes predate its claim or the
+integration target already contains them. If a write enters a holder's scope, drift reports an
+incursion for a holder from the first read. For a new blocker, drift reports a collision even if
+another worktree already held the file.
+
+Known limit: a second reservation of a worktree can block a file for the first time under the lock.
+Drift has no history for that reservation from the first read. Then drift can report an incursion for
+work that the unit received from this worktree. This false stop is rare. No correct stop is lost.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
@@ -1169,7 +1178,14 @@ cover prevents that proof. Without proof, a commit outside the integration targe
 `phase_authored` states only “on this phase's own line, not on the first-parent line of a named
 holder”.
 
-**A committed-only path is judged against the holders in force when an entering commit wrote it.** `classification::blocking_coverage` drops holders whose `claimed_at` follows the latest entering commit's committer time. Target-reachable commits cannot make a later holder appear to have been entered. A staged, unstaged, or untracked path is judged against present holders. `RecordedAt::follows` compares at whole seconds, matching `%ct`, so a claim and commit in the same second retain the holder. A holder's claim time also stands in for scopes widened later, conservatively retaining it. A holder arriving between the pre-lock pass and lock is judged against the present because its path had no pre-lock attribution candidate.
+**Drift checks the claim time of each holder for committed changes.** For each blocker,
+drift finds the latest entering commit on the path that the unit did not receive from that blocker.
+A commit from one holder can still enter another holder's scope. Drift excludes finished work
+and commits that the integration target already contains. It drops a blocker only if its claim
+follows the latest applicable commit. Without a commit time, drift keeps the blocker.
+`RecordedAt::follows` compares whole seconds, so a claim in the same second as the commit counts.
+Drift uses the original claim time even when the holder added the path later. For staged,
+unstaged or untracked changes, drift checks the current blockers without a time filter.
 
 **An incursion answer covers each path and the commits that entered it.** Each `BlockedIncursionPath` pairs the path, its actual holders, and `IncursionCoverageEvidence`. `KnownEnteringCommits` carries a non-empty commit set: an observation of a subset remains covered even when new holders appear; a new entering commit reopens the path. `WorkingTreeWrites` covers repeated working-tree observations and the single commit recording that write; a further entering commit reopens the path, and `HistoryUnavailable` covers repeated observations whose history remains unavailable. These are distinct states, with no optional or empty commit list standing for either. Earlier paired records lacking evidence and the older independent holder/path arrays decode as `LegacyHolderCoverage`, retaining their holder-subset coverage rule.
 
@@ -1321,7 +1337,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The projection versions independently of the journal. A cache that is unreadable but identifiably this repository's rebuilds; one whose identity or fingerprint does not match is fatal.
 - Private reference writes suppress hooks. Git subprocesses receive the hook configuration through the environment, never through argv. In-process edits start no Git command.
 - The `reference-transaction` dispatch table fails toward invoking the binary. Anything it cannot classify is treated as actionable.
-- The ledger protects each new recorded HEAD before the append. If Git refuses that ref, the append does not occur. This is the usual case of an old lock file: a new commit of a live worktree becomes the recorded HEAD. Until a person removes the lock, each command that must record this HEAD then stops with an error, also in the other worktrees. `protect_unrecorded_commits` writes the ref of a commit that no record names. Ordinary reconciliation, the prepared gate and the committed audit call it before they plan the ends. If Git refuses such a ref, only that reservation stays open. The commands of the other reservations continue, and so does a trunk update. `release` of that reservation and a `resolve` that ends it stop with an error (`LedgerError::CommitRefRefused`). `resolve <id> --rehome` and the answer to an incursion continue. If the refused ref is the only cause that keeps it open (`withheld_ends`), its orders and overlaps do not refuse this update or its `integrate` command. If the target does not have its work, it keeps its holds. The rewrite markers also stay, so the next pass finds the commit again. The response of the command names the reservation, the lock file and the step that removes the lock. A Git hook writes this to stderr. Only deletion can wait for the next reconciliation.
+- The ledger protects each new recorded HEAD before the append. If Git refuses that ref, the append does not occur. This is the usual case of an old lock file: a new commit of a live worktree becomes the recorded HEAD. Until a person removes the lock, each command that must record this HEAD then stops with an error, also in the other worktrees. `protect_unrecorded_commits` writes the ref of a commit that no record names. Ordinary reconciliation, the prepared gate and the committed audit call it before they plan the ends. If Git refuses such a ref, only that reservation stays open. The commands of the other reservations continue, and so does a trunk update. `release` of that reservation and a `resolve` that ends it stop with an error (`LedgerError::CommitRefRefused`). `resolve <id> --rehome` and the answer to an incursion continue. If the refused ref is the only cause that keeps it open (`withheld_ends`), its orders and overlaps do not refuse this update or its `integrate` command. If the target does not have its work, it keeps its holds. The pass keeps all rewrite markers until Git accepts the refs. It saves finished comparisons so the next pass can compare another reservation for the same target. If the last matching pair cannot identify the refused split tip, the next pass repeats that comparison. The command names the reservation, the lock file and the step that removes the lock. A rejected `integrate` includes this notice when the reservation does not enter the target update. A Git hook writes this to stderr. Only deletion can wait for the next reconciliation.
 - `cargo-berth` never removes the last ref of a commit that has no proof on the target. Only `--abandon`, `--retire-orphan` or a person with a Git command can remove it. [Kept commits](#kept-commits) gives the limits.
 - Each outstanding reservation has a checkpoint ref at its protected tip. The ledger updates checkpoint refs after a successful append under the same lock. A released reservation keeps its checkpoint ref only while a nonterminal dependent needs it. For `RewrittenIntegration`, the checkpoint ref points to the witness.
 - Edge readiness is derived, never stored. `holds_successor()` remains the single decision point.
@@ -1440,7 +1456,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 - A clone starts with no ledger. Ledger state is deliberately not committed to the repository.
 - `.claude/config/berth.toml` is not tracked, so `git worktree add` does not bring it along. A linked worktree without one reads the main worktree's file (`WorktreeContext::configuration_lookup` names both roots; `BerthConfig::read` tries them in that order), so a worktree added after `init` coordinates from its first edit. A file the linked worktree does have wins, except for `trunk`, `gate_mode`, and `approver`: whenever the main worktree's file exists, it alone supplies them, because the gate hook is installed once for the repository, `integrate` must judge under the same mode the hook enforces, and every worktree must route overlaps to the same approver. Only when neither exists is the worktree `unconfigured`, and the path it reports is the main worktree's, because `init` writes the file there from any worktree. A linked worktree of a bare repository has no main worktree and reads only its own file.
 - The `reference-transaction` hook fires for every ref update including ones no porcelain command names. Filtering on branch name alone is not sufficient; the trunk name comes from configuration and the other gated branches from `gate-targets`.
-- Git gives the `reference-transaction` hook no old commit for a new branch, and also for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. In `prepared`, `ReferenceMovement::classify` reads the present commit of the branch as the old commit. If it cannot read one, all history of the proposed commit is new. In `committed`, the branch already has the proposed commit, so such an update is `NoMove` and the audit does not run.
+- Git gives the `reference-transaction` hook no old commit for a new branch, and also for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. In `prepared`, `ReferenceMovement::classify` reads the present commit of the branch as the old commit. Only the exact full ref name can supply this commit. If it cannot read one, all history of the proposed commit is new. In `committed`, the branch already has the proposed commit, so such an update is `NoMove` and the audit does not run.
 - An overlap answer that leaves a conflicting holder unnamed, or names a reservation that does not conflict, is refused, not partially applied; the refusal prints the complete claim to copy. `--before`, `--after` and `--defer` repeat once per holder; `--override` names one holder, so it needs the requested scopes narrowed until one holder remains.
 - The board's `git_cost` block exists because board rendering is the most git-expensive operation; a change that adds queries shows up there.
 - `Alert::recovery_evidence_query_count` returns 4, 3, or 2 depending on branch status, so alert-heavy boards cost proportionally more.

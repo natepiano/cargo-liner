@@ -2,6 +2,7 @@ use tui_pane::PERF_LOG_TARGET;
 
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::DispatchFreshness;
 use crate::project::WorkspaceMetadata;
 use crate::scan;
 use crate::scan::CargoMetadataError;
@@ -24,12 +25,12 @@ impl App {
             }
             return;
         }
-        let Some(is_current) = self
+        let Some(dispatch_freshness) = self
             .scan
             .metadata_store()
             .lock()
             .ok()
-            .map(|store| store.is_current_generation(&workspace_root, generation))
+            .map(|store| store.dispatch_freshness(&workspace_root, generation))
         else {
             tracing::warn!(
                 workspace_root = %workspace_root.as_path().display(),
@@ -38,7 +39,7 @@ impl App {
             );
             return;
         };
-        if !is_current {
+        if dispatch_freshness == DispatchFreshness::Stale {
             tracing::debug!(
                 workspace_root = %workspace_root.as_path().display(),
                 generation,

@@ -38,15 +38,21 @@ use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
 use super::constants::GIT_NUL_TERMINATED_ARG;
+use super::constants::GIT_QUIET_ARG;
 use super::constants::GIT_REMOTE_ADDRESS_KEY;
 use super::constants::GIT_REMOTE_CONFIGURATION_SECTION;
 use super::constants::GIT_REV_PARSE_COMMAND;
+use super::constants::GIT_SHOW_REF_VERIFY_ARG;
+use super::constants::GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE;
 use super::constants::GIT_TRACKING_REF_PREFIX;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::protocol::LineExchange;
 use super::read;
+use super::read::CommitRepositoryReader;
+use super::read::GitReadRequirement;
 use super::read::RepositoryRead;
+use super::refs::GIT_SHOW_REF_COMMAND;
 use crate::ids::GitObjectId;
 use crate::ledger::FullRefName;
 
@@ -443,11 +449,45 @@ impl OperationObjectReader {
             match reader.commit(expression)? {
                 RepositoryRead::InProcess(resolution) => resolutions.push(resolution),
                 RepositoryRead::GitRequired(requirement) => {
-                    return requirement.execute(|| self.resolve_with_git(expressions));
+                    if self.git_reference_is_missing(&reader, expression, requirement)? {
+                        resolutions.push(CommitObjectResolution::Missing);
+                    } else {
+                        resolutions.extend(
+                            requirement.execute(|| {
+                                self.resolve_with_git(std::slice::from_ref(expression))
+                            })?,
+                        );
+                    }
                 },
             }
         }
         Ok(resolutions)
+    }
+
+    fn git_reference_is_missing(
+        &self,
+        reader: &CommitRepositoryReader<'_>,
+        expression: &str,
+        requirement: GitReadRequirement,
+    ) -> Result<bool, GitError> {
+        let Some(name) = read::full_reference_name(expression) else {
+            return Ok(false);
+        };
+        if requirement == GitReadRequirement::RevisionExpression
+            || matches!(reader.repository()?, RepositoryRead::InProcess(_))
+        {
+            return Ok(false);
+        }
+        let reply = command::query(
+            &self.repository_root,
+            [
+                GIT_SHOW_REF_COMMAND,
+                GIT_SHOW_REF_VERIFY_ARG,
+                GIT_QUIET_ARG,
+                name,
+            ],
+        )?;
+        Ok(reply.output.status.code() == Some(GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE))
     }
 
     fn resolve_with_git(

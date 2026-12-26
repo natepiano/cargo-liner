@@ -6,7 +6,7 @@ mod ledger_revision;
 mod search;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
-#[path = "support/parity.rs"]
+#[path = "support/next_parity.rs"]
 mod support;
 
 use std::collections::BTreeMap;

@@ -20,6 +20,8 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process;
 
+use rustix::io::Errno;
+use rustix::process as system_process;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -27,6 +29,12 @@ pub(crate) use self::constants::RECORD_BYTES;
 pub(crate) use self::error::ProcessError;
 #[cfg(target_os = "linux")]
 use self::linux as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::arguments;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::named;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::visit_environment;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 use crate::budget::Budget;
@@ -101,6 +109,20 @@ pub(crate) fn executable(pid: Pid) -> Result<PathBuf, ProcessError> { platform::
 /// The process that connected the other end of `socket`.
 pub(crate) fn peer(socket: &UnixStream) -> Result<Pid, ProcessError> {
     platform::peer(socket).map_err(ProcessError::Peer)
+}
+
+/// Checks that the process exists and that it does not belong to another user. The check sends no
+/// signal.
+pub(crate) fn require_own(pid: Pid) -> Result<(), ProcessError> {
+    let found = i32::try_from(pid.0)
+        .ok()
+        .and_then(system_process::Pid::from_raw)
+        .map_or(Err(Errno::SRCH), system_process::test_kill_process);
+    match found {
+        Err(Errno::SRCH) => Err(ProcessError::Gone(pid)),
+        Err(Errno::PERM) => Err(ProcessError::OtherUser(pid)),
+        _ => Ok(()),
+    }
 }
 
 /// Gives `ProcessError::Budget` when the budget does not permit the read.

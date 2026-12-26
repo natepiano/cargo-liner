@@ -15,6 +15,8 @@ mod state_directory;
 #[path = "../src/test_process.rs"]
 #[expect(dead_code, reason = "This test uses only part of the process runner.")]
 mod test_process;
+#[path = "support/test_result.rs"]
+mod test_result;
 #[path = "support/wal.rs"]
 mod wal;
 
@@ -45,12 +47,11 @@ use test_process::git_command;
 use test_process::output;
 use test_process::output_within;
 use test_process::private_directory;
+use test_result::TestResult;
 use wal::read_wal;
 
 const CASE_WORKERS: usize = 4;
 const CARGO_STYLE_CASE_DEADLINE: Duration = Duration::from_secs(30);
-
-type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Clone, Copy)]
 enum CoverageGroup {
@@ -423,7 +424,7 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
 
 fn oracle_cases(root: &Path, group: CoverageGroup) -> TestResult<Vec<CoverageCase>> {
     let name = group.name();
-    let output = fixed::command(root, &format!("coverage/{name}"))?.output()?;
+    let output = output(&mut fixed::command(root, &format!("coverage/{name}"))?)?;
     assert!(
         output.status.success(),
         "Python coverage oracle ({name}): {}",

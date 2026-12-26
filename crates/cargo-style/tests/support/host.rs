@@ -2,30 +2,33 @@
 
 use std::env;
 use std::env::consts::DLL_SUFFIX;
+use std::fs::File;
 use std::io;
-use std::io::BufRead as _;
-use std::io::BufReader;
+use std::io::Read as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::ChildStderr;
-use std::sync::mpsc;
+use std::process::Command;
 use std::thread;
 use std::time::Duration;
+use std::time::Instant;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::TestProcessGroup;
 use libc::SIGKILL;
+use nix::sys::signal::Signal;
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::LoadExtensionGuard;
 use serde_json::Value;
 use serde_json::json;
 
-use super::process;
-use super::process::TestResult;
+use super::TestResult;
+use super::test_process;
+use super::test_process::TestProcess;
 use super::ticket_fixture;
 
 const CLAIM_DEADLINE: Duration = Duration::from_secs(30);
+const CLAIM_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const CLAIM_REPORT: &str = "Claim and lock verified";
 /// The fixture folder of a child that takes a claim and keeps it.
 pub(super) const CLAIM_ROOT_ENV: &str = "TICKET_CLAIM_ROOT";
@@ -49,9 +52,9 @@ fn load(root: &Path, db: &Connection) -> TestResult<()> {
 }
 
 fn program_protocol() -> TestResult<i64> {
-    let output = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
-        .args(["ticket", "--protocol"])
-        .output()?;
+    let output = test_process::output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-style")).args(["ticket", "--protocol"]),
+    )?;
     assert!(output.status.success(), "{output:?}");
     Ok(String::from_utf8(output.stdout)?.trim().parse()?)
 }
@@ -234,41 +237,47 @@ pub(super) fn hold_claim(root: &Path) -> TestResult<()> {
     Err("the parent did not kill the process that holds the claim".into())
 }
 
-/// Read the error stream until the child reports its claim. The text without the report shows why
-/// the child ended.
-fn read_claim_report(stderr: ChildStderr) -> io::Result<String> {
-    let mut reader = BufReader::new(stderr);
-    let mut text = String::new();
-    while !text.trim_end().ends_with(CLAIM_REPORT) {
-        if reader.read_line(&mut text)? == 0 {
-            break;
+/// Read the report without moving the child's file position.
+fn read_claim_report(holder: &mut TestProcess, mut stderr: File) -> io::Result<()> {
+    let start = Instant::now();
+    let mut text = Vec::new();
+    loop {
+        stderr.read_to_end(&mut text)?;
+        if text.trim_ascii_end().ends_with(CLAIM_REPORT.as_bytes()) {
+            return Ok(());
         }
+        if holder.has_exited()? {
+            // The child can write between the read and the exit check.
+            stderr.read_to_end(&mut text)?;
+            return Err(io::Error::other(format!(
+                "Claim holder exited before SIGKILL: {}",
+                String::from_utf8_lossy(&text)
+            )));
+        }
+        if start.elapsed() >= CLAIM_DEADLINE {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("No claim report: {}", String::from_utf8_lossy(&text)),
+            ));
+        }
+        thread::sleep(CLAIM_POLL_INTERVAL);
     }
-    Ok(text)
 }
 
 /// Start a process that holds a claim. The process group ends when its owner drops it.
-fn start_claim(root: &Path) -> TestResult<TestProcessGroup> {
-    let mut holder = process::start(
-        FixtureCommand::new(env::current_exe()?)
+fn start_claim(root: &Path) -> TestResult<TestProcess> {
+    let stderr = tempfile::NamedTempFile::new()?;
+    let mut holder = TestProcess::start_with_stderr(
+        Command::new(env::current_exe()?)
             .args([
                 "--nocapture",
                 "--exact",
                 "installed_extension_respects_host_transactions",
             ])
             .env(CLAIM_ROOT_ENV, root),
+        stderr.reopen()?,
     )?;
-    let stderr = holder
-        .child_mut()
-        .stderr
-        .take()
-        .ok_or("the child must have an error pipe")?;
-    let (sender, receiver) = mpsc::channel();
-    drop(thread::spawn(move || {
-        sender.send(read_claim_report(stderr))
-    }));
-    let report = receiver.recv_timeout(CLAIM_DEADLINE)??;
-    assert!(report.trim_end().ends_with(CLAIM_REPORT), "{report}");
+    read_claim_report(&mut holder, stderr.into_file())?;
     Ok(holder)
 }
 
@@ -302,10 +311,10 @@ pub(super) fn check(root: &Path) -> TestResult<()> {
         call(&fresh, "schema", &json!({}))?,
         json!({"status":"applied"})
     );
-    let mut holder = start_claim(root)?;
+    let holder = start_claim(root)?;
     check_locked(root)?;
-    holder.child_mut().kill()?;
-    let output = holder.wait_with_output()?;
+    kill(Pid::from_raw(holder.id().try_into()?), Signal::SIGKILL)?;
+    let output = holder.output_with_input(&[])?;
     assert_eq!(output.status.signal(), Some(SIGKILL), "{output:?}");
     let path = root.join("ledger.sqlite");
     let db = Connection::open(&path)?;

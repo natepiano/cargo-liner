@@ -51,6 +51,8 @@ pub(crate) enum RoutingError {
         staff_id: StaffId,
         family:   Family,
     },
+    #[error("the staff record gives no `home` for `{0}`")]
+    NoAccountHome(StaffId),
     #[error("the staff record gives no known machine for `{0}`")]
     NoMachine(StaffId),
     #[error("`machines.conf` has no alias for this machine")]
@@ -85,6 +87,7 @@ impl RoutingError {
             | Self::NoSession(_)
             | Self::ExitedHolder { .. }
             | Self::WrongFamily { .. }
+            | Self::NoAccountHome(_)
             | Self::NoMachine(_)
             | Self::ThisMachine
             | Self::UnknownMachine(_)

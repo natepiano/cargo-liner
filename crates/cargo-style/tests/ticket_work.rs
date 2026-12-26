@@ -1,23 +1,28 @@
 //! Exercise ticket work requests with committed Git fixtures.
 
+#[path = "../src/child_wait.rs"]
+mod child_wait;
 #[path = "support/git_command.rs"]
 mod git_command;
-#[path = "support/process.rs"]
-mod process;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
+#[path = "support/test_result.rs"]
+mod test_result;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 use serde_json::json;
-
-use crate::process::TestResult;
+use test_process::TestProcess;
+use test_process::private_directory;
+use test_result::TestResult;
 
 #[test]
 fn verifies_packages_in_stage_order_from_the_snapshot() -> TestResult<()> {
-    let repository = fixture_tempdir("cargo-style-ticket-verify-");
+    let repository = private_directory("cargo-style-ticket-verify-");
     let repo = repository.path();
     git(repo, &["init", "--quiet"])?;
     fs::write(repo.join("Cargo.toml"), "[workspace]\n")?;
@@ -87,7 +92,7 @@ fn verify_plan(repo: &Path, snapshot: &str, changed: &[&str]) -> TestResult<Valu
 
 fn ticket_work(request: &Value) -> TestResult<Value> {
     let output =
-        process::start(FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style")).arg("ticket-work"))?
+        TestProcess::start(Command::new(env!("CARGO_BIN_EXE_cargo-style")).arg("ticket-work"))?
             .output_with_input(&serde_json::to_vec(request)?)?;
     assert!(
         output.status.success(),
@@ -113,7 +118,7 @@ fn git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
 
 #[test]
 fn gate_checks_coverage_ancestry_and_limits_reference_edits() -> TestResult<()> {
-    let repository = fixture_tempdir("cargo-style-ticket-gate-");
+    let repository = private_directory("cargo-style-ticket-gate-");
     let repo = repository.path();
     git(repo, &["init", "--quiet"])?;
     git(repo, &["config", "user.name", "Fixture"])?;
@@ -259,7 +264,7 @@ fn widen_repairs_missing_files_and_selects_the_latest_matching_dispatch() -> Tes
 
 #[test]
 fn verification_excludes_imported_work_and_keeps_reverted_paths() -> TestResult<()> {
-    let repository = fixture_tempdir("cargo-style-ticket-history-");
+    let repository = private_directory("cargo-style-ticket-history-");
     let repo = repository.path();
     git(repo, &["init", "--quiet"])?;
     git(repo, &["config", "user.name", "Fixture"])?;
@@ -303,7 +308,7 @@ fn verification_excludes_imported_work_and_keeps_reverted_paths() -> TestResult<
 
 #[test]
 fn coverage_maps_only_unchanged_documentation_lines() -> TestResult<()> {
-    let repository = fixture_tempdir("cargo-style-gate-doc-");
+    let repository = private_directory("cargo-style-gate-doc-");
     let repo = repository.path();
     git(repo, &["init", "--quiet"])?;
     git(repo, &["config", "user.name", "Fixture"])?;
@@ -337,7 +342,7 @@ fn coverage_maps_only_unchanged_documentation_lines() -> TestResult<()> {
 #[test]
 fn proposal_requires_new_copies_of_every_extracted_item_and_eligible_mechanical_edits()
 -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-proposal-");
+    let directory = private_directory("cargo-style-proposal-");
     let repo = directory.path();
     git(repo, &["init", "-q"])?;
     fs::write(repo.join("target.rs"), "fn item() {}")?;
@@ -363,7 +368,7 @@ fn proposal_requires_new_copies_of_every_extracted_item_and_eligible_mechanical_
 
 #[test]
 fn mechanical_proofs_exclude_unread_crates_and_partial_binding_edits() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-mechanical-");
+    let directory = private_directory("cargo-style-mechanical-");
     let repo = directory.path();
     git(repo, &["init", "-q"])?;
     let request = json!({

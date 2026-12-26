@@ -60,6 +60,7 @@ use crate::transport::RouteError;
 use crate::transport::Transport;
 use crate::wake::slots::SlotError;
 use crate::wake::slots::Slots;
+use crate::zone::Zone;
 
 /// The facts about the recipient that can stop a delivery.
 #[derive(Clone, Debug)]
@@ -263,14 +264,6 @@ impl DeliveryContext<'_> {
         }
     }
 
-    fn text(&self, messages: &[StoredMessage], delivery: DeliveryId) -> String {
-        let zone = &self.settings.zone;
-        match messages {
-            [message] => notice::single(message, delivery, zone),
-            messages => notice::grouped(messages, delivery, zone),
-        }
-    }
-
     /// The due time of mail that cannot go now. Urgent mail does not wait.
     fn held_until(
         &self,
@@ -286,6 +279,18 @@ impl DeliveryContext<'_> {
             .routine_due(attempt_kind, quiet)
             .unwrap_or(self.now);
         (hold != Hold::Active || due > self.now).then_some(due)
+    }
+}
+
+/// The text of the submission of `messages` as `delivery`. It is the same for each attempt.
+pub(super) fn submission_text(
+    messages: &[StoredMessage],
+    delivery: DeliveryId,
+    zone: &Zone,
+) -> String {
+    match messages {
+        [message] => notice::single(message, delivery, zone),
+        messages => notice::grouped(messages, delivery, zone),
     }
 }
 

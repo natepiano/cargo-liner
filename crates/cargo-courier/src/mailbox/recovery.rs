@@ -6,7 +6,9 @@ use super::capacity;
 use super::capacity::RebuildNext;
 use super::claim;
 use super::claim::ClaimContent;
+use super::claim::ClaimFacts;
 use super::claim::NextAttempt;
+use super::claim::RejectedClaim;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
 use super::damaged;
@@ -270,9 +272,15 @@ impl Books<'_> {
                     let pages = &mut receipts::claim_budget(messages, budget.deadline);
                     match *claim {
                         StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                        StoredClaim::Rejected(claim) if self.was_released(&claim) => {
+                            self.end_released(&claim.facts);
+                        },
                         StoredClaim::Rejected(claim) => self.settle_rejection(&claim, pages)?,
                         StoredClaim::Uncertain(claim) => self.settle_doubt(claim.facts.delivery),
-                        StoredClaim::Confirmed(claim) => self.complete(&claim, pages)?,
+                        StoredClaim::Confirmed(claim) => {
+                            let facts = &claim.facts;
+                            self.complete(facts.delivery, &facts.messages, pages)?;
+                        },
                         StoredClaim::Submitting(_) | StoredClaim::Direct(_) => {},
                     }
                 },
@@ -303,7 +311,9 @@ impl Books<'_> {
                     claim.facts.owner.liveness(budget)? != Liveness::Alive
                 },
                 StoredClaim::Rejected(claim) => {
-                    doubted || (claim.next_attempt == NextAttempt::Never && !failed)
+                    doubted
+                        || (claim.next_attempt == NextAttempt::Never && !failed)
+                        || self.was_released(claim)
                 },
                 StoredClaim::Uncertain(_) => !doubted,
                 StoredClaim::Confirmed(_) => true,
@@ -315,6 +325,30 @@ impl Books<'_> {
         } else {
             ClaimChange::Finished
         })
+    }
+
+    /// Whether a restart gave the messages of `claim` back. A stop can leave the claim without its
+    /// messages in another way: `Books::set_aside` stores a claim before the index names it. The
+    /// messages then have the claim before it, and this claim has no notice. No later claim can
+    /// have them, because each pass does this recovery before it makes a delivery.
+    fn was_released(&self, claim: &RejectedClaim) -> bool {
+        let RejectedClaim {
+            facts: ClaimFacts {
+                delivery, messages, ..
+            },
+            next_attempt,
+            ..
+        } = claim;
+        let delivery = *delivery;
+        *next_attempt == NextAttempt::Never
+            && self.index.claimed(delivery).next().is_none()
+            && (self
+                .schedule
+                .has_notice(DeliveryCondition::Failed { delivery })
+                || messages
+                    .iter()
+                    .filter_map(|id| self.index.find(*id))
+                    .all(|entry| entry.state == EntryState::Pending))
     }
 
     /// Counts the files again, because the counts of a stopped change can differ from them.

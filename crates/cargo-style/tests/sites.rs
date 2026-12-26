@@ -6,25 +6,24 @@ mod cache_constants;
 mod search;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+#[path = "support/parity.rs"]
 mod support;
 
+use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::git;
-use support::git_input;
-use support::parity::STATE_DIRECTORY;
-use support::parity::process;
+use support::test_process::TestProcess;
+use support::test_process::private_directory;
 
 const RIPGREP_CONFIG: &str = "RIPGREP_CONFIG_PATH";
 
@@ -55,17 +54,6 @@ struct SitesCase {
 }
 
 fn oracle_cases(root: &Path) -> TestResult<Vec<SitesCase>> {
-    let repo = root.join("repo");
-    std::fs::create_dir(&repo)?;
-    git(
-        &repo,
-        &[
-            "init",
-            "-q",
-            "--initial-branch=main",
-            "--object-format=sha1",
-        ],
-    )?;
     let home = root.join("home");
     std::fs::create_dir(&home)?;
     let output = support::restore(root, "sites/oracle")?;
@@ -83,7 +71,7 @@ impl SitesCase {
     fn run(&self, root: &Path, state: &Path) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
-        let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
             .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
@@ -113,7 +101,7 @@ impl SitesCase {
                 command.env(RIPGREP_CONFIG, root.join("rg.conf"));
             },
         }
-        let output = process::start(&mut command)?.output_with_input(b"")?;
+        let output = TestProcess::start(&mut command)?.output_with_input(b"")?;
         assert_eq!(
             std::fs::read(ledger)?,
             before,
@@ -149,14 +137,82 @@ impl SitesCase {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SitesGroup {
+    SyncedListing,
+    NamedListing,
+    ConfiguredSearch,
+    Marker,
+    OtherRules,
+    Failures,
+}
+
+impl SitesCase {
+    fn group(&self) -> SitesGroup {
+        // The only failing --all request has an unresolved tip. It fails before listed_rules.
+        if matches!(self.expected, ExpectedSites::Failure { .. }) {
+            SitesGroup::Failures
+        } else if self.rule == "--all" {
+            if self.tip.is_some() {
+                SitesGroup::NamedListing
+            } else {
+                SitesGroup::SyncedListing
+            }
+        } else if matches!(self.settings, RegexSettings::Configured { .. }) {
+            SitesGroup::ConfiguredSearch
+        } else if self.rule == "global:rust/marker.md" {
+            SitesGroup::Marker
+        } else {
+            SitesGroup::OtherRules
+        }
+    }
+}
+
 #[test]
-fn regex_sites_match_the_python_ledger() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-sites-");
+fn regex_sites_match_the_python_ledger_at_the_synced_tip() -> TestResult<()> {
+    check_group(SitesGroup::SyncedListing)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_at_named_tips() -> TestResult<()> {
+    check_group(SitesGroup::NamedListing)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_with_config() -> TestResult<()> {
+    check_group(SitesGroup::ConfiguredSearch)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_marker() -> TestResult<()> {
+    check_group(SitesGroup::Marker)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_other_rules() -> TestResult<()> {
+    check_group(SitesGroup::OtherRules)
+}
+
+#[test]
+fn regex_sites_match_the_python_ledger_for_failures() -> TestResult<()> {
+    check_group(SitesGroup::Failures)
+}
+
+fn check_group(group: SitesGroup) -> TestResult<()> {
+    let directory = private_directory("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");
-    let cases = oracle_cases(root)?;
+    let mut cases = oracle_cases(root)?;
+    cases.retain(|case| case.group() == group);
+    assert!(!cases.is_empty(), "no oracle cases for {group:?}");
     for case in &cases {
         case.compare(&case.run(root, &state)?)?;
+    }
+
+    // Only all_reply calls listed_rules and reads membership_summaries.
+    // A replacement ref also changes how single-rule requests read Git trees.
+    if !matches!(group, SitesGroup::NamedListing | SitesGroup::SyncedListing) {
+        return check_replacement(root, &state, &cases);
     }
     let database = state.join("repo").join(FACT_DATABASE_NAME);
     let filled = memberships(&database)?;
@@ -176,11 +232,7 @@ fn regex_sites_match_the_python_ledger() -> TestResult<()> {
 
     // A planted empty membership is served as stored, so a hit does no generator work.
     set_memberships(&database, "{}")?;
-    let mut planted = 0;
-    for case in cases.iter().filter(|case| case.rule == "--all") {
-        let ExpectedSites::Reply { .. } = &case.expected else {
-            continue;
-        };
+    for case in &cases {
         let output = case.run(root, &state)?;
         assert!(output.status.success(), "{}: planted membership", case.name);
         let reply: Value = serde_json::from_slice(&output.stdout)?;
@@ -192,19 +244,11 @@ fn regex_sites_match_the_python_ledger() -> TestResult<()> {
             "{}: the planted membership was not served",
             case.name
         );
-        planted += 1;
     }
-    assert!(planted > 0, "no listing case read a planted membership");
 
-    // With a replacement ref, object ids do not name their contents, so no summary is read.
-    let repo = root.join("repo");
-    let original = git_input(&repo, &["hash-object", "-w", "--stdin"], b"original\n")?;
-    let replacement = git_input(&repo, &["hash-object", "-w", "--stdin"], b"replacement\n")?;
-    let _ = git(&repo, &["replace", original.trim(), replacement.trim()])?;
-    for case in &cases {
-        case.compare(&case.run(root, &state)?)?;
-    }
-    let _ = git(&repo, &["replace", "-d", original.trim()])?;
+    // With a replacement ref, object ids no longer identify their contents.
+    // listed_rules must skip the planted entries in membership_summaries.
+    check_replacement(root, &state, &cases)?;
 
     // A damaged membership is computed fresh and replaced.
     set_memberships(&database, "not a membership")?;
@@ -230,6 +274,21 @@ fn regex_sites_match_the_python_ledger() -> TestResult<()> {
     Ok(())
 }
 
+fn check_replacement(root: &Path, state: &Path, cases: &[SitesCase]) -> TestResult<()> {
+    let repo = gix::open(root.join("repo"))?;
+    let original = repo.write_blob(b"original\n")?;
+    let replacement = repo.write_blob(b"replacement\n")?;
+    let refs = repo.path().join("refs/replace");
+    std::fs::create_dir_all(&refs)?;
+    let reference = refs.join(original.to_string());
+    std::fs::write(&reference, format!("{replacement}\n"))?;
+    for case in cases {
+        case.compare(&case.run(root, state)?)?;
+    }
+    std::fs::remove_file(reference)?;
+    Ok(())
+}
+
 /// Every stored membership summary, by key and program version.
 fn memberships(database: &Path) -> TestResult<Vec<(String, String, String)>> {
     let connection = Connection::open(database)?;
@@ -252,7 +311,7 @@ fn set_memberships(database: &Path, membership: &str) -> TestResult<()> {
 
 fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResult<Output> {
     let database = root.join(&case.ledger);
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
@@ -266,12 +325,12 @@ fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResu
         .arg("--ledger")
         .arg(database);
     let request = json!({"operation":"candidates","decision":decision});
-    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
+    Ok(TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
 }
 
 #[test]
 fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
-    let directory = fixture_tempdir("candidate-mismatch-");
+    let directory = private_directory("candidate-mismatch-");
     let root = directory.path();
     let cases = oracle_cases(root)?;
     let (case, tip) = cases
@@ -320,7 +379,7 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
 
 #[test]
 fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
-    let directory = fixture_tempdir("candidate-sites-");
+    let directory = private_directory("candidate-sites-");
     let root = directory.path();
     let cases = oracle_cases(root)?;
     let (case, value) = cases

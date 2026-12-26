@@ -1,11 +1,8 @@
 //! The delivery of the approved request to the recipient.
 
-use std::io::Error;
-use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 
 use super::connection::VerifiedConnection;
-use super::connection::WriteResult;
 use super::constants::CLOSE_WAIT;
 use super::constants::MAX_FRAME_BYTES;
 use super::courier_end::WaitError;
@@ -74,20 +71,19 @@ impl ApprovedDelivery {
     ) -> SubmitResult {
         let connection = match VerifiedConnection::connect(recipient, budget) {
             Ok(connection) => connection,
-            Err(error) => return nothing_written(error),
+            Err(error) => return SubmitResult::Rejected(transport::nothing_written(error)),
         };
         match take_place(budget) {
             Ok(Place::Free) => {},
             Ok(Place::Later(at)) => return SubmitResult::Later(at),
-            Err(error) => return nothing_written(error),
+            Err(error) => return SubmitResult::Rejected(transport::nothing_written(error)),
         }
         if before_write(budget) == PreWrite::Stop {
             return SubmitResult::Rejected(RejectionReason::Stopped);
         }
         match connection.write_once(&self.frame, CLOSE_WAIT, budget) {
-            WriteResult::NothingWritten(error) => nothing_written(error),
-            WriteResult::Partial(error) => uncertain(&error),
-            WriteResult::Complete => SubmitResult::Uncertain(UncertainReason::Unproven),
+            Ok(()) => SubmitResult::Uncertain(UncertainReason::Unproven),
+            Err(error) => error.into(),
         }
     }
 }
@@ -103,39 +99,4 @@ pub(super) enum DeliveryError {
     Frame(#[from] FrameError),
     #[error("the request has no approval")]
     NotApproved,
-}
-
-fn nothing_written(error: impl Into<anyhow::Error>) -> SubmitResult {
-    SubmitResult::Rejected(RejectionReason::NothingWritten(transport::cause(error)))
-}
-
-/// The result when `error` stopped the write after its first byte.
-fn uncertain(error: &Error) -> SubmitResult {
-    SubmitResult::Uncertain(if error.kind() == ErrorKind::TimedOut {
-        UncertainReason::Deadline
-    } else {
-        UncertainReason::Disconnected
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::io::ErrorKind;
-
-    use super::SubmitResult;
-    use super::UncertainReason;
-
-    #[test]
-    fn an_incomplete_write_keeps_its_reason() {
-        for (kind, expected) in [
-            (ErrorKind::TimedOut, UncertainReason::Deadline),
-            (ErrorKind::BrokenPipe, UncertainReason::Disconnected),
-        ] {
-            let result = super::uncertain(&kind.into());
-            assert!(
-                matches!(result, SubmitResult::Uncertain(reason) if reason == expected),
-                "{result:?}"
-            );
-        }
-    }
 }

@@ -63,9 +63,9 @@ use crate::wake::constants::SCHEDULE_VERSION_OPTION;
 #[derive(Clone, Copy)]
 pub(super) struct Arrival {
     /// The time of `child::now` at which the recipient recorded the message.
-    first_input:  FirstInput,
+    first_input:             FirstInput,
     /// The bytes of the text that arrived.
-    notice_bytes: usize,
+    pub(super) notice_bytes: usize,
 }
 
 /// The stored messages of one notice, with a name for each of their commands.
@@ -102,12 +102,7 @@ impl StoredDelivery {
             step::require_result(name, &output, Outcome::Kept, DeliveryState::Saved)?;
         }
         thread::sleep(QUIET_WAIT);
-        let command = attempt.command(self.wake, &WAKE);
-        let (output, arrival) = deliver(peers, command, Recording::Written)?;
-        step::require_success(self.wake, &output)?;
-        let pending = attempt.machine().pending(BUILDER)?;
-        step::require(pending.is_empty(), self.wake, format_args!("{pending:?}"))?;
-        Ok(arrival)
+        deliver_stored(attempt, peers, self.wake, BUILDER)
     }
 
     fn times(&self, run: &Run, arrival: Arrival) -> Result<RouteTimes, StepError> {
@@ -127,7 +122,12 @@ impl StoredDelivery {
 
 /// The command that sends the urgent `text` to builder and stores nothing.
 pub(super) fn direct(attempt: &Attempt, name: &str, text: &str) -> Command {
-    let words = [SEND, TO, BUILDER_NAME, URGENT, TEXT, text];
+    direct_to(attempt, name, BUILDER_NAME, text)
+}
+
+/// The command that sends the urgent `text` to `recipient` and stores nothing.
+pub(super) fn direct_to(attempt: &Attempt, name: &str, recipient: &str, text: &str) -> Command {
+    let words = [SEND, TO, recipient, URGENT, TEXT, text];
     attempt.command(name, &words)
 }
 
@@ -136,6 +136,23 @@ pub(super) fn through_mailbox(attempt: &Attempt, name: &str, text: &str) -> Comm
     let mut command = direct(attempt, name, text);
     command.env(CODEX_THREAD, CODEX_CONVERSATION);
     command
+}
+
+/// The words of a pass over `mailbox`.
+pub(super) const fn wake_words(mailbox: &str) -> [&str; 3] { [WAKE[0], WAKE[1], mailbox] }
+
+/// Delivers the mail of `mailbox` that is due with the pass `name`, which must empty the mailbox.
+pub(super) fn deliver_stored(
+    attempt: &Attempt,
+    peers: &ClaudePeers<'_>,
+    name: &str,
+    mailbox: &str,
+) -> Result<Arrival, StepError> {
+    let command = attempt.command(name, &wake_words(mailbox));
+    let (output, arrival) = deliver(peers, command, Recording::Written)?;
+    step::require_success(name, &output)?;
+    attempt.require_no_mail(name, mailbox)?;
+    Ok(arrival)
 }
 
 /// Runs `command` while `peers` deliver its message. Gives its output and what the recipient
@@ -179,7 +196,7 @@ fn route_times(
             },
             FirstInput::NotRecorded => FirstInput::NotRecorded,
         },
-        result: send.ended.saturating_sub(send.started),
+        result: send.elapsed(),
         mailbox_time,
     })
 }
@@ -289,7 +306,7 @@ fn listen(workspace: &Workspace, idle_time: Duration, wakes: u32) -> Result<Run,
 
 /// Removes the times of the earlier messages from the state folder `state` of a machine, so the
 /// next messages need no wait.
-fn remove_send_limit(state: &Path) -> io::Result<()> {
+pub(super) fn remove_send_limit(state: &Path) -> io::Result<()> {
     match fs::remove_dir_all(state.join(PROGRAM).join(SEND_LIMIT_FOLDER)) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         result => result,
@@ -345,7 +362,7 @@ pub(super) fn wake_not_live(workspace: &Workspace) -> Result<Run, StepError> {
 }
 
 /// The version at the end of the name of the timer that the schedule of builder has.
-fn stored_wake_version(attempt: &Attempt) -> Result<String, StepError> {
+pub(super) fn stored_wake_version(attempt: &Attempt) -> Result<String, StepError> {
     let path = attempt.machine().mailbox(BUILDER).join(SCHEDULE_FILE);
     let schedule: Value = serde_json::from_slice(&fs::read(path)?)?;
     schedule["wake"]["unit"]

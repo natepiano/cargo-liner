@@ -30,6 +30,7 @@ use super::report::Report;
 use super::report::Run;
 use super::step;
 use super::step::StepError;
+use super::storage_scenarios;
 use super::usage::MissingReason;
 use super::workspace::Workspace;
 use crate::constants::FROM;
@@ -60,10 +61,19 @@ pub(super) enum Scenario {
     WakeNotLive,
     RestorePaused,
     Limits,
+    MailboxFull,
+    ReceiptsDay,
+    Cleanup,
+    WakeEmpty,
+    WakeBatch,
+    Batches,
+    Repair,
+    Restore,
+    TrafficDay,
 }
 
 impl Scenario {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 23] = [
         Self::Startup,
         Self::SendStored,
         Self::SendDirectClaude,
@@ -78,6 +88,15 @@ impl Scenario {
         Self::WakeNotLive,
         Self::RestorePaused,
         Self::Limits,
+        Self::MailboxFull,
+        Self::ReceiptsDay,
+        Self::Cleanup,
+        Self::WakeEmpty,
+        Self::WakeBatch,
+        Self::Batches,
+        Self::Repair,
+        Self::Restore,
+        Self::TrafficDay,
     ];
 
     pub(super) fn find(word: &str) -> Option<Self> {
@@ -102,6 +121,15 @@ impl Scenario {
             Self::WakeNotLive => "wake-not-live",
             Self::RestorePaused => "restore-paused",
             Self::Limits => "limits",
+            Self::MailboxFull => "mailbox-full",
+            Self::ReceiptsDay => "receipts-day",
+            Self::Cleanup => "cleanup",
+            Self::WakeEmpty => "wake-empty",
+            Self::WakeBatch => "wake-batch",
+            Self::Batches => "batches-20",
+            Self::Repair => "repair",
+            Self::Restore => "restore-130",
+            Self::TrafficDay => "traffic-day",
         }
     }
 
@@ -126,6 +154,15 @@ impl Scenario {
             Self::WakeNotLive => claude_scenarios::wake_not_live(workspace),
             Self::RestorePaused => restore_paused(workspace),
             Self::Limits => Ok(limits::run(workspace, report)),
+            Self::MailboxFull => storage_scenarios::mailbox_full(workspace),
+            Self::ReceiptsDay => storage_scenarios::receipts_day(workspace),
+            Self::Cleanup => storage_scenarios::cleanup(workspace),
+            Self::WakeEmpty => storage_scenarios::wake_empty(workspace),
+            Self::WakeBatch => storage_scenarios::wake_batch(workspace),
+            Self::Batches => storage_scenarios::batches(workspace),
+            Self::Repair => storage_scenarios::repair(workspace),
+            Self::Restore => storage_scenarios::restore(workspace),
+            Self::TrafficDay => storage_scenarios::traffic_day(workspace),
         }?;
         report.runs.push(run);
         Ok(())
@@ -167,7 +204,7 @@ pub(super) fn send_to_planner(
 }
 
 /// Sends `text` to the mailbox of `recipient` and gives the ID of the message.
-fn send_stored_to(
+pub(super) fn send_stored_to(
     attempt: &Attempt,
     name: &str,
     recipient: &str,
@@ -219,8 +256,11 @@ fn status(workspace: &Workspace) -> Result<Run, StepError> {
 }
 
 /// The words that ask for the message `id` of `send_to_planner`.
-pub(super) const fn status_words(id: &str) -> [&str; 7] {
-    [STATUS, ID, id, TO, PLANNER_NAME, FROM, TESTER_NAME]
+pub(super) const fn status_words(id: &str) -> [&str; 7] { status_words_to(PLANNER_NAME, id) }
+
+/// The words of the question about the message `id` from tester to `recipient`.
+pub(super) const fn status_words_to<'a>(recipient: &'a str, id: &'a str) -> [&'a str; 7] {
+    [STATUS, ID, id, TO, recipient, FROM, TESTER_NAME]
 }
 
 fn prompt_record(workspace: &Workspace) -> Result<Run, StepError> {

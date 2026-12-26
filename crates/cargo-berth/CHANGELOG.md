@@ -204,6 +204,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- cargo-berth now keeps the saved copy of a commit if a file or folder move on the target hides a missing change. Before, it could remove the last saved copy of a commit although a part of the change was on no target commit (List 6663).
+
 - `check`, `claim` and the edit hook no longer block a file that is equal to the target when another worktree has an open merge of a branch that contains the target. Before, each file of such a merge counted as work of that worktree until the merge was committed. A conflict, a manual edit and each file that is not equal to the target still count as work (List 6585).
 
 - A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
@@ -223,6 +225,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `check`, `claim` and the edit hook no longer permit a change without a statement when `cargo-berth` could not read a worktree with a reservation, or when that worktree got a commit during the complete read. These commands read the requested files of that worktree one more time. If one of these files has work there, or the worktree moved again, the answer is `holder_unread` with exit code 6. If the worktree stays unreadable, a file that it reserved gives the same answer. This also applies when your branch already contains earlier work of that worktree in the file. For another file the change is permitted, and the new alert `holder_unread` names the folder and the error. The edit hook gives the alert to the agent. The repository gets this alert one time in 24 hours for each folder and error. The short check before the first edit of a worktree also reads the `HEAD` of each other worktree with a reservation a second time. If one of them moved, `cargo-berth` makes the complete read (List 6465).
 
 - The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
+
+- `cargo-berth` now reads a full ref name such as `refs/heads/topic` only as that exact ref. Before, if the branch `topic` did not exist, a branch with the full name `refs/heads/refs/heads/topic` could supply its commit. Then the gate could permit a new branch that contains held work, and a read of the target could use the history of the wrong branch (List 6503).
 
 - When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
 
@@ -571,6 +575,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second `release` says the same when HEAD does not contain the protected commit. The
   messages for a file name that is not valid, and for a rebase onto the target of a
   predecessor, also say it (List 6407).
+- If Git refuses the ref of a new commit, `cargo-berth` now saves the finished comparisons.
+  The next command can then compare another reservation for the same target. Before, each
+  command could repeat the same comparison until a person removed the lock. If `integrate`
+  rejects a reservation that does not enter the target update, the message now also names
+  the lock file (List 6407).
+- A command is faster while a rebase is stopped or Git refuses a ref, if many reservations
+  merged the target. In a test repository with 100 reservations, `board` took 240 ms in
+  place of 636 ms (List 6510).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).
@@ -598,8 +610,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incursion for that work. An amend or a rebase of the holder also opens none, if the reflog
   of the claim branch names the earlier commit (List 6533).
 - The first `cargo-berth drift --full` after a merge no longer reports a collision for a
-  file that the holder held before the merge. A holder that appears during the command still
-  gives a collision (List 6554).
+  file that the holder held before the merge. A new blocker usually causes a collision.
+  If another holder held the file at the first read, drift checks committed changes.
+  No collision occurs if all relevant commits predate the new claim (List 6554).
+- Drift now reports a collision when a commit from a known holder enters a new blocker's
+  scope after an earlier commit by the unit (List 6554).
 - A merge that keeps a held file as it is in the first parent opens no incursion for a holder
   that has the same version of the file (List 6554).
 - If `git diff-tree` fails for a merge at `HEAD`, drift keeps the incursion (List 6554).

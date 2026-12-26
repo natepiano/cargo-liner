@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
+use std::fs::ReadDir;
 use std::io::Error;
+use std::io::Result as IoResult;
 use std::num::NonZeroUsize;
 use std::path::Path;
 
@@ -183,4 +185,17 @@ where
     Id: for<'name> TryFrom<&'name str>,
 {
     Id::try_from(name.strip_suffix(RECORD_SUFFIX)?).ok()
+}
+
+/// The IDs in the names of `files`, in their order.
+pub(super) fn record_ids<Id>(files: ReadDir) -> IoResult<Vec<Id>>
+where
+    Id: Ord + for<'name> TryFrom<&'name str>,
+{
+    let mut ids = Vec::new();
+    for file in files {
+        ids.extend(file?.file_name().to_str().and_then(record_id::<Id>));
+    }
+    ids.sort_unstable();
+    Ok(ids)
 }

@@ -173,7 +173,8 @@ pub(super) fn restore_text(error: &LastError) -> String {
     )
 }
 
-fn error_text(error: &LastError) -> String {
+/// The text of `error` in one line.
+pub(super) fn error_text(error: &LastError) -> String {
     match error {
         LastError::Reported(text) => outcome::one_line(text),
         LastError::NotReported => "not reported".to_owned(),

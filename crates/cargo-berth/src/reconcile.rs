@@ -2941,6 +2941,9 @@ pub(crate) struct PreparedRewriteReconciliation<'operation> {
     preflight:  RewriteReconciliationPreflight,
 }
 
+/// The mapped tips of refused moves that the marker pairs must identify on a retry.
+type RefusedRewriteTips = HashMap<ReservationId, HashMap<PathBuf, GitObjectId>>;
+
 /// Accepted rewrite proofs, deferred entry candidates, and their shared comparison budget.
 #[derive(Clone, Default)]
 struct RewriteReconciliationPreflight {
@@ -2952,6 +2955,8 @@ struct RewriteReconciliationPreflight {
     completed_markers:      Vec<PendingBranchRewriteMarker>,
     /// Partial marker progress published by the committed action.
     updated_markers:        Vec<PendingBranchRewriteMarker>,
+    /// The pass removes each refused tip that the last matching pair identifies.
+    tips_without_pair:      RefusedRewriteTips,
     /// Pending destinations conservatively included in the gate's entry decision.
     deferred_subjects:      Vec<DeferredRewriteIntegrationSubject>,
     /// The new commit of each rewrite that did not move its checkpoint. No record names it.
@@ -3212,6 +3217,7 @@ fn read_rewrite_preflight(
         &reservations,
         &preflight.rewritten_commits,
         std::mem::take(&mut preflight.phase_commits),
+        &mut preflight.tips_without_pair,
     );
     Ok(preflight)
 }
@@ -3239,6 +3245,7 @@ fn unmoved_rewritten_commits(
     reservations: &RetainedReservationSet,
     mapped: &[(ReservationId, GitObjectId)],
     mut phase_commits: HashMap<ReservationId, HashSet<GitObjectId>>,
+    tips_without_pair: &mut RefusedRewriteTips,
 ) -> Vec<(ReservationId, GitObjectId)> {
     let mut unmoved = Vec::new();
     // An earlier pass can have written the ref of a refused rewrite and deleted its marker.
@@ -3281,6 +3288,12 @@ fn unmoved_rewritten_commits(
                 newest.remove(&pair.old);
             }
             newest.insert(&last.new);
+            // A later pass skips a completed subject. It then has only the last matching pair.
+            if let Some(tips) = tips_without_pair.get_mut(&id)
+                && tips.get(&marker.path) == Some(&last.new)
+            {
+                tips.remove(&marker.path);
+            }
             // After a reset without hooks, a later marker can start at any commit before or in this
             // rewrite. A split gives new commits that no pair names.
             let rewritten = pairs
@@ -3975,6 +3988,12 @@ fn import_rewrite_candidates(
                 preflight.operations.push(*operation);
             },
             MappedPhaseOutcome::Refused => {
+                let mapped_tip = rewritten_phase.interval.protected_tip;
+                preflight
+                    .tips_without_pair
+                    .entry(reservation_id)
+                    .or_default()
+                    .insert(rewrite.marker.path.clone(), mapped_tip);
                 rewrite
                     .marker
                     .rewrite
@@ -4145,6 +4164,7 @@ fn prepare_reconciliation_transaction(
     reconciliation_plan.action.record_rewrite_progress(
         rewrite_preflight.completed_markers,
         rewrite_preflight.updated_markers,
+        &rewrite_preflight.tips_without_pair,
     );
     reconciliation_plan.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let coordination_events = match state.loaded_coordination_events() {
@@ -6079,6 +6099,7 @@ pub(crate) fn prepare_gate_reconciliation(
     reconciliation.action.record_rewrite_progress(
         rewrite_preflight.completed_markers,
         rewrite_preflight.updated_markers,
+        &rewrite_preflight.tips_without_pair,
     );
     reconciliation.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let reservations = match purpose {
@@ -6443,6 +6464,18 @@ fn proposed_target_reachability(
         &context.evidence_read,
     )
     .map_err(GateReconciliationError::Reservation)
+}
+
+/// A rejected gate has no append repairs. Report only the refs that Git already refused.
+/// Convert after the ledger releases its lock.
+impl From<GateReconciliation> for RetentionMaintenance {
+    fn from(rejected: GateReconciliation) -> Self {
+        rejected
+            .reconciliation
+            .action
+            .unrecorded_commits
+            .report_with(Self::Completed)
+    }
 }
 
 impl GateReconciliation {
@@ -8721,18 +8754,34 @@ fn reservation_alerts(
 }
 
 impl ReconciliationAction {
-    /// Set `completed_rewrite_markers` and `updated_rewrite_markers`, unless Git refused a ref.
-    ///
-    /// Only a marker names the commit of a rewrite that did not move. After a refused ref, the next
-    /// pass thus needs all the markers.
+    /// Only the marker names the commit of a rewrite that did not move its checkpoint.
+    /// If Git refuses a ref, keep all markers in `updated_rewrite_markers` and leave
+    /// `completed_rewrite_markers` empty. Repeat comparisons for refused refs in
+    /// `tips_without_pair`.
     fn record_rewrite_progress(
         &mut self,
         completed: Vec<PendingBranchRewriteMarker>,
         updated: Vec<PendingBranchRewriteMarker>,
+        tips_without_pair: &RefusedRewriteTips,
     ) {
+        self.updated_rewrite_markers = updated;
         if self.unrecorded_commits.refused_refs.is_empty() {
             self.completed_rewrite_markers = completed;
-            self.updated_rewrite_markers = updated;
+            return;
+        }
+        self.updated_rewrite_markers.extend(completed);
+        for (id, _) in &self.unrecorded_commits.refused_refs {
+            let Some(tips) = tips_without_pair.get(id) else {
+                continue;
+            };
+            for marker in &mut self.updated_rewrite_markers {
+                if tips.contains_key(&marker.path) {
+                    marker
+                        .rewrite
+                        .completed_subjects
+                        .retain(|subject| subject.reservation_id != *id);
+                }
+            }
         }
     }
 
@@ -10881,6 +10930,7 @@ mod tests {
             &reservations,
             &[],
             HashMap::new(),
+            &mut HashMap::new(),
         );
         assert!(unmoved.is_empty(), "{unmoved:?}");
         Ok(())

@@ -13,6 +13,7 @@ pub(crate) use output::load_settings;
 pub(crate) use output::print;
 pub(crate) use output::print_command_error;
 pub(crate) use output::print_error;
+pub(crate) use output::print_text;
 
 use crate::config::Settings;
 use crate::constants::COMMAND_WIDTH;
@@ -142,10 +143,8 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let first = words.next();
     let word = first.as_deref().and_then(|word| word.to_str());
     let exit_code = match word {
-        Some(HELP_OPTION) => output::print_text(usage()),
-        Some(VERSION_OPTION) => {
-            output::print_text(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION")))
-        },
+        Some(HELP_OPTION) => print_text(usage()),
+        Some(VERSION_OPTION) => print_text(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"))),
         _ => word.and_then(Command::find).map_or_else(
             || {
                 output::print_error(usage());

@@ -7,10 +7,9 @@ mod support;
 mod ticket_proofs;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,6 +17,7 @@ use serde_json::json;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process::private_directory;
 
 #[derive(Deserialize)]
 struct FindingCase {
@@ -47,7 +47,7 @@ struct OracleReplies {
 
 #[test]
 fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-same-declaration-");
+    let directory = private_directory("cargo-style-same-declaration-");
     let root = directory.path();
     let repository = root.join("repo");
     std::fs::create_dir(&repository)?;
@@ -100,7 +100,7 @@ fn oracle_replies(root: &Path) -> TestResult<OracleReplies> {
 
 fn finding(root: &Path, ids: &[&str]) -> TestResult<Output> {
     output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
             .env("HOME", root.join("home"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")

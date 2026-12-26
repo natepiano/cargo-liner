@@ -2713,6 +2713,30 @@ fn a_move_without_an_old_commit_still_holds_an_ordered_successor() {
     assert_successor_held_without_an_old_commit(&target_pair(false));
 }
 
+#[test]
+fn a_new_branch_without_an_old_commit_cannot_take_held_work_from_another_branch() {
+    let pair = target_pair(false);
+    pair.repository.remove_integration_branch();
+    let root = pair.repository.root();
+    GIT.run_without_hooks(
+        root,
+        [
+            "update-ref",
+            "refs/heads/refs/heads/integration",
+            &pair.successor_tip,
+        ],
+    );
+    set_gate_mode(root, "enforce");
+    let refused = git_output(
+        root,
+        &["update-ref", "refs/heads/integration", &pair.successor_tip],
+    );
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{text}");
+    assert!(text.contains(&pair.predecessor_id), "{text}");
+    assert!(text.contains(&pair.successor_id), "{text}");
+}
+
 /// If the gate cannot read the present commit, it reads all history of the proposed commit.
 #[test]
 fn a_move_without_an_old_commit_from_an_unreadable_one_still_holds_an_ordered_successor() {

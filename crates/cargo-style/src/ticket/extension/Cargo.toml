@@ -52,3 +52,8 @@ redundant_pub_crate     = "allow"
 [lints.rust]
 missing_docs = "deny"
 unsafe_code  = "deny" # FFI-only; opt back in per item with a reasoned allow
+
+# Tests write a smaller library. Backtraces keep file names and line numbers.
+# A debugger cannot show variables.
+[profile.dev]
+debug = "line-tables-only"

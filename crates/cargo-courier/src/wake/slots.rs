@@ -204,8 +204,6 @@ mod tests {
     use std::fs;
     use std::os::unix;
 
-    use tempfile::TempDir;
-
     use super::DurableError;
     use super::SLOTS_FOLDER;
     use super::SlotError;
@@ -221,6 +219,7 @@ mod tests {
     use crate::config::Settings;
     use crate::identity::MailboxId;
     use crate::identity::Priority;
+    use crate::mailbox::fixture;
 
     fn mailbox(number: usize) -> MailboxId {
         MailboxId::try_from(format!("session-c-{number}").as_str()).unwrap()
@@ -228,7 +227,7 @@ mod tests {
 
     #[test]
     fn each_priority_has_its_own_slots() {
-        let root = TempDir::new().unwrap();
+        let root = fixture::folder();
         let slots = Slots::open_in(root.path()).unwrap();
         let settings = Settings::load(root.path());
         let first = slots.take(Priority::Routine, &settings).unwrap();
@@ -249,8 +248,8 @@ mod tests {
 
     #[test]
     fn a_link_in_the_place_of_the_folder_is_not_followed() {
-        let root = TempDir::new().unwrap();
-        let outside = TempDir::new().unwrap();
+        let root = fixture::folder();
+        let outside = fixture::folder();
         let folder = root.path().join(SLOTS_FOLDER);
         unix::fs::symlink(outside.path(), &folder).unwrap();
         assert!(matches!(
@@ -262,7 +261,7 @@ mod tests {
 
     #[test]
     fn the_mailbox_that_waits_longest_comes_first() {
-        let root = TempDir::new().unwrap();
+        let root = fixture::folder();
         let slots = Slots::open_in(root.path()).unwrap();
         let budget = &mut tests::ample();
         for (number, priority) in [
@@ -289,7 +288,7 @@ mod tests {
 
     #[test]
     fn the_waiting_list_is_bounded_and_survives_damage() {
-        let root = TempDir::new().unwrap();
+        let root = fixture::folder();
         let slots = Slots::open_in(root.path()).unwrap();
         let budget = &mut tests::ample();
         let file = root.path().join(SLOTS_FOLDER).join(WAITING_FILE);
@@ -325,7 +324,7 @@ mod tests {
 
     #[test]
     fn a_waiting_list_above_its_size_is_empty() {
-        let root = TempDir::new().unwrap();
+        let root = fixture::folder();
         let slots = Slots::open_in(root.path()).unwrap();
         let budget = &mut tests::ample();
         let limits =

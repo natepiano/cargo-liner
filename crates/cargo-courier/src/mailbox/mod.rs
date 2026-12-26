@@ -118,7 +118,11 @@ pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use constants::NOTICE_MESSAGES;
 pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
 pub(crate) use constants::REPEAT_TEXTS;
+#[cfg(test)]
+pub(crate) use constants::ROUTE_BYTES;
 pub(crate) use constants::SCHEDULE_FILE;
+#[cfg(test)]
+pub(crate) use constants::WRITE_BYTES;
 pub(crate) use immediate::deliver_now;
 pub(crate) use immediate::wake_next;
 pub(crate) use prompt::record_prompt;
@@ -277,7 +281,8 @@ impl Mailbox {
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
         let mailbox = Self::at(root, id);
-        durable::create_folder_below(mailbox.state_root(), &mailbox.folder)?;
+        // `create` flushes the names of the new folders before the index and the schedule.
+        durable::create_unflushed_folder_below(mailbox.state_root(), &mailbox.folder)?;
         let lock = mailbox.lock(budget)?;
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => {
@@ -370,11 +375,12 @@ impl Mailbox {
             TEMPORARY_FOLDER,
             URGENT_RECEIPTS_FOLDER,
         ] {
-            durable::create_folder_below(&self.folder, &self.folder.join(folder))?;
+            durable::create_unflushed_folder_below(&self.folder, &self.folder.join(folder))?;
         }
-        // An interrupted call can leave a folder whose name is not durable. One flush of each
-        // parent is sufficient: the state root, the folder of all mailboxes, this folder and the
-        // folder of the receipts.
+        // The name of a folder can be not durable before this point, also when an interrupted call
+        // left the folder. So each call flushes each parent one time before the index and the
+        // schedule: the state root, the folder of all mailboxes, this folder and the folder of the
+        // receipts.
         for folder in self.folder.ancestors().take(2) {
             durable::flush_parent(folder)?;
         }

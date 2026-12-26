@@ -309,7 +309,6 @@ mod tests {
     use std::collections::HashSet;
     use std::error::Error;
 
-    use cargo_berth_test_support::fixture_tempdir;
     use rusqlite::Connection;
     use serde_json::json;
 
@@ -324,6 +323,7 @@ mod tests {
     use super::SiteProjection;
     use super::TicketInputs;
     use super::blocked_crates;
+    use crate::test_process;
 
     fn names_state() -> serde_json::Result<QueueState> {
         serde_json::from_value(json!({
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_crate_cell_waits_only_for_structure_in_its_crate() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-crate-cell-wait-");
+        let directory = test_process::private_directory("cargo-style-crate-cell-wait-");
         let repository = gix::init(directory.path())?;
         let synced = gix::ObjectId::empty_tree(repository.object_hash()).to_string();
         let connection = Connection::open_in_memory()?;

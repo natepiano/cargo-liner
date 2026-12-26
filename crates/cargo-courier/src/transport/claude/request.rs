@@ -488,7 +488,7 @@ mod tests {
                     start: process::process_start(pid, &mut tests::ample()).unwrap(),
                     wake_socket: PathBuf::new(),
                 },
-                submission: fixture::submission(TEXT),
+                submission: Submission::of(TEXT),
             }
         }
 
@@ -582,7 +582,7 @@ mod tests {
         for changes in [
             json!({ "session": "session:c-2" }),
             json!({ "to": SendFolder::new(fixture.folder.path(), DeliveryId::new()).address() }),
-            json!({ "message_sha256": fixture::submission("other").checksum }),
+            json!({ "message_sha256": Submission::of("other").checksum }),
             json!({ "message_bytes": TEXT.len() + 1 }),
             json!({ "message_bytes": null }),
             json!({ "other": 1 }),

@@ -25,7 +25,6 @@ use super::widening::UnheldWideningPath;
 use super::widening::WideningAdmission;
 use super::widening::WideningPathAdmission;
 use crate::coordination_identity::IssuingWorktreeRun;
-use crate::ids::CommitterTime;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
@@ -106,7 +105,7 @@ pub(super) fn foreign_held_files(
         .iter()
         .filter(|path| {
             matches!(
-                blocking_coverage(probe, None, path),
+                blocking_coverage(probe, path),
                 DriftBlockingCoverage::Foreign(_)
             )
         })
@@ -148,7 +147,7 @@ impl PreLockForeignPathClassification {
                 if reservation_covers_path(reservation, path, path_case) {
                     return;
                 }
-                let mut holders = match blocking_coverage(&drift_coverage_probe, None, path) {
+                let mut holders = match blocking_coverage(&drift_coverage_probe, path) {
                     DriftBlockingCoverage::NoForeignStanding => return,
                     DriftBlockingCoverage::Unclaimed => Vec::new(),
                     DriftBlockingCoverage::Foreign(conflicts) => conflicts
@@ -240,43 +239,42 @@ impl PreLockForeignPathClassification {
         &self.committed_history
     }
 
-    /// Which holders block the path, as of the moment the subject wrote it.
+    /// Check claim times only for `ForeignPathWriteOrigin::CommittedOnly` with known history.
+    /// A working tree change has no commit time, so drift uses the current holders.
+    /// Drift also uses the current holders when history is missing.
     fn blocking_coverage(
         &self,
         drift_coverage_probe: &DriftCoverageProbe<'_>,
         subject: &Reservation,
         path: &ReservationScopePath,
     ) -> DriftBlockingCoverage {
-        blocking_coverage(drift_coverage_probe, self.written_at(subject, path), path)
-    }
-
-    /// When the subject last committed to a path it reached only through its phase range.
-    fn written_at(
-        &self,
-        subject: &Reservation,
-        path: &ReservationScopePath,
-    ) -> Option<CommitterTime> {
-        let CommittedForeignPathHistory::Read(batch) = &self.committed_history else {
-            return None;
+        let coverage = blocking_coverage(drift_coverage_probe, path);
+        let DriftBlockingCoverage::Foreign(mut conflicts) = coverage else {
+            return coverage;
         };
-        self.candidates
-            .iter()
-            .find(|candidate| {
-                matches!(
-                    candidate.write_origin,
-                    ForeignPathWriteOrigin::CommittedOnly
-                ) && candidate.reservation_id == subject.id()
+        if let CommittedForeignPathHistory::Read(batch) = &self.committed_history
+            && self.candidates.iter().any(|candidate| {
+                candidate.reservation_id == subject.id()
                     && candidate.path == *path
+                    && matches!(
+                        candidate.write_origin,
+                        ForeignPathWriteOrigin::CommittedOnly
+                    )
             })
-            .and_then(|candidate| {
-                provenance::latest_commit(
-                    batch,
-                    subject.id(),
-                    subject.phase_start_head().as_ref(),
-                    path,
-                    &candidate.holders,
-                )
-            })
+        {
+            provenance::retain_claims_at_write(
+                batch,
+                subject.id(),
+                subject.phase_start_head().as_ref(),
+                path,
+                &mut conflicts,
+            );
+        }
+        if conflicts.is_empty() {
+            DriftBlockingCoverage::NoForeignStanding
+        } else {
+            DriftBlockingCoverage::Foreign(conflicts)
+        }
     }
 
     /// Evidence for this write, or target-only history that must raise no incident.
@@ -1087,23 +1085,9 @@ pub(super) fn reservation_covers_path(
         .any(|scope| scope.contains(&candidate, path_case))
 }
 
-/// Which holders block one observed path, as of the moment the subject wrote it.
-///
-/// The ledger answers for the present. A path that reached the observation only through
-/// a commit was written when that commit was made — `written_at` — and a holder whose
-/// claim postdates that commit was not entered by it: the claim that "entered" it did not
-/// exist yet. Asking the present instead let any new claim over a long-lived shared file
-/// manufacture an incursion against every reservation that had ever committed to it, and
-/// stop the operator on an overlap that never happened. A path the working tree still
-/// holds open was written just now, so it arrives with no `written_at` and the present is
-/// the right moment.
-///
-/// A holder's `claimed_at` stands in for when it began covering the path. A scope widened
-/// onto later is dated by the claim, earlier than it should be, so such a holder is kept
-/// rather than dropped: the error is on the reporting side.
+/// Ask the ledger which holders currently block this path.
 fn blocking_coverage(
     drift_coverage_probe: &DriftCoverageProbe<'_>,
-    written_at: Option<CommitterTime>,
     path: &ReservationScopePath,
 ) -> DriftBlockingCoverage {
     let Ok(candidate) = ReservationScopeSet::try_from(vec![ReservationScope {
@@ -1112,22 +1096,7 @@ fn blocking_coverage(
     }]) else {
         return DriftBlockingCoverage::Unclaimed;
     };
-    let drift_blocking_coverage = drift_coverage_probe.coverage(&candidate);
-    let DriftBlockingCoverage::Foreign(conflicts) = drift_blocking_coverage else {
-        return drift_blocking_coverage;
-    };
-    let Some(committed_at) = written_at else {
-        return DriftBlockingCoverage::Foreign(conflicts);
-    };
-    let in_force_when_written = conflicts
-        .into_iter()
-        .filter(|conflict| !conflict.claimed_at().follows(committed_at))
-        .collect::<Vec<_>>();
-    if in_force_when_written.is_empty() {
-        DriftBlockingCoverage::NoForeignStanding
-    } else {
-        DriftBlockingCoverage::Foreign(in_force_when_written)
-    }
+    drift_coverage_probe.coverage(&candidate)
 }
 
 #[cfg(test)]

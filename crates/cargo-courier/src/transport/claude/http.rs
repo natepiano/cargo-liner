@@ -6,7 +6,6 @@ use std::io::Write;
 use std::os::unix::net::UnixStream;
 
 use super::constants::CONTENT_LENGTH;
-use super::constants::HEAD_END;
 use super::constants::MESSAGE_BYTES;
 use super::constants::MESSAGE_CHUNK_BYTES;
 use crate::bounded;
@@ -14,6 +13,7 @@ use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::constants::HEAD_END;
 use crate::stream::TimedStream;
 
 /// One request or one reply.

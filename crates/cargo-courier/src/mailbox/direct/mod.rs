@@ -11,6 +11,7 @@ pub(crate) use check::DirectContext;
 pub(crate) use check::DirectNotice;
 use serde::Deserialize;
 use serde::Serialize;
+pub(crate) use store::KeepError;
 pub(crate) use store::UnprovenMail;
 pub(crate) use store::keep;
 #[cfg(test)]

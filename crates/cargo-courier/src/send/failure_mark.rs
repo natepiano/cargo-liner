@@ -33,7 +33,9 @@ impl Mark<'_> {
     /// Opens the mark. At the same time, one process wins at most. An open mark that is not
     /// younger than `time_limit` is from a process that stopped, so one process takes it.
     pub(super) fn claim(&self, time_limit: Duration) -> Result<Claim, MarkError> {
-        durable::create_folder_below(self.state_root, &self.folder)?;
+        // The mark itself has no flush, so a flush of its folder would keep nothing more. After the
+        // loss of a mark, a second alert is possible.
+        durable::create_unflushed_folder_below(self.state_root, &self.folder)?;
         let (open, sent) = (self.path(MarkState::Open), self.path(MarkState::Sent));
         if MarkFile::at(&sent)? == MarkFile::Present {
             return Ok(Claim::Covered);
