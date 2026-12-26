@@ -17,12 +17,13 @@ use super::constants::CAUSE_BYTES;
 use super::constants::CLAIM_LIMITS;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::RECORD_SUFFIX;
+use super::direct::DirectClaim;
+use super::direct::DirectFacts;
 use super::durable;
 use super::durable::DurableError;
 use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
-use super::schedule::Writer;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
@@ -35,6 +36,7 @@ use crate::identity::Priority;
 use crate::message::Timestamp;
 use crate::outcome;
 use crate::process::ProcessError;
+use crate::process::ProcessIdentity;
 use crate::transport::Destination;
 use crate::transport::ProvenRoute;
 use crate::transport::RejectionReason;
@@ -50,7 +52,7 @@ pub(super) struct ClaimFacts {
     /// The number of this submission. The first one is 1.
     pub(super) attempt:     NonZeroU32,
     /// The process that made the attempt.
-    pub(super) owner:       Writer,
+    pub(super) owner:       ProcessIdentity,
 }
 
 /// The submission that can have reached the recipient.
@@ -91,7 +93,7 @@ pub(super) struct SubmittingClaim {
 /// Why an attempt failed, why a receipt check gave no answer or why mail waits. It is one line of
 /// at most `CAUSE_BYTES` bytes, and it has no text of a message.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct Cause(String);
+pub(crate) struct Cause(String);
 
 /// How the last receipt check of an uncertain claim ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +148,8 @@ pub(super) enum StoredClaim {
     Uncertain(UncertainClaim),
     Rejected(RejectedClaim),
     Confirmed(ConfirmedClaim),
+    /// It has no message in the mailbox.
+    Direct(Box<DirectClaim>),
 }
 
 /// What the file of a claim has.
@@ -192,7 +196,7 @@ struct ClaimRecord {
     priority:        Priority,
     destination:     Destination,
     attempt:         NonZeroU32,
-    owner:           Writer,
+    owner:           ProcessIdentity,
     text_checksum:   Option<Checksum>,
     route:           Option<ProvenRoute>,
     submitted_at:    Option<Timestamp>,
@@ -205,6 +209,9 @@ struct ClaimRecord {
     cause:           Option<Cause>,
     /// Only an uncertain claim has it.
     last_check:      Option<LastCheck>,
+    /// Only a direct claim has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    direct:          Option<DirectFacts>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -215,6 +222,7 @@ enum StateRecord {
     Uncertain,
     Rejected,
     Confirmed,
+    Direct,
 }
 
 /// The state of the claim and its other fields do not agree.
@@ -269,7 +277,9 @@ impl PreparedClaim {
     ) -> Result<(), ClaimError> {
         let delivery = self.facts.delivery;
         let stored = StoredClaim::read(mailbox, delivery, budget)?;
-        if stored != Self::clone(self).into() || self.facts.owner != Writer::current(budget)? {
+        if stored != Self::clone(self).into()
+            || self.facts.owner != ProcessIdentity::current(budget)?
+        {
             return Err(ClaimError::NotOwner(delivery));
         }
         Ok(())
@@ -278,7 +288,7 @@ impl PreparedClaim {
 
 impl RejectedClaim {
     /// The next attempt of the same delivery, which this process makes.
-    pub(super) fn retry(self, destination: Destination, owner: Writer) -> PreparedClaim {
+    pub(super) fn retry(self, destination: Destination, owner: ProcessIdentity) -> PreparedClaim {
         PreparedClaim {
             facts:   ClaimFacts {
                 destination,
@@ -299,6 +309,7 @@ impl StoredClaim {
             | Self::Uncertain(UncertainClaim { facts, .. })
             | Self::Rejected(RejectedClaim { facts, .. })
             | Self::Confirmed(ConfirmedClaim { facts }) => facts,
+            Self::Direct(claim) => &claim.facts,
         }
     }
 
@@ -384,11 +395,16 @@ impl From<ConfirmedClaim> for StoredClaim {
     fn from(claim: ConfirmedClaim) -> Self { Self::Confirmed(claim) }
 }
 
+impl From<DirectClaim> for StoredClaim {
+    fn from(claim: DirectClaim) -> Self { Self::Direct(Box::new(claim)) }
+}
+
 impl From<StoredClaim> for ClaimRecord {
     fn from(claim: StoredClaim) -> Self {
         let mut retry_at = None;
         let mut cause = None;
         let mut last_check = None;
+        let mut direct = None;
         let (state, facts, sent) = match claim {
             StoredClaim::Prepared(claim) => {
                 cause = match claim.earlier {
@@ -410,6 +426,10 @@ impl From<StoredClaim> for ClaimRecord {
                 (StateRecord::Rejected, claim.facts, None)
             },
             StoredClaim::Confirmed(claim) => (StateRecord::Confirmed, claim.facts, None),
+            StoredClaim::Direct(claim) => {
+                direct = Some(claim.direct);
+                (StateRecord::Direct, claim.facts, Some(claim.sent))
+            },
         };
         let mut record = Self {
             delivery: facts.delivery,
@@ -427,6 +447,7 @@ impl From<StoredClaim> for ClaimRecord {
             retry_at,
             cause,
             last_check,
+            direct,
         };
         if let Some(sent) = sent {
             record.text_checksum = Some(sent.text_checksum);
@@ -474,6 +495,17 @@ impl TryFrom<ClaimRecord> for StoredClaim {
             _ => return Err(ClaimFormError(delivery)),
         };
         let ending = (record.retry_at, record.cause, record.last_check);
+        if let Some(direct) = record.direct {
+            return match (record.state, sent, ending) {
+                (StateRecord::Direct, Some(sent), (None, None, None)) => Ok(DirectClaim {
+                    facts,
+                    sent,
+                    direct,
+                }
+                .into()),
+                _ => Err(ClaimFormError(delivery)),
+            };
+        }
         match (record.state, sent, ending) {
             (StateRecord::Prepared, None, (None, cause, None)) => {
                 let earlier = if facts.attempt == NonZeroU32::MIN {
@@ -529,6 +561,6 @@ pub(super) fn remove(lock: &MailboxLock, deliveries: &[DeliveryId]) -> Result<()
 }
 
 /// The file of claim `delivery` in the folder of the mailbox.
-fn file_name(delivery: DeliveryId) -> String {
+pub(super) fn file_name(delivery: DeliveryId) -> String {
     format!("{DELIVERY_FOLDER}/{delivery}{RECORD_SUFFIX}")
 }

@@ -14,6 +14,7 @@ use super::reads::AppliedEdit;
 use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
+use crate::rename_admission::PolicyInput;
 use crate::stage_times;
 use crate::stage_times::Stage;
 
@@ -90,11 +91,14 @@ pub(super) fn proofs(
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
+    let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, |path| {
+        PolicyInput::from(path.to_owned())
+    });
     let proof = stage_times::during!(Stage::Selection, || FindingRequest::rename_proofs(
         source,
         db,
         ids,
-        policy.map(Path::to_owned),
+        &policy,
         Some(commit),
     ))?;
     stage_times::during!(Stage::Reply, || checked_findings(

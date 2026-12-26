@@ -14,7 +14,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
-use serde_json::Value;
 
 use super::body;
 use super::constants::ALLOWANCE_BESIDE_RECORD;
@@ -32,6 +31,7 @@ use crate::bounded::file_tail::RecordLimits;
 use crate::bounded::file_tail::TailStop;
 use crate::bounded::file_tail::Visit;
 use crate::budget::Budget;
+use crate::transport::ExpectedText;
 use crate::transport::ReceiptCheck;
 use crate::transport::RouteError;
 use crate::transport::StopReason;
@@ -112,17 +112,16 @@ enum Trace {
 }
 
 /// The input that a submission makes in the transcript of its recipient.
-struct ExpectedInput<'session> {
-    session: &'session str,
+struct ExpectedInput<'check> {
+    session: &'check str,
     /// The encoded text between the tags of the envelope.
-    body:    String,
+    body:    &'check ExpectedText,
 }
 
 impl ExpectedInput<'_> {
     /// The bytes that a check needs for each record that can hold this input.
-    fn smallest_check(&self) -> u64 {
-        let json = Value::from(self.body.as_str()).to_string();
-        smallest_check((json.len() as u64).saturating_sub(JSON_QUOTES))
+    const fn smallest_check(&self) -> u64 {
+        smallest_check(self.body.json_bytes().saturating_sub(JSON_QUOTES))
     }
 
     fn trace_in(&self, record: &[u8]) -> Trace {
@@ -159,7 +158,7 @@ impl ExpectedInput<'_> {
                 ..
             } => return Trace::Absent,
         };
-        if session == self.session && peer_body(&text) == Some(self.body.as_str()) {
+        if session == self.session && peer_body(&text).is_some_and(|body| self.body.is(body)) {
             trace
         } else {
             Trace::Absent
@@ -188,21 +187,23 @@ pub(super) fn transcript_end(
     Ok(file_tail::cursor_at_end(&path, budget)?)
 }
 
-/// Looks for the input of `text` in the records after `cursor`, and moves `cursor` after the
-/// records that do not confirm it. `cursor` stays before the record that confirms the input, so a
-/// repeated check also gives `ReceiptCheck::Confirmed`. It moves after the record of the input
+/// What `check` looks for after the submission of `text`.
+pub(in crate::transport) fn expected_text(text: &str) -> ExpectedText {
+    ExpectedText::of(&body::encode(text))
+}
+
+/// Looks for the input with the body `body` in the records after `cursor`, and moves `cursor` after
+/// the records that do not confirm it. `cursor` stays before the record that confirms the input, so
+/// a repeated check also gives `ReceiptCheck::Confirmed`. It moves after the record of the input
 /// queue, so the caller keeps the answer `ReceiptCheck::Queued`. A stop after that record gives
 /// `ReceiptCheck::QueuedThenStopped`.
 pub(super) fn check(
     cursor: &mut Cursor,
     session: &str,
-    text: &str,
+    body: &ExpectedText,
     budget: &mut Budget,
 ) -> ReceiptCheck {
-    let expected = ExpectedInput {
-        session,
-        body: body::encode(text),
-    };
+    let expected = ExpectedInput { session, body };
     let smallest_check = expected.smallest_check();
     let readable = budget.reads.remaining();
     let record_bytes = smallest_check

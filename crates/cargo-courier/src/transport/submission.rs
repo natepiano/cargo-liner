@@ -1,6 +1,9 @@
 //! One submission of a text and what is known about it later.
 
 use anyhow::Error;
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -12,6 +15,30 @@ pub(crate) struct Submission {
     pub(crate) delivery: DeliveryId,
     pub(crate) text:     String,
     pub(crate) checksum: Checksum,
+}
+
+/// What identifies the input that a submission makes in the record of its recipient. It holds no
+/// part of the text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ExpectedText {
+    checksum:   Checksum,
+    /// The bytes of the text as a JSON string, with its quotes.
+    json_bytes: u64,
+}
+
+impl ExpectedText {
+    pub(super) fn of(text: &str) -> Self {
+        Self {
+            checksum:   Checksum::of(text),
+            json_bytes: Value::from(text).to_string().len() as u64,
+        }
+    }
+
+    pub(super) const fn json_bytes(&self) -> u64 { self.json_bytes }
+
+    /// Whether `text` is the complete text.
+    pub(super) fn is(&self, text: &str) -> bool { Checksum::of(text) == self.checksum }
 }
 
 /// The answer of the caller immediately before the first byte leaves.

@@ -57,6 +57,7 @@ use crate::budget::DeadlineError;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::config::TimerPlace;
+use crate::constants::PROGRAM;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::message::Timestamp;
@@ -254,7 +255,7 @@ impl Timers {
             return Err(TimerError::NoFailureAction(failure_unit));
         }
         let command = [
-            &settings.program,
+            PROGRAM,
             WAKE_COMMAND,
             MAILBOX_OPTION,
             &request.mailbox.to_string(),

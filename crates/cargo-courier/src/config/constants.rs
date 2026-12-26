@@ -10,11 +10,16 @@ use super::rule::Seconds;
 use super::rule::SecondsList;
 use super::rule::Text;
 use super::rule::Whole;
-use crate::constants::PROGRAM;
 use crate::mailbox::MAILBOX_MESSAGES;
 use crate::mailbox::RECEIPT_PAGE_ENTRIES as LARGEST_RECEIPT_PAGE_ENTRIES;
 use crate::mailbox::REPEAT_TEXTS;
 use crate::transport::claude;
+
+// alert
+pub(super) const OWNER_ALERT_DUTY: Text = Text {
+    key:     "courier.alert.duty",
+    default: "message-owner-notices",
+};
 
 // codex daemon
 pub(super) const CODEX_QUEUE_TIMEOUT: Seconds = Seconds {
@@ -71,6 +76,23 @@ pub(super) const ZONE_FILE: &str = "user_zone.conf";
 // limits
 /// The limits of a time that has no upper limit.
 const SHORTEST: Limits<f64> = Limits::from(0.001);
+
+// log
+pub(super) const LOG_FILES: Whole = Whole {
+    key:     "courier.log.files",
+    limits:  Limits::from(1),
+    default: 4,
+};
+pub(super) const LOG_FILE_BYTES: Whole = Whole {
+    key:     "courier.log.file_bytes",
+    limits:  Limits::from(1),
+    default: 1_048_576,
+};
+pub(super) const LOG_KEEP_DAYS: Whole = Whole {
+    key:     "courier.log.keep_days",
+    limits:  Limits::from(1),
+    default: 7,
+};
 
 // machines
 pub(super) const MACHINE_ALIASES: &str = "aliases";
@@ -132,46 +154,6 @@ pub(super) const TEMPORARY_EXPIRE_MINUTES: Whole = Whole {
     key:     "courier.temporary.expire_minutes",
     limits:  Limits::from(1),
     default: 15,
-};
-
-// program
-pub(super) const HELPER_MAXIMUM_BYTES: Whole = Whole {
-    key:     "courier.helper.maximum_bytes",
-    limits:  Limits::from(1),
-    default: 2_000_000,
-};
-pub(super) const HELPER_TARGET_BYTES: Whole = Whole {
-    key:     "courier.helper.target_bytes",
-    limits:  Limits::from(1),
-    default: 1_000_000,
-};
-pub(super) const LOG_FILES: Whole = Whole {
-    key:     "courier.log.files",
-    limits:  Limits::from(1),
-    default: 4,
-};
-pub(super) const LOG_FILE_BYTES: Whole = Whole {
-    key:     "courier.log.file_bytes",
-    limits:  Limits::from(1),
-    default: 1_048_576,
-};
-pub(super) const LOG_KEEP_DAYS: Whole = Whole {
-    key:     "courier.log.keep_days",
-    limits:  Limits::from(1),
-    default: 7,
-};
-pub(super) const OWNER_ALERT_DUTY: Text = Text {
-    key:     "courier.alert.duty",
-    default: "message-owner-notices",
-};
-pub(super) const PROGRAM_NAME: Text = Text {
-    key:     "courier.program",
-    default: PROGRAM,
-};
-pub(super) const SETTINGS_VERSION: Whole = Whole {
-    key:     "courier.settings.version",
-    limits:  Limits::from(1),
-    default: 1,
 };
 
 // receipts

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Barrier;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
@@ -23,14 +24,16 @@ use super::constants::OPEN_SUFFIX;
 use super::constants::SENT_SUFFIX;
 use super::constants::SESSION_RECORDS_MARK;
 use super::direct::DirectError;
-use super::failure_alert::AlertEnd;
 use super::failure_alert::AlertError;
+use super::failure_alert::AlertTime;
 use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::failure_alert::Listing;
 use super::failure_mark::MarkError;
+use crate::budget::Deadline;
 use crate::budget::tests;
 use crate::config::Settings;
+use crate::constants::SHUTDOWN_HEADROOM;
 use crate::constants::STAFF_MAILBOX_PREFIX;
 use crate::identity::Family;
 use crate::identity::MailboxId;
@@ -49,6 +52,7 @@ use crate::transport::RouteError;
 use crate::transport::SessionRecords;
 use crate::wake::notifier::NoticeError;
 use crate::wake::slots::SlotError;
+use crate::wake::timer::TimerError;
 
 const BODY: &str = "a text for the recipient only";
 const LIMIT: u64 = 1_000;
@@ -94,14 +98,15 @@ impl Scene {
     fn failures(&self) -> FailureAlerts<'_> {
         FailureAlerts {
             state_root:   self.root.path().to_owned(),
-            store:        Box::new(|_, text, _| {
+            store:        Box::new(|text, _| {
                 if self.is_refused.load(Ordering::Relaxed) {
                     return Err(NoticeError::NoTimers);
                 }
                 self.alerts.lock().unwrap().push(text);
-                Ok(AlertEnd::Stored)
+                Ok(())
             }),
             find_listing: Box::new(|_, _| Err(RoutingError::NoIndex)),
+            alert_time:   AlertTime::Each,
             settings:     &self.settings,
         }
     }
@@ -188,7 +193,7 @@ fn write_mark(path: &Path, changed_at: SystemTime) {
 }
 
 #[test]
-fn one_condition_gives_one_alert_until_a_confirmed_delivery() {
+fn one_condition_gives_one_alert_until_a_message_arrives() {
     let scene = Scene::new();
     let message = &scene.message;
     scene.fail(message, SlotError::Busy);
@@ -205,8 +210,9 @@ fn one_condition_gives_one_alert_until_a_confirmed_delivery() {
     assert!(!alert.contains('\n'), "{alert}");
 
     scene.fail(message, RouteError::NoCourier);
-    let submitted = Report::new(Outcome::Sent, "submitted".to_owned());
-    scene.end_direct(message, &Ok(submitted)).unwrap();
+    let uncertain = Report::new(Outcome::Pending, "uncertain".to_owned());
+    scene.end_direct(message, &Ok(uncertain)).unwrap();
+    scene.fail(message, RouteError::NoCourier);
     assert_eq!(scene.count(), 1);
     let second = second_message();
     scene.fail(&second, RouteError::NoCourier);
@@ -217,6 +223,12 @@ fn one_condition_gives_one_alert_until_a_confirmed_delivery() {
     assert_eq!(marks, BTreeSet::from([sent_mark(&second)]));
     scene.fail(message, SlotError::Busy);
     assert_eq!(scene.count(), 3);
+
+    // The recipient has the complete message, also when it did not read it yet.
+    let submitted = Report::new(Outcome::Sent, "submitted".to_owned());
+    scene.end_direct(message, &Ok(submitted)).unwrap();
+    scene.fail(message, SlotError::Busy);
+    assert_eq!(scene.count(), 4);
 }
 
 #[test]
@@ -282,6 +294,42 @@ fn an_alert_that_is_not_stored_leaves_no_mark() {
     assert_eq!(scene.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
 
     scene.is_refused.store(false, Ordering::Relaxed);
+    scene.fail(&scene.message, SlotError::Busy);
+    assert_eq!(scene.count(), 1);
+}
+
+#[test]
+fn the_alerts_of_one_command_end_at_the_same_time() {
+    let scene = Scene::new();
+    let stores = AtomicUsize::new(0);
+    let failure_alerts = FailureAlerts {
+        // This store ends only at the deadline.
+        store: Box::new(|_, budget| {
+            stores.fetch_add(1, Ordering::Relaxed);
+            loop {
+                thread::sleep(budget.deadline.remaining().map_err(TimerError::from)?);
+            }
+        }),
+        alert_time: AlertTime::Until(Deadline::after(
+            SHUTDOWN_HEADROOM + Duration::from_millis(50),
+        )),
+        ..scene.failures()
+    };
+    let failed = Err(SlotError::Busy.into());
+    let condition_change = ConditionChange::after_direct(&scene.message, &failed);
+    // On a busy machine, the time can end before the first store.
+    let first = failure_alerts.after_search(NEAR_LIMIT);
+    assert!(
+        matches!(first, Err(AlertError::Store(_) | AlertError::Time(_))),
+        "{first:?}"
+    );
+    let second = failure_alerts.after_delivery(condition_change);
+    assert!(matches!(second, Err(AlertError::Time(_))), "{second:?}");
+    assert!(stores.load(Ordering::Relaxed) <= 1);
+    for folder in [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER] {
+        assert_eq!(scene.marks(folder), BTreeSet::new());
+    }
+
     scene.fail(&scene.message, SlotError::Busy);
     assert_eq!(scene.count(), 1);
 }
@@ -358,11 +406,11 @@ fn a_mark_that_cannot_be_removed_keeps_no_other_one() {
     for name in &stuck {
         fs::create_dir(folder.join(name)).unwrap();
     }
-    let failures = FailureAlerts {
+    let failure_alerts = FailureAlerts {
         find_listing: Box::new(|_, _| Ok(Listing::Unlisted)),
         ..scene.failures()
     };
-    let result = failures.expire_marks(8, &mut tests::ample());
+    let result = failure_alerts.expire_marks(8, &mut tests::ample());
     assert!(
         matches!(result, Err(AlertError::Mark(MarkError::Unusable { .. }))),
         "{result:?}"
@@ -386,8 +434,8 @@ fn the_cleanup_removes_only_the_marks_of_unlisted_recipients() {
     let folder = scene.root.path().join(DIRECT_FAILURES_FOLDER);
     fs::write(folder.join("other"), "").unwrap();
 
-    let expire = |failures: FailureAlerts<'_>, limit| {
-        let result = failures.expire_marks(limit, &mut tests::ample());
+    let expire = |failure_alerts: FailureAlerts<'_>, limit| {
+        let result = failure_alerts.expire_marks(limit, &mut tests::ample());
         (result.is_ok(), scene.marks(DIRECT_FAILURES_FOLDER).len())
     };
     // The staff record cannot be read.

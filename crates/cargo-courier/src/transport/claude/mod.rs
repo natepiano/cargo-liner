@@ -36,4 +36,5 @@ pub(super) use claude_transport::ClaudeTransport;
 pub(crate) use constants::HOOK_INPUT_BYTES;
 pub(crate) use constants::SEND_LIMIT_FOLDER;
 pub(crate) use constants::SEND_PLACES;
+pub(super) use receipt::expected_text;
 pub(crate) use receipt::smallest_check;

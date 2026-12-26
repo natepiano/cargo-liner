@@ -49,7 +49,6 @@ use super::result::StoredResult;
 use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::budget::Deadline;
@@ -65,6 +64,7 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome::HandoffWait;
 use crate::process::Pid;
+use crate::process::ProcessIdentity;
 use crate::process::ProcessStart;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
@@ -507,7 +507,7 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
     let start_of_other = serde_json::from_value::<ProcessStart>(json!("another start")).unwrap();
     scene.change(|schedule| {
         schedule.reservations = vec![Reservation {
-            writer: Writer {
+            writer: ProcessIdentity {
                 pid:   Pid::from(process::id()),
                 start: start_of_other,
             },

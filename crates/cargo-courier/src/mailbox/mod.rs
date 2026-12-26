@@ -29,6 +29,7 @@ pub(crate) mod delivery;
     reason = "tests should panic on unexpected values"
 )]
 pub(crate) mod delivery_tests;
+pub(crate) mod direct;
 pub(crate) mod durable;
 #[cfg(test)]
 #[allow(
@@ -106,8 +107,12 @@ pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
 pub(crate) use admission::admit_with;
 pub(crate) use admission::check_time;
+#[cfg(test)]
+pub(crate) use constants::DAMAGED_ITEMS;
 pub(crate) use constants::DELAY_MINUTES;
 pub(crate) use constants::DELIVERY_FOLDER;
+#[cfg(test)]
+pub(crate) use constants::DIRECT_CLAIMS;
 pub(crate) use constants::MAILBOX_MESSAGES;
 pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use constants::NOTICE_MESSAGES;
@@ -196,6 +201,8 @@ pub(crate) enum MailboxError {
     UnknownEntry(PathBuf),
     #[error("no wake is confirmed")]
     Wake(#[from] TimerError),
+    #[error("the mailbox has no room for one more record of direct mail")]
+    DirectClaimsFull,
     #[error("the index has no JSON form in its limits")]
     Form(#[from] JsonError),
     #[error(transparent)]

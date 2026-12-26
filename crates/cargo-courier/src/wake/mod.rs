@@ -2,6 +2,12 @@
 
 mod agenda;
 pub(crate) mod constants;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod direct_tests;
 mod notices;
 #[cfg(test)]
 #[allow(

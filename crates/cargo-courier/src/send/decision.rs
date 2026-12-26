@@ -7,9 +7,11 @@ use std::time::Duration;
 
 use anyhow::Error;
 
+use super::constants::ALERT_TIME;
 use super::constants::SEND_COMMAND;
 use super::direct;
 use super::direct::DirectError;
+use super::failure_alert::AlertTime;
 use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::options::IdSource;
@@ -65,7 +67,7 @@ pub(super) struct Draft {
 
 /// Where a message goes.
 enum MessageRoute {
-    /// To the conversation of the recipient on this machine. No mailbox stores it.
+    /// To the conversation of the recipient on this machine. No mailbox stores its text.
     Direct,
     /// To the mailbox on this machine.
     MailboxHere,
@@ -105,7 +107,8 @@ impl Decision {
         {
             return;
         }
-        match FailureAlerts::of_this_machine(settings, now) {
+        let alert_time = AlertTime::Until(Deadline::after(ALERT_TIME));
+        match FailureAlerts::of_this_machine(settings, now, alert_time) {
             Ok(failure_alerts) => {
                 failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
             },

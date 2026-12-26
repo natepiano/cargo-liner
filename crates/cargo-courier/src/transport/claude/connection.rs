@@ -33,7 +33,7 @@ impl VerifiedConnection {
     ) -> Result<Self, ConnectionError> {
         require_same_process(session, budget)?;
         let stream = stream::connect(&session.socket).map_err(ConnectionError::Connect)?;
-        if process::peer(&stream)? != session.pid {
+        if process::peer(&stream)? != session.process.pid {
             return Err(ConnectionError::OtherPeer);
         }
         require_same_process(session, budget)?;
@@ -103,7 +103,7 @@ pub(super) enum WriteResult {
 }
 
 fn require_same_process(session: &LiveSession, budget: &mut Budget) -> Result<(), ConnectionError> {
-    if process::process_start(session.pid, budget)? == session.start {
+    if process::process_start(session.process.pid, budget)? == session.process.start {
         Ok(())
     } else {
         Err(ConnectionError::Replaced)
@@ -138,6 +138,7 @@ mod tests {
     use crate::budget::tests;
     use crate::process as system_process;
     use crate::process::Pid;
+    use crate::process::ProcessIdentity;
     use crate::transport::claude::fixture;
     use crate::transport::claude::fixture::Peer;
 
@@ -168,7 +169,10 @@ mod tests {
             Self {
                 _folder: folder,
                 listener,
-                session: LiveSession { pid, start, socket },
+                session: LiveSession {
+                    process: ProcessIdentity { pid, start },
+                    socket,
+                },
             }
         }
 
@@ -226,7 +230,7 @@ mod tests {
     #[test]
     fn a_process_with_another_start_gets_no_connection() {
         let mut fixture = Fixture::new();
-        fixture.session.start = serde_json::from_value(json!("1")).unwrap();
+        fixture.session.process.start = serde_json::from_value(json!("1")).unwrap();
         assert!(matches!(fixture.connect(), Err(ConnectionError::Replaced)));
         fixture.assert_no_connection();
     }

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The shell shim checks stdout and stderr directly and records the fallback cause when either stream is closed.
 - The native capture shim checks output streams directly. The fallback cause names the failed check.
 - Command cells show the number of hidden processes on the last body row when the processes do not fit.
 - Notices and their close buttons keep their place while grid cells change height.

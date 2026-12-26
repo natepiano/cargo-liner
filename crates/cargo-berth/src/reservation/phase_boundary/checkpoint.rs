@@ -1782,20 +1782,22 @@ impl ForeignCheckpointComparison<'_> {
                     claim.worktree_root(),
                     claim.id()
                 );
-                if observed.liveness != WorktreeLiveness::Unknown {
-                    return Err(CheckpointRefusal::unresolved_holder_head(&subject));
-                }
-                if matches!(self.checkpoint_range, CheckpointRange::Resnapshot) {
-                    return Err(
-                        CheckpointEvidenceStep::HolderHead.refusal(subject, UNKNOWN_IDENTITY)
-                    );
-                }
+                let cause = match (observed.liveness, self.checkpoint_range) {
+                    (WorktreeLiveness::Live, CheckpointRange::First(_)) => UNRESOLVED_HEAD,
+                    (WorktreeLiveness::Unknown, CheckpointRange::First(_)) => UNKNOWN_IDENTITY,
+                    (WorktreeLiveness::Unknown, CheckpointRange::Resnapshot) => {
+                        return Err(
+                            CheckpointEvidenceStep::HolderHead.refusal(subject, UNKNOWN_IDENTITY)
+                        );
+                    },
+                    _ => return Err(CheckpointRefusal::unresolved_holder_head(&subject)),
+                };
                 return self
                     .prove_no_reserved_path_changed(claim)
                     .map(|()| None)
                     .map_err(|reason| {
                         CheckpointEvidenceStep::UnknownHolderPaths
-                            .refusal(subject, unknown_holder_diagnostic(&reason))
+                            .refusal(subject, unknown_holder_diagnostic(cause, &reason))
                     });
             },
         };
@@ -1847,18 +1849,18 @@ impl ForeignCheckpointComparison<'_> {
 
 impl CheckpointRefusal {
     pub(crate) fn unresolved_holder_head(subject: &str) -> Self {
-        CheckpointEvidenceStep::HolderHead
-            .refusal(subject, "the worktree registry has no resolved HEAD")
+        CheckpointEvidenceStep::HolderHead.refusal(subject, UNRESOLVED_HEAD)
     }
 }
 
+const UNRESOLVED_HEAD: &str = "the worktree registry has no resolved HEAD";
 const UNKNOWN_IDENTITY: &str = "cannot verify the worktree identity";
 
-fn unknown_holder_diagnostic(reason: &CheckpointRefusal) -> String {
-    let cause = match reason {
+fn unknown_holder_diagnostic(cause: &str, reason: &CheckpointRefusal) -> String {
+    let detail = match reason {
         CheckpointRefusal::Ownership { unowned_paths, .. } => {
             let Some(first) = unowned_paths.first() else {
-                return UNKNOWN_IDENTITY.to_owned();
+                return cause.to_owned();
             };
             format!(
                 "Commit {} changes {:?}. The holder's reservation protects this path. Restore cargo-berth access to the holder's worktree. Or, with the holder's agreement, remove changes to this path from each unlanded commit. A later commit cannot erase an earlier change",
@@ -1873,7 +1875,7 @@ fn unknown_holder_diagnostic(reason: &CheckpointRefusal) -> String {
             format!("Git {version} cannot replay merges. Install Git with merge replay support")
         },
     };
-    format!("{UNKNOWN_IDENTITY}. {cause}")
+    format!("{cause}. {detail}")
 }
 
 struct SharedCheckpointWork {

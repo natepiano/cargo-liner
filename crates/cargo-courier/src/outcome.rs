@@ -156,10 +156,8 @@ impl Report {
         }
     }
 
-    /// Whether the recipient is proved to have a record of the message.
-    pub(crate) const fn is_confirmed(&self) -> bool {
-        matches!(self.state, Some(DeliveryState::Confirmed))
-    }
+    /// Whether the session of the recipient has the message.
+    pub(crate) const fn is_sent(&self) -> bool { matches!(self.outcome, Outcome::Sent) }
 
     /// Writes the header line and then each known line. A reader splits the text at line ends, so
     /// each control character inside `detail` or `action` becomes a space.

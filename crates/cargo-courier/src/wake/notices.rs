@@ -1,7 +1,11 @@
-//! The notices to the senders of stored mail and the alerts to the owner.
+//! The notices to the senders of mail and the alerts to the owner.
 //!
 //! A notice names messages and never quotes their bodies.
 
+use std::slice;
+use std::time::Duration;
+
+use super::constants::NOTICE_SECONDS_LIMIT;
 use super::constants::WAKE_COMMAND;
 use super::notifier::NoticeError;
 use super::notifier::Notifier;
@@ -11,6 +15,7 @@ use crate::address::Address;
 use crate::budget::Budget;
 use crate::cli;
 use crate::config::Settings;
+use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::mailbox::DELAY_MINUTES;
@@ -18,6 +23,8 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::NOTICE_MESSAGES;
 use crate::mailbox::delay::DelayedMail;
+use crate::mailbox::direct::DirectNotice;
+use crate::mailbox::direct::DirectResult;
 use crate::mailbox::notices::DamagedItem;
 use crate::mailbox::notices::DeliveryEnd;
 use crate::mailbox::notices::DeliveryFacts;
@@ -212,6 +219,17 @@ impl MailboxNotices<'_> {
         let mailbox = self.mailbox.id();
         let (name, text) = match facts {
             NoticeFacts::Delivery(facts) => return self.send_delivery(notice, &facts),
+            NoticeFacts::DamagedClaim { delivery, path } => {
+                let text = format!(
+                    "The delivery record {} is damaged or absent. No message of mailbox {mailbox} \
+                     belongs to it, so it can be the record of a direct message. The result of \
+                     that message is not known.",
+                    path.display()
+                );
+                let id = self.notice_id(notice.since, &format!("damaged claim {delivery}"));
+                self.alert(id, text)?;
+                return Ok(self.end_damaged_claim(notice, delivery)?);
+            },
             NoticeFacts::Damaged { message, item } => {
                 let place = match item {
                     DamagedItem::Kept(path) => format!("The file is kept at {}", path.display()),
@@ -263,6 +281,43 @@ impl MailboxNotices<'_> {
         self.notifier.alert_owner(id, text, budget)
     }
 
+    fn end_damaged_claim(
+        &self,
+        notice: OpenNotice,
+        delivery: DeliveryId,
+    ) -> Result<(), MailboxError> {
+        let budget = &mut pass::attempt_budget(self.terms.settings);
+        let lock = self.mailbox.lock(budget)?;
+        let mut books = Books::open(self.mailbox, &lock, self.terms, budget)?;
+        books.end_damaged_claim(notice, delivery)?;
+        books.commit_schedule(budget)?;
+        Ok(())
+    }
+
+    /// Tells the sender of a direct message what its last check found. When no notice can reach the
+    /// sender, the owner gets one alert. The ID comes from the submission, so a second try stores
+    /// no second copy.
+    pub(super) fn send_direct(&self, notice: &DirectNotice) -> Result<(), NoticeError> {
+        let mail = &notice.mail;
+        let mut text = self.direct_text(notice);
+        let name = format!("direct {}", mail.id);
+        let mut missed = Vec::new();
+        for (route, _) in senders(slice::from_ref(mail), &mut missed) {
+            let id = self.notice_id(notice.submitted_at, &name);
+            if let Told::No(reason) = self.tell(route, (id, Priority::Urgent), text.clone())? {
+                missed.push(missed_line(mail, &reason));
+            }
+        }
+        let Some(line) = missed.first() else {
+            return Ok(());
+        };
+        append_line(&mut text, line);
+        self.alert(
+            self.notice_id(notice.submitted_at, &format!("{name} alert")),
+            text,
+        )
+    }
+
     /// Sends one notice to each sender of the mail, and one alert, but no part that was sent
     /// before. After an error the others continue, and the first error is the result. The sent
     /// parts are stored, so they are not sent again after their receipts are gone.
@@ -283,7 +338,8 @@ impl MailboxNotices<'_> {
             }
             let ids = mail.iter().map(|mail| mail.id);
             let id = self.notice_id(notice.since, &name(&format!("notice {}", route.address)));
-            match self.tell(route, id, self.delivery_text(facts, &mail)) {
+            let text = self.delivery_text(facts, &mail);
+            match self.tell(route, (id, Priority::Routine), text) {
                 Ok(Told::Yes) => told.extend(ids),
                 Ok(Told::No(reason)) => {
                     not_reached.extend(ids);
@@ -343,7 +399,7 @@ impl MailboxNotices<'_> {
         let mut missed = Vec::new();
         for (route, _) in senders(&mail, &mut missed) {
             let id = self.notice_id(*since, &format!("delayed {}", route.address));
-            match self.tell(route, id, text.clone())? {
+            match self.tell(route, (id, Priority::Routine), text.clone())? {
                 Told::Yes => {
                     missed.clear();
                     break;
@@ -395,7 +451,12 @@ impl MailboxNotices<'_> {
 
     /// Stores the notice `text` for the sender that `route` names. A sender on another machine gets
     /// no notice.
-    fn tell(&self, route: &ReplyRoute, id: MessageId, text: String) -> Result<Told, NoticeError> {
+    fn tell(
+        &self,
+        route: &ReplyRoute,
+        notice: (MessageId, Priority),
+        text: String,
+    ) -> Result<Told, NoticeError> {
         let settings = self.terms.settings;
         if settings.machines.this.as_ref() != Some(&route.machine) {
             let reason = format!("the sender is on the machine `{}`", route.machine);
@@ -408,8 +469,7 @@ impl MailboxNotices<'_> {
             },
             receiver => receiver.map_err(NoticeError::Sender)?,
         };
-        self.notifier
-            .store(receiver, (id, Priority::Routine), text, budget)?;
+        self.notifier.store(receiver, notice, text, budget)?;
         Ok(Told::Yes)
     }
 
@@ -460,6 +520,38 @@ impl MailboxNotices<'_> {
             ),
             DeliveryEnd::Uncertain => doubt,
             DeliveryEnd::Stopped(cause) => format!("{doubt} Last check: {cause}."),
+        }
+    }
+
+    /// The text about a direct message. It says only what the process and the transcript show.
+    fn direct_text(&self, notice: &DirectNotice) -> String {
+        let (sender, to) = self.names(&notice.mail);
+        let head = format!(
+            "Direct message {} from {sender} to {to} has no proof of a read {} after its \
+             submission.",
+            notice.mail.id,
+            elapsed_text(notice.checked_at.since(notice.submitted_at))
+        );
+        match &notice.result {
+            DirectResult::ProcessEnded => format!(
+                "{head} The process that had the conversation at the submission ended, and no \
+                 record in the transcript of that conversation shows that it read the message. If \
+                 you send it again, a second copy is possible."
+            ),
+            DirectResult::Queued => format!(
+                "{head} The process that had the conversation at the submission still runs, and \
+                 the message was in its input queue. It can read the message later. Do not send \
+                 it again."
+            ),
+            DirectResult::NoRecord => format!(
+                "{head} The process that had the conversation at the submission still runs, and \
+                 the transcript of that conversation has no record of the message. Ask the \
+                 recipient before you send it again."
+            ),
+            DirectResult::CheckStopped(cause) => format!(
+                "{head} The last check did not end: {cause}. The result is not known. Ask the \
+                 recipient before you send it again."
+            ),
         }
     }
 
@@ -533,6 +625,16 @@ fn missed_line(mail: &NoticedMail, reason: &str) -> String {
         sender_name(&mail.origin),
         outcome::one_line(reason)
     )
+}
+
+/// The time `elapsed` in seconds, or in full minutes when it is long.
+fn elapsed_text(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < NOTICE_SECONDS_LIMIT {
+        format!("{seconds} seconds")
+    } else {
+        format!("{} minutes", seconds / 60)
+    }
 }
 
 fn append_line(text: &mut String, line: &str) {

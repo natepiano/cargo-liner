@@ -20,6 +20,8 @@ pub(super) enum Work {
     /// The delivery of the oldest urgent message, or of one routine batch.
     Deliver(Priority),
     Check(DeliveryId),
+    /// The next check of a direct message, or its notice.
+    Direct(DeliveryId),
     Retry {
         delivery: DeliveryId,
         priority: Priority,
@@ -81,6 +83,13 @@ impl Agenda<'_> {
         due.extend(retries(Priority::Urgent));
         due.extend(retries(Priority::Routine));
         due.extend(mail_is_due(Priority::Routine).then_some(Work::Deliver(Priority::Routine)));
+        // A message that went out already does not keep the mail that waits.
+        due.extend(
+            claim_work
+                .iter()
+                .copied()
+                .filter(|work| matches!(work, Work::Direct(_))),
+        );
         let cleanup_is_due = self.cleanup_time().is_some_and(|at| at <= now);
         due.extend(cleanup_is_due.then_some(Work::Clean));
         due.extend(self.notices_are_due().then_some(Work::Notify));
@@ -118,7 +127,7 @@ impl Agenda<'_> {
             .iter()
             .filter_map(|claim| match claim.work {
                 ClaimWork::Attempt | ClaimWork::End => Some(claim.at),
-                ClaimWork::Check | ClaimWork::Retry(_) => {
+                ClaimWork::Check | ClaimWork::Direct | ClaimWork::Retry(_) => {
                     Some(next_time(self.claim_work(claim)?, claim.at))
                 },
             });
@@ -175,6 +184,7 @@ impl Agenda<'_> {
         let ClaimTime { delivery, work, .. } = *claim;
         match work {
             ClaimWork::Check => Some(Work::Check(delivery)),
+            ClaimWork::Direct => Some(Work::Direct(delivery)),
             ClaimWork::Retry(priority) => self
                 .can_go(priority)
                 .then_some(Work::Retry { delivery, priority }),

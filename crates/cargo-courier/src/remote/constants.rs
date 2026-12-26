@@ -16,6 +16,8 @@ pub(super) const LINE_LIMITS: ShapeLimits = ShapeLimits {
 /// The largest number of characters in the detail of a reply. The reply then fits `LINE_BYTES`.
 pub(super) const DETAIL_LENGTH: usize = 500;
 pub(super) const PROTOCOL_VERSION: u64 = 1;
+/// Two machines exchange messages only when their programs give the settings the same meaning.
+pub(super) const SETTINGS_VERSION: u64 = 1;
 
 // ssh
 pub(super) const BATCH_MODE: &str = "BatchMode=yes";

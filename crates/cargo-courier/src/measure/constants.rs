@@ -7,6 +7,7 @@ use crate::cli::Command;
 use crate::cli::arguments::OptionForm;
 use crate::prompt::RECORD;
 use crate::routing::BUILD;
+use crate::transport::claude::SEND_PLACES;
 use crate::wake::constants::MAILBOX_OPTION;
 
 // command line
@@ -95,8 +96,10 @@ pub(super) const LOOKUP_BYTES: u64 = 4_096;
 /// The part of the body that an HTTP message with `LARGE_LENGTH` sends.
 pub(super) const SENT_BODY_BYTES: usize = 131_072;
 
-// listen-idle
+// listen-idle and listen-short
 pub(super) const IDLE_TIME: Duration = Duration::from_secs(60);
+/// The last message comes after the first removal of the send limit.
+pub(super) const SHORT_WAKES: u32 = SEND_PLACES + 1;
 pub(super) const WAKES: u32 = 100;
 
 // process

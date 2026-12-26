@@ -83,6 +83,8 @@ use crate::constants::ACCOUNT_GROUPS_INITIAL_CAPACITY;
 use crate::constants::ACCOUNT_GROUPS_MAX_CAPACITY;
 use crate::constants::ACCOUNT_HOOK_REPORT_FLAG;
 use crate::constants::BINARY_NAME;
+#[cfg(not(test))]
+use crate::constants::CAPTURE_FALLBACK_CLOSED_STREAM;
 use crate::constants::CAPTURE_FALLBACK_ENV;
 use crate::constants::CAPTURE_FALLBACK_PUBLICATION;
 use crate::constants::CAPTURE_FALLBACK_SIGNALS;
@@ -185,7 +187,11 @@ pub(crate) fn capture_shim_entry() {
                 Some(socket) => call.exec_with_acknowledgement(Path::new(&socket)),
                 None => call.run(),
             },
-            CaptureEntry::Passthrough => Err(call.command().exec()),
+            CaptureEntry::Passthrough => Err(exec_uncaptured_cargo(
+                call.command(),
+                CAPTURE_FALLBACK_TERMINAL,
+                &io::Error::other(CAPTURE_FALLBACK_CLOSED_STREAM),
+            )),
         });
     std::process::exit(result.unwrap_or(127));
 }

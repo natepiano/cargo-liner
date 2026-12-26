@@ -121,7 +121,7 @@
 - Name an unknown entry in `tmp/`, `pending/` or `delivery/` of an empty mailbox in `wake`, and return 3. Before, such an entry kept the files with no error.
 - Refuse a symbolic link in the place of `run/` of the state folder in `listen` and in a delivery. The sockets are there without `XDG_RUNTIME_DIR`.
 - Move and remove nothing in the rotation of the log while an entry that is no file has the name of a log file, and name that entry on stderr. The cleanup still removes expired log files. Before, the entry moved, and then the log lost lines.
-- Send one alert to the owner when a direct message fails because of a fault. A confirmed delivery to the recipient ends the condition. The alert does not change the result of `send`.
+- Send one alert to the owner when a direct message fails because of a fault. The condition ends when a message reaches the recipient. The alert does not change the result of `send`.
 - Name the read limit of the attempt in the `FAILED` line of a direct message that stopped near this limit. Before, the line had only the first cause, which is now on stderr.
 - Send one alert to the owner when the files that a delivery must read before its write are too large, for direct mail and for stored mail.
 - Send one alert to the owner when due mail waits 15 minutes and no notice can reach some of its senders. The alert names these senders and the reasons.
@@ -129,3 +129,12 @@
 - Add the scenarios `wake-not-live` and `restore-paused` to `measure`, and show the number of processes that each command started.
 - Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
 - Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
+- Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
+- Give all alerts of one `send` 1.5 seconds together after the result line. An alert that has no file at the end of this time is not stored, and the next failure tries again.
+- Name the facts of the stored messages that another program can read. They stay the same in each version.
+- Look for the proof of a direct message also after the end of `send`, at the times of `courier.receipt.check_offsets_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
+- Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.
+- Say in the `SEND_ACTION` line of a direct message if a later check follows.
+- Name the missing settings of one file in one line on stderr. Before, each missing setting had its own line.
+- Add the scenario `listen-short` to `measure`: the work of `listen-idle` with no idle time and with fewer messages.
+- Remove the settings `courier.helper.target_bytes`, `courier.helper.maximum_bytes`, `courier.program` and `courier.settings.version`. A line with one of these names in `send.conf` changes nothing.

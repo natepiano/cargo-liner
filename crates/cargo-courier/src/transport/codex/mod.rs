@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Destination;
+use super::ExpectedText;
 use super::PreWrite;
 use super::ProvenRoute;
 use super::ReceiptCheck;
@@ -33,7 +34,7 @@ impl Transport for CodexTransport {
         SubmitResult::Rejected(RejectionReason::NotBuilt)
     }
 
-    fn check(&self, _: &mut ProvenRoute, _: &Submission, _: &mut Budget) -> ReceiptCheck {
+    fn check(&self, _: &mut ProvenRoute, _: &ExpectedText, _: &mut Budget) -> ReceiptCheck {
         ReceiptCheck::Stopped(StopReason::NotBuilt)
     }
 }

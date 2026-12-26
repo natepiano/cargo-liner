@@ -23,12 +23,17 @@ use crate::constants::LONGEST_DEADLINE;
 use crate::identity::MachineName;
 use crate::zone::Zone;
 
-/// One file or one setting that took a default.
+/// One file, one setting or the missing settings of one file that took a default.
 #[derive(Debug)]
 pub(crate) enum SettingFault {
     File {
         file:   &'static str,
         reason: ConfFileError,
+    },
+    /// The settings of one file that have no line.
+    Missing {
+        file: &'static str,
+        keys: Vec<String>,
     },
     Setting {
         file:   &'static str,
@@ -41,6 +46,15 @@ impl Display for SettingFault {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::File { file, reason } => write!(formatter, "{file}: {reason}"),
+            Self::Missing { file, keys } => match keys.as_slice() {
+                [key] => write!(formatter, "{file}: {key}: the setting is missing"),
+                keys => write!(
+                    formatter,
+                    "{file}: {} settings are missing: {}",
+                    keys.len(),
+                    keys.join(", ")
+                ),
+            },
             Self::Setting { file, key, reason } => write!(formatter, "{file}: {key}: {reason}"),
         }
     }
@@ -60,6 +74,20 @@ impl LoadState {
                 deadline: Deadline::after(LONGEST_DEADLINE),
             },
             faults: Vec::new(),
+        }
+    }
+
+    fn add_missing(&mut self, file: &'static str, key: &str) {
+        let known = self.faults.iter_mut().find_map(|fault| match fault {
+            SettingFault::Missing { file: name, keys } if *name == file => Some(keys),
+            _ => None,
+        });
+        match known {
+            Some(keys) => keys.push(key.to_owned()),
+            None => self.faults.push(SettingFault::Missing {
+                file,
+                keys: vec![key.to_owned()],
+            }),
         }
     }
 }
@@ -114,8 +142,8 @@ impl<'a> SettingReader<'a> {
             .unwrap_or_else(|| rule.default())
     }
 
-    /// Gives no value and records one fault where the setting cannot be used. The fault names the
-    /// line that has the value.
+    /// Gives no value where the setting cannot be used. A value that is not valid is one fault,
+    /// which names its line. The missing settings of the file are one fault together.
     fn parsed<T>(
         &mut self,
         key: &str,
@@ -124,16 +152,16 @@ impl<'a> SettingReader<'a> {
         let Source::Known(conf_file) = &self.source else {
             return None;
         };
-        let (name, value) = conf_file.line(key, self.host).map_or_else(
-            || (key, Err(SettingError::Missing)),
-            |line| (line.name, parse(line.value, &mut self.load.budget)),
-        );
-        match value {
+        let Some(line) = conf_file.line(key, self.host) else {
+            self.load.add_missing(self.file, key);
+            return None;
+        };
+        match parse(line.value, &mut self.load.budget) {
             Ok(value) => Some(value),
             Err(reason) => {
                 self.load.faults.push(SettingFault::Setting {
                     file: self.file,
-                    key: name.to_owned(),
+                    key: line.name.to_owned(),
                     reason,
                 });
                 None

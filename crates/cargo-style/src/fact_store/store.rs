@@ -270,12 +270,19 @@ impl FactCache {
 
 impl FactStore {
     fn open(common_dir: &Path) -> Result<Self, CacheFailure> {
-        let path = database_path(common_dir)?;
+        Self::open_path(&database_path(common_dir)?)
+    }
+
+    fn open_path(path: &Path) -> Result<Self, CacheFailure> {
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
         }
         let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
+        // cargo-style can make these facts again, so most commits do not wait for the disk.
+        // In WAL mode, NORMAL can lose the last commits at a power failure but keeps the file
+        // sound.
+        database.pragma_update(None, "synchronous", "NORMAL")?;
         enable_wal(&database)?;
         let tables = StoreTables::read(&database)?;
         if tables != StoreTables::CREATED {
@@ -364,9 +371,12 @@ mod tests {
     use super::CachedFact;
     use super::FactCache;
     use super::FactReader;
+    use super::FactStore;
     use super::expand_home;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
+
+    const SYNCHRONOUS_NORMAL: i64 = 1;
 
     #[test]
     fn cache_survives_a_writer_commit() -> Result<(), Box<dyn Error>> {
@@ -420,6 +430,17 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_writer_does_not_wait_for_the_disk_at_each_commit() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("disk-waits-");
+        let store = FactStore::open_path(&directory.path().join("facts.sqlite"))?;
+        let synchronous: i64 = store
+            .database
+            .pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        assert_eq!(synchronous, SYNCHRONOUS_NORMAL);
         Ok(())
     }
 
