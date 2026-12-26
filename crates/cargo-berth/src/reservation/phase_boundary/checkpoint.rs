@@ -781,7 +781,7 @@ fn shared_recorded_work(
             continue;
         }
         if let Some(shared) = work.shared_with(repository_root, claim, range, target)? {
-            findings.push(shared.finding(claim, checkpoint_range, repository_root, target));
+            findings.push(shared.finding(claim, checkpoint_range));
         }
     }
     Ok(findings)
@@ -1707,12 +1707,7 @@ fn foreign_checkpoint_work<'claim>(
     let mut conflicts = Vec::new();
     for claim in claims {
         if let Some(shared) = comparison.intersection(claim)? {
-            conflicts.push(shared.finding(
-                claim,
-                checkpoint_range,
-                repository.repository_root(),
-                history.target,
-            ));
+            conflicts.push(shared.finding(claim, checkpoint_range));
             if matches!(checkpoint_range, CheckpointRange::Resnapshot) {
                 break;
             }
@@ -1887,20 +1882,10 @@ struct SharedCheckpointWork {
 }
 
 impl SharedCheckpointWork {
-    fn finding(
-        self,
-        claim: &Reservation,
-        range: CheckpointRange<'_>,
-        repository_root: &Path,
-        target: &GitObjectId,
-    ) -> ForeignCheckpointWork {
+    fn finding(self, claim: &Reservation, range: CheckpointRange<'_>) -> ForeignCheckpointWork {
         let open_owner = match range {
             CheckpointRange::First(events)
-                if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. })
-                    && matches!(
-                        git::reachability(repository_root, &self.commit, target),
-                        Ok(Reachability::NotAncestor)
-                    ) =>
+                if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) =>
             {
                 let unit = events
                     .iter()
@@ -2040,6 +2025,12 @@ enum RecordedWorkAtTarget<'claim> {
 }
 
 impl RecordedWorkAtTarget<'_> {
+    /// Find a commit of `range` that this work of `claim` contains and `candidate_target` does not
+    /// reach.
+    ///
+    /// For a `PendingCheckpoint` with a resolved target, that target also does not reach the
+    /// commit. A commit that `candidate_target` reaches is not work of the checkpoint. `claim`
+    /// still protects that commit until its own target reaches it.
     fn shared_with(
         &self,
         repository_root: &Path,
@@ -2049,15 +2040,21 @@ impl RecordedWorkAtTarget<'_> {
     ) -> Result<Option<SharedCheckpointWork>, CheckpointRefusal> {
         match self {
             Self::None | Self::LandedCheckpoint(_) => Ok(None),
-            Self::PendingCheckpoint { tip, target } => match target {
-                JudgedTargetTip::Resolved(target) => {
-                    claim_work_intersection(repository_root, claim, tip, range, &[target])
-                },
-                JudgedTargetTip::ObjectUnknown => {
-                    claim_work_intersection(repository_root, claim, tip, range, &[])
-                },
-            },
-            Self::Kept(tip) => {
+            Self::PendingCheckpoint {
+                tip,
+                target: JudgedTargetTip::Resolved(claim_target),
+            } => claim_work_intersection(
+                repository_root,
+                claim,
+                tip,
+                range,
+                &[claim_target, candidate_target],
+            ),
+            Self::PendingCheckpoint {
+                tip,
+                target: JudgedTargetTip::ObjectUnknown,
+            }
+            | Self::Kept(tip) => {
                 claim_work_intersection(repository_root, claim, tip, range, &[candidate_target])
             },
         }

@@ -550,6 +550,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that does not exist (List 6291).
 - A refusal can name a holder that did not reserve the file, but its saved commit changed
   it. The refusal then names the `release` command that frees the file (List 6291).
+- `release` no longer refuses a commit that is already on its target because another
+  open reservation with a different target protects that commit. The other reservation
+  does not change and still protects the commit (List 6440).
 
 ### Notes
 
