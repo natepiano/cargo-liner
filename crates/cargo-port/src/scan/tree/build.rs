@@ -84,7 +84,7 @@ pub(crate) fn build_tree(items: &[RootItem], inline_dirs: &[String]) -> Vec<Root
                     // members.
                     Some(Package {
                         path:            nested_ws.path().clone(),
-                        name:            nested_ws.name().map(str::to_string),
+                        name:            nested_ws.name().map(str::to_string).into(),
                         worktree_status: nested_ws.worktree_status().clone(),
                         rust:            RustInfo {
                             cargo: nested_ws.cargo.clone(),
@@ -266,7 +266,7 @@ mod tests {
     ) -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
             path: AbsolutePath::from(abs_path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             worktree_status: status_for(is_linked_worktree, primary_abs),
             ..Package::default()
         }))

@@ -12,17 +12,18 @@ use super::MailboxError;
 use super::capacity;
 use super::capacity::Admission;
 use super::claim;
+use super::claim::Cause;
 use super::claim::ClaimContent;
 use super::claim::ClaimError;
 use super::claim::ClaimFacts;
 use super::claim::ConfirmedClaim;
+use super::claim::EarlierAttempt;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
 use super::claim::RejectedClaim;
 use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
-use super::claim::UncertainClaim;
 use super::constants::SETTLEMENT_TIME;
 use super::delivery::Selection;
 use super::index::EntryState;
@@ -34,8 +35,11 @@ use super::pending::PendingError;
 use super::receipts;
 use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptResult;
+use super::repeat;
 use super::schedule;
-use super::schedule::NoticeCondition;
+use super::schedule::Deadlines;
+use super::schedule::DeliveryCondition;
+use super::schedule::MailboxCondition;
 use super::schedule::Schedule;
 use super::schedule::Writer;
 use crate::budget::Budget;
@@ -57,20 +61,38 @@ pub(crate) struct Terms<'a> {
     pub(crate) quiet:    Duration,
 }
 
+impl Terms<'_> {
+    /// When the attempt after `attempt` comes.
+    pub(super) fn next_attempt(&self, attempt: NonZeroU32) -> NextAttempt {
+        usize::try_from(attempt.get() - 1)
+            .ok()
+            .and_then(|position| self.settings.delivery.retry_delays.get(position))
+            .map_or(NextAttempt::Never, |delay| {
+                NextAttempt::At(self.now.plus(*delay))
+            })
+    }
+
+    /// The next time for work that no route takes now.
+    pub(super) fn repair_time(&self) -> Timestamp { self.now.plus(self.settings.repair_interval) }
+}
+
 /// What a claim waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimWork {
     Check,
-    Retry,
-    /// The time when an attempt must be over. A pass finds out whether its process stopped.
+    /// The next attempt of the mail with this priority.
+    Retry(Priority),
+    /// The time when an attempt that is not submitted must be over. The recovery finds out whether
+    /// its process stopped.
     Attempt,
+    /// The recovery finishes the end of the claim.
+    End,
 }
 
 /// The time when a claim needs a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimTime {
     pub(crate) delivery: DeliveryId,
-    pub(crate) priority: Priority,
     pub(crate) work:     ClaimWork,
     pub(crate) at:       Timestamp,
 }
@@ -156,15 +178,16 @@ impl<'a> Books<'a> {
 
     /// Stores the schedule and the index, and then removes the file of each ended claim.
     pub(super) fn commit(mut self, budget: &mut Budget) -> Result<(), MailboxError> {
-        self.set_claim_deadlines(budget)?;
+        if !self.ended.is_empty() {
+            self.forget_claim_times(None)?;
+        }
         self.schedule
             .commit_with_index(self.index, self.lock, self.version, budget)?;
         Ok(claim::remove(self.lock, &self.ended)?)
     }
 
     /// Stores a change that did not reach the index, and gives the stored schedule.
-    pub(crate) fn commit_schedule(mut self, budget: &mut Budget) -> Result<Schedule, MailboxError> {
-        self.set_claim_deadlines(budget)?;
+    pub(crate) fn commit_schedule(self, budget: &mut Budget) -> Result<Schedule, MailboxError> {
         Ok(self.schedule.commit(self.lock, self.version, budget)?)
     }
 
@@ -184,11 +207,9 @@ impl<'a> Books<'a> {
         destination: Destination,
         budget: &mut Budget,
     ) -> Result<PreparedClaim, MailboxError> {
-        // The commit reads the other claims. An error there must come before the new file.
-        self.set_claim_deadlines(budget)?;
         let facts = ClaimFacts {
             delivery: DeliveryId::new(),
-            messages: selection.messages(),
+            messages: selection.messages.clone(),
             priority: selection.priority,
             destination,
             attempt: NonZeroU32::MIN,
@@ -206,7 +227,10 @@ impl<'a> Books<'a> {
                 .ok_or(ClaimError::NotWaiting(*id))?
                 .state = EntryState::Claimed(facts.delivery);
         }
-        let claim = PreparedClaim { facts };
+        let claim = PreparedClaim {
+            facts,
+            earlier: EarlierAttempt::NoAttempt,
+        };
         self.save(claim.clone())?;
         Ok(claim)
     }
@@ -219,48 +243,59 @@ impl<'a> Books<'a> {
         budget: &mut Budget,
     ) -> Result<PreparedClaim, MailboxError> {
         claim.require_owner(self.mailbox, budget)?;
-        let mut facts = claim.facts;
+        let PreparedClaim { mut facts, earlier } = claim;
         let released = facts.messages.split_off(count);
         for entry in &mut self.index.entries {
             if released.contains(&entry.id) {
                 entry.state = EntryState::Pending;
             }
         }
-        let claim = PreparedClaim { facts };
+        let claim = PreparedClaim { facts, earlier };
         self.save(claim.clone())?;
         Ok(claim)
     }
 
     /// Takes the messages `lost`, whose files give no message, out of a claim. Each one gets a
-    /// rejected claim of its own and stays for a person. It gives no claim when no message is left.
+    /// rejected claim of its own and stays for a person. It is no copy of its text, so a new send
+    /// of the text is not a repeat of it. It gives no claim when no message is left.
     pub(super) fn set_aside(
         &mut self,
         claim: PreparedClaim,
-        lost: &[MessageId],
+        lost: &[(MessageId, PendingError)],
         budget: &mut Budget,
     ) -> Result<Option<PreparedClaim>, MailboxError> {
         claim.require_owner(self.mailbox, budget)?;
-        let mut facts = claim.facts;
+        let PreparedClaim { mut facts, earlier } = claim;
         let delivery = facts.delivery;
-        facts.messages.retain(|id| !lost.contains(id));
-        for id in lost {
-            // After a stop, a claim can still name a message that has its own claim already.
-            let held = self
-                .index
-                .find(*id)
-                .is_some_and(|entry| entry.state == EntryState::Claimed(delivery));
-            if held {
-                let rejected = RejectedClaim {
-                    facts:        ClaimFacts {
-                        delivery: DeliveryId::new(),
-                        messages: vec![*id],
-                        ..facts.clone()
-                    },
-                    next_attempt: NextAttempt::Never,
-                };
-                self.save(rejected.clone())?;
-                self.settle_rejection(&rejected, budget)?;
-            }
+        facts
+            .messages
+            .retain(|id| lost.iter().all(|(other, _)| other != id));
+        // After a stop, a claim can still name a message that has its own claim already.
+        let held: Vec<_> = lost
+            .iter()
+            .filter(|(id, _)| {
+                self.index
+                    .find(*id)
+                    .is_some_and(|entry| entry.state == EntryState::Claimed(delivery))
+            })
+            .collect();
+        if !held.is_empty() {
+            let ids: Vec<_> = held.iter().map(|(id, _)| *id).collect();
+            // After a stop, the next attempt finds the same messages and does this again.
+            repeat::take_back_all(self.lock, &ids, budget);
+        }
+        for (id, error) in held {
+            let rejected = RejectedClaim {
+                facts:        ClaimFacts {
+                    delivery: DeliveryId::new(),
+                    messages: vec![*id],
+                    ..facts.clone()
+                },
+                next_attempt: NextAttempt::Never,
+                cause:        Cause::new(error.cause_text()),
+            };
+            StoredClaim::from(rejected.clone()).save(self.lock)?;
+            self.settle_rejection(&rejected, budget)?;
         }
         if facts.messages.is_empty() {
             self.schedule
@@ -268,7 +303,7 @@ impl<'a> Books<'a> {
             self.ended.push(delivery);
             return Ok(None);
         }
-        let claim = PreparedClaim { facts };
+        let claim = PreparedClaim { facts, earlier };
         self.save(claim.clone())?;
         Ok(Some(claim))
     }
@@ -290,7 +325,8 @@ impl<'a> Books<'a> {
         let due = match give_back {
             GiveBack::At(due) => due,
             GiveBack::Failed => {
-                match earlier_attempt(&claim.facts).map(|attempt| self.next_attempt(attempt)) {
+                match earlier_attempt(&claim.facts).map(|attempt| self.terms.next_attempt(attempt))
+                {
                     Some(NextAttempt::At(retry_at)) => retry_at,
                     Some(NextAttempt::Never) | None => self.terms.now,
                 }
@@ -301,25 +337,24 @@ impl<'a> Books<'a> {
         self.commit(budget)
     }
 
-    /// Makes the mail of a first attempt wait again. A later attempt is rejected again, and its
-    /// next time is `retry_at`.
+    /// Makes the mail of a first attempt wait again. A later attempt is rejected again with the
+    /// cause of the attempt before it, and its next time is `retry_at`.
     pub(super) fn undo(
         &mut self,
         claim: PreparedClaim,
         retry_at: Timestamp,
     ) -> Result<(), MailboxError> {
-        if let Some(attempt) = earlier_attempt(&claim.facts) {
-            let facts = ClaimFacts {
-                attempt,
-                ..claim.facts
-            };
-            self.save(RejectedClaim {
-                facts,
+        let PreparedClaim { facts, earlier } = claim;
+        match (earlier_attempt(&facts), earlier) {
+            (Some(attempt), EarlierAttempt::Failed(cause)) => self.save(RejectedClaim {
+                facts: ClaimFacts { attempt, ..facts },
                 next_attempt: NextAttempt::At(retry_at),
-            })
-        } else {
-            self.release(&claim.facts);
-            Ok(())
+                cause,
+            }),
+            (None, _) | (_, EarlierAttempt::NoAttempt) => {
+                self.release(&facts);
+                Ok(())
+            },
         }
     }
 
@@ -349,58 +384,16 @@ impl<'a> Books<'a> {
         self.ended.push(facts.delivery);
     }
 
-    /// Stores that a write is possible, as the last step. An error before that step leaves a
-    /// prepared claim, which can be given back.
-    pub(super) fn begin(
-        mut self,
-        claim: PreparedClaim,
-        sent: Sent,
-        budget: &mut Budget,
-    ) -> Result<SubmittingClaim, MailboxError> {
-        claim.require_owner(self.mailbox, budget)?;
-        self.set_claim_deadlines(budget)?;
-        let Terms {
-            settings,
-            now,
-            quiet,
-        } = self.terms;
-        if claim.facts.priority == Priority::Routine {
-            // The mail that still waits collects for one more quiet period.
-            self.schedule.batch_start = Some(now);
-        }
-        self.schedule.restore_delivery(&self.index, quiet);
-        schedule::keep_earliest(
-            &mut self.schedule.deadlines.receipt_check,
-            now.plus(settings.delivery.timeout),
-        );
-        self.schedule.commit(self.lock, self.version, budget)?;
-        Ok(claim.begin_submission(self.mailbox, self.lock, sent, budget)?)
-    }
-
-    /// Records an attempt that did not reach the recipient.
-    pub(super) fn reject(
-        &mut self,
-        facts: ClaimFacts,
-        budget: &Budget,
-    ) -> Result<(), MailboxError> {
-        let claim = RejectedClaim {
-            next_attempt: self.next_attempt(facts.attempt),
-            facts,
-        };
-        self.save(claim.clone())?;
-        self.settle_rejection(&claim, budget)
-    }
-
     /// Ends the doubt about a rejected attempt. When no attempt remains, the claim and the bodies
     /// stay for a person.
     pub(super) fn settle_rejection(
         &mut self,
         claim: &RejectedClaim,
-        budget: &Budget,
+        budget: &mut Budget,
     ) -> Result<(), MailboxError> {
         let delivery = claim.facts.delivery;
         self.schedule
-            .clear_notice(NoticeCondition::Uncertain { delivery });
+            .clear_notice(DeliveryCondition::Uncertain { delivery });
         if claim.next_attempt == NextAttempt::Never {
             // The messages can come from an earlier claim. After a stop, the index names that one.
             for entry in &mut self.index.entries {
@@ -409,33 +402,25 @@ impl<'a> Books<'a> {
                 }
             }
             self.record_receipts(&claim.facts, ReceiptResult::Failed, budget)?;
-            self.schedule
-                .request_notice(NoticeCondition::Failed { delivery }, self.terms.now);
+            self.request_delivery_notice(DeliveryCondition::Failed { delivery });
         }
         Ok(())
     }
 
-    /// Stores a claim whose checks found no proof, and asks for one notice.
-    pub(super) fn doubt(&mut self, claim: UncertainClaim) -> Result<(), MailboxError> {
-        let condition = NoticeCondition::Uncertain {
-            delivery: claim.facts.delivery,
-        };
-        self.save(claim)?;
-        self.schedule.request_notice(condition, self.terms.now);
-        Ok(())
+    /// Asks for one notice about a stored claim whose checks found no proof.
+    pub(super) fn settle_doubt(&mut self, delivery: DeliveryId) {
+        self.request_delivery_notice(DeliveryCondition::Uncertain { delivery });
     }
 
-    /// Ends a claim whose messages the recipient has. Each step can run again after a stop.
+    /// Ends a stored claim whose messages the recipient has. Each step can run again after a stop.
     pub(super) fn complete(
         &mut self,
-        facts: ClaimFacts,
-        budget: &Budget,
+        ConfirmedClaim { facts }: &ConfirmedClaim,
+        budget: &mut Budget,
     ) -> Result<(), MailboxError> {
-        let claim = ConfirmedClaim { facts };
-        self.save(claim.clone())?;
-        let facts = claim.facts;
-        self.record_receipts(&facts, ReceiptResult::Confirmed, budget)?;
+        self.record_receipts(facts, ReceiptResult::Confirmed, budget)?;
         let freed = pending::remove(self.lock, &facts.messages)?;
+        self.leave_markers(facts.delivery, &facts.messages);
 
         let schedule = &mut self.schedule;
         self.index.entries.retain(|entry| {
@@ -451,11 +436,12 @@ impl<'a> Books<'a> {
         if capacity::admission(schedule, Priority::Routine, settings.body_bytes, settings)
             == Admission::Fits
         {
-            schedule.clear_notice(NoticeCondition::Full);
+            schedule.clear_notice(MailboxCondition::Full);
         }
-        schedule.clear_notice(NoticeCondition::Uncertain {
+        schedule.clear_notice(DeliveryCondition::Uncertain {
             delivery: facts.delivery,
         });
+        schedule.clear_delivery(&self.index);
         self.ended.push(facts.delivery);
         Ok(())
     }
@@ -490,7 +476,7 @@ impl<'a> Books<'a> {
         &mut self,
         facts: &ClaimFacts,
         result: ReceiptResult,
-        budget: &Budget,
+        budget: &mut Budget,
     ) -> Result<(), MailboxError> {
         let Terms { settings, now, .. } = self.terms;
         let entries: Vec<_> = facts
@@ -503,7 +489,7 @@ impl<'a> Books<'a> {
             })
             .collect();
         let pages = self.schedule.receipt_pages;
-        receipts::record(self.lock, &entries, pages, budget.deadline)?;
+        receipts::record(self.lock, &entries, pages, budget)?;
         // A stop before the commit leaves receipts that no count has, so the number of new IDs is
         // not the change of the count.
         self.count_receipts(entries.len() as u64);
@@ -522,90 +508,130 @@ impl<'a> Books<'a> {
     /// gives the time of each claim.
     pub(crate) fn set_claim_deadlines(
         &mut self,
-        budget: &mut Budget,
+        deadline: Deadline,
     ) -> Result<Vec<ClaimTime>, MailboxError> {
-        let times = self.claim_times(budget)?;
+        let times = self.claim_times(deadline)?;
         let deadlines = &mut self.schedule.deadlines;
         deadlines.receipt_check = None;
         deadlines.retry = None;
         for time in &times {
-            match time.work {
-                ClaimWork::Check | ClaimWork::Attempt => {
-                    schedule::keep_earliest(&mut deadlines.receipt_check, time.at);
-                },
-                ClaimWork::Retry => schedule::keep_earliest(&mut deadlines.retry, time.at),
-            }
+            time.keep_in(deadlines);
         }
         Ok(times)
     }
 
     /// The time of each claim that has work.
-    pub(crate) fn claim_times(&self, budget: &mut Budget) -> Result<Vec<ClaimTime>, MailboxError> {
-        let Terms { settings, now, .. } = self.terms;
+    pub(crate) fn claim_times(&self, deadline: Deadline) -> Result<Vec<ClaimTime>, MailboxError> {
         let mut times = Vec::new();
         for delivery in claim::list(&self.mailbox.folder)? {
-            // A claim with a notice has no more work, so its file stays unread.
+            // A claim that failed has no more work, so its file stays unread.
             let idle = self.ended.contains(&delivery)
                 || self
                     .schedule
-                    .has_notice(NoticeCondition::Uncertain { delivery })
-                || self
-                    .schedule
-                    .has_notice(NoticeCondition::Failed { delivery });
+                    .has_notice(DeliveryCondition::Failed { delivery });
             if idle {
                 continue;
             }
-            let ClaimContent::Readable(claim) =
-                StoredClaim::read_content(self.mailbox, delivery, budget)?
-            else {
-                continue;
-            };
-            let (work, at) = match claim.as_ref() {
-                StoredClaim::Submitting(claim) => {
-                    (ClaimWork::Check, claim.sent.next_check(settings))
+            times.extend(
+                match StoredClaim::read_content(self.mailbox, delivery, deadline)? {
+                    ClaimContent::Damaged => self.doubt_time(delivery),
+                    ClaimContent::Readable(claim) => self.claim_time(&claim),
                 },
-                StoredClaim::Rejected(RejectedClaim {
-                    next_attempt: NextAttempt::At(retry_at),
-                    ..
-                }) => (ClaimWork::Retry, *retry_at),
-                StoredClaim::Prepared(_) => {
-                    (ClaimWork::Attempt, now.plus(settings.delivery.timeout))
-                },
-                StoredClaim::Rejected(_)
-                | StoredClaim::Uncertain(_)
-                | StoredClaim::Confirmed(_) => {
-                    continue;
-                },
-            };
-            times.push(ClaimTime {
-                delivery,
-                priority: claim.facts().priority,
-                work,
-                at,
-            });
+            );
         }
         Ok(times)
     }
 
-    /// Stores a claim before the commit that belongs to it.
-    pub(super) fn save(&self, claim: impl Into<StoredClaim>) -> Result<(), MailboxError> {
-        Ok(claim.into().save(self.lock)?)
+    /// The time of a delivery whose result nobody knows. A pass asks for its notice, and after that
+    /// it has no work.
+    fn doubt_time(&self, delivery: DeliveryId) -> Option<ClaimTime> {
+        let has_notice = self
+            .schedule
+            .has_notice(DeliveryCondition::Uncertain { delivery });
+        (!has_notice).then_some(ClaimTime {
+            delivery,
+            work: ClaimWork::End,
+            at: self.terms.now,
+        })
     }
 
-    /// When the attempt after `attempt` comes.
-    fn next_attempt(&self, attempt: NonZeroU32) -> NextAttempt {
+    /// The time of `claim`, when it has work.
+    fn claim_time(&self, claim: &StoredClaim) -> Option<ClaimTime> {
         let Terms { settings, now, .. } = self.terms;
-        usize::try_from(attempt.get() - 1)
-            .ok()
-            .and_then(|position| settings.delivery.retry_delays.get(position))
-            .map_or(NextAttempt::Never, |delay| {
-                NextAttempt::At(now.plus(*delay))
-            })
+        let facts = claim.facts();
+        let delivery = facts.delivery;
+        let (work, at) = match claim {
+            StoredClaim::Submitting(claim) => (ClaimWork::Check, claim.sent.next_check(settings)),
+            StoredClaim::Rejected(RejectedClaim {
+                next_attempt: NextAttempt::At(retry_at),
+                ..
+            }) => (ClaimWork::Retry(facts.priority), *retry_at),
+            StoredClaim::Prepared(_) => (ClaimWork::Attempt, now.plus(settings.delivery.timeout)),
+            StoredClaim::Confirmed(_) => (ClaimWork::End, now),
+            StoredClaim::Uncertain(_) => return self.doubt_time(delivery),
+            StoredClaim::Rejected(_)
+                if !self
+                    .schedule
+                    .has_notice(DeliveryCondition::Failed { delivery }) =>
+            {
+                (ClaimWork::End, now)
+            },
+            StoredClaim::Rejected(_) => return None,
+        };
+        Some(ClaimTime { delivery, work, at })
+    }
+
+    /// Stores a claim before the commit that belongs to it, and keeps its time.
+    pub(super) fn save(&mut self, claim: impl Into<StoredClaim>) -> Result<(), MailboxError> {
+        let claim = claim.into();
+        self.keep_claim_time(&claim)?;
+        Ok(claim.save(self.lock)?)
+    }
+
+    /// Keeps the time of `claim` when it is the earliest one. It reads no other claim, so a time
+    /// that another claim had can stay until the next pass.
+    pub(super) fn keep_claim_time(&mut self, claim: &StoredClaim) -> Result<(), MailboxError> {
+        self.forget_claim_times(Some(claim.facts().delivery))?;
+        if let Some(time) = self.claim_time(claim) {
+            time.keep_in(&mut self.schedule.deadlines);
+        }
+        Ok(())
+    }
+
+    /// Removes the times of the claims when no claim other than `current` can have work. The names
+    /// of the files and the notices show that.
+    fn forget_claim_times(&mut self, current: Option<DeliveryId>) -> Result<(), MailboxError> {
+        let others_wait = claim::list(&self.mailbox.folder)?
+            .into_iter()
+            .any(|delivery| {
+                Some(delivery) != current
+                    && !self.ended.contains(&delivery)
+                    && !self
+                        .schedule
+                        .has_notice(DeliveryCondition::Uncertain { delivery })
+                    && !self
+                        .schedule
+                        .has_notice(DeliveryCondition::Failed { delivery })
+            });
+        if !others_wait {
+            self.schedule.deadlines.receipt_check = None;
+            self.schedule.deadlines.retry = None;
+        }
+        Ok(())
     }
 
     /// The next time for work that no route takes now.
-    pub(crate) fn repair_time(&self) -> Timestamp {
-        self.terms.now.plus(self.terms.settings.repair_interval)
+    pub(crate) fn repair_time(&self) -> Timestamp { self.terms.repair_time() }
+}
+
+impl ClaimTime {
+    /// Keeps this time in `deadlines` when it is the earliest one of its kind.
+    fn keep_in(&self, deadlines: &mut Deadlines) {
+        let deadline = match self.work {
+            ClaimWork::Check | ClaimWork::Attempt | ClaimWork::End => &mut deadlines.receipt_check,
+            ClaimWork::Retry(_) => &mut deadlines.retry,
+        };
+        schedule::keep_earliest(deadline, self.at);
     }
 }
 
@@ -622,11 +648,55 @@ impl Sent {
     }
 }
 
-/// The budget for a change of the records after an attempt. An attempt that used its own budget
-/// does not take this one away.
-pub(super) fn budget(settings: &Settings) -> Budget {
+/// Stores that a write is possible, as the last step. The caller compared `claim` with its file
+/// under `lock`. An error before that step leaves a prepared claim, which can be given back.
+pub(super) fn begin(
+    mut schedule: Schedule,
+    claim: PreparedClaim,
+    sent: Sent,
+    lock: &MailboxLock,
+    terms: Terms<'_>,
+    budget: &mut Budget,
+) -> Result<SubmittingClaim, MailboxError> {
+    let version = schedule.version;
+    start_submission(&mut schedule, &claim.facts, terms);
+    schedule.commit(lock, version, budget)?;
+    Ok(claim.begin_submission(lock, sent)?)
+}
+
+/// Sets the times of a mailbox whose claim `facts` is submitted now. It uses no index, so it keeps
+/// the delivery deadline while urgent mail can wait.
+pub(super) fn start_submission(schedule: &mut Schedule, facts: &ClaimFacts, terms: Terms<'_>) {
+    let Terms {
+        settings,
+        now,
+        quiet,
+    } = terms;
+    let claimed_urgent = match facts.priority {
+        Priority::Routine => {
+            // The mail that still waits collects for one more quiet period.
+            schedule.batch_start = Some(now);
+            0
+        },
+        Priority::Urgent => facts.messages.len() as u64,
+    };
+    if schedule.counts.urgent.messages <= claimed_urgent {
+        schedule.deadlines.delivery = schedule.delivery_due(quiet);
+    }
+    schedule::keep_earliest(
+        &mut schedule.deadlines.receipt_check,
+        now.plus(settings.delivery.timeout),
+    );
+}
+
+/// The budget for work after an attempt that is no part of the attempt. An attempt that used its
+/// own budget does not take this one away.
+pub(super) fn budget(settings: &Settings) -> Budget { end_budget(settings.delivery.read_bytes) }
+
+/// The budget for the end of an attempt that has `bytes` left. Only its time is new.
+pub(super) fn end_budget(bytes: u64) -> Budget {
     Budget {
-        reads:    ReadAllowance::new(settings.delivery.read_bytes),
+        reads:    ReadAllowance::new(bytes),
         deadline: Deadline::after(SETTLEMENT_TIME),
     }
 }

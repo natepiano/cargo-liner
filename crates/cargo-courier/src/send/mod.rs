@@ -1,9 +1,17 @@
 //! The `send` command.
 
 mod body;
-mod constants;
+pub(crate) mod constants;
 mod decision;
 mod direct;
+pub(crate) mod failure_alert;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod failure_alert_tests;
+mod failure_mark;
 mod options;
 mod refusal;
 mod report;
@@ -11,6 +19,8 @@ mod report;
 use std::process::ExitCode;
 
 use body::BodyError;
+pub(crate) use constants::TEXT;
+pub(crate) use constants::URGENT;
 use decision::Draft;
 use options::SendOptions;
 pub(crate) use refusal::run_without_settings;
@@ -35,11 +45,17 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
         Err(error) => return arguments.usage_error(error),
     };
     let draft = Draft {
+        id_source: options.id_source,
         recipient: options.recipient,
         body,
         urgent: options.urgent,
         protection: options.protection,
         timeout: options.timeout,
     };
-    cli::print(&decision::decide(draft, Timestamp::now(), settings))
+    let now = Timestamp::now();
+    let decision = decision::decide(draft, now, settings);
+    // The caller gets the result first, because the store of an alert can take a long time.
+    let exit_code = cli::print(&decision.report);
+    decision.tell_owner(now, settings);
+    exit_code
 }

@@ -1,8 +1,12 @@
 //! The due work of a mailbox and the time of its next pass.
 
 use super::constants::RESERVATION_WAIT;
+use crate::budget::Budget;
 use crate::identity::DeliveryId;
 use crate::identity::Priority;
+use crate::mailbox::Mailbox;
+use crate::mailbox::MailboxError;
+use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::ClaimWork;
@@ -20,6 +24,10 @@ pub(super) enum Work {
         delivery: DeliveryId,
         priority: Priority,
     },
+    /// The cleanup, which needs no route.
+    Clean,
+    /// The notices, which need no route.
+    Notify,
 }
 
 /// Work that a pass did not do.
@@ -73,11 +81,14 @@ impl Agenda<'_> {
         due.extend(retries(Priority::Urgent));
         due.extend(retries(Priority::Routine));
         due.extend(mail_is_due(Priority::Routine).then_some(Work::Deliver(Priority::Routine)));
+        let cleanup_is_due = self.cleanup_time().is_some_and(|at| at <= now);
+        due.extend(cleanup_is_due.then_some(Work::Clean));
+        due.extend(self.notices_are_due().then_some(Work::Notify));
         due
     }
 
-    /// The time of the next pass. Only the work in `undone` waits longer than its own time. A pass
-    /// does no notice and no cleanup, so their deadlines do not count.
+    /// The time of the next pass. Only the work in `undone` waits longer than its own time. The
+    /// notice about a delay needs no time here, because the mail that waits gives a later pass.
     pub(super) fn next_wake(&self, undone: &[Undone]) -> Option<Timestamp> {
         let now = self.books.terms.now;
         let next_time = |work: Work, at: Timestamp| {
@@ -106,8 +117,8 @@ impl Agenda<'_> {
             .claim_times
             .iter()
             .filter_map(|claim| match claim.work {
-                ClaimWork::Attempt => Some(claim.at),
-                ClaimWork::Check | ClaimWork::Retry => {
+                ClaimWork::Attempt | ClaimWork::End => Some(claim.at),
+                ClaimWork::Check | ClaimWork::Retry(_) => {
                     Some(next_time(self.claim_work(claim)?, claim.at))
                 },
             });
@@ -118,8 +129,28 @@ impl Agenda<'_> {
             .open_reservations()
             .filter(|held| self.can_go(held.priority))
             .map(|held| self.due_time(held.priority).max(now.plus(RESERVATION_WAIT)));
-        mail.chain(claims).chain(reservations).min()
+        let cleanup = self.cleanup_time().map(|at| next_time(Work::Clean, at));
+        let notices = self
+            .books
+            .schedule
+            .notice_due()
+            .map(|at| next_time(Work::Notify, at));
+        mail.chain(claims)
+            .chain(reservations)
+            .chain(cleanup)
+            .chain(notices)
+            .min()
     }
+
+    /// Whether a condition has a due notice, or due mail waits too long. No hold keeps the notice
+    /// of a condition.
+    fn notices_are_due(&self) -> bool {
+        self.books.condition_notices_are_due()
+            || (self.hold == Hold::Active && !self.books.delayed_mail(self.claim_times).is_empty())
+    }
+
+    /// The time of the cleanup. No hold keeps it.
+    const fn cleanup_time(&self) -> Option<Timestamp> { self.books.schedule.cleanup_due() }
 
     fn can_go(&self, priority: Priority) -> bool {
         priority == Priority::Urgent || self.hold == Hold::Active
@@ -141,15 +172,32 @@ impl Agenda<'_> {
 
     /// The work of a claim that waits for a pass.
     fn claim_work(&self, claim: &ClaimTime) -> Option<Work> {
-        let ClaimTime {
-            delivery, priority, ..
-        } = *claim;
-        match claim.work {
+        let ClaimTime { delivery, work, .. } = *claim;
+        match work {
             ClaimWork::Check => Some(Work::Check(delivery)),
-            ClaimWork::Retry => self
+            ClaimWork::Retry(priority) => self
                 .can_go(priority)
                 .then_some(Work::Retry { delivery, priority }),
-            ClaimWork::Attempt => None,
+            ClaimWork::Attempt | ClaimWork::End => None,
         }
     }
+}
+
+/// Reads the agenda of the locked `mailbox`, whose recipient has the hold `hold`, and gives it to
+/// `answer`. It changes nothing.
+pub(super) fn read<T>(
+    mailbox: &Mailbox,
+    lock: &MailboxLock,
+    terms: Terms<'_>,
+    hold: Hold,
+    budget: &mut Budget,
+    answer: impl FnOnce(&Agenda<'_>) -> T,
+) -> Result<T, MailboxError> {
+    let books = Books::open(mailbox, lock, terms, budget)?;
+    let claim_times = books.claim_times(budget.deadline)?;
+    Ok(answer(&Agenda {
+        books: &books,
+        claim_times: &claim_times,
+        hold,
+    }))
 }

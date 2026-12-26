@@ -10,6 +10,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::create::TicketDraft;
+use super::held;
+use super::held::VerdictBefore;
 use super::paths;
 use super::schema::RuleCatalog;
 use super::schema::cell_scope;
@@ -30,7 +32,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-record-components" => components(input),
         "decide-record-proposal-cells" => proposal_cells(db, input),
         "decide-record-conflicts" => conflicts(input),
-        "decide-record-correctable" => correctable(input),
+        "decide-record-correctable" => correctable(db, input),
         "decide-record-listing" => super::candidates::plan(input),
         "decide-record-listed" => {
             let (tier, has): (String, bool) = serde_json::from_str(input)?;
@@ -136,6 +138,35 @@ fn yielded(db: &Connection, ticket: &str, path: &str) -> rusqlite::Result<bool> 
     )
 }
 
+struct CellJudgment {
+    id:        i64,
+    verdict:   String,
+    /// The finding ids of its correction to held, as stored.
+    corrected: Option<String>,
+}
+
+fn latest_judgment(
+    db: &Connection,
+    ticket: &str,
+    rule: &str,
+    path: &str,
+) -> rusqlite::Result<Option<CellJudgment>> {
+    db.query_row(
+        "SELECT j.id,j.verdict,c.finding_ids FROM judgments j
+         LEFT JOIN held_cell_corrections c ON c.judgment_id=j.id
+         WHERE j.ticket=? AND j.rule=? AND j.path=? ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1",
+        [ticket, rule, path],
+        |row| {
+            Ok(CellJudgment {
+                id:        row.get(0)?,
+                verdict:   row.get(1)?,
+                corrected: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+}
+
 fn correction(db: &Connection, ticket: &str, rule: &str, path: &str) -> Result<Value, WriteError> {
     let state = db
         .query_row("SELECT state FROM tickets WHERE id=?", [ticket], |r| {
@@ -148,11 +179,12 @@ fn correction(db: &Connection, ticket: &str, rule: &str, path: &str) -> Result<V
             "{ticket}: clean-to-held correction requires a merged ticket"
         )));
     }
-    let (id,verdict,event)=db.query_row("SELECT j.id,j.verdict,c.finding_ids FROM judgments j LEFT JOIN held_cell_corrections c ON c.judgment_id=j.id WHERE j.ticket=? AND j.rule=? AND j.path=? ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1",[ticket,rule,path],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?))).optional()?.ok_or_else(||Refused(format!("{ticket}: no recorded cell for {rule} {path}")))?;
-    match (verdict.as_str(), event) {
-        ("held", Some(ids)) => Ok(json!([id, ids])),
-        ("clean", _) => Ok(json!([id, null])),
-        _ => Err(Refused(format!(
+    let judgment = latest_judgment(db, ticket, rule, path)?
+        .ok_or_else(|| Refused(format!("{ticket}: no recorded cell for {rule} {path}")))?;
+    match (judgment.verdict.as_str(), judgment.corrected) {
+        ("held", Some(ids)) => Ok(json!([judgment.id, ids])),
+        ("clean", _) => Ok(json!([judgment.id, null])),
+        (verdict, _) => Err(Refused(format!(
             "{ticket}: {rule} {path}: correction requires clean, found {verdict}"
         ))),
     }
@@ -457,15 +489,22 @@ fn conflicts(input: &str) -> Result<Value, WriteError> {
     Ok(Value::Null)
 }
 
-fn correctable(input: &str) -> Result<Value, WriteError> {
-    let (ticket, rule, path, ids): (String, String, String, Vec<String>) =
+/// Name each finding of a correction to held: the open findings of the caller, and the
+/// findings that the ticket withdrew for this cell. Refuse a correction without a finding.
+fn correctable(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (ticket, rule, path, mut ids): (String, String, String, Vec<String>) =
         serde_json::from_str(input)?;
+    if let Some(judgment) = latest_judgment(db, &ticket, &rule, &path)?
+        && judgment.verdict == "clean"
+    {
+        ids.extend(held::opened_by_held(db, judgment.id, VerdictBefore::Other)?);
+    }
     if ids.is_empty() {
         return Err(Refused(format!(
             "{ticket}: {rule} {path}: cannot correct clean to held without open held rows"
         )));
     }
-    Ok(Value::Null)
+    Ok(json!(ids))
 }
 
 fn draft_fields(input: &str) -> Result<Value, WriteError> {

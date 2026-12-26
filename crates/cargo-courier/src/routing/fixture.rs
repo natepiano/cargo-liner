@@ -14,7 +14,7 @@ use crate::shared_fixture::SERVER;
 pub(super) const NAME: &str = "builder";
 pub(super) const SECOND_ID: &str = "s00000000002";
 /// The conversation of `row` without its family.
-pub(super) const SESSION: &str = "c-1";
+pub(super) const SESSION: &str = "00000000-0000-4000-8000-0000000000c1";
 pub(super) const STAFF_ID: &str = "s00000000001";
 
 pub(super) fn settings() -> Settings { shared_fixture::settings(TempDir::new().unwrap().path()) }

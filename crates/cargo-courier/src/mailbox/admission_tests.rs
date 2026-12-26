@@ -46,7 +46,7 @@ use super::pending;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::result::StoredResult;
-use super::schedule::NoticeCondition;
+use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -226,15 +226,13 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
     let routine = schedule.counts.routine;
     assert_eq!((routine.messages, routine.bytes), (1, bytes));
 
-    let unit = "cargo-courier-wake-staff-s0a1b2c3d4e5-2";
-    let repair = format!(
-        "cargo-courier-repair@{}:staff-s0a1b2c3d4e5:2.service",
-        scene.fixture.settings.machines.timer
-    );
+    let owner = &scene.fixture.settings.machines.timer;
+    let unit = format!("cargo-courier-wake-{owner}-staff-s0a1b2c3d4e5-2");
+    let repair = format!("cargo-courier-repair@{owner}:staff-s0a1b2c3d4e5:2.service");
     assert_eq!(
         scene.calls(),
         [
-            format!("systemctl --user show --property=LoadState {repair}"),
+            format!("systemctl --user show --property=Id --property=LoadState {repair}"),
             format!(
                 "systemd-run --user --collect --unit={unit} --on-active=0.001000s \
                  --timer-property=AccuracySec=1ms --property=OnFailure={repair} \
@@ -285,7 +283,7 @@ fn a_full_routine_mailbox_still_takes_urgent_mail() {
         let (schedule, _) = scene.state();
         assert_eq!(
             json!(schedule.notices),
-            json!([{ "condition": { "kind": "full" }, "state": "open" }])
+            json!([{ "condition": { "kind": "full" }, "since": start(), "state": "open" }])
         );
         // The notice goes before the batch.
         assert_eq!(schedule.wake.unwrap().armed_for, start());
@@ -532,7 +530,7 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
 #[test]
 fn a_batch_after_a_stopped_writer_has_a_new_start() {
     let request = batched(fixture::message("body"));
-    let damaged = NoticeCondition::Damaged {
+    let damaged = MailboxCondition::Damaged {
         message: request.message.id,
         place:   ItemPlace::Pending,
     };
@@ -563,7 +561,7 @@ fn a_message_outside_its_time_is_refused() {
     let settings = &scene.fixture.settings;
     let second = Duration::from_secs(1);
     let old = request(fixture::message("body"));
-    let late = old.message.sent_at.plus(settings.receipts.keep + second);
+    let late = old.message.sent_at.plus(settings.receipts.keep);
     let refusal = scene.admit(&old, late).unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
 
@@ -573,6 +571,26 @@ fn a_message_outside_its_time_is_refused() {
     assert!(matches!(refusal, AdmitRefusal::ClockSkew), "{refusal}");
     scene.assert_empty();
     scene.admit(&request(early), start().plus(second)).unwrap();
+}
+
+#[test]
+fn a_repeat_of_an_old_message_gives_its_stored_result() {
+    let scene = Scene::new();
+    let waits = request(fixture::message("body"));
+    let late = waits
+        .message
+        .sent_at
+        .plus(scene.fixture.settings.receipts.keep);
+    scene.admit(&waits, start()).unwrap();
+    assert_eq!(
+        scene.admit(&waits, late).unwrap(),
+        Admitted::AlreadyStored(StoredResult::Saved)
+    );
+
+    let unknown = request(fixture::message("other"));
+    let refusal = scene.admit(&unknown, late).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Expired), "{refusal}");
+    assert_eq!(scene.state().1.entries.len(), 1);
 }
 
 #[test]
@@ -996,7 +1014,9 @@ fn a_writer_keeps_its_timer_while_a_later_wake_can_fail() {
 fn prepare(scene: &Scene) -> (PreparedWake, String) {
     let mut prepared = None;
     scene.change(|schedule| {
-        prepared = Some(PreparedWake::store_in(schedule, &scene.mailbox, start()).unwrap());
+        let settings = &scene.fixture.settings;
+        let stored = PreparedWake::store_in(schedule, &scene.mailbox, start(), settings);
+        prepared = Some(stored.unwrap());
     });
     (prepared.unwrap(), stored_unit(scene))
 }

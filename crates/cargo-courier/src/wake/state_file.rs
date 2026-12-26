@@ -1,5 +1,9 @@
 //! The small files of the wakes in the state root.
 
+use std::fs;
+use std::io;
+use std::io::ErrorKind;
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -18,10 +22,13 @@ use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::record;
 use crate::mailbox::record::RecordError;
 
-/// One small file in the state root. It holds a `RepairRequest` or a `RestorePosition`.
+/// One small file in the state root. It holds a `RepairRequest`, a `RestorePosition` or a
+/// `RestoreFailure`.
 pub(super) struct StateFile {
-    folder: PathBuf,
-    name:   String,
+    state_root: PathBuf,
+    /// The state root or a folder below it.
+    folder:     PathBuf,
+    name:       String,
 }
 
 /// What a read of a file of the wakes gave.
@@ -33,9 +40,9 @@ pub(super) enum StoredState<T> {
     Present(T),
 }
 
-/// Why the file of a `RepairRequest` or of a `RestorePosition` was not read or not changed.
+/// Why one of these files was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum StateError {
+pub(crate) enum StateError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error(transparent)]
@@ -51,7 +58,13 @@ pub(super) enum StateError {
 }
 
 impl StateFile {
-    pub(super) const fn new(folder: PathBuf, name: String) -> Self { Self { folder, name } }
+    pub(super) fn new(state_root: &Path, folder: PathBuf, name: String) -> Self {
+        Self {
+            state_root: state_root.to_owned(),
+            folder,
+            name,
+        }
+    }
 
     pub(super) fn path(&self) -> PathBuf { self.folder.join(&self.name) }
 
@@ -68,9 +81,9 @@ impl StateFile {
         }
     }
 
-    /// Takes the lock for a change of the file.
+    /// Takes the lock for a change of the file. A link below the state root is an error.
     pub(super) fn lock(&self, budget: &Budget) -> Result<MailboxLock, StateError> {
-        durable::create_record_folder(&self.folder)?;
+        durable::create_record_folder_below(&self.state_root, &self.folder)?;
         Ok(MailboxLock::acquire(
             &self.folder,
             budget.deadline.remaining()?,
@@ -89,9 +102,12 @@ impl StateFile {
         )?)
     }
 
-    /// Removes the file. When it is absent, this creates nothing.
+    /// Removes the file, or the link in its place. When it is absent, this creates nothing.
     pub(super) fn remove(&self, budget: &Budget) -> Result<(), StateError> {
-        if !self.path().exists() {
+        let is_absent = |error: io::Error| {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        };
+        if fs::symlink_metadata(self.path()).is_err_and(is_absent) {
             return Ok(());
         }
         Ok(mailbox::remove_record(&self.lock(budget)?, &self.name)?)

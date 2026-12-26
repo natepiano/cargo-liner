@@ -140,7 +140,7 @@ pub(super) fn rebuild(
         step.allocated_bytes = step
             .allocated_bytes
             .saturating_add(durable::blocks(&metadata));
-        if let Some(priority) = message_id(name).and_then(|id| priorities.get(&id)) {
+        if let Some(priority) = record_id::<MessageId>(name).and_then(|id| priorities.get(&id)) {
             step.usage(*priority).add(metadata.len());
         }
     }
@@ -154,7 +154,7 @@ pub(super) fn rebuild(
 
 /// The first `limit` names of files in `folder` after `after`, in the order of the names. It holds
 /// no more names.
-fn names_after(
+pub(super) fn names_after(
     folder: &Path,
     limit: usize,
     after: Option<&str>,
@@ -177,7 +177,10 @@ fn names_after(
     Ok(names)
 }
 
-/// The message of the file `name` in `pending/`.
-fn message_id(name: &str) -> Option<MessageId> {
-    MessageId::try_from(name.strip_suffix(RECORD_SUFFIX)?).ok()
+/// The ID in the name `name` of the file of a message or of a claim. Another name gives nothing.
+pub(super) fn record_id<Id>(name: &str) -> Option<Id>
+where
+    Id: for<'name> TryFrom<&'name str>,
+{
+    Id::try_from(name.strip_suffix(RECORD_SUFFIX)?).ok()
 }

@@ -4,9 +4,8 @@ use std::path::Path;
 
 use super::Mailbox;
 use super::MailboxError;
-use super::record::RecordError;
 use super::schedule::Schedule;
-use super::schedule::ScheduleError;
+use super::schedule::StoredSchedule;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::identity::MailboxId;
@@ -37,10 +36,10 @@ pub(crate) fn record_prompt(
 
 fn record(mailbox: &Mailbox, at: Timestamp, budget: &mut Budget) -> Result<(), MailboxError> {
     // This read has no lock. Mail that comes after it starts its own quiet period.
-    let Some(schedule) = stored_schedule(mailbox, budget)? else {
+    let StoredSchedule::Present(schedule) = mailbox.stored_schedule(budget)? else {
         return Ok(());
     };
-    if with_prompt(schedule, at).is_none() {
+    if with_prompt(*schedule, at).is_none() {
         return Ok(());
     }
     let lock = mailbox.lock(budget)?;
@@ -50,32 +49,6 @@ fn record(mailbox: &Mailbox, at: Timestamp, budget: &mut Budget) -> Result<(), M
         schedule.commit(&lock, read_version, budget)?;
     }
     Ok(())
-}
-
-/// The schedule, or `None` when it is absent and the mailbox has no mail. It writes nothing.
-fn stored_schedule(
-    mailbox: &Mailbox,
-    budget: &mut Budget,
-) -> Result<Option<Schedule>, MailboxError> {
-    if let Some(schedule) = read_schedule(mailbox, budget)? {
-        return Ok(Some(schedule));
-    }
-    match mailbox.index_without_schedule(budget) {
-        // Another process can store the first schedule and then the first mail after the first
-        // read.
-        Err(MailboxError::ScheduleMissing) => read_schedule(mailbox, budget)?
-            .map(Some)
-            .ok_or(MailboxError::ScheduleMissing),
-        index => index.map(|_| None),
-    }
-}
-
-/// The schedule, or `None` when its file is absent.
-fn read_schedule(mailbox: &Mailbox, budget: &mut Budget) -> Result<Option<Schedule>, MailboxError> {
-    match Schedule::read(&mailbox.folder, budget) {
-        Err(ScheduleError::Record(RecordError::Missing)) => Ok(None),
-        schedule => Ok(Some(schedule?)),
-    }
 }
 
 /// The schedule with the prompt time `at`, or `None` when `at` changes nothing for routine mail.

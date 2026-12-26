@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
+use std::mem;
 use std::path::Path;
 use std::slice;
 use std::thread;
@@ -15,16 +16,20 @@ use serde_json::json;
 use super::Mailbox;
 use super::constants::INDEX_ENTRY_BYTES;
 use super::constants::INDEX_FILE;
+use super::constants::MAILBOX_MESSAGES;
+use super::constants::PROCESS_BYTES;
 use super::constants::RECEIPT_ENTRY_BYTES;
 use super::constants::RECEIPT_PAGE_ENTRIES;
 use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::constants::SCHEDULE_MESSAGE_BYTES;
-use super::delivery;
 use super::delivery::Delivered;
+use super::delivery::Mail;
 use super::delivery_tests;
+use super::delivery_tests::QUIET;
 use super::delivery_tests::Scene;
 use super::delivery_tests::ScriptedTransport;
+use super::delivery_tests::WRITTEN;
 use super::durable;
 use super::fixture;
 use super::fixture::Fixture;
@@ -40,19 +45,23 @@ use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptError;
 use super::receipts::ReceiptResult;
 use super::receipts::Room;
+use super::recovery;
 use super::recovery::RecoveryStep;
 use super::recovery_tests;
+use super::reserve;
+use super::reserve::Reserve;
+use super::reserve_tests;
 use super::result;
 use super::result::MessageFacts;
 use super::result::ResultQuery;
 use super::result::Sameness;
 use super::result::StoredResult;
+use super::schedule::DeliveryCondition;
 use super::schedule::Notice;
-use super::schedule::NoticeCondition;
-use super::schedule::NoticeState;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
+use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
@@ -67,13 +76,14 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process;
 use crate::process::Pid;
+use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 
 /// The receipts that the default pages must hold.
 const RECEIPTS_OF_A_DAY: usize = 3_072;
 
 /// IDs in the order of their number, without an end.
-fn ids(first: u32) -> impl Iterator<Item = MessageId> {
+pub(super) fn ids(first: u32) -> impl Iterator<Item = MessageId> {
     (first..).map(|number| {
         MessageId::try_from(format!("01900000-0000-7000-8000-{number:012x}").as_str()).unwrap()
     })
@@ -87,10 +97,10 @@ fn record(
     lock: &MailboxLock,
     entries: &[ReceiptEntry],
     settings: &Settings,
-    budget: &Budget,
+    budget: &mut Budget,
 ) -> Result<usize, ReceiptError> {
     let pages = fixture::receipt_pages(settings);
-    receipts::record(lock, entries, pages, budget.deadline)
+    receipts::record(lock, entries, pages, budget)
 }
 
 fn find(
@@ -168,11 +178,11 @@ fn the_largest_entries_fit_their_shares() {
     assert!(entry_bytes(&reservation) <= SCHEDULE_MESSAGE_BYTES);
     let delivery = DeliveryId::new();
     for condition in [
-        NoticeCondition::Failed { delivery },
-        NoticeCondition::Uncertain { delivery },
+        DeliveryCondition::Failed { delivery },
+        DeliveryCondition::Uncertain { delivery },
     ] {
-        let state = NoticeState::Open;
-        assert!(entry_bytes(&Notice { condition, state }) <= SCHEDULE_MESSAGE_BYTES);
+        let notice = Notice::open(condition, end());
+        assert!(entry_bytes(&notice) <= SCHEDULE_MESSAGE_BYTES);
     }
 }
 
@@ -279,7 +289,7 @@ fn the_default_pages_hold_the_receipts_of_a_day() {
     let settings = &fixture.settings;
     let lock = mailbox.lock(&fixture.budget).unwrap();
     let entries = receipts_of(ids(0).take(RECEIPTS_OF_A_DAY), settings);
-    let added = record(&lock, &entries, settings, &fixture.budget).unwrap();
+    let added = record(&lock, &entries, settings, &mut fixture.budget).unwrap();
     assert_eq!(added, RECEIPTS_OF_A_DAY);
     let stored: usize = pages(&mailbox.folder, settings)
         .values()
@@ -290,7 +300,7 @@ fn the_default_pages_hold_the_receipts_of_a_day() {
 
 /// Fills a mailbox with `receipts` and with the largest batch. Each message of the batch has an
 /// equal part of its bytes, an ID of `ids` and a receipt page of its own.
-fn fill_with_batch(
+pub(super) fn fill_with_batch(
     scene: &Scene,
     receipts: &[ReceiptEntry],
     ids: impl Iterator<Item = MessageId>,
@@ -334,16 +344,69 @@ fn fill_with_batch(
     messages
 }
 
+/// Fills the receipt page of `id` and leaves one free place.
+pub(super) fn fill_page(
+    lock: &MailboxLock,
+    id: MessageId,
+    settings: &Settings,
+    budget: &mut Budget,
+) {
+    let places = usize::try_from(settings.receipts.page_entries).unwrap() - 1;
+    let page = page_of(id, settings);
+    let receipts = receipts_of(ids_of(page, 0, settings).take(places), settings);
+    record(lock, &receipts, settings, budget).unwrap();
+}
+
+/// Fills a mailbox with the largest batch. The receipt page of each message has one free place.
+fn fill_with_full_pages(scene: &Scene) -> Vec<StoredMessage> {
+    let settings = &scene.settings;
+    let count = usize::try_from(settings.batch.messages).unwrap();
+    let places = usize::try_from(settings.receipts.page_entries).unwrap() - 1;
+    let mut ids = ids(0);
+    let mut counts: BTreeMap<PageNumber, usize> = BTreeMap::new();
+    let batch: Vec<_> = ids
+        .by_ref()
+        .filter(|id| counts.insert(page_of(*id, settings), 0).is_none())
+        .take(count)
+        .collect();
+    let full = ids
+        .filter(|id| {
+            counts.get_mut(&page_of(*id, settings)).is_some_and(|used| {
+                *used += 1;
+                *used <= places
+            })
+        })
+        .take(count * places);
+    let receipts = receipts_of(full, settings);
+    fill_with_batch(scene, &receipts, batch.into_iter())
+}
+
+/// Pages with the largest number of receipts.
+const fn use_largest_pages(settings: &mut Settings) {
+    settings.receipts.pages = 32;
+    settings.receipts.page_bytes = (RECEIPT_PAGE_ENTRIES * RECEIPT_ENTRY_BYTES) as u64;
+    settings.receipts.page_entries = RECEIPT_PAGE_ENTRIES as u64;
+}
+
+/// Delivers the oldest group. Its check finds the proof with its last byte, so the claim stays.
+fn leave_confirmed(scene: &Scene, now: Timestamp) {
+    let read_all = |_: &mut ProvenRoute, budget: &mut Budget| budget.reads.debit(u64::MAX);
+    let transport = ScriptedTransport {
+        on_check: &read_all,
+        ..ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed])
+    };
+    let delivered = scene.deliver_in_attempt(&transport, &Mail::Oldest(Priority::Routine), now);
+    assert!(
+        matches!(delivered, Ok(Delivered::ConfirmedOpen)),
+        "{delivered:?}"
+    );
+}
+
 /// Delivers the messages in one attempt with its usual budget.
 fn assert_attempt_confirms(scene: &Scene, messages: &[StoredMessage]) {
-    let settings = &scene.settings;
-    let selection = delivery_tests::select(&messages.iter().collect::<Vec<_>>());
+    let mail = delivery_tests::select(&messages.iter().collect::<Vec<_>>());
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-    let limits = settings.new_attempt(settings.delivery.timeout);
-    let budget = &mut Budget::for_attempt(settings, limits);
-    let delivered = scene.with_context(&transport, delivery_tests::due(), |context| {
-        delivery::deliver(context, &selection, budget)
-    });
+    let delivered = scene.deliver_in_attempt(&transport, &mail, delivery_tests::due());
     assert!(
         matches!(delivered, Ok(Delivered::Confirmed)),
         "{delivered:?}"
@@ -396,9 +459,156 @@ fn a_batch_ends_when_its_full_pages_have_more_bytes_than_an_attempt_can_read() {
         assert!(page + RECEIPT_ENTRY_BYTES as u64 <= settings.receipts.page_bytes);
         read += page;
     }
-    // One budget cannot read the index and the pages.
-    scene.settings.delivery.read_bytes = read - 1;
-    assert_attempt_confirms(&scene, &messages);
+    // The check leaves too few bytes for the index and the pages.
+    let reserve = Reserve::of(folder, messages.len(), 0, settings).unwrap();
+    assert!(read > reserve.hard());
+    scene.settings.receipts.check_bytes = u64::MAX;
+    let due = delivery_tests::due();
+    leave_confirmed(&scene, due);
+    let recovered = recovery_tests::recover(&scene, due, 1);
+    assert_eq!(recovered.unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.claims(), []);
+    for message in &messages {
+        assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
+    }
+}
+
+#[test]
+fn confirmed_claims_with_full_pages_recover_in_one_pass() {
+    let claims = 3;
+    let changes: [fn(&mut Settings); 2] = [|_| (), use_largest_pages];
+    for change in changes {
+        let fixture = Fixture::new();
+        let mut scene = Scene::open(fixture.root());
+        change(&mut scene.settings);
+        scene.settings.receipts.check_bytes = u64::MAX;
+        let group = 2;
+        scene.settings.batch.messages = claims * group;
+        scene.settings.mailbox.routine.messages = scene.settings.batch.messages;
+        let messages = fill_with_full_pages(&scene);
+        scene.settings.batch.messages = group;
+        let mut now = delivery_tests::due();
+        for _ in 0..claims {
+            leave_confirmed(&scene, now);
+            now = now.plus(QUIET);
+        }
+        let limit = usize::try_from(claims).unwrap();
+        assert_eq!(scene.claims().len(), limit);
+
+        // The budget of the pass pays for the schedule and the index, but not for the pages.
+        let folder = &scene.mailbox.folder;
+        let bytes = |file: &Path| reserve::length(file).unwrap();
+        let records = bytes(&folder.join(SCHEDULE_FILE)) + bytes(&folder.join(INDEX_FILE));
+        let pages: u64 = fs::read_dir(folder.join(ROUTINE_RECEIPTS_FOLDER))
+            .unwrap()
+            .map(|page| bytes(&page.unwrap().path()))
+            .sum();
+        let pass_bytes = 2 * records;
+        assert!(pass_bytes < pages, "{pass_bytes} and {pages}");
+        let terms = Terms {
+            settings: &scene.settings,
+            now,
+            quiet: QUIET,
+        };
+        let budget = &mut Budget {
+            reads: ReadAllowance::new(pass_bytes),
+            ..scene.attempt_budget()
+        };
+        let recovered = recovery::recover(&scene.mailbox, terms, limit, budget);
+        assert_eq!(recovered.unwrap(), RecoveryStep::Clean);
+        assert_eq!(scene.claims(), []);
+        for message in &messages {
+            assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
+        }
+        let (schedule, _) = scene.state();
+        assert_eq!(schedule.counts.receipts.entries, messages.len() as u64);
+    }
+}
+
+#[test]
+fn a_lost_message_does_not_stop_the_largest_group() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    scene.settings.mailbox.routine.messages = scene.settings.batch.messages;
+    let messages = fill_with_full_pages(&scene);
+    scene.add_failed(MAILBOX_MESSAGES - messages.len());
+    let (lost, others) = messages.split_first().unwrap();
+    fs::remove_file(scene.body_file(lost.id)).unwrap();
+    let transport = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed]);
+    let mail = Mail::Oldest(Priority::Routine);
+    let delivered = scene.deliver_in_attempt(&transport, &mail, delivery_tests::due());
+    assert!(
+        matches!(delivered, Ok(Delivered::Confirmed)),
+        "{delivered:?}"
+    );
+    assert_eq!(transport.count(), 1);
+    assert_eq!(scene.receipt(lost.id), Some(ReceiptResult::Failed));
+    for message in others {
+        assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
+    }
+}
+
+#[test]
+fn lost_messages_that_do_not_fit_end_in_the_next_passes() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    use_largest_pages(&mut scene.settings);
+    scene.settings.batch.messages = 16;
+    scene.settings.mailbox.routine.messages = scene.settings.batch.messages;
+    let messages = fill_with_full_pages(&scene);
+    let (lost, others) = messages.split_at(12);
+    let folder = &scene.mailbox.folder;
+    let bodies = scene.settings.batch.bytes;
+    let reserve = Reserve::of(folder, messages.len(), bodies, &scene.settings).unwrap();
+    let index = reserve::length(&folder.join(INDEX_FILE)).unwrap();
+    // The attempt pays for its group, but not for the page of each lost message.
+    scene.settings.delivery.read_bytes =
+        reserve.at_claim() + reserve.schedule_change() + index + PROCESS_BYTES;
+    for message in lost {
+        fs::remove_file(scene.body_file(message.id)).unwrap();
+    }
+    let failed = |scene: &Scene| {
+        let failed =
+            |message: &&StoredMessage| scene.receipt(message.id) == Some(ReceiptResult::Failed);
+        lost.iter().filter(failed).count()
+    };
+
+    let transport = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed]);
+    let mail = Mail::Oldest(Priority::Routine);
+    let due = delivery_tests::due();
+    let mut ended = 0;
+    while ended < lost.len() {
+        let delivered = scene.deliver_in_attempt(&transport, &mail, due);
+        let before = mem::replace(&mut ended, failed(&scene));
+        assert!(before < ended, "{delivered:?}");
+        if ended < lost.len() {
+            assert!(
+                matches!(delivered, Ok(Delivered::Postponed)),
+                "{delivered:?}"
+            );
+        } else {
+            // The first pass did not end each of them.
+            assert_ne!(before, 0);
+            // This pass read the pages of the last ones, so its other bytes permit no delivery.
+            reserve_tests::assert_too_large(&delivered);
+        }
+        assert_eq!(transport.count(), 0);
+    }
+    assert_eq!(scene.unclaimed(), others.len());
+
+    // The next pass has no lost message, so the delivery has all its bytes.
+    let next = due.plus(scene.settings.repair_interval);
+    let delivered = scene.deliver_in_attempt(&transport, &mail, next);
+    assert!(
+        matches!(delivered, Ok(Delivered::Confirmed)),
+        "{delivered:?}"
+    );
+    assert_eq!(transport.count(), 1);
+    for message in others {
+        assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
+    }
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.counts.receipts.entries, messages.len() as u64);
 }
 
 #[test]
@@ -695,7 +905,7 @@ fn an_answer_reads_one_page() {
     for id in [first, second] {
         let page = page_of(id, settings);
         let entries = receipts_of(ids_of(page, 0, settings).take(32), settings);
-        record(&lock, &entries, settings, &fixture.budget).unwrap();
+        record(&lock, &entries, settings, &mut fixture.budget).unwrap();
     }
     let query = ResultQuery {
         id:        first,
@@ -751,6 +961,21 @@ fn a_mailbox_with_no_schedule_has_no_result() {
     };
     let answer = result::lookup(&mailbox, &query, budget).unwrap();
     assert_eq!(answer, StoredResult::Unknown);
+}
+
+#[test]
+fn a_receipt_stays_as_long_as_its_message_is_accepted() {
+    let settings = &Fixture::new().settings;
+    let keep = settings.receipts.keep;
+    let early = fixture::index_entry(&message("body"));
+    let late = IndexEntry {
+        sent_at: end().plus(Duration::from_secs(5)),
+        ..early.clone()
+    };
+    for (message, expires) in [(&early, end().plus(keep)), (&late, late.sent_at.plus(keep))] {
+        let receipt = receipt(message, ReceiptResult::Confirmed, settings);
+        assert_eq!(receipt.expires, expires);
+    }
 }
 
 #[test]

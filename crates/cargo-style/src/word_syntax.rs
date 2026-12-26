@@ -244,6 +244,41 @@ pub(crate) fn macro_spans(words: &[String], ends: &BTreeMap<usize, usize>) -> Ve
         .collect()
 }
 
+/// Whether the `>` at the cursor ends the generics of a turbofish or of a `fn` or `struct` name.
+///
+/// Any other `>` before a paren can be a comparison, as in `a > (b,)`.
+pub(crate) fn closes_named_generics(
+    words: &[String],
+    openers: &BTreeMap<usize, usize>,
+    mut cursor: usize,
+) -> bool {
+    let mut depth = 0;
+    loop {
+        match word(words, cursor) {
+            ")" | "]" | "}" => {
+                let Some(previous) = openers.get(&cursor).and_then(|open| open.checked_sub(1))
+                else {
+                    return false;
+                };
+                cursor = previous;
+                continue;
+            },
+            "(" | "[" | "{" | ";" => return false,
+            ">" => depth += 1,
+            "<" => depth -= 1,
+            _ => {},
+        }
+        if depth == 0 {
+            return cursor >= 1 && word(words, cursor - 1) == "::"
+                || cursor >= 2 && matches!(word(words, cursor - 2), "fn" | "struct");
+        }
+        let Some(previous) = cursor.checked_sub(1) else {
+            return false;
+        };
+        cursor = previous;
+    }
+}
+
 /// Item starts outside macro token trees.
 pub(crate) fn code_item_starts(words: &[String]) -> BTreeSet<usize> {
     let in_macros: BTreeSet<_> = macro_spans(words, &delimiter_ends(words))

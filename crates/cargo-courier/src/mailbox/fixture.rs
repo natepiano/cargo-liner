@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use serde_json::json;
@@ -22,18 +23,22 @@ use super::Mailbox;
 use super::MailboxError;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::DELIVERY_FOLDER;
+use super::constants::LOCK_FILE;
+use super::constants::MAILBOXES_FOLDER;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::pending;
 use super::receipts;
+use super::schedule::Notice;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
 use crate::bounded::fixture;
 use crate::budget::Budget;
 use crate::config::Settings;
+use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -55,6 +60,8 @@ const ABSENT_UNITS: &str = "absent";
 const CALLS_FILE: &str = "calls";
 /// The mailbox of most scenarios.
 pub(crate) const MAILBOX: &str = "staff-s0a1b2c3d4e5";
+/// The other mailbox of the scenarios with two recipients.
+pub(crate) const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
 /// The end of a `systemd-run` that starts no timer.
 pub(crate) const FAILS: &str = "echo no manager >&2; exit 1";
 /// The end of a `systemd-run` that starts each timer.
@@ -72,9 +79,11 @@ pub(crate) fn write_programs(folder: &Path, systemd_run: &str) {
         "#!/bin/sh\nname=${{0##*/}}\necho \"$name $*\" >> '{}'\n\
          if [ \"$name\" = {SYSTEMCTL} ]; then\n\
          case \"$*\" in *' show '*)\n\
+         for word; do case \"$word\" in *.service|*.timer)\n\
          state=loaded\n\
-         for word; do if [ -e '{}'/\"$word\" ]; then state=not-found; fi; done\n\
-         echo LoadState=$state;;\nesac\n{STARTS}\nfi\n{systemd_run}\n",
+         if [ -e '{}'/\"$word\" ]; then state=not-found; fi\n\
+         echo \"Id=$word\"; echo LoadState=$state; echo;;\n\
+         esac; done;;\nesac\n{STARTS}\nfi\n{systemd_run}\n",
         calls.display(),
         folder.join(ABSENT_UNITS).display()
     );
@@ -101,6 +110,11 @@ pub(crate) fn forget_unit(folder: &Path, unit: &str) {
     fs::write(absent.join(unit), "").unwrap();
 }
 
+/// The service manager of the programs in `folder` knows `unit` again after `forget_unit`.
+pub(crate) fn remember_unit(folder: &Path, unit: &str) {
+    fs::remove_file(folder.join(ABSENT_UNITS).join(unit)).unwrap();
+}
+
 /// The calls of the programs in `folder`.
 pub(crate) fn calls(folder: &Path) -> Vec<String> {
     fs::read_to_string(folder.join(CALLS_FILE))
@@ -115,6 +129,23 @@ pub(crate) fn make_unreadable(file: &Path) {
     fs::set_permissions(file, Permissions::from_mode(0o0)).unwrap();
 }
 
+/// Runs `work` while the system refuses each new, changed or removed name in `folder`.
+pub(crate) fn with_fixed_names<T>(folder: &Path, work: impl FnOnce() -> T) -> T {
+    fs::set_permissions(folder, Permissions::from_mode(0o500)).unwrap();
+    let result = work();
+    // The temporary folder of the test can then be removed.
+    fs::set_permissions(folder, Permissions::from_mode(PRIVATE_FOLDER_MODE)).unwrap();
+    result
+}
+
+/// Writes an empty file whose last change was at `at`.
+pub(super) fn write_at(path: &Path, at: Timestamp) {
+    fs::write(path, "").unwrap();
+    let since_1970 = at.since(time("1970-01-01T00:00:00Z"));
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(UNIX_EPOCH + since_1970).unwrap();
+}
+
 /// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
 /// while another program flushes that disk.
 pub(crate) fn folder() -> TempDir {
@@ -127,7 +158,8 @@ pub(crate) fn folder() -> TempDir {
 
 /// A mailbox in its own state folder.
 pub(crate) struct Fixture {
-    root:                TempDir,
+    state:               TempDir,
+    root:                PathBuf,
     pub(super) settings: Settings,
     pub(super) budget:   Budget,
 }
@@ -138,24 +170,33 @@ impl Fixture {
     /// A mailbox on the disk, for a test that measures the disk.
     pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
 
-    fn in_folder(root: TempDir) -> Self {
+    fn in_folder(state: TempDir) -> Self {
+        let root = state.path().join(MAILBOXES_FOLDER);
+        fs::create_dir(&root).unwrap();
         Self {
-            settings: settings(root.path()),
+            settings: settings(&root),
             budget: budget(),
+            state,
             root,
         }
     }
 
     pub(super) fn open(&mut self) -> Result<Mailbox, MailboxError> {
-        open_at(self.root.path(), &self.settings, &mut self.budget)
+        open_at(&self.root, &self.settings, &mut self.budget)
     }
 
     /// The folder that has the mailbox.
-    pub(crate) fn root(&self) -> &Path { self.root.path() }
+    pub(crate) fn root(&self) -> &Path { &self.root }
+
+    /// The state folder, which also has the log.
+    pub(super) fn state_root(&self) -> &Path { self.state.path() }
 }
 
 /// The schedule of the mailbox in `folder`.
 pub(crate) fn schedule_file(folder: &Path) -> PathBuf { folder.join(SCHEDULE_FILE) }
+
+/// The lock file of the mailbox in `folder`.
+pub(crate) fn lock_file(folder: &Path) -> PathBuf { folder.join(LOCK_FILE) }
 
 /// The folders of the claims and of the messages of the mailbox in `folder`.
 pub(crate) fn mail_folders(folder: &Path) -> [PathBuf; 2] {
@@ -202,6 +243,13 @@ pub(super) fn receipt_pages(settings: &Settings) -> NonZeroU64 {
 /// The schedule of a new mailbox with one receipt page.
 pub(super) fn first_schedule() -> Schedule { Schedule::first(1, NonZeroU64::MIN) }
 
+/// Marks `notice` as sent. One that shows what a sender knows is always sent.
+pub(super) fn mark_sent(notice: &mut Notice) {
+    if let Notice::Requested(notice) = notice {
+        notice.mark_sent();
+    }
+}
+
 /// The reservation of this process for a routine message.
 pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Reservation {
     let pid = Pid::from(process::id());
@@ -218,7 +266,7 @@ pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Res
     }
 }
 
-pub(super) fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
+pub(crate) fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
 
 pub(crate) fn message(body: &str) -> StoredMessage { message_from("session:a", body) }
 

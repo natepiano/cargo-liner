@@ -585,3 +585,33 @@ ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';
             object_store TEXT NOT NULL, judgment_commit TEXT NOT NULL, witness TEXT NOT NULL,
             PRIMARY KEY(object_store,judgment_commit)
         );
+-- Each open
+-- A change that can lose a finding fails here, for each program and each hand command.
+        CREATE INDEX IF NOT EXISTS finding_withdrawing_judgment ON held_findings(withdrawn_by) WHERE withdrawn_by>0;
+        CREATE TRIGGER IF NOT EXISTS guard_finding_delete BEFORE DELETE ON held_findings BEGIN
+            SELECT RAISE(ABORT,'a finding is never deleted: waive it or record why it is withdrawn');
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_withdrawing_judgment_delete BEFORE DELETE ON judgments
+            WHEN EXISTS(SELECT 1 FROM held_findings
+                WHERE withdrawn_by=OLD.id AND withdrawn_by>0 AND state='withdrawn') BEGIN
+            SELECT RAISE(ABORT,'this judgment withdrew a finding: open the finding before the delete');
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_finding_withdrawal BEFORE UPDATE OF state ON held_findings
+            WHEN NEW.state='withdrawn' AND OLD.state!='withdrawn' AND NOT (
+                (NEW.duplicate_of!=NEW.finding_id
+                    AND EXISTS(SELECT 1 FROM held_findings WHERE finding_id=NEW.duplicate_of))
+                OR NEW.declaration_gone_at!=''
+                OR EXISTS(SELECT 1 FROM rule_body_withdrawals WHERE finding_id=NEW.finding_id)
+                OR EXISTS(SELECT 1 FROM fold_withdrawals WHERE finding_id=NEW.finding_id)
+                OR EXISTS(SELECT 1 FROM judgments WHERE id=NEW.withdrawn_by
+                    AND verdict IN ('clean','exception','fixed','waived'))) BEGIN
+            SELECT RAISE(ABORT,'a finding is withdrawn only for an equal finding, a removed declaration, a new rule text, a separated fold, or a clean, exception, fixed or waived judgment');
+        END;
+        CREATE TRIGGER IF NOT EXISTS guard_ticket_decision AFTER UPDATE OF finding_ids ON tickets
+            WHEN json_array_length(NEW.finding_ids)<json_array_length(OLD.finding_ids) BEGIN
+            DELETE FROM ticket_proposals WHERE ticket=NEW.id AND proposal NOT IN (
+                SELECT finding.proposal FROM json_each(NEW.finding_ids) listed
+                CROSS JOIN held_findings finding ON finding.finding_id=listed.value);
+            SELECT RAISE(ABORT,'a ticket keeps at least one decision with a finding: drop the ticket')
+                WHERE NOT EXISTS(SELECT 1 FROM ticket_proposals WHERE ticket=NEW.id);
+        END;

@@ -11,12 +11,16 @@ mod extension;
 mod git_command;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/ledger_schema.rs"]
+mod ledger_schema;
 #[path = "support/process.rs"]
 mod process;
 #[path = "support/test_files.rs"]
 mod test_files;
 #[path = "support/ticket_fixture.rs"]
 mod ticket_fixture;
+#[path = "support/ticket_writer.rs"]
+mod ticket_writer;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
 #[path = "support/yield_decisions.rs"]
@@ -30,36 +34,21 @@ use std::time::Duration;
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_output_with_deadline;
 use cargo_berth_test_support::fixture_tempdir;
+use ledger_schema::SCHEMA;
 use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
-use ticket_fixture::SCHEMA;
 use ticket_fixture::draft;
-
-fn call(database: &Path, action: &str, request: &Value) -> TestResult<Output> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
-    command
-        .args(["ticket", action, "--repo", ".", "--ledger"])
-        .arg(database);
-    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(request)?)?)
-}
-
-fn successful(output: &Output) -> TestResult<Value> {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(serde_json::from_slice(&output.stdout)?)
-}
+use ticket_writer::call;
+use ticket_writer::fixture_ledger;
+use ticket_writer::successful;
 
 #[test]
 fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<()> {
     let root = fixture_tempdir("ticket-add-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     let mut request = draft();
     assert_eq!(
         successful(&call(&database, "add", &request)?)?["status"],
@@ -102,8 +91,7 @@ fn ticket_add_keeps_the_first_claim_and_repeats_without_writes() -> TestResult<(
 fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> TestResult<()> {
     let root = fixture_tempdir("ticket-counter-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .args(["ticket", "reserve-id", "--repo", ".", "--ledger"])
@@ -137,8 +125,7 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
     {
-        let ledger = Connection::open(&database)?;
-        ledger.execute_batch(SCHEMA)?;
+        let ledger = fixture_ledger(&database, SCHEMA)?;
         ledger.execute_batch(
             "CREATE TABLE rule_candidates(ticket,unit,path,line,idea,created_at,
                 PRIMARY KEY(ticket,path,line,idea));
@@ -172,6 +159,8 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
     install
         .args(["-I", "-B", "-S"])
         .env("HOME", root.path())
+        // The build stages hard links here. A folder on another disk needs copies.
+        .env("TMPDIR", root.path())
         .arg(manifest.join("tests/ticket_install.py"))
         .arg(manifest.join("../.."))
         .arg(env!("CARGO_BIN_EXE_cargo-style"))
@@ -186,6 +175,262 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         String::from_utf8_lossy(&installed.stderr)
     );
     host::check(root.path())?;
+    check_guards(root.path(), &filename)?;
+    check_held_judgments(root.path(), &filename)
+}
+
+/// Open a ledger with the installed extension, and call the extension.
+const LEDGER_EXTENSION: &str = r#"
+import json
+import sqlite3
+import sys
+
+library, database = sys.argv[1:]
+
+
+def opened(path):
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute("PRAGMA synchronous=OFF")
+    db.enable_load_extension(True)
+    db.load_extension(library, entrypoint="sqlite3_styleticket_init")
+    db.enable_load_extension(False)
+    db.execute("BEGIN IMMEDIATE")
+    call(db, "schema", {})
+    db.execute("COMMIT")
+    return db
+
+
+def call(db, action, request):
+    row = db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(request))).fetchone()
+    return json.loads(row[0])
+"#;
+
+/// Run a script after `LEDGER_EXTENSION` and read its reply.
+fn run_script(root: &Path, library: &str, script: &str) -> TestResult<Value> {
+    let mut command = FixtureCommand::new("python3");
+    command
+        .args(["-I", "-c", &format!("{LEDGER_EXTENSION}{script}")])
+        .arg(root.join("cargo/bin").join(library))
+        .arg(root.join("guards.sqlite"));
+    successful(&fixture_output_with_deadline(
+        &mut command,
+        Duration::from_secs(60),
+    )?)
+}
+
+/// Open a new ledger, a ledger without the guards, and that ledger a second time.
+const OPEN_LEDGERS: &str = r#"
+
+def guarded():
+    db = opened(database)
+    rows = db.execute("SELECT type,name,sql FROM sqlite_schema WHERE name GLOB 'guard_*' ORDER BY name").fetchall()
+    version = db.execute("PRAGMA schema_version").fetchone()
+    return db, rows, version
+
+
+db, new, _ = guarded()
+for _, name, _ in new:
+    db.execute(f"DROP TRIGGER {name}")
+db.close()
+db, old, first = guarded()
+db.close()
+db, again, second = guarded()
+db.close()
+print(json.dumps({"new": new, "old": old, "again": again, "unchanged": first == second}))
+"#;
+
+fn check_guards(root: &Path, library: &str) -> TestResult<()> {
+    let ledgers = run_script(root, library, OPEN_LEDGERS)?;
+    let triggers: Vec<_> = ledgers["new"]
+        .as_array()
+        .ok_or("missing the guards")?
+        .iter()
+        .map(|guard| (&guard[0], &guard[1]))
+        .collect();
+    let kind = json!("trigger");
+    let names = [
+        "guard_finding_delete",
+        "guard_finding_withdrawal",
+        "guard_ticket_decision",
+        "guard_withdrawing_judgment_delete",
+    ]
+    .map(|name| json!(name));
+    assert_eq!(triggers, names.each_ref().map(|name| (&kind, name)));
+    assert_eq!(ledgers["old"], ledgers["new"]);
+    assert_eq!(ledgers["again"], ledgers["new"]);
+    assert_eq!(ledgers["unchanged"], true);
+    Ok(())
+}
+
+/// Change a clean judgment that withdrew findings to held, by a correction and by a new record.
+const HELD_JUDGMENTS: &str = r#"
+WITHDRAWN = "state='withdrawn',withdrawn_by=1"
+# A second clean judgment of ticket 1, and a clean judgment of ticket 2.
+LATER_ROWS = (("later", "1"), ("base", "2"))
+TWO_ROWS = {"first": WITHDRAWN, "second": "state='withdrawn',withdrawn_by=2",
+            "other_ticket": "state='withdrawn',withdrawn_by=3"}
+# Judgment 1 is an exception, judgment 2 already says held, and judgment 3 is clean.
+OTHER_VERDICTS = ({"exception": WITHDRAWN, "held": "state='withdrawn',withdrawn_by=2",
+                   "clean": "state='withdrawn',withdrawn_by=3"},
+                  (("later", "1"), ("latest", "1")), ((1, "exception"), (2, "held")))
+
+
+def record(db, verdict, commit="base", ticket="1"):
+    call(db, "record", {
+        "rule": "rule", "blob": "blob", "scope": "file", "fingerprint": "inputs", "path": "a.rs",
+        "commit": commit, "verdict": verdict, "detail": "", "ticket": ticket, "worker": "worker",
+        "recorded_at": "then", "declared": "rule", "reads": "null", "generation": 0})
+
+
+def judged(findings, later_rows=(), verdicts=()):
+    db = opened(":memory:")
+    db.execute("BEGIN IMMEDIATE")
+    db.execute("""INSERT INTO tickets(id,unit,kind,family,rule,crate,files,sites,rules,rule_blobs,
+        state,branch,checkpoint,created_at,updated_at,proposal,finding_ids)
+        VALUES('1','names','read','names','','.','["a.rs"]','[]','["rule"]','{"rule":"blob"}',
+        'merged','refs/heads/test','tip','then','then','','[]')""")
+    record(db, "clean")
+    for commit, ticket in later_rows:
+        record(db, "clean", commit, ticket)
+    for identity, change in findings.items():
+        db.execute("""INSERT INTO held_findings(finding_id,rule,path,line,text,kind,before,after,
+            rule_blob,ticket,state,proposal,created_at,updated_at)
+            VALUES(?,'rule','a.rs',1,'text','rename','','','blob','reader','unfiled','','then',
+            'then')""", (identity,))
+        if change:
+            db.execute(f"UPDATE held_findings SET {change} WHERE finding_id=?", (identity,))
+    for judgment, verdict in verdicts:
+        db.execute("UPDATE judgments SET verdict=? WHERE id=?", (verdict, judgment))
+    return db
+
+
+def rows(db):
+    findings = dict(db.execute("SELECT finding_id,state FROM held_findings"))
+    return {"findings": findings,
+            "judgments": db.execute("SELECT id,verdict FROM judgments").fetchall(),
+            "named": db.execute("SELECT finding_ids FROM held_cell_corrections").fetchall()}
+
+
+def corrected(sent, findings, judgment=1, later_rows=(), verdicts=()):
+    db = judged(findings, later_rows, verdicts)
+    before = db.total_changes, rows(db)
+    decision = call(db, "decide-record-correctable", ["1", "rule", "a.rs", sent])
+    unchanged = before == (db.total_changes, rows(db))
+    if "result" in decision:
+        call(db, "correct", {"judgment": judgment, "ticket": "1", "rule": "rule", "path": "a.rs",
+                             "identities": json.dumps(sent), "now": "now"})
+    return {"decision": decision, "unchanged": unchanged, **rows(db)}
+
+
+def recorded(verdict):
+    db = judged({"closed": WITHDRAWN})
+    record(db, verdict)
+    return rows(db)
+
+
+def recorded_at_a_new_commit():
+    db = judged(TWO_ROWS, LATER_ROWS)
+    record(db, "held", "newest")
+    return rows(db)
+
+
+def recorded_again():
+    db = judged(*OTHER_VERDICTS)
+    record(db, "held", "later")
+    return rows(db)
+
+
+def recorded_outside(commit):
+    db = judged({"earlier": "state='withdrawn',withdrawn_by=2",
+                 "changed": "state='withdrawn',withdrawn_by=3"},
+                (("base", "outside"), ("later", "outside")))
+    record(db, "held", commit, "outside")
+    return rows(db)["findings"]
+
+
+print(json.dumps({
+    "only": corrected([], {"closed": WITHDRAWN}),
+    "one_of_two": corrected(["open"], {
+        "open": "", "closed": WITHDRAWN, "equal": WITHDRAWN + ",duplicate_of='open'"}),
+    "without_finding": corrected([], {}),
+    "recorded_held": recorded("held"),
+    "recorded_clean": recorded("clean"),
+    "two_rows": corrected([], TWO_ROWS, 2, LATER_ROWS),
+    "two_rows_and_open": corrected(["open"], {"open": "", **TWO_ROWS}, 2, LATER_ROWS),
+    "recorded_at_a_new_commit": recorded_at_a_new_commit(),
+    "other_verdicts": corrected([], OTHER_VERDICTS[0], 3, *OTHER_VERDICTS[1:]),
+    "recorded_again": recorded_again(),
+    "outside": [recorded_outside("later"), recorded_outside("newest")],
+}))
+"#;
+
+fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
+    let cells = run_script(root, library, HELD_JUDGMENTS)?;
+    let held = json!([[1, "held"]]);
+    let clean = json!([[1, "clean"]]);
+    assert_eq!(
+        cells["only"],
+        json!({"decision":{"result":["closed"]},"unchanged":true,"judgments":held,
+            "findings":{"closed":"unfiled"},"named":[["[\"closed\"]"]]})
+    );
+    assert_eq!(
+        cells["one_of_two"],
+        json!({"decision":{"result":["open","closed"]},"unchanged":true,"judgments":held,
+            "findings":{"open":"unfiled","closed":"unfiled","equal":"withdrawn"},
+            "named":[["[\"open\", \"closed\"]"]]})
+    );
+    let refusal = "1: rule a.rs: cannot correct clean to held without open held rows";
+    assert_eq!(
+        cells["without_finding"],
+        json!({"decision":{"refused":refusal},"unchanged":true,"judgments":clean,
+            "findings":{},"named":[]})
+    );
+    assert_eq!(
+        cells["recorded_held"],
+        json!({"judgments":held,"findings":{"closed":"unfiled"},"named":[]})
+    );
+    assert_eq!(
+        cells["recorded_clean"],
+        json!({"judgments":clean,"findings":{"closed":"withdrawn"},"named":[]})
+    );
+    // Ticket 1 opens what each of its clean rows withdrew. Ticket 2 keeps its own.
+    let corrected = json!([[1, "clean"], [2, "held"], [3, "clean"]]);
+    assert_eq!(
+        cells["two_rows"],
+        json!({"decision":{"result":["first","second"]},"unchanged":true,"judgments":corrected,
+            "findings":{"first":"unfiled","second":"unfiled","other_ticket":"withdrawn"},
+            "named":[["[\"first\", \"second\"]"]]})
+    );
+    assert_eq!(
+        cells["two_rows_and_open"],
+        json!({"decision":{"result":["open","first","second"]},"unchanged":true,
+            "judgments":corrected,"findings":{"open":"unfiled","first":"unfiled",
+                "second":"unfiled","other_ticket":"withdrawn"},
+            "named":[["[\"open\", \"first\", \"second\"]"]]})
+    );
+    assert_eq!(
+        cells["recorded_at_a_new_commit"],
+        json!({"judgments":[[1,"clean"],[2,"clean"],[3,"clean"],[4,"held"]],"named":[],
+            "findings":{"first":"unfiled","second":"unfiled","other_ticket":"withdrawn"}})
+    );
+    // An exception stays correct, and only the restore opens what an earlier held row withdrew.
+    let findings = json!({"exception":"withdrawn","held":"withdrawn","clean":"unfiled"});
+    assert_eq!(
+        cells["other_verdicts"],
+        json!({"decision":{"result":["clean"]},"unchanged":true,"findings":findings,
+            "judgments":[[1,"exception"],[2,"held"],[3,"held"]],"named":[["[\"clean\"]"]]})
+    );
+    assert_eq!(
+        cells["recorded_again"],
+        json!({"findings":findings,"judgments":[[1,"exception"],[2,"held"],[3,"clean"]],
+            "named":[]})
+    );
+    // Unrelated judgments share the ticket name "outside", so only the changed row counts.
+    assert_eq!(
+        cells["outside"],
+        json!([{"earlier":"withdrawn","changed":"unfiled"},
+            {"earlier":"withdrawn","changed":"withdrawn"}])
+    );
     Ok(())
 }
 
@@ -225,8 +470,7 @@ fn assignment(branch: &str) -> Value {
 fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()> {
     let root = fixture_tempdir("ticket-assignment-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
     ledger.execute_batch(
         "INSERT INTO blocked_finding_needs VALUES('finding','src/other.rs');
@@ -298,8 +542,7 @@ fn ticket_assignment_rechecks_peers_and_batch_before_release() -> TestResult<()>
 fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     let root = fixture_tempdir("ticket-race-");
     let database = root.path().join("ledger.sqlite");
-    let ledger = Connection::open(&database)?;
-    ledger.execute_batch(SCHEMA)?;
+    let _ledger = fixture_ledger(&database, SCHEMA)?;
     successful(&call(&database, "add", &draft())?)?;
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
@@ -339,16 +582,53 @@ fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     Ok(())
 }
 
+/// The ticket that holds a finding again.
+const READER: &str = "2";
+
+const HOLD_COLUMNS: &str = "
+    ALTER TABLE held_findings ADD COLUMN moved_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN anchor_commit TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 1;
+    ALTER TABLE held_findings ADD COLUMN text TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_line INTEGER DEFAULT 0;
+    ALTER TABLE held_findings ADD COLUMN followed_at TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_commit TEXT DEFAULT '';
+";
+
+/// The columns and tables that record why a finding is withdrawn.
+const WITHDRAWAL_RECORDS: &str = "
+    ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
+    ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
+    CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
+    CREATE TABLE fold_withdrawals(finding_id TEXT PRIMARY KEY,unfolded_at TEXT NOT NULL);
+";
+
+/// Hold a stored finding again for the ticket `READER` at the current revision.
+fn take_over(database: &Path, identity: &str, anchor: &str) -> TestResult<Output> {
+    let revision: i64 = Connection::open(database)?.query_row(
+        "SELECT revision FROM ledger_revision",
+        [],
+        |row| row.get(0),
+    )?;
+    let request = json!({
+        "revision": revision, "identity": identity, "ticket": READER, "anchor": anchor,
+        "path": "src/lib.rs", "line": 5, "text": "", "recorded_at": "now",
+        "change": "take_over"
+    });
+    call(database, "hold", &request)
+}
+
 fn edit_fixture(database: &Path) -> TestResult<Connection> {
-    let db = Connection::open(database)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(database, SCHEMA)?;
     successful(&call(database, "add", &draft())?)?;
     successful(&call(database, "assign", &assignment("refs/heads/test"))?)?;
     db.execute_batch(r#"
         CREATE TABLE ticket_yields(ticket,path,recorded_at,PRIMARY KEY(ticket,path));
         CREATE TABLE ticket_finding_yields(ticket,finding_id,reason,recorded_at,PRIMARY KEY(ticket,finding_id));
         CREATE TABLE ticket_widened_paths(ticket,path,reason,widened_by,widened_at,PRIMARY KEY(ticket,path));
-        CREATE TABLE judgments(ticket,path);
+        CREATE TABLE judgments(id INTEGER PRIMARY KEY,ticket,rule,path,verdict);
         CREATE TABLE bulk_refusals(finding_id,ticket,reason,at,PRIMARY KEY(finding_id,ticket));
         CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
         ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
@@ -358,6 +638,7 @@ fn edit_fixture(database: &Path) -> TestResult<Connection> {
         UPDATE tickets SET finding_ids='["finding","b","c","d"]', rules='["rule","other"]',
             rule_blobs='{"rule":"one","other":"two"}';
     "#)?;
+    db.execute_batch(WITHDRAWAL_RECORDS)?;
     Ok(db)
 }
 
@@ -405,6 +686,34 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
 }
 
 #[test]
+fn ticket_edit_refuses_an_old_revision_without_writes() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-revision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
+        "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["z"]}}));
+    request["revision"] = json!(0);
+    // SQLite changes this value when another connection commits a write.
+    let data_version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = data_version()?;
+    let refused = call(&path, "yield-findings", &request)?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("1: ledger changed before edit"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(data_version()?, before);
+    request["revision"] = json!(1);
+    assert_eq!(
+        successful(&call(&path, "yield-findings", &request)?)?["status"],
+        "applied"
+    );
+    assert_ne!(data_version()?, before);
+    Ok(())
+}
+
+#[test]
 fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
     let root = fixture_tempdir("ticket-widen-");
     let path = root.path().join("db");
@@ -434,7 +743,7 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     let root = fixture_tempdir("ticket-refuse-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
-    db.execute_batch("INSERT INTO judgments VALUES('1','b.rs');")?;
+    db.execute_batch("INSERT INTO judgments(ticket,path) VALUES('1','b.rs');")?;
     let request = edit(&json!({"action":"yield-path","path":"b.rs"}));
     successful(&call(&path, "yield-path", &request)?)?;
     let remaining: String = db.query_row("SELECT finding_ids FROM tickets", [], |r| r.get(0))?;
@@ -453,12 +762,121 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     }
     let rows:(i64,i64,String)=db.query_row("SELECT (SELECT count(*) FROM judgments),(SELECT count(*) FROM held_findings WHERE build_ticket='1'),(SELECT group_concat(finding_id) FROM (SELECT finding_id FROM bulk_refusals ORDER BY finding_id))",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
     assert_eq!(rows, (0, 1, "c,finding".into()));
+    // A decision goes with its last finding, and the ticket gets a new primary decision.
+    let decisions: (String, String) = db.query_row(
+        "SELECT proposal,(SELECT group_concat(proposal) FROM ticket_proposals) FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(decisions, ("other.md".into(), "other.md".into()));
+    Ok(())
+}
+
+#[test]
+fn path_yield_drops_a_decision_without_findings() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-decision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let request = edit(&json!({"action":"yield-path","path":"d.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let kept: (String, String, String) = db.query_row(
+        "SELECT rules,rule_blobs,(SELECT group_concat(proposal) FROM ticket_proposals)
+         FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(
+        kept,
+        (
+            r#"["rule"]"#.into(),
+            r#"{"rule": "one"}"#.into(),
+            "proposal.md".into()
+        )
+    );
+    // The refusal checks each decision that the ticket still lists.
+    let refusal = edit(
+        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"}],
+        "decision_rules":{"proposal.md":"rule"}}),
+    );
+    successful(&call(&path, "refuse", &refusal)?)?;
+    Ok(())
+}
+
+#[test]
+fn path_yield_that_keeps_only_waived_findings_names_the_drop_command() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-waived-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("UPDATE held_findings SET state='waived' WHERE finding_id!='b'")?;
+    let request = json!({"operation":"yield_path","id":"1","path":"b.rs"});
+    let output = call(&path, "yield-path", &request)?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "1: b.rs holds every finding the ticket has left; drop the ticket with style_ledger.py ticket drop"
+    );
+    Ok(())
+}
+
+#[test]
+fn path_yield_keeps_each_finding_and_its_fold() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-fold-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        r#"
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        UPDATE tickets SET kind='read',files='["a_tests.rs"]',finding_ids='[]';
+        INSERT INTO judgments(ticket,path) VALUES('1','a_tests.rs');
+        INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,ticket,duplicate_of)
+        VALUES('fold','rule','a_tests.rs','unfiled','','','old','1',''),
+        ('earlier-fold','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('own','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('other-ticket','rule','a_tests.rs','withdrawn','','','old','3','fold'),
+        ('other-ticket-filed','rule','a_tests.rs','withdrawn','proposal.md','','old','3','fold'),
+        ('other-ticket-earlier','rule','a_tests.rs','withdrawn','','','old','3','earlier-fold'),
+        ('other-path','rule','moved_tests.rs','withdrawn','','','old','1','fold');
+    "#,
+    )?;
+    let findings = || -> TestResult<Value> {
+        let rows: String = db.query_row(
+            "SELECT json_group_array(json_array(finding_id,state,ticket,duplicate_of,updated_at))
+             FROM (SELECT * FROM held_findings WHERE updated_at='old' OR ticket='2'
+             ORDER BY finding_id)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&rows)?)
+    };
+    let before = findings()?;
+    let request = edit(&json!({"action":"yield-path","path":"a_tests.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    assert_eq!(findings()?, before);
+    let judgments: i64 = db.query_row("SELECT count(*) FROM judgments", [], |r| r.get(0))?;
+    assert_eq!(judgments, 0);
+
+    // The next reader takes over the live finding. A member stays in its fold.
+    successful(&take_over(&path, "fold", "base")?)?;
+    let refused = take_over(&path, "own", "base")?;
+    assert!(!refused.status.success());
+    assert_eq!(
+        String::from_utf8(refused.stderr)?.trim(),
+        "own: the finding stays withdrawn: it is equal to finding fold"
+    );
+    let mut after = before;
+    let fold = after
+        .as_array_mut()
+        .and_then(|rows| rows.iter_mut().find(|row| row[0] == "fold"))
+        .ok_or("missing the fold")?;
+    fold[2] = json!(READER);
+    fold[4] = json!("now");
+    assert_eq!(findings()?, after);
     Ok(())
 }
 
 fn publication_fixture(path: &Path) -> TestResult<Connection> {
-    let db = Connection::open(path)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(path, SCHEMA)?;
     successful(&call(path, "add", &draft())?)?;
     successful(&call(path, "assign", &assignment("refs/heads/test"))?)?;
     db.execute_batch("
@@ -466,16 +884,134 @@ fn publication_fixture(path: &Path) -> TestResult<Connection> {
         CREATE TABLE ticket_publications(ticket PRIMARY KEY,branch UNIQUE,parent,candidate,index_paths,session_dir,phase);
         ALTER TABLE tickets ADD COLUMN reservation_session_dir TEXT DEFAULT '';
         ALTER TABLE tickets ADD COLUMN reservation_phase TEXT DEFAULT '';
-        ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
-        ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
-        ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
         ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
-        CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
         CREATE TRIGGER publication_revision AFTER INSERT ON ticket_publications BEGIN
             UPDATE ledger_revision SET revision=revision+1;
         END;
     ")?;
+    db.execute_batch(WITHDRAWAL_RECORDS)?;
     Ok(db)
+}
+
+/// Findings that are withdrawn for each recorded reason, also through a fold.
+fn withdrawn_fixture(path: &Path) -> TestResult<Connection> {
+    let db = publication_fixture(path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        "ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
+         CREATE TABLE judgments(id INTEGER PRIMARY KEY,ticket,rule,path,verdict);
+         INSERT INTO judgments VALUES(7,'3','rule','src/lib.rs','exception');
+         INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,
+             withdrawn_by,duplicate_of,declaration_gone_at,ticket) VALUES
+             ('judged','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('judged-no-base','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone','rule','src/lib.rs','withdrawn','','','old',0,'','tip','1'),
+             ('gone-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('gone-same-ticket','rule','src/lib.rs','withdrawn','','','old',0,'','tip','2'),
+             ('missing-fold','rule','src/lib.rs','withdrawn','','','old',0,'removed','','1'),
+             ('missing-fold-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'removed','','1'),
+             ('judged-fold','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone-fold','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('judged-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('gone-fold-member','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'gone-fold','','1'),
+             ('inner-fold','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('inner-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'inner-fold','','1'),
+             ('rule-text-fold','rule','src/lib.rs','withdrawn','','','old',0,'','','1'),
+             ('rule-text-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'rule-text-fold','','1'),
+             ('waived-fold','rule','src/lib.rs','waived','','','old',0,'','','1'),
+             ('waived-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'waived-fold','','1'),
+             ('built-fold','rule','src/lib.rs','built','proposal.md','','old',0,'','','1'),
+             ('built-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'built-fold','','1'),
+             ('exception-member','rule','src/lib.rs','withdrawn','','','old',0,'exception','','1'),
+             ('unfolded-member','rule','src/lib.rs','withdrawn','','','old',0,'unfolded','','1'),
+             ('rule-text','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('duplicate','rule','src/lib.rs','withdrawn','','','old',7,'judged','tip','1'),
+             ('exception','rule','src/lib.rs','withdrawn','proposal.md','','old',7,'','','1'),
+             ('unfolded','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('no-reason','rule','src/lib.rs','withdrawn','','','old',0,'','','1');
+         INSERT INTO rule_body_withdrawals VALUES('rule-text','blob'),('rule-text-fold','blob');
+         INSERT INTO fold_withdrawals VALUES('unfolded','old');",
+    )?;
+    Ok(db)
+}
+
+fn finding_row(db: &Connection, identity: &str) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT json_array(state,ticket,proposal,withdrawn_by,declaration_gone_at,duplicate_of,
+         line,updated_at) FROM held_findings WHERE finding_id=?",
+        [identity],
+        |row| row.get(0),
+    )
+}
+
+#[test]
+fn hold_reopens_only_a_finding_without_a_standing_withdrawal() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-hold-again-");
+    let path = root.path().join("db");
+    let db = withdrawn_fixture(&path)?;
+    // A ticket without a base keeps the proved line.
+    for (identity, anchor, line) in [
+        ("judged", "base", 5),
+        ("judged-no-base", "", 1),
+        ("gone", "base", 5),
+        ("gone-filed", "base", 5),
+        ("gone-same-ticket", "base", 5),
+        ("missing-fold", "base", 5),
+        ("missing-fold-filed", "base", 5),
+        ("judged-fold-member", "base", 5),
+        ("gone-fold-member", "base", 5),
+        ("inner-fold-member", "base", 5),
+        ("rule-text-fold-member", "base", 5),
+    ] {
+        assert_eq!(
+            successful(&take_over(&path, identity, anchor)?)?["status"],
+            "applied"
+        );
+        assert_eq!(
+            finding_row(&db, identity)?,
+            json!(["unfiled", "2", "", 0, "", "", line, "now"]).to_string(),
+            "{identity}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn hold_refuses_a_finding_that_stays_withdrawn() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-hold-refused-");
+    let path = root.path().join("db");
+    let db = withdrawn_fixture(&path)?;
+    // The duplicate stays withdrawn because its finding is live again.
+    successful(&take_over(&path, "judged", "base")?)?;
+    // Each other withdrawal stands. The refusal names its recorded reason.
+    for (identity, reason) in [
+        ("rule-text", "its rule text changed"),
+        ("rule-text-fold", "its rule text changed"),
+        ("duplicate", "it is equal to finding judged"),
+        ("exception", "judgment 7 closed its decision"),
+        ("unfolded", "its members are separate again"),
+        ("no-reason", "the ledger has no reason for it"),
+        ("waived-fold-member", "it is equal to finding waived-fold"),
+        ("built-fold-member", "it is equal to finding built-fold"),
+        ("exception-member", "it is equal to finding exception"),
+        ("unfolded-member", "it is equal to finding unfolded"),
+    ] {
+        let before = finding_row(&db, identity)?;
+        let refused = take_over(&path, identity, "base")?;
+        assert!(!refused.status.success(), "{identity}");
+        assert_eq!(
+            String::from_utf8(refused.stderr)?.trim(),
+            format!("{identity}: the finding stays withdrawn: {reason}")
+        );
+        assert_eq!(finding_row(&db, identity)?, before, "{identity}");
+    }
+    let unknown = take_over(&path, "missing", "base")?;
+    assert!(!unknown.status.success());
+    assert_eq!(
+        String::from_utf8(unknown.stderr)?.trim(),
+        "missing: unknown held finding"
+    );
+    Ok(())
 }
 
 #[test]
@@ -571,6 +1107,11 @@ fn ticket_publication_restore_requires_the_same_withdrawal() -> TestResult<()> {
         [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
     )?;
     assert_eq!(result, ("checkpointed".into(), "filed".into(), "1".into()));
+    // The record goes, so it cannot permit a later withdrawal.
+    let records: i64 = db.query_row("SELECT count(*) FROM rule_body_withdrawals", [], |r| {
+        r.get(0)
+    })?;
+    assert_eq!(records, 0);
     Ok(())
 }
 
@@ -783,8 +1324,7 @@ fn ticket_maintenance_acquires_a_blocked_need_with_its_reservation() -> TestResu
 fn merged_recheck_preserves_unchecked_claims_and_replaces_gate_rows() -> TestResult<()> {
     let root = fixture_tempdir("recheck-");
     let path = root.path().join("db");
-    let db = Connection::open(&path)?;
-    db.execute_batch(SCHEMA)?;
+    let db = fixture_ledger(&path, SCHEMA)?;
     db.execute_batch("CREATE TABLE rename_gate_refusals(ticket,finding_id,reason,PRIMARY KEY(ticket,finding_id));
         CREATE TABLE rename_dispositions(finding_id PRIMARY KEY,name,line,text,kind,reason);
         ALTER TABLE held_findings ADD COLUMN person_read_by TEXT DEFAULT 'reader';
@@ -899,8 +1439,8 @@ fn candidate_decisions_check_the_ticket_and_exact_idea() -> TestResult<()> {
 fn candidate_decisions_preserve_legacy_and_matching_listings() -> TestResult<()> {
     let root = fixture_tempdir("candidate-cache-");
     let path = root.path().join("db");
-    let db = Connection::open(&path)?;
-    db.execute_batch(
+    let db = fixture_ledger(
+        &path,
         "CREATE TABLE listed_rules(rule,rule_blob,tip); CREATE TABLE refill_candidates(catalog);",
     )?;
     let mut current = json!({"commit":"tip","catalog":"rules","pins":[],"regex_tool":"tool"});

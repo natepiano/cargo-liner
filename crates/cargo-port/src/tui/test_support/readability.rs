@@ -17,6 +17,7 @@ use tui_pane::Theme;
 
 use crate::project::DiskMeasurement;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::RootItem;
 use crate::project::RustProject;
 use crate::tui::app::App;
@@ -105,7 +106,7 @@ pub(in crate::tui) fn target_data() -> TargetsData {
 pub(in crate::tui) fn project_app() -> App {
     let mut package = Package {
         path: crate::project::AbsolutePath::from(PROJECT_PATH),
-        name: Some(PROJECT.to_string()),
+        name: PackageDeclaredName::Named(PROJECT.to_string()),
         ..crate::project::Package::default()
     };
     package.disk = DiskMeasurement::TotalOnly(1_073_741_824);

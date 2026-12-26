@@ -5,6 +5,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
@@ -30,6 +31,7 @@ use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECOUNT_FILES;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_HEAD_BYTES;
 use super::constants::SCHEDULE_LIMITS;
 use super::constants::TEMPORARY_FOLDER;
 use super::durable;
@@ -48,12 +50,14 @@ use super::lock::MailboxLock;
 use super::pending;
 use super::pending::PendingError;
 use super::record;
-use super::schedule::NoticeCondition;
-use super::schedule::NoticeState;
+use super::schedule::DeliveryCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
+use super::schedule::ScheduleHead;
+use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -174,6 +178,7 @@ fn a_new_mailbox_has_the_first_layout() {
                 "allocated_bytes": 0,
             },
             "cleanup_position": null,
+            "delay": { "kind": "not_delayed" },
             "notices": [],
         })
     );
@@ -214,6 +219,37 @@ fn a_stale_commit_keeps_the_stored_deadline() {
     );
     let stored = Schedule::read(&mailbox.folder, budget).unwrap();
     assert_eq!(stored.earliest_deadline(), Some(early));
+}
+
+#[test]
+fn the_start_of_a_long_schedule_has_each_field_of_its_head() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
+    let version = schedule.version;
+    // Each number has its longest form.
+    schedule.writer_generation = u64::MAX;
+    schedule.receipt_pages = NonZeroU64::MAX;
+    for _ in 0..SCHEDULE_HEAD_BYTES {
+        let condition = DeliveryCondition::Failed {
+            delivery: DeliveryId::new(),
+        };
+        schedule.request_notice(condition, fixture::time("2026-02-28T10:00:00Z"));
+    }
+    schedule.commit(&lock, version, budget).unwrap();
+
+    // The complete schedule does not fit in these bytes.
+    let budget = &mut Budget {
+        reads: ReadAllowance::new(SCHEDULE_HEAD_BYTES),
+        ..fixture::budget()
+    };
+    let head = ScheduleHead::read(&mailbox.folder, budget).unwrap();
+    assert_eq!(
+        (head.writer_generation, head.receipt_pages),
+        (u64::MAX, NonZeroU64::MAX)
+    );
 }
 
 #[test]
@@ -403,10 +439,25 @@ fn an_index_with_mail_and_no_schedule_is_kept() {
 
     let error = fixture.open().unwrap_err();
     assert!(matches!(error, MailboxError::ScheduleMissing), "{error}");
+    let root = fixture.root().to_owned();
+    let existing = Mailbox::existing(&root, &mailbox.id, &mut fixture.budget);
+    assert!(
+        matches!(existing, Err(MailboxError::ScheduleMissing)),
+        "{existing:?}"
+    );
     assert_eq!(
         Index::read(&mailbox.folder, &mut fixture.budget).unwrap(),
         index
     );
+
+    // Without mail, the mailbox is only absent.
+    let empty = Index {
+        entries: Vec::new(),
+        ..index
+    };
+    fs::write(mailbox.folder.join(INDEX_FILE), empty.to_bytes().unwrap()).unwrap();
+    let existing = Mailbox::existing(&root, &mailbox.id, &mut fixture.budget);
+    assert!(matches!(existing, Ok(None)), "{existing:?}");
 }
 
 #[test]
@@ -770,8 +821,8 @@ fn a_notice_is_requested_one_time_until_its_condition_ends() {
     let mut schedule = fixture::first_schedule();
     let now = fixture::time("2026-02-28T10:00:00Z");
     let delivery = DeliveryId::new();
-    let failed = NoticeCondition::Failed { delivery };
-    let uncertain = NoticeCondition::Uncertain { delivery };
+    let failed = DeliveryCondition::Failed { delivery };
+    let uncertain = DeliveryCondition::Uncertain { delivery };
     for condition in [failed, uncertain, failed] {
         schedule.request_notice(condition, now);
     }
@@ -779,12 +830,20 @@ fn a_notice_is_requested_one_time_until_its_condition_ends() {
     assert_eq!(
         serde_json::to_value(&schedule.notices).unwrap(),
         json!([
-            { "condition": { "kind": "failed", "delivery": delivery }, "state": "open" },
-            { "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" },
+            {
+                "condition": { "kind": "failed", "delivery": delivery },
+                "since": now,
+                "state": "open",
+            },
+            {
+                "condition": { "kind": "uncertain", "delivery": delivery },
+                "since": now,
+                "state": "open",
+            },
         ])
     );
 
-    schedule.notices[1].state = NoticeState::Sent;
+    fixture::mark_sent(&mut schedule.notices[1]);
     schedule.clear_notice(failed);
     assert_eq!(schedule.notices.len(), 1);
     assert_eq!(schedule.deadlines.notice, None);

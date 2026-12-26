@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use arguments::Arguments;
 pub(crate) use output::load_settings;
 pub(crate) use output::print;
+pub(crate) use output::print_command_error;
 pub(crate) use output::print_error;
 
 use crate::config::Settings;
@@ -31,7 +32,7 @@ use crate::transport;
 use crate::wake;
 
 #[derive(Clone, Copy)]
-enum Command {
+pub(crate) enum Command {
     Send,
     Status,
     Receive,
@@ -68,7 +69,7 @@ impl Command {
         Self::ALL.into_iter().find(|command| command.word() == word)
     }
 
-    const fn word(self) -> &'static str {
+    pub(crate) const fn word(self) -> &'static str {
         match self {
             Self::Send => "send",
             Self::Status => "status",
@@ -95,7 +96,7 @@ impl Command {
             Self::Wake => "Do the due work of a mailbox",
             Self::Timer => "Arm or fire the timer of a mailbox",
             Self::Repair => "Arm the timer of a mailbox after its last wake failed",
-            Self::Restore => "Arm the timers again after a restart",
+            Self::Restore => "Arm each timer that is missing or too late",
             Self::Prompt => "Record a user prompt (record, hold, settle)",
             Self::HookCheck => "Check one tool call before it sends",
             Self::Listen => "Wait for requests to the Claude Courier",
@@ -108,6 +109,8 @@ impl Command {
         let run: fn(Arguments, &Settings) -> ExitCode = match self {
             // Most tool calls need no settings, so the check loads them itself.
             Self::HookCheck => return transport::claude::hook_check::run(arguments),
+            // The children have their own settings, and those of the caller must not reach them.
+            Self::Measure => return measure::run(arguments),
             Self::Send => send::run,
             Self::Status => status::run,
             Self::Receive => remote::run,
@@ -119,7 +122,6 @@ impl Command {
             Self::Prompt => prompt::run,
             Self::Listen => transport::claude::listen::run,
             Self::Review => mailbox::review::run,
-            Self::Measure => measure::run,
         };
         let error = match output::load_settings() {
             Ok(settings) => return run(arguments, &settings),
@@ -139,7 +141,7 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let mut words = arguments.skip(1);
     let first = words.next();
     let word = first.as_deref().and_then(|word| word.to_str());
-    match word {
+    let exit_code = match word {
         Some(HELP_OPTION) => output::print_text(usage()),
         Some(VERSION_OPTION) => {
             output::print_text(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION")))
@@ -151,7 +153,9 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
             },
             |command| command.run(Arguments::new(command.word(), words)),
         ),
-    }
+    };
+    measure::write_count();
+    exit_code
 }
 
 /// The usage without a line end after its last line.

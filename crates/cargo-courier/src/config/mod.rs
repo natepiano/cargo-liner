@@ -50,9 +50,10 @@ use constants::REPEAT_KEYS;
 use constants::REPEAT_WINDOW_SECONDS;
 use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
-use constants::SEND_FILE;
+pub(crate) use constants::SEND_FILE;
 use constants::SESSION_QUIET;
 use constants::SETTINGS_VERSION;
+pub(crate) use constants::SMALLEST_RECEIPT_CHECK;
 use constants::TEMPORARY_EXPIRE_MINUTES;
 use constants::URGENT_SLOTS;
 use constants::URGENT_TOTAL;
@@ -78,7 +79,7 @@ use crate::zone::Zone;
 #[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
-    alert_duty:                  String,
+    pub(crate) alert_duty:       String,
     pub(crate) batch:            Capacity,
     pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.
@@ -87,7 +88,7 @@ pub(crate) struct Settings {
     codex_daemon:                CodexDaemonSettings,
     pub(crate) delivery:         DeliverySettings,
     helper:                      HelperSettings,
-    log:                         LogSettings,
+    pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
     pub(crate) mailbox:          MailboxSettings,
     /// The program that a timer starts.
@@ -139,10 +140,10 @@ struct HelperSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LogSettings {
-    file_bytes: u64,
-    files:      u64,
-    keep:       Duration,
+pub(crate) struct LogSettings {
+    pub(crate) file_bytes: u64,
+    pub(crate) files:      u64,
+    pub(crate) keep:       Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]

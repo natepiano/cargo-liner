@@ -433,3 +433,73 @@ fn shared_proof_reports_the_visible_outer_binding() -> TestResult<()> {
     assert_eq!(local(nested, 2)?["status"], "admitted");
     Ok(())
 }
+
+#[test]
+fn a_rename_that_wraps_a_call_is_admitted_and_applied() -> TestResult<()> {
+    // Rustfmt adds the comma after the last argument when the longer name wraps the call.
+    let durations = (
+        r"fn durations(jobs: Vec<Job>) {
+    jobs.into_iter().map(|job| {
+        duration(job.started.as_ref(), job.completed.as_ref())
+    });
+}
+",
+        r"fn durations(jobs: Vec<Job>) {
+    jobs.into_iter().map(|gql_check_run| {
+        duration(
+            gql_check_run.started.as_ref(),
+            gql_check_run.completed.as_ref(),
+        )
+    });
+}
+",
+        "job",
+        "gql_check_run",
+        2,
+    );
+    let active_config = (
+        r"fn active_config() -> CargoPortConfig {
+    active_config_cell()
+        .read()
+        .map_or_else(|_| CargoPortConfig::default(), |cfg| cfg.clone())
+}
+",
+        r"fn active_config() -> CargoPortConfig {
+    active_config_cell().read().map_or_else(
+        |_| CargoPortConfig::default(),
+        |cargo_port_config| cargo_port_config.clone(),
+    )
+}
+",
+        "cfg",
+        "cargo_port_config",
+        4,
+    );
+    for (source, edited, old, new, line) in [durations, active_config] {
+        assert_eq!(
+            admission(source, edited, old, new, line)?,
+            serde_json::json!({"status":"admitted"})
+        );
+
+        let directory = test_process::private_directory("wrapped-call-");
+        let path = directory.path().join("policy.toml");
+        std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
+        let policy = PolicyInput::from(path);
+        let text = source.lines().nth(line - 1).ok_or("missing rename line")?;
+        let rename = BindingRename {
+            line,
+            text,
+            old,
+            new,
+        };
+        let key = OwnedRename::from(&rename);
+        let proof = BindingProof::read(
+            ComparisonSource::Text(source.to_owned()),
+            ComparisonSource::Text(edited.to_owned()),
+            &[rename],
+            &policy,
+        )?;
+        assert!(matches!(proof.check(&key), BindingOutcome::Applied));
+    }
+    Ok(())
+}

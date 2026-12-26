@@ -5,24 +5,34 @@
 
 mod attempt;
 mod awaited;
+mod batch;
+mod records;
 
 use std::cell::Cell;
-use std::iter;
 use std::time::Duration;
 
 use self::attempt::Attempt;
+pub(crate) use self::attempt::proof_refusal;
+pub(crate) use self::attempt::read_limit_of_submission;
+pub(crate) use self::batch::Mail;
+pub(super) use self::batch::Selection;
 use super::Mailbox;
 use super::MailboxError;
 use super::claim::ClaimError;
 use super::claim::NextAttempt;
 use super::claim::RejectedClaim;
 use super::claim::StoredClaim;
+use super::claim::SubmittingClaim;
+use super::claim::UncertainClaim;
 use super::lock::LockedFile;
 use super::lock::MailboxLock;
+use super::log;
+use super::log::LogCommand;
+use super::log::LogSubject;
 use super::record::RecordError;
+use super::reserve::Reserve;
 use super::schedule::Schedule;
 use super::schedule::Writer;
-use super::settlement;
 use super::settlement::AttemptKind;
 use super::settlement::Books;
 use super::settlement::Terms;
@@ -32,7 +42,7 @@ use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
-use crate::identity::MessageId;
+use crate::identity::Family;
 use crate::identity::Priority;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
@@ -75,6 +85,16 @@ impl RecipientFacts {
             },
         };
         recipient.map(Self::from)
+    }
+
+    /// The facts about a staff member that is not in the staff record. Its mail has no
+    /// conversation, and no hold keeps it.
+    pub(crate) const fn removed() -> Self {
+        Self {
+            hold:        Hold::Active,
+            quiet:       QuietPeriod::None,
+            destination: CurrentDestination::None,
+        }
     }
 }
 
@@ -121,18 +141,13 @@ pub(crate) struct DeliveryContext<'a> {
     pub(crate) now:            Timestamp,
 }
 
-/// The messages of one new claim in arrival order.
-#[derive(Clone, Debug)]
-pub(crate) struct Selection {
-    pub(crate) oldest:   MessageId,
-    pub(crate) later:    Vec<MessageId>,
-    pub(crate) priority: Priority,
-}
-
 /// What a delivery did.
 #[derive(Debug)]
 pub(crate) enum Delivered {
     Confirmed,
+    /// The recipient has the messages. The attempt had too few bytes for the receipts, so the
+    /// recovery of the next pass stores them.
+    ConfirmedOpen,
     /// The recipient can have the messages. A later check looks for the proof.
     Submitted,
     /// The mail waits as before, and no attempt was used.
@@ -180,14 +195,6 @@ impl<E: Into<MailboxError>> From<E> for DeliveryError {
     fn from(error: E) -> Self { Self::Mailbox(error.into()) }
 }
 
-impl Selection {
-    pub(super) fn messages(&self) -> Vec<MessageId> {
-        iter::once(self.oldest)
-            .chain(self.later.iter().copied())
-            .collect()
-    }
-}
-
 impl DeliveryContext<'_> {
     /// Takes a slot. A mailbox is on the waiting list only while it has no slot.
     fn take_slot(
@@ -233,12 +240,7 @@ impl DeliveryContext<'_> {
         quiet: Duration,
         budget: &mut Budget,
     ) -> Result<Books<'b>, MailboxError> {
-        let terms = Terms {
-            settings: self.settings,
-            now: self.now,
-            quiet,
-        };
-        Books::open(self.mailbox, lock, terms, budget)
+        Books::open(self.mailbox, lock, self.terms(quiet), budget)
     }
 
     /// The records for a change that began at the writer generation `generation`.
@@ -254,15 +256,11 @@ impl DeliveryContext<'_> {
         Ok(books)
     }
 
-    /// The claim as its file has it now. A completed delivery has no claim.
-    fn stored_claim(
-        &self,
-        delivery: DeliveryId,
-        budget: &mut Budget,
-    ) -> Result<Option<StoredClaim>, ClaimError> {
-        match StoredClaim::read(self.mailbox, delivery, budget) {
-            Err(ClaimError::Record(_, RecordError::Missing)) => Ok(None),
-            stored => stored.map(Some),
+    const fn terms(&self, quiet: Duration) -> Terms<'_> {
+        Terms {
+            settings: self.settings,
+            now: self.now,
+            quiet,
         }
     }
 
@@ -285,13 +283,9 @@ impl DeliveryContext<'_> {
         if priority == Priority::Urgent {
             return None;
         }
-        let after_prompt = schedule.last_user_prompt.map(|prompt| prompt.plus(quiet));
-        let due = match attempt_kind {
-            AttemptKind::First => schedule.delivery_due(quiet).or(after_prompt),
-            // A retry had its batch interval before the first attempt.
-            AttemptKind::Later => after_prompt,
-        }
-        .unwrap_or(self.now);
+        let due = schedule
+            .routine_due(attempt_kind, quiet)
+            .unwrap_or(self.now);
         (hold != Hold::Active || due > self.now).then_some(due)
     }
 }
@@ -325,42 +319,80 @@ pub(crate) fn check_receipt(
     found
 }
 
-/// Claims the selected messages and submits them one time.
+/// Claims the messages of `mail` and submits them one time. With no such mail it does nothing and
+/// writes no line in the log.
 pub(crate) fn deliver(
     context: &DeliveryContext<'_>,
-    selection: &Selection,
+    mail: Mail,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
-    let Some(slot) = context.take_slot(selection.priority, budget)? else {
-        return Ok(Delivered::SlotBusy);
+    let mut subject = LogSubject::selection(context.mailbox, mail.messages());
+    let Some(delivered) = submit_mail(context, mail, &mut subject, budget).transpose() else {
+        return Ok(Delivered::Postponed);
+    };
+    log::append_delivery(context, LogCommand::Delivery, subject, &delivered);
+    delivered
+}
+
+/// Puts the selected messages in `subject`, or their claim when they have one. It gives `None` when
+/// no mail waits.
+fn submit_mail(
+    context: &DeliveryContext<'_>,
+    mail: Mail,
+    subject: &mut LogSubject,
+    budget: &mut Budget,
+) -> Result<Option<Delivered>, DeliveryError> {
+    let Some(slot) = context.take_slot(mail.priority(), budget)? else {
+        return Ok(Some(Delivered::SlotBusy));
     };
     let recipient = context.recipient(IndexBuild::Allowed, budget)?;
     let quiet = recipient.quiet.into();
-    let attempt = {
+    let (attempt, kept) = {
         let lock = context.mailbox.lock(budget)?;
+        if let Some(refusal) = context.refuse_large_records(1, budget)? {
+            return Ok(Some(Delivered::RouteRefused(refusal)));
+        }
         let mut books = context.books(&lock, quiet, budget)?;
+        let selected = Selection::of(mail, &books.index, recipient.quiet, context.settings);
+        let Some(mut selection) = selected else {
+            return Ok(None);
+        };
+        *subject = LogSubject::selection(context.mailbox, selection.messages.clone());
         let work = (selection.priority, AttemptKind::First);
         if context
             .held_until(&books.schedule, work, recipient.hold, quiet)
             .is_some()
         {
-            return Ok(Delivered::Postponed);
+            return Ok(Some(Delivered::Postponed));
         }
         let CurrentDestination::Known(destination) = recipient.destination else {
-            return Ok(Delivered::RouteRefused(RouteError::NotLive));
+            return Ok(Some(Delivered::RouteRefused(RouteError::NotLive)));
         };
+        let reserve = context.reserve(selection.messages.len(), selection.bytes())?;
+        let left = budget.reads.remaining();
+        let Some(count) = reserve.largest_group(&selection.sizes, left, Reserve::at_claim) else {
+            return Ok(Some(Delivered::RouteRefused(RouteError::ReadsTooLarge {
+                allowance: left,
+                required:  reserve.smallest_group(&selection.sizes).at_claim(),
+            })));
+        };
+        selection.truncate(count);
+        // An error after the claim is stored would leave the claim to the recovery.
+        let kept = reserve.group(&selection.sizes).before_write();
         let generation = books.schedule.writer_generation;
-        let claim = books.claim(selection, destination, budget)?;
+        let claim = books.claim(&selection, destination, budget)?;
         books.commit(budget)?;
-        Attempt {
+        *subject = LogSubject::claimed(context.mailbox, &claim.facts);
+        let attempt = Attempt {
             claim,
             quiet,
             generation,
-        }
+        };
+        (attempt, kept)
     };
-    let delivered = context.submit(attempt, budget);
+    let delivered = context.submit(attempt, kept, subject, budget);
     drop(slot);
-    delivered
+    delivered.map(Some)
 }
 
 /// Submits a rejected claim again when its time came.
@@ -369,10 +401,24 @@ pub(crate) fn retry(
     delivery: DeliveryId,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
+    let mut subject = LogSubject::Claim { delivery };
+    let delivered = submit_again(context, delivery, &mut subject, budget);
+    log::append_delivery(context, LogCommand::Retry, subject, &delivered);
+    delivered
+}
+
+/// Puts the messages of the claim in `subject`.
+fn submit_again(
+    context: &DeliveryContext<'_>,
+    delivery: DeliveryId,
+    subject: &mut LogSubject,
+    budget: &mut Budget,
+) -> Result<Delivered, DeliveryError> {
     let StoredClaim::Rejected(rejected) = StoredClaim::read(context.mailbox, delivery, budget)?
     else {
         return Err(ClaimError::NotReady(delivery).into());
     };
+    *subject = LogSubject::claimed(context.mailbox, &rejected.facts);
     if !matches!(rejected.next_attempt, NextAttempt::At(at) if at <= context.now) {
         return Ok(Delivered::Rejected);
     }
@@ -381,25 +427,51 @@ pub(crate) fn retry(
     };
     let recipient = context.recipient(IndexBuild::Allowed, budget)?;
     let quiet = recipient.quiet.into();
-    let attempt = {
+    let (attempt, kept) = {
         let lock = context.mailbox.lock(budget)?;
-        let books = context.books(&lock, quiet, budget)?;
+        let messages = rejected.facts.messages.len();
+        if let Some(refusal) = context.refuse_large_records(messages, budget)? {
+            let (_, stored) = context.stored_state(&lock, delivery, budget)?;
+            if stored != Some(rejected.clone().into()) {
+                return Err(ClaimError::NotReady(delivery).into());
+            }
+            // The schedule does not fit, so the end of the pass corrects its retry time.
+            let waiting = StoredClaim::from(RejectedClaim {
+                next_attempt: NextAttempt::At(context.terms(quiet).repair_time()),
+                ..rejected
+            });
+            waiting.save(&lock)?;
+            return Ok(Delivered::RouteRefused(refusal));
+        }
+        let mut books = context.books(&lock, quiet, budget)?;
         // Another process can have made this attempt before the lock.
         if StoredClaim::read(context.mailbox, delivery, budget)? != rejected.clone().into() {
             return Err(ClaimError::NotReady(delivery).into());
         }
         let work = (rejected.facts.priority, AttemptKind::Later);
+        let messages = &rejected.facts.messages;
+        let bytes = messages
+            .iter()
+            .filter_map(|id| books.index.find(*id))
+            .map(|entry| entry.bytes)
+            .sum();
+        // The text of a retry stays the same, so its group does not become smaller.
+        let reserve = context.reserve(messages.len(), bytes)?;
+        let required = reserve.at_claim();
+        let left = budget.reads.remaining();
         let postponed =
             if let Some(due) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
                 Err((due, Delivered::Postponed))
             } else {
-                match recipient.destination {
-                    CurrentDestination::Known(destination) => Ok(destination),
-                    CurrentDestination::None => {
-                        let refused = Delivered::RouteRefused(RouteError::NotLive);
-                        Err((books.repair_time(), refused))
-                    },
-                }
+                let refused = match recipient.destination {
+                    CurrentDestination::Known(destination) if required <= left => Ok(destination),
+                    CurrentDestination::Known(_) => Err(RouteError::ReadsTooLarge {
+                        allowance: left,
+                        required,
+                    }),
+                    CurrentDestination::None => Err(RouteError::NotLive),
+                };
+                refused.map_err(|refusal| (books.repair_time(), Delivered::RouteRefused(refusal)))
             };
         let destination = match postponed {
             Ok(destination) => destination,
@@ -414,15 +486,31 @@ pub(crate) fn retry(
         };
         let claim = rejected.retry(destination, Writer::current(budget)?);
         books.save(claim.clone())?;
-        Attempt {
+        let attempt = Attempt {
             claim,
             quiet,
             generation: books.schedule.writer_generation,
-        }
+        };
+        (attempt, reserve.before_write())
     };
-    let delivered = context.submit(attempt, budget);
+    let delivered = context.submit(attempt, kept, subject, budget);
     drop(slot);
     delivered
+}
+
+/// The agent family of the route that the submission `delivery` used.
+pub(crate) fn submitted_family(
+    mailbox: &Mailbox,
+    delivery: DeliveryId,
+    budget: &mut Budget,
+) -> Result<Family, DeliveryError> {
+    match StoredClaim::read(mailbox, delivery, budget)? {
+        StoredClaim::Submitting(SubmittingClaim { sent, .. })
+        | StoredClaim::Uncertain(UncertainClaim { sent, .. }) => Ok(sent.family()),
+        StoredClaim::Prepared(_) | StoredClaim::Rejected(_) | StoredClaim::Confirmed(_) => {
+            Err(ClaimError::NotReady(delivery).into())
+        },
+    }
 }
 
 /// Looks one time for the proof of a submission. It never submits.
@@ -430,32 +518,8 @@ pub(crate) fn check(
     context: &DeliveryContext<'_>,
     delivery: DeliveryId,
 ) -> Result<Delivered, DeliveryError> {
-    let budget = &mut settlement::budget(context.settings);
-    // A transfer after this read refuses the change of the claim.
-    let generation = Schedule::read(&context.mailbox.folder, budget)?.writer_generation;
-    let claim = StoredClaim::read(context.mailbox, delivery, budget)?;
-    context.check_claim(claim, generation, budget)
-}
-
-/// What a stored claim says about its delivery. A confirmed claim ends here, and a claim that does
-/// not exist ended before.
-fn answer(
-    mut books: Books<'_>,
-    stored: Option<StoredClaim>,
-    budget: &mut Budget,
-) -> Result<Delivered, DeliveryError> {
-    Ok(match stored {
-        None => Delivered::Confirmed,
-        Some(StoredClaim::Confirmed(claim)) => {
-            books.complete(claim.facts, budget)?;
-            books.commit(budget)?;
-            Delivered::Confirmed
-        },
-        Some(StoredClaim::Submitting(_)) => Delivered::Submitted,
-        Some(StoredClaim::Uncertain(_)) => Delivered::Uncertain,
-        Some(StoredClaim::Rejected(_)) => Delivered::Rejected,
-        Some(StoredClaim::Prepared(claim)) => {
-            return Err(ClaimError::NotReady(claim.facts.delivery).into());
-        },
-    })
+    let mut subject = LogSubject::Claim { delivery };
+    let delivered = context.check_stored(delivery, &mut subject);
+    log::append_delivery(context, LogCommand::Check, subject, &delivered);
+    delivered
 }

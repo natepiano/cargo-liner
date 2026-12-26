@@ -13,6 +13,7 @@ use super::endpoint::Endpoint;
 use super::endpoint::EndpointError;
 use super::frame::Sender;
 use super::live_session;
+use super::live_session::LargestSearch;
 use super::live_session::SessionError;
 use super::peer::PeerError;
 use super::receipt;
@@ -39,6 +40,7 @@ use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 use crate::transport::RejectionReason;
 use crate::transport::RouteError;
+use crate::transport::SessionRecords;
 use crate::transport::StopReason;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
@@ -46,16 +48,17 @@ use crate::transport::Transport;
 
 /// The route through the Courier, the Claude session that holds the duty `claude-delivery`.
 pub(in crate::transport) struct ClaudeTransport<'settings> {
-    settings:    &'settings Settings,
+    settings:       &'settings Settings,
     /// The folder of the sockets.
-    run_root:    PathBuf,
-    send_limit:  SendLimit,
+    run_root:       PathBuf,
+    send_limit:     SendLimit,
     /// The folder of the Claude session records.
-    sessions:    PathBuf,
+    sessions:       PathBuf,
+    largest_search: LargestSearch,
     /// The staff record.
-    staff:       PathBuf,
+    staff:          PathBuf,
     /// The folder with the transcripts of each project.
-    transcripts: PathBuf,
+    transcripts:    PathBuf,
 }
 
 impl<'settings> ClaudeTransport<'settings> {
@@ -65,6 +68,7 @@ impl<'settings> ClaudeTransport<'settings> {
             run_root: constants::run_root()?,
             send_limit: SendLimit::new(&constants::state_root()?),
             sessions: constants::session_records()?,
+            largest_search: LargestSearch::default(),
             staff: constants::staff_record()?,
             transcripts: constants::transcripts()?,
         })
@@ -96,7 +100,7 @@ impl<'settings> ClaudeTransport<'settings> {
         &self,
         route: &ClaudeRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> Result<SubmitResult, RejectionReason> {
         let endpoint =
@@ -123,7 +127,8 @@ impl<'settings> ClaudeTransport<'settings> {
         let delivery = ApprovedDelivery::receive(&mut request, &submission.text, budget)
             .map_err(no_request)?;
 
-        let recipient = live_session::find(&self.sessions, recipient_id, budget)?;
+        let recipient =
+            live_session::find(&self.sessions, recipient_id, &self.largest_search, budget)?;
         // The duty can move to another Courier while the request waits.
         if self.courier(budget).map_err(nothing_written)? != route.courier {
             return Err(nothing_written(EndpointError::OtherCourier));
@@ -154,7 +159,7 @@ impl Transport for ClaudeTransport<'_> {
             return Err(RouteError::NoCourier);
         }
         Endpoint::require_usable(&self.run_root, &courier.session, budget)?;
-        live_session::find(&self.sessions, &session.0, budget)?;
+        live_session::find(&self.sessions, &session.0, &self.largest_search, budget)?;
         let cursor = receipt::transcript_end(&self.transcripts, &session.0, budget)?;
         Ok(ProvenRoute::Claude(ClaudeRoute {
             session,
@@ -167,7 +172,7 @@ impl Transport for ClaudeTransport<'_> {
         &self,
         route: &ProvenRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> SubmitResult {
         let ProvenRoute::Claude(route) = route else {
@@ -191,6 +196,8 @@ impl Transport for ClaudeTransport<'_> {
         } = route;
         receipt::check(cursor, &session.0, &submission.text, budget)
     }
+
+    fn take_session_records(&self) -> SessionRecords { self.largest_search.take() }
 }
 
 /// The facts that `ClaudeTransport::prove` found.
@@ -328,6 +335,7 @@ mod tests {
     use super::Destination;
     use super::Duty;
     use super::Endpoint;
+    use super::LargestSearch;
     use super::NativeId;
     use super::Pair;
     use super::Place;
@@ -337,6 +345,7 @@ mod tests {
     use super::RejectionReason;
     use super::RouteError;
     use super::SendLimit;
+    use super::SessionRecords;
     use super::Settings;
     use super::SubmitResult;
     use super::Timestamp;
@@ -573,12 +582,13 @@ mod tests {
 
         fn transport(&self) -> ClaudeTransport<'_> {
             ClaudeTransport {
-                settings:    &self.settings,
-                run_root:    self.run_root(),
-                send_limit:  self.send_limit(),
-                sessions:    self.path(SESSIONS),
-                staff:       self.path(STAFF),
-                transcripts: self.path(TRANSCRIPTS),
+                settings:       &self.settings,
+                run_root:       self.run_root(),
+                send_limit:     self.send_limit(),
+                sessions:       self.path(SESSIONS),
+                largest_search: LargestSearch::default(),
+                staff:          self.path(STAFF),
+                transcripts:    self.path(TRANSCRIPTS),
             }
         }
 
@@ -649,12 +659,25 @@ mod tests {
             answer: PreWrite,
             act: impl FnOnce(&Courier<'_>),
         ) -> SubmitResult {
+            self.submit_with_records(text, answer, act).0
+        }
+
+        /// Submits `text` and also gives the size of the session records in the searches of the
+        /// submission. Another transport proves the route.
+        fn submit_with_records(
+            &self,
+            text: &str,
+            answer: PreWrite,
+            act: impl FnOnce(&Courier<'_>),
+        ) -> (SubmitResult, SessionRecords) {
             let route = self.route();
             let submission = fixture::submission(text);
             let result = thread::scope(|scope| {
                 let sender = scope.spawn(|| {
-                    self.transport()
-                        .submit(&route, &submission, &|| answer, &mut tests::ample())
+                    let transport = self.transport();
+                    let result =
+                        transport.submit(&route, &submission, &|_| answer, &mut tests::ample());
+                    (result, transport.take_session_records())
                 });
                 act(&Courier::wake(self));
                 sender.join().unwrap()
@@ -955,7 +978,7 @@ mod tests {
         let result = fixture.transport().submit(
             &route,
             &submission,
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_later(&result, start);
@@ -1100,7 +1123,7 @@ mod tests {
         let result = transport.submit(
             &route,
             &fixture::submission(TEXT),
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_nothing_written(&result);
@@ -1167,7 +1190,7 @@ mod tests {
         let result = fixture.transport().submit(
             &route,
             &submission,
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_nothing_written(&result);
@@ -1265,11 +1288,17 @@ mod tests {
     fn session_records_above_the_byte_limit_stop_the_submission_and_the_route() {
         let fixture = Fixture::new();
         // The records are too large only after the proof of the route.
-        let result = fixture.submit(PreWrite::Proceed, |courier| {
+        let (result, records) = fixture.submit_with_records(TEXT, PreWrite::Proceed, |courier| {
             courier.approve();
             fixture.write_large_records();
             assert_eq!(courier.deliver(&frame_of(TEXT)), b"");
         });
+        assert_eq!(
+            records,
+            SessionRecords::AboveLimit {
+                limit: MAX_SEARCH_BYTES,
+            }
+        );
         assert!(
             matches!(
                 result,

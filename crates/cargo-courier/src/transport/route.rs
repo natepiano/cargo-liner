@@ -19,6 +19,23 @@ use crate::identity::NativeId;
 use crate::identity::StaffId;
 use crate::message::BoundRecipient;
 
+/// The size of the session records in the largest search of a delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionRecords {
+    /// No search was complete, so nothing is known about the size.
+    NotSearched,
+    Small,
+    /// Each delivery still works, but few more sessions can start.
+    NearLimit {
+        bytes: u64,
+        limit: u64,
+    },
+    /// No message can go to an agent of the family. The search stopped, so the size is not known.
+    AboveLimit {
+        limit: u64,
+    },
+}
+
 /// The route to the conversations of one agent family.
 pub(crate) trait Transport {
     /// Proves the route to the recipient and saves the receipt cursor. Writes nothing to the
@@ -30,26 +47,30 @@ pub(crate) trait Transport {
     ) -> Result<ProvenRoute, RouteError>;
 
     /// Submits the exact text one time on the proven route. Calls `before_write` one time at most,
-    /// immediately before the first byte to the recipient. A route that takes no message now gives
-    /// `SubmitResult::Later` without this call.
+    /// immediately before the first byte to the recipient, and gives it `budget`. A route that
+    /// takes no message now gives `SubmitResult::Later` without this call.
     fn submit(
         &self,
         route: &ProvenRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> SubmitResult;
 
     /// Checks the original submission only. Reads from the saved cursor, and never moves it after
     /// the record that confirms the submission. The caller stores the route for the next check.
-    /// The cursor can move after the proof of `ReceiptCheck::Queued`, so a later check can give
-    /// `ReceiptCheck::NotFound`, and the caller keeps this fact.
+    /// The cursor can move after the proof of `ReceiptCheck::Queued` or
+    /// `ReceiptCheck::QueuedThenStopped`, so a later check can give `ReceiptCheck::NotFound`, and
+    /// the caller keeps this fact.
     fn check(
         &self,
         route: &mut ProvenRoute,
         submission: &Submission,
         budget: &mut Budget,
     ) -> ReceiptCheck;
+
+    /// Takes the size of the session records in the largest search since the last call.
+    fn take_session_records(&self) -> SessionRecords { SessionRecords::NotSearched }
 }
 
 /// The conversation that a delivery is for.
@@ -194,7 +215,7 @@ mod tests {
         ));
         let mut route = ProvenRoute::Codex(CodexRoute { native_id });
         assert!(matches!(
-            CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
+            CodexTransport.submit(&route, &submission, &|_| PreWrite::Proceed, &mut budget),
             SubmitResult::Rejected(RejectionReason::NotBuilt)
         ));
         assert_eq!(

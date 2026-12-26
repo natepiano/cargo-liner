@@ -1,6 +1,7 @@
 //! One machine on this host. It has its own folder for settings, staff record, programs and state.
 
 use std::fs;
+use std::fs::File;
 use std::io;
 use std::io::Seek;
 use std::io::Write;
@@ -10,11 +11,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Output;
-
-use tempfile::Builder;
-use tempfile::TempDir;
-
-use super::folder;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 
 /// The mailbox of builder.
 pub(crate) const BUILDER: &str = "staff-s00000000001";
@@ -26,8 +24,17 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
-/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit.
-const KNOWS_EACH_UNIT: &str = "case \"$*\" in *' show '*) echo LoadState=loaded; exit 0;; esac\n";
+/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit, but no
+/// repair wake.
+const KNOWS_EACH_WAKE: &str = "\
+case \"$*\" in *' show '*)
+for word; do case \"$word\" in *.service|*.timer)
+state=loaded
+case \"$word\" in *-repair-wake-*) state=not-found;; esac
+echo \"Id=$word\"; echo LoadState=$state; echo;;
+esac; done
+exit 0;; esac
+";
 
 /// The staff record that both machines have. Two members have the name twin, and courier delivers
 /// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
@@ -60,20 +67,29 @@ const RECORD: &str = r#"{ "schema": 2, "rows": [
       "paused": { "since": "" } }
 ] }"#;
 
+/// The number of input files that `Machine::run` made. It gives each file its own name, because
+/// several threads can run a program at one time.
+static INPUT_FILES: AtomicUsize = AtomicUsize::new(0);
+
+/// The two empty folders of a machine. The caller makes them and removes them.
+pub(crate) struct Folders {
+    /// The folder with each file of the machine.
+    pub(crate) root:    PathBuf,
+    /// The folder of the sockets. Its path leaves room for the path of a socket.
+    pub(crate) runtime: PathBuf,
+}
+
 pub(crate) struct Machine {
     program: PathBuf,
-    /// The folder of the sockets. Its path leaves room for the path of a socket.
-    runtime: TempDir,
-    folder:  TempDir,
+    folders: Folders,
 }
 
 impl Machine {
     /// The machine with the alias `alias`, which runs the executable `program`.
-    pub(crate) fn new(alias: &str, program: &str) -> io::Result<Self> {
+    pub(crate) fn new(alias: &str, program: &Path, folders: Folders) -> io::Result<Self> {
         let machine = Self {
-            program: program.into(),
-            runtime: Builder::new().tempdir_in("/tmp")?,
-            folder:  folder::in_memory()?,
+            program: program.to_owned(),
+            folders,
         };
         let host = rustix::system::uname()
             .nodename()
@@ -110,46 +126,21 @@ impl Machine {
         Ok(machine)
     }
 
-    fn add_program(&self, name: &str, script: &str) -> io::Result<()> {
+    pub(super) fn add_program(&self, name: &str, script: &str) -> io::Result<()> {
         let path = self.programs().join(name);
         fs::write(&path, format!("#!/bin/sh\n{script}"))?;
         fs::set_permissions(path, PermissionsExt::from_mode(0o700))
     }
 
-    /// Puts a program in the place of `name` that records its words and then runs `script`. A
-    /// question about a unit does not run the `script` of `systemctl`.
-    pub(crate) fn add_recorder(&self, name: &str, script: &str) -> io::Result<()> {
-        let log = self.log(name);
-        self.add_program(
-            name,
-            &format!(
-                "printf '%s\\n' \"$*\" >> '{}'\n{}",
-                log.display(),
-                answers(name, script)
-            ),
-        )
-    }
-
-    /// The file with the words of each call of the recorder `name`.
-    pub(crate) fn log(&self, name: &str) -> PathBuf { self.path(&format!("{name}.log")) }
-
-    /// The words of each call of the recorder `name`, with one line for each call.
-    pub(crate) fn calls(&self, name: &str) -> io::Result<String> {
-        match fs::read_to_string(self.log(name)) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            calls => calls,
-        }
-    }
-
     /// The folder with each file of the machine.
-    pub(crate) fn root(&self) -> &Path { self.folder.path() }
+    pub(crate) fn root(&self) -> &Path { &self.folders.root }
 
     fn path(&self, name: &str) -> PathBuf { self.root().join(name) }
 
     fn programs(&self) -> PathBuf { self.path("bin") }
 
     /// The folder of the sockets, outside the folder of the state.
-    pub(crate) fn runtime(&self) -> &Path { self.runtime.path() }
+    pub(crate) fn runtime(&self) -> &Path { &self.folders.runtime }
 
     /// The folder of the settings files.
     pub(crate) fn settings(&self) -> PathBuf { self.path("config") }
@@ -172,7 +163,12 @@ impl Machine {
 
     /// The program with `words` on this machine, before its start.
     pub(crate) fn command(&self, words: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
+        self.command_through(&self.program, words)
+    }
+
+    /// The same through the executable `program`.
+    pub(crate) fn command_through(&self, program: &Path, words: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(words)
             .current_dir(self.root())
@@ -183,8 +179,11 @@ impl Machine {
 
     /// Runs the program on this machine to its end.
     pub(crate) fn run(&self, words: &[&str], input: &[u8]) -> io::Result<Output> {
-        // The file has no name, so the folders of the machine do not change.
-        let mut file = tempfile::tempfile()?;
+        // The file loses its name at once, so the folders of the machine do not change.
+        let number = INPUT_FILES.fetch_add(1, Ordering::Relaxed);
+        let path = self.runtime().join(format!("input-{number}"));
+        let mut file = File::create_new(&path)?;
+        fs::remove_file(path)?;
         file.write_all(input)?;
         file.rewind()?;
         self.command(words).stdin(file).output()
@@ -205,9 +204,9 @@ impl Machine {
 }
 
 /// The lines of the program `name` that runs `script`.
-fn answers(name: &str, script: &str) -> String {
+pub(super) fn answers(name: &str, script: &str) -> String {
     let answer = if name == SYSTEMCTL {
-        KNOWS_EACH_UNIT
+        KNOWS_EACH_WAKE
     } else {
         ""
     };

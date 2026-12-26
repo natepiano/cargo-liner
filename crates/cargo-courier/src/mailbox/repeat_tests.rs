@@ -4,26 +4,39 @@ use std::array;
 use std::fs;
 use std::fs::Permissions;
 use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::time::Duration;
 
 use super::constants::REPEAT_COPIES;
 use super::constants::REPEAT_ENTRY_BYTES;
 use super::constants::REPEAT_FILE;
 use super::constants::REPEAT_TEXTS;
+use super::delivery::Delivered;
+use super::delivery::Mail;
+use super::delivery_tests;
+use super::delivery_tests::Scene;
+use super::delivery_tests::ScriptedTransport;
+use super::delivery_tests::WRITTEN;
+use super::delivery_tests::WriterState;
 use super::fixture;
 use super::fixture::Fixture;
 use super::lock::MailboxLock;
+use super::receipts::ReceiptResult;
+use super::recovery_tests;
 use super::repeat;
 use super::repeat::RepeatDecision;
+use super::schedule::DeliveryNoticeState;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::Checksum;
+use crate::identity::Priority;
 use crate::message::Protection;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::transport::ReceiptCheck;
 
 fn start() -> Timestamp { fixture::time("2026-02-28T10:00:00Z") }
 
@@ -235,6 +248,120 @@ fn a_message_that_is_taken_back_is_no_copy_of_any_text() {
     let entries = record["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["count"], 1);
+}
+
+/// Stores two messages with one text, as two sends do.
+fn add_copies(scene: &Scene) -> [StoredMessage; 2] {
+    let arrival = delivery_tests::arrival();
+    array::from_fn(|_| {
+        let message = scene.add_new("text", arrival);
+        assert_eq!(send(scene, &message, arrival), RepeatDecision::Pass);
+        message
+    })
+}
+
+/// Counts `message` in the mailbox of `scene`.
+fn send(scene: &Scene, message: &StoredMessage, now: Timestamp) -> RepeatDecision {
+    let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
+    count(&lock, message, now, &scene.settings)
+}
+
+/// The IDs that count as copies of each text.
+fn copies(scene: &Scene) -> Vec<Vec<String>> {
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    let entries = record["entries"].as_array().unwrap();
+    entries
+        .iter()
+        .map(|entry| {
+            let copies = entry["copies"].as_array().unwrap();
+            assert_eq!(entry["count"], copies.len());
+            copies
+                .iter()
+                .map(|copy| copy["id"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn a_text_whose_messages_are_all_lost_has_no_copy() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    for message in add_copies(&scene) {
+        fs::remove_file(scene.body_file(message.id)).unwrap();
+    }
+    let transport = ScriptedTransport::new();
+    let now = delivery_tests::due();
+    let delivered = scene.deliver_in_attempt(&transport, &Mail::Oldest(Priority::Routine), now);
+    assert!(matches!(delivered, Ok(Delivered::Lost)), "{delivered:?}");
+    assert_eq!(copies(&scene).first(), None);
+    for decision in [
+        RepeatDecision::Pass,
+        RepeatDecision::Pass,
+        RepeatDecision::Hold { copy: 3 },
+    ] {
+        assert_eq!(send(&scene, &fixture::message("text"), now), decision);
+    }
+}
+
+#[test]
+fn a_lost_message_takes_only_itself_out_of_the_copies() {
+    // A process can stop after the change of the record and before the end of the message.
+    for writer in [WriterState::Running, WriterState::Stopped] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let [lost, other] = add_copies(&scene);
+        fs::remove_file(scene.body_file(lost.id)).unwrap();
+        let now = delivery_tests::due();
+        if writer == WriterState::Stopped {
+            scene.claim(&lost, now);
+            {
+                let budget = &mut fixture::budget();
+                let lock = scene.mailbox.lock(budget).unwrap();
+                repeat::take_back_all(&lock, &[lost.id], budget);
+            }
+            recovery_tests::stop_writers(&scene);
+            recovery_tests::recover(&scene, now, 1).unwrap();
+        }
+        let transport = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed]);
+        let mail = Mail::Oldest(Priority::Routine);
+        let delivered = scene.deliver_in_attempt(&transport, &mail, now);
+        assert!(
+            matches!(delivered, Ok(Delivered::Confirmed)),
+            "{delivered:?}"
+        );
+        scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Open);
+        assert_eq!(copies(&scene), [[other.id.to_string()]]);
+    }
+}
+
+/// Puts a folder in the place of the file.
+fn replace_with_folder(file: &Path) {
+    fs::remove_file(file).unwrap();
+    fs::create_dir(file).unwrap();
+}
+
+#[test]
+fn an_unreadable_record_does_not_stop_the_messages_beside_a_lost_one() {
+    // A folder counts as an empty record. A file with no access gives an error.
+    let changes: [fn(&Path); 2] = [replace_with_folder, fixture::make_unreadable];
+    for change in changes {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let [lost, other] = add_copies(&scene);
+        fs::remove_file(scene.body_file(lost.id)).unwrap();
+        change(&scene.mailbox.folder.join(REPEAT_FILE));
+        let transport = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed]);
+        let mail = Mail::Oldest(Priority::Routine);
+        let delivered = scene.deliver_in_attempt(&transport, &mail, delivery_tests::due());
+        assert!(
+            matches!(delivered, Ok(Delivered::Confirmed)),
+            "{delivered:?}"
+        );
+        assert_eq!(transport.count(), 1);
+        assert_eq!(scene.receipt(other.id), Some(ReceiptResult::Confirmed));
+        scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Open);
+    }
 }
 
 #[test]
