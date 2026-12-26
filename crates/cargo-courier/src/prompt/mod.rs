@@ -7,6 +7,7 @@ mod record;
 use std::ffi::OsStr;
 use std::process::ExitCode;
 
+pub(crate) use codex::settle_pass;
 pub(crate) use constants::AT;
 use constants::HOLD;
 use constants::HOLD_COMMAND;

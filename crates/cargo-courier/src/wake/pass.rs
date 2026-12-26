@@ -82,6 +82,7 @@ use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::Terms;
 use crate::message::Hold;
 use crate::message::Timestamp;
+use crate::prompt;
 use crate::routing;
 use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
@@ -256,6 +257,11 @@ impl Pass<'_> {
             let budget = &mut attempt_budget(self.settings);
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
             return Ok(());
+        }
+        if !matches!(self.route, PassRoute::OfClaims)
+            && let Err(error) = prompt::settle_pass(self.mailbox, self.terms(recipient))
+        {
+            cli::print_command_error(WAKE_COMMAND, error);
         }
         let (mut due, claims_before) =
             self.due_work(recipient, &mut attempt_budget(self.settings))?;

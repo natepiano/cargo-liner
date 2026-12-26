@@ -20,6 +20,7 @@ use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::Priority;
 use crate::mailbox;
 use crate::mailbox::MailboxError;
@@ -189,7 +190,11 @@ impl DirectDelivery<'_> {
                     later_checks
                 },
             };
-            Ok(unproven_report(&progress, later_checks))
+            Ok(unproven_report(
+                destination.family(),
+                &progress,
+                later_checks,
+            ))
         })
     }
 
@@ -319,7 +324,7 @@ impl DirectDelivery<'_> {
 }
 
 /// The result of a message whose arrival has no proof at the end of the command.
-fn unproven_report(progress: &Progress, later_checks: LaterChecks) -> Report {
+fn unproven_report(family: Family, progress: &Progress, later_checks: LaterChecks) -> Report {
     let later = match later_checks {
         LaterChecks::Follow => "a later check sends a notice if it finds no proof",
         LaterChecks::Possible => "a later check can send a notice if it finds no proof",
@@ -328,8 +333,14 @@ fn unproven_report(progress: &Progress, later_checks: LaterChecks) -> Report {
     match progress {
         Progress::Submitted => Report::new(
             Outcome::Sent,
-            "the input queue of the session has the message; the session can end before it reads it"
-                .to_owned(),
+            match family {
+                Family::Claude => {
+                    "the input queue of the session has the message; the session can \
+                                   end before it reads it"
+                },
+                Family::Codex => "the Codex queue of the conversation has the message and keeps it",
+            }
+            .to_owned(),
         )
         .with_state(DeliveryState::Submitted)
         .with_action(format!(
@@ -649,7 +660,6 @@ mod tests {
     fn a_check_that_cannot_give_an_answer_is_the_last_one() {
         let scene = Scene::new();
         for reason in [
-            StopReason::NotBuilt,
             StopReason::Replaced,
             StopReason::Truncated,
             StopReason::PositionLost,
@@ -672,7 +682,7 @@ mod tests {
         let scene = Scene::new();
         let transport = ScriptedTransport::with(
             &[SubmitResult::Submitted],
-            &[ReceiptCheck::Stopped(StopReason::NotBuilt)],
+            &[ReceiptCheck::Stopped(StopReason::Unreadable)],
         );
         let result = scene.deliver(&transport, || Ok(conversation("a")), budget(100));
         assert_eq!(result.unwrap(), SUBMITTED);

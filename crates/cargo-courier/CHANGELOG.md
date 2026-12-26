@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add `prompt hold` and `prompt settle` so a proven Codex queue turn does not delay routine mail.
+- Check the owner of a Codex thread and confirm delivery from its completed user input.
+- Show the current result after `review --action retry` in `status` and repeated `send --id` commands.
 - Refuse `review --action retry` while the mailbox is stopped.
 - After a rejection, `send` reports a saved message. The mailbox tries again or waits for the owner to decide with `review`.
 - Refuse a message ID in `moved/` for direct mail too.

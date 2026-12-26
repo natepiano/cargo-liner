@@ -5,7 +5,9 @@ use std::path::PathBuf;
 use super::client::Client;
 use super::constants::CONNECT_BYTES;
 use super::constants::PROOF_BYTES;
+use super::constants::RECHECK_BYTES;
 use super::constants::REPLY_BYTES;
+use super::receipt;
 use super::route;
 use super::route::CodexRoute;
 use super::route::CodexThread;
@@ -15,6 +17,7 @@ use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
 use crate::routing;
+use crate::routing::CurrentAccount;
 use crate::routing::Duty;
 use crate::transport;
 use crate::transport::ConversationOwner;
@@ -25,7 +28,6 @@ use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 use crate::transport::RejectionReason;
 use crate::transport::RouteError;
-use crate::transport::StopReason;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
 use crate::transport::Transport;
@@ -45,7 +47,8 @@ impl<'settings> CodexTransport<'settings> {
         })
     }
 
-    /// Checks again what can change after the proof. It does not look for the owner again.
+    /// Checks the duty, account and processes again. A standalone client must still write the
+    /// same history file.
     fn require_unchanged(&self, route: &CodexRoute, budget: &mut Budget) -> Result<(), RouteError> {
         let courier =
             transport::local_holder(Duty::CodexDelivery, &self.staff, self.settings, budget)?;
@@ -55,7 +58,8 @@ impl<'settings> CodexTransport<'settings> {
         if routing::account_home(&route.staff_id, &self.staff, budget)? != route.home {
             return Err(RouteError::NoServer);
         }
-        route.require_alive(budget)
+        let timeout = self.settings.codex_daemon.queue_timeout;
+        budget.with_part(RECHECK_BYTES, timeout, |part| route.require_alive(part))
     }
 
     fn deliver(
@@ -90,16 +94,23 @@ impl Transport for CodexTransport<'_> {
         budget: &mut Budget,
     ) -> Result<ProvenRoute, RouteError> {
         let thread = CodexThread::try_from(recipient.native_id.clone())?;
-        // Only the staff record names the account of a conversation.
-        let ConversationOwner::Staff { staff_id } = &recipient.owner else {
-            return Err(RouteError::UnknownAccount);
+        let (staff_id, home) = match &recipient.owner {
+            ConversationOwner::Staff { staff_id } => (
+                staff_id.clone(),
+                routing::account_home(staff_id, &self.staff, budget)?,
+            ),
+            ConversationOwner::Unlisted => {
+                match routing::current_account(&recipient.native_id, &self.staff, budget)? {
+                    CurrentAccount::Known { staff_id, home } => (staff_id, home),
+                    CurrentAccount::None => return Err(RouteError::UnknownAccount),
+                }
+            },
         };
         let courier =
             transport::local_holder(Duty::CodexDelivery, &self.staff, self.settings, budget)?;
-        let home = routing::account_home(staff_id, &self.staff, budget)?;
         let is_whole_part = budget.reads.remaining() >= PROOF_BYTES;
         let time_limit = self.settings.codex_daemon.request_timeout;
-        let (server, owner) = budget
+        let (cursor, server, owner) = budget
             .with_part(PROOF_BYTES, time_limit, |part| {
                 route::find_owner(&thread, &home, part)
             })
@@ -111,11 +122,12 @@ impl Transport for CodexTransport<'_> {
             })?;
         Ok(ProvenRoute::Codex(CodexRoute {
             thread,
-            staff_id: staff_id.clone(),
+            staff_id,
             home,
             server,
             owner,
             courier,
+            cursor,
         }))
     }
 
@@ -133,8 +145,13 @@ impl Transport for CodexTransport<'_> {
             .unwrap_or_else(|error| SubmitResult::Rejected(transport::nothing_written(error)))
     }
 
-    fn check(&self, _: &mut ProvenRoute, _: &ExpectedText, _: &mut Budget) -> ReceiptCheck {
-        ReceiptCheck::Stopped(StopReason::NotBuilt)
+    fn check(
+        &self,
+        route: &mut ProvenRoute,
+        expected: &ExpectedText,
+        budget: &mut Budget,
+    ) -> ReceiptCheck {
+        receipt::check(route, expected, budget)
     }
 }
 
@@ -160,30 +177,37 @@ mod tests {
     use super::CodexThread;
     use super::CodexTransport;
     use super::Duty;
-    use super::ExpectedText;
     use super::PreWrite;
     use super::ProvenRoute;
-    use super::ReceiptCheck;
     use super::RouteError;
     use super::Settings;
-    use super::StopReason;
     use super::Submission;
     use super::SubmitResult;
     use super::Transport;
     use super::transport;
+    use crate::bounded::file_tail;
+    #[cfg(target_os = "linux")]
+    use crate::bounded::fixture as bounded_fixture;
     use crate::budget::tests;
     use crate::identity::StaffId;
     use crate::process::ProcessIdentity;
+    #[cfg(target_os = "linux")]
+    use crate::process::RECORD_BYTES;
     use crate::shared_fixture;
     use crate::shared_fixture::SERVER;
+    #[cfg(target_os = "linux")]
+    use crate::transport::codex::client_process;
     use crate::transport::codex::constants::CONTROL_SOCKET;
     use crate::transport::codex::constants::INITIALIZE;
     use crate::transport::codex::constants::INITIALIZED;
     use crate::transport::codex::constants::QUEUE_ADD;
+    #[cfg(target_os = "linux")]
+    use crate::transport::codex::constants::RECHECK_BYTES;
     use crate::transport::codex::constants::TEXT_FRAME;
     use crate::transport::codex::fixture;
     use crate::transport::codex::fixture::ACCEPTED;
     use crate::transport::codex::fixture::THREAD;
+    use crate::transport::codex::history;
     use crate::transport::codex::route::ThreadOwner;
 
     /// The configuration folder of the account in the folder of the user.
@@ -212,6 +236,7 @@ mod tests {
                 settings: shared_fixture::settings(folder.path()),
                 folder,
             };
+            fixture::write_history(&fixture.home());
             fixture.write_staff(&json!({}), &json!({}));
             fixture
         }
@@ -260,7 +285,9 @@ mod tests {
                 transport.settings,
                 budget,
             );
+            let path = history::history_file(&self.home(), THREAD, budget).unwrap();
             CodexRoute {
+                cursor:   file_tail::cursor_at_end(&path, budget).unwrap(),
                 thread:   CodexThread(THREAD.to_owned()),
                 staff_id: StaffId::try_from(MEMBER).unwrap(),
                 home:     self.home(),
@@ -326,6 +353,25 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_client_with_an_open_history_fits_the_recheck_budget() {
+        let fixture = Fixture::new();
+        let home = fixture.home();
+        let file = history::history_file(&home, THREAD, &tests::ample()).unwrap();
+        let writer = fs::OpenOptions::new().append(true).open(file).unwrap();
+        let mut route = fixture.route();
+        let client = route.server.clone();
+        route.owner = ThreadOwner::Standalone { client };
+        let mut recheck = bounded_fixture::budget(RECHECK_BYTES);
+        route.require_alive(&mut recheck).unwrap();
+        let mut budget = tests::ample();
+        client_process::require_thread(&route.server, &route.cursor, &home, &mut budget).unwrap();
+        // The server start and the first client start have their own shares.
+        assert!(budget.reads.used() <= RECHECK_BYTES - 2 * RECORD_BYTES as u64);
+        drop(writer);
+    }
+
     #[test]
     fn a_change_after_the_proof_stops_the_submission_before_its_request() {
         let fixture = Fixture::new();
@@ -367,17 +413,6 @@ mod tests {
             fixture.write_staff(&courier, &member);
             assert_nothing_written(&fixture.submit(route.clone(), &connected, 0), error);
         }
-    }
-
-    #[test]
-    fn the_check_of_the_receipt_is_not_built() {
-        let fixture = Fixture::new();
-        let found = fixture.transport().check(
-            &mut ProvenRoute::Codex(fixture.route()),
-            &ExpectedText::of("a"),
-            &mut tests::ample(),
-        );
-        assert_eq!(found, ReceiptCheck::Stopped(StopReason::NotBuilt));
     }
 
     fn assert_nothing_written(result: &SubmitResult, error: RouteError) {

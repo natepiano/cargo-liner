@@ -19,6 +19,9 @@ use super::constants::CONTROL_SOCKET;
 use super::constants::LOADED_THREADS;
 use super::constants::READ_THREAD;
 use super::constants::USER_SOURCE;
+use super::history;
+use crate::bounded::file_tail;
+use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
@@ -73,10 +76,12 @@ pub(crate) struct CodexRoute {
     pub(super) server:   ProcessIdentity,
     pub(super) owner:    ThreadOwner,
     pub(super) courier:  DutyHolder,
+    /// The start of the next search for the completed input.
+    pub(super) cursor:   Cursor,
 }
 
 impl CodexRoute {
-    /// Checks that the programs of the route still run.
+    /// Checks that the programs still run and the client still writes only this history.
     pub(super) fn require_alive(&self, budget: &mut Budget) -> Result<(), RouteError> {
         let client = match &self.owner {
             ThreadOwner::Daemon => None,
@@ -86,6 +91,10 @@ impl CodexRoute {
             if process.liveness(budget)? != Liveness::Alive {
                 return Err(RouteError::NoServer);
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(client) = client {
+            client_process::require_thread(client, &self.cursor, &self.home, budget)?;
         }
         Ok(())
     }
@@ -122,27 +131,28 @@ pub(super) fn connect(
     Ok((stream, ProcessIdentity { pid, start }))
 }
 
-/// Finds the one owner of `thread` in the account `home`, and the server that fills its queue.
+/// Saves the history cursor and finds the owner of `thread` and its queue server.
 ///
-/// This starts no server and loads no thread. A thread that no server has loaded can still have a
-/// standalone client. Two owners are not seen when a client starts after the search, or when a
-/// server with another socket has the thread too.
+/// This starts no server and loads no thread. A standalone client can own a thread that the server
+/// has not loaded. A client that starts after the search can escape the check for two owners.
 pub(super) fn find_owner(
     thread: &CodexThread,
     home: &Path,
     budget: &mut Budget,
-) -> Result<(ProcessIdentity, ThreadOwner), RouteError> {
+) -> Result<(Cursor, ProcessIdentity, ThreadOwner), RouteError> {
+    let file = history::history_file(home, &thread.0, budget)?;
+    let cursor = file_tail::cursor_at_end(&file, budget)?;
+    let (stream, server) = connect(home, budget)?;
     #[cfg(target_os = "linux")]
-    let standalone = client_process::standalone(&thread.0, home, budget)?;
+    let standalone = client_process::standalone(&cursor, home, server.pid, budget)?;
     #[cfg(not(target_os = "linux"))]
     let standalone = Vec::new();
-    let (stream, server) = connect(home, budget)?;
     let mut client = Client::connect(stream, budget)?;
     let thread_presence = thread_presence(&mut client, &thread.0, budget)?;
     if thread_presence == ThreadPresence::Loaded {
         require_user_thread(&mut client, &thread.0, budget)?;
     }
-    Ok((server, only_owner(thread_presence, standalone)?))
+    Ok((cursor, server, only_owner(thread_presence, standalone)?))
 }
 
 fn only_owner(
@@ -230,13 +240,14 @@ mod tests {
     use super::ThreadPresence;
     use super::USER_SOURCE;
     use crate::budget::tests;
+    use crate::mailbox::LAST_READ_BYTES;
     use crate::mailbox::ROUTE_BYTES;
     use crate::mailbox::WRITE_BYTES;
-    use crate::process::RECORD_BYTES;
     use crate::routing::LOOKUP_BYTES;
     use crate::transport::RouteError;
     use crate::transport::codex::constants::CONNECT_BYTES;
     use crate::transport::codex::constants::PROOF_BYTES;
+    use crate::transport::codex::constants::RECHECK_BYTES;
     use crate::transport::codex::constants::REPLY_BYTES;
     use crate::transport::codex::fixture;
     use crate::transport::codex::fixture::THREAD;
@@ -329,13 +340,14 @@ mod tests {
         let before_the_write = [
             // The holder of the duty and the account, for the proof and again before the write.
             4 * LOOKUP_BYTES,
+            // The cursor and the initial search of open files share the proof limit.
             PROOF_BYTES,
             CONNECT_BYTES,
-            // The server and a standalone client, again before the write.
-            2 * RECORD_BYTES as u64,
+            // The second search includes all reads of flags and process start times.
+            RECHECK_BYTES,
         ];
         let sum: u64 = before_the_write.iter().sum();
-        assert!(sum <= ROUTE_BYTES);
+        assert!(sum + LAST_READ_BYTES <= ROUTE_BYTES);
         const { assert!(REPLY_BYTES <= WRITE_BYTES) }
     }
 
@@ -345,6 +357,11 @@ mod tests {
             "thread": format!("codex:{THREAD}"),
             "staff_id": "s0a1b2c3d4e5",
             "home": "/a",
+            "cursor": {
+                "path": "/a/history.jsonl",
+                "identity": { "device": 1, "inode": 2 },
+                "position": "start_of_file",
+            },
             "server": { "pid": 7, "start": "a" },
             "owner": { "kind": "standalone", "client": { "pid": 8, "start": "b" } },
             "courier": {

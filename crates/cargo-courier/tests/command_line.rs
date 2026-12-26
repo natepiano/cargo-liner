@@ -38,6 +38,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "wake",
         "repair",
         "restore",
+        "prompt",
         "hook-check",
         "listen",
         "review",
@@ -48,26 +49,20 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         .into_iter()
         .filter(|command| !built.contains(command))
     {
-        let words = match command {
-            "prompt" => vec!["prompt hold", "prompt settle"],
-            _ => vec![command],
-        };
-        for command in words {
-            let output = courier(&command.split(' ').collect::<Vec<_>>(), b"")?;
-            assert_eq!(output.status.code(), Some(2), "{output:?}");
-            assert_eq!(
-                String::from_utf8_lossy(&output.stdout),
-                format!("REFUSED: cargo-courier {command} is not built\n")
-            );
-            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            for file in [
-                "send.conf",
-                "machines.conf",
-                "codex_daemon.conf",
-                "send_repeat_guard.conf",
-            ] {
-                assert_eq!(stderr.matches(file).count(), 1, "{stderr}");
-            }
+        let output = courier(&[command], b"")?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("REFUSED: cargo-courier {command} is not built\n")
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        for file in [
+            "send.conf",
+            "machines.conf",
+            "codex_daemon.conf",
+            "send_repeat_guard.conf",
+        ] {
+            assert_eq!(stderr.matches(file).count(), 1, "{stderr}");
         }
     }
     Ok(())

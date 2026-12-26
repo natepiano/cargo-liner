@@ -70,6 +70,7 @@ use super::schedule::DeliveryCondition;
 use super::schedule::DeliveryNoticeState;
 use super::schedule::MailboxCondition;
 use super::schedule::Notice;
+use super::schedule::PromptHold;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::settlement::Books;
@@ -78,6 +79,7 @@ use crate::bounded::file_tail;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
+use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
 use crate::identity::MessageId;
@@ -267,6 +269,11 @@ pub(super) fn route(thread: &str) -> ProvenRoute {
     serde_json::from_value(json!({
         "kind": "codex",
         "thread": thread,
+        "cursor": {
+            "path": "/a/history.jsonl",
+            "identity": { "device": 1, "inode": 2 },
+            "position": "start_of_file",
+        },
         "staff_id": "s0a1b2c3d4e5",
         "home": "/a",
         "server": { "pid": 7, "start": "a" },
@@ -1720,6 +1727,28 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
         "{absent:?}"
     );
     assert_first_attempt(&scene, prompt_end.plus(scene.settings.repair_interval));
+    assert_eq!(transport.count(), 1);
+}
+
+#[test]
+fn a_routine_retry_waits_for_an_unsettled_prompt() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (delivery, transport) = scene.refuse_new();
+    let at = after(20);
+    scene.change(|schedule| {
+        schedule.add_hold(PromptHold {
+            thread: "01900000-0000-7000-8000-000000000001".to_owned(),
+            turn: "turn-1".to_owned(),
+            at,
+            digest: Checksum::of("Read the report."),
+        });
+    });
+
+    let result = scene.retry(&transport, delivery, after(30)).unwrap();
+    assert!(matches!(result, Delivered::Postponed), "{result:?}");
+    scene.assert_first_attempt(at.plus(QUIET));
+    assert_eq!(scene.state().0.deadlines.retry, Some(at.plus(QUIET)));
     assert_eq!(transport.count(), 1);
 }
 

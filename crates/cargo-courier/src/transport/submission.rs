@@ -146,8 +146,6 @@ pub(crate) enum ReceiptCheck {
 /// Why a receipt check cannot give an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum StopReason {
-    #[error("the receipt check is not built")]
-    NotBuilt,
     #[error("another file is in the place of the record of the conversation")]
     Replaced,
     /// The file is shorter than the cursor.

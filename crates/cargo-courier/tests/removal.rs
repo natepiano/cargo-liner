@@ -21,6 +21,8 @@ mod recorders;
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/review_claims.rs"]
+mod review_claims;
 #[path = "support/sandbox.rs"]
 mod sandbox;
 #[path = "support/staff_record.rs"]
@@ -52,6 +54,14 @@ use mark_names::DIRECT_FAILURES;
 use mark_names::MACHINE_FAILURES;
 use mark_names::SESSION_RECORDS;
 use request::Request;
+use review_claims::claim;
+use review_claims::claim_record;
+use review_claims::failed_notice;
+use review_claims::input_record;
+use review_claims::rejected;
+use review_claims::submitted_text;
+use review_claims::uncertain;
+use review_claims::write_evidence;
 use sandbox::Names;
 use sandbox::Planted;
 use sandbox::Sandbox;
@@ -1246,6 +1256,36 @@ fn a_damaged_direct_record_moves_with_no_change_of_its_neighbours() -> io::Resul
     assert_all_kept(&planted)
 }
 
+/// Checks the files of both deliveries after the owner acts on the first one.
+fn review_delivery(
+    end: &Value,
+    action: impl FnOnce(&Sandbox, &str, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    let sandbox = Sandbox::new("", Writable::State)?;
+    let machine = &sandbox.machine;
+    let first = Request::new("first");
+    let other = Request::new("other");
+    first.assert_reply(machine, "kept")?;
+    other.assert_reply(machine, "kept")?;
+    let delivery = claim(machine, 0, |id| claim_record(id, &first.id(), end))?;
+    let kept = claim(machine, 1, |id| {
+        claim_record(id, &other.id(), &rejected(None))
+    })?;
+    let pending = mailbox(&sandbox, "pending");
+    let claims = mailbox(&sandbox, "delivery");
+    let planted = [
+        sandbox.plant(&pending, &UNKNOWN)?,
+        sandbox.plant(&claims, &UNKNOWN)?,
+    ];
+    let message = pending.join(format!("{}.json", other.id()));
+    let record = claims.join(format!("{kept}.json"));
+    let before = [fs::read(&message)?, fs::read(&record)?];
+    action(&sandbox, &delivery, &first.id())?;
+    assert_removed(&claims.join(format!("{delivery}.json")));
+    assert_eq!([fs::read(message)?, fs::read(record)?], before);
+    assert_all_kept(&planted)
+}
+
 /// Give the link target the same file name that a removal uses.
 fn copy_outside(sandbox: &Sandbox, file: &Path) -> io::Result<()> {
     let name = file
@@ -1281,6 +1321,29 @@ fn rejected_claim(sandbox: &Sandbox) -> io::Result<PathBuf> {
 
 #[test]
 #[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn evidence_removes_only_the_messages_and_the_claim_of_its_delivery() -> io::Result<()> {
+    let end = uncertain(&json!({ "kind": "no_stop" }));
+    review_delivery(&end, |sandbox, delivery, message| {
+        let text = submitted_text(&sandbox.machine, message, "first", delivery)?;
+        let evidence = write_evidence(&sandbox.machine, &input_record(&text))?;
+        let file = evidence.to_string_lossy();
+        let words = [
+            "review",
+            "--mailbox",
+            BUILDER,
+            "--delivery",
+            delivery,
+            "--evidence",
+            &file,
+        ];
+        run(sandbox, &words)?;
+        assert_removed(&mailbox(sandbox, &format!("pending/{message}.json")));
+        Ok(())
+    })
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
 fn a_start_refuses_links_in_the_place_of_message_and_claim_folders() -> io::Result<()> {
     let sandbox = sandbox_with_mail("")?;
     let claim = rejected_claim(&sandbox)?;
@@ -1300,6 +1363,28 @@ fn a_start_refuses_links_in_the_place_of_message_and_claim_folders() -> io::Resu
     assert_removed(&pending[0]);
     assert_removed(&claim);
     Ok(())
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_retry_removes_only_the_claim_of_its_delivery() -> io::Result<()> {
+    review_delivery(&rejected(None), |sandbox, delivery, message| {
+        failed_notice(&sandbox.machine, delivery)?;
+        let file = mailbox(sandbox, &format!("pending/{message}.json"));
+        let before = fs::read(&file)?;
+        let words = [
+            "review",
+            "--mailbox",
+            BUILDER,
+            "--delivery",
+            delivery,
+            "--action",
+            "retry",
+        ];
+        run(sandbox, &words)?;
+        assert_eq!(fs::read(file)?, before);
+        Ok(())
+    })
 }
 
 #[test]

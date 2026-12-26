@@ -12,9 +12,15 @@ use super::evidence;
 use super::restart;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
+use crate::mailbox::admission;
+use crate::mailbox::admission::AdmitRequest;
+use crate::mailbox::admission::Admitted;
 use crate::mailbox::claim::NextAttempt;
 use crate::mailbox::claim::StoredClaim;
+use crate::mailbox::constants::CLAIM_LIMITS;
 use crate::mailbox::constants::DELIVERY_FOLDER;
+use crate::mailbox::constants::INDEX_FILE;
+use crate::mailbox::constants::MESSAGE_LIMITS;
 use crate::mailbox::constants::PENDING_FOLDER;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::Retry;
@@ -29,11 +35,16 @@ use crate::mailbox::fixture::FlushMode;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::index::EntryState;
 use crate::mailbox::index::Index;
+use crate::mailbox::receipts;
 use crate::mailbox::receipts::ReceiptResult;
 use crate::mailbox::recovery::RecoveryStep;
 use crate::mailbox::recovery_tests;
+use crate::mailbox::result;
+use crate::mailbox::result::ResultQuery;
+use crate::mailbox::result::StoredResult;
 use crate::mailbox::schedule::DeliveryCondition;
 use crate::mailbox::transfer_tests;
+use crate::message::Protection;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::CurrentDestination;
@@ -135,7 +146,7 @@ fn assert_waits_again(scene: &Scene, message: &StoredMessage) {
     assert!(schedule.deadlines.delivery.is_some());
     assert_eq!(scene.files(DELIVERY_FOLDER), 0);
     assert_eq!(scene.files(PENDING_FOLDER), 1);
-    // The result stays until the new delivery ends.
+    // The old receipt stays until the new delivery ends.
     assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Failed));
 }
 
@@ -181,6 +192,78 @@ fn a_restarted_message_that_fails_again_gives_one_new_notice() {
     assert!(schedule.has_notice(DeliveryCondition::Failed { delivery: second }));
     assert_eq!(schedule.notices.len(), 1);
     assert_eq!(schedule.counts.receipts.entries, 1);
+}
+
+/// Checks both ways the sender can ask for the result.
+fn assert_result(scene: &Scene, message: &StoredMessage, timers: &Timers, expected: StoredResult) {
+    let query = ResultQuery::from(message);
+    let budget = &mut fixture::budget();
+    let answer = result::lookup(&scene.mailbox, &query, budget).unwrap();
+    assert_eq!(answer, expected);
+    let request = AdmitRequest {
+        message:    message.clone(),
+        quiet:      scene.recipient.quiet,
+        hold:       scene.recipient.hold,
+        protection: Protection::Normal,
+    };
+    let repeat = admission::admit(
+        &scene.mailbox,
+        &request,
+        restarted_at(),
+        timers,
+        &scene.settings,
+        budget,
+    )
+    .unwrap();
+    assert!(
+        matches!(repeat, Admitted::AlreadyStored(found) if found == expected),
+        "{repeat:?}"
+    );
+}
+
+#[test]
+fn the_sender_sees_the_result_of_the_new_delivery() {
+    let fixture = Fixture::new();
+    let (scene, message) = failed(&fixture);
+    let (timers, _programs) = fixture::scripted(STARTS);
+    let check = |expected| assert_result(&scene, &message, &timers, expected);
+    let first = scene.delivery();
+    restart(&scene, first, &timers).unwrap();
+    check(StoredResult::Saved);
+    refuse(&scene, &message, restarted_at());
+    check(StoredResult::Failed { at: restarted_at() });
+
+    let second = scene.delivery();
+    restart(&scene, second, &timers).unwrap();
+    let checks = [ReceiptCheck::NotFound, ReceiptCheck::Confirmed];
+    let transport = ScriptedTransport::with(&[], &checks);
+    let selection = delivery_tests::select(&[&message]);
+    let submitted = scene
+        .deliver(&transport, &selection, restarted_at())
+        .unwrap();
+    assert!(matches!(submitted, Delivered::Submitted), "{submitted:?}");
+    let delivery = scene.delivery();
+    assert_ne!(delivery, second);
+    check(StoredResult::Claimed { delivery });
+    let at = delivery_tests::after(90);
+    let confirmed = scene.check(&transport, delivery, at).unwrap();
+    assert!(matches!(confirmed, Delivered::Confirmed), "{confirmed:?}");
+    check(StoredResult::Confirmed { at });
+}
+
+#[test]
+fn confirmation_during_lookup_replaces_the_old_failure() {
+    let fixture = Fixture::new();
+    let (scene, message) = failed(&fixture);
+    let (timers, _programs) = fixture::scripted(STARTS);
+    restart(&scene, scene.delivery(), &timers).unwrap();
+    let query = ResultQuery::from(&message);
+    let reader = Scene::open(fixture.root());
+    fixture::at_read_of(scene.mailbox.folder.join(INDEX_FILE), move || {
+        deliver(&scene, &message);
+    });
+    let answer = result::lookup(&reader.mailbox, &query, &mut fixture::budget()).unwrap();
+    assert_eq!(answer, StoredResult::Confirmed { at: restarted_at() });
 }
 
 #[test]
@@ -440,4 +523,31 @@ fn a_stop_at_each_point_of_an_end_keeps_the_proof() {
     }
     assert!(open > 0);
     assert!(open < flushes);
+}
+
+#[test]
+fn the_readme_has_the_default_read_limits_for_evidence() {
+    let fixture = Fixture::new();
+    let settings = &fixture.settings;
+    let general = settings.delivery.read_bytes;
+    let evidence = settings.receipts.check_bytes;
+    let messages = settings.batch.messages;
+    let body = MESSAGE_LIMITS.bytes as u64;
+    let page = receipts::claim_budget(1, fixture.budget.deadline)
+        .reads
+        .remaining();
+    let claim = CLAIM_LIMITS.bytes as u64 + 1;
+    let searches = 2 * messages;
+    let total = general + evidence + messages * body + (searches + messages) * page + 2 * claim;
+    let readme = include_str!("../../../README.md").replace(',', "");
+    for part in [
+        format!("one `review --evidence` reads at most {total} bytes"),
+        format!("{general} for general reads + {evidence} for evidence"),
+        format!("{messages} × {body} for message files"),
+        format!("{searches} × {page} to find receipts"),
+        format!("{messages} × {page} to store receipts"),
+        format!("2 × {claim} for the claim"),
+    ] {
+        assert!(readme.contains(&part), "{part}");
+    }
 }

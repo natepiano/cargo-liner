@@ -1,7 +1,5 @@
 //! What the mailbox knows about one message ID.
 
-use std::num::NonZeroU64;
-
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -162,32 +160,32 @@ pub(super) fn lookup(
         Err(ScheduleError::Record(RecordError::Missing)) => return Ok(StoredResult::Unknown),
         schedule => schedule?.receipt_pages,
     };
-    if let Some(result) = receipt(mailbox, query, pages, budget)? {
-        return Ok(result);
+    let receipt = receipts::find(&mailbox.folder, query.id, pages, budget)?;
+    if let Some(proof) = &receipt
+        && proof.result == ReceiptResult::Confirmed
+    {
+        return Ok(answer(proof, query));
     }
     if let Some(entry) = Index::read(&mailbox.folder, budget)?.find(query.id) {
         if (&entry.sender, &mailbox.id) != (&query.sender, &query.recipient) {
             return Ok(StoredResult::Unknown);
         }
+        if let Some(current) = receipt.filter(|record| record.applies_to(entry)) {
+            return Ok(answer(&current, query));
+        }
         return Ok(entry.state.into());
     }
-    // A delivery that ends between the two reads stores the receipt before it removes the entry.
-    Ok(receipt(mailbox, query, pages, budget)?.unwrap_or(StoredResult::Unknown))
+    // A delivery stores its receipt before it removes the index entry. When it ends between the
+    // two reads, only a second find gives its receipt, which can replace an old failure.
+    let latest = receipts::find(&mailbox.folder, query.id, pages, budget)?;
+    Ok(latest.map_or(StoredResult::Unknown, |record| answer(&record, query)))
 }
 
-fn receipt(
-    mailbox: &Mailbox,
-    query: &ResultQuery,
-    pages: NonZeroU64,
-    budget: &mut Budget,
-) -> Result<Option<StoredResult>, ReceiptError> {
-    let entry = receipts::find(&mailbox.folder, query.id, pages, budget)?;
-    Ok(entry.map(|entry| {
-        if entry.sender != query.sender || entry.recipient != query.recipient {
-            return StoredResult::Unknown;
-        }
-        StoredResult::from(&entry)
-    }))
+fn answer(receipt: &ReceiptEntry, query: &ResultQuery) -> StoredResult {
+    if receipt.sender != query.sender || receipt.recipient != query.recipient {
+        return StoredResult::Unknown;
+    }
+    StoredResult::from(receipt)
 }
 
 pub(super) fn same_message(stored: &MessageFacts, message: &StoredMessage) -> Sameness {

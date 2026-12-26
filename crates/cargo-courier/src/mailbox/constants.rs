@@ -20,7 +20,7 @@ pub(super) const CLEANUP_RESERVATIONS: &str = "reservations";
 pub(super) const CLAIM_BASE_BYTES: u64 = 4_096;
 /// A failed read before the write with fewer bytes than this left ended at the read limit. A reader
 /// of the route can ask for a whole block of this size and then leaves the rest of the allowance.
-pub(super) const LAST_READ_BYTES: u64 = 4_096;
+pub(crate) const LAST_READ_BYTES: u64 = 4_096;
 /// The largest record of a process.
 pub(super) const PROCESS_BYTES: u64 = process::RECORD_BYTES as u64;
 /// Pays for all reads of the route before the write: the routing records, the session records, the
@@ -111,6 +111,10 @@ pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
     depth:  4,
     values: 32,
 };
+/// The maximum number of unresolved Codex prompts.
+pub(super) const PROMPT_HOLDS: usize = 64;
+/// The JSON values of one unresolved Codex prompt.
+pub(super) const PROMPT_HOLD_VALUES: usize = 5;
 /// The largest share of one entry in a receipt page.
 pub(super) const RECEIPT_ENTRY_BYTES: usize = 512;
 pub(super) const RECEIPT_ENTRY_VALUES: usize = 11;
@@ -136,13 +140,14 @@ pub(super) const REPEAT_LIMITS: ShapeLimits =
 /// The texts that the repeat record can hold. `max_keys` permits no larger count.
 pub(crate) const REPEAT_TEXTS: usize = 512;
 /// The schedule, and a file with a list of entries without those entries. The first number of each
-/// sum is the room of the other fields of the schedule.
+/// sum is the room of the other fields of the schedule. In `bytes`, it includes the prompt holds.
 pub(super) const SCHEDULE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  47_104
         + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_BYTES
         + DAMAGED_NOTICES * DAMAGED_NOTICE_BYTES,
     depth:  8,
-    values: 448
+    values: 160
+        + PROMPT_HOLDS * PROMPT_HOLD_VALUES
         + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_VALUES
         + DAMAGED_NOTICES * DAMAGED_NOTICE_VALUES,
 };
@@ -155,6 +160,8 @@ pub(super) const SCHEDULE_MESSAGE_VALUES: usize = 9;
 /// schedule after that, and the claim. Each complete file needs one more byte to show its end.
 pub(super) const STATE_BYTES: u64 =
     SCHEDULE_HEAD_BYTES + SCHEDULE_LIMITS.bytes as u64 + CLAIM_LIMITS.bytes as u64 + 2;
+/// The largest turn ID that a hold can store.
+pub(crate) const TURN_BYTES: usize = 64;
 
 // lock
 /// The wait between two tries to take the lock.

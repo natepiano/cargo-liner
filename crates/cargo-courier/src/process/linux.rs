@@ -1,15 +1,19 @@
 //! The process records of Linux in `/proc`.
 
 use std::fs;
+use std::fs::DirEntry;
 use std::fs::File;
+use std::fs::Metadata;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::path::PathBuf;
 
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::net::sockopt;
 use rustix::process;
@@ -21,7 +25,9 @@ use super::ProcessStart;
 use super::constants::ARGUMENTS_BYTES;
 use super::constants::ENVIRONMENT_CHUNK_BYTES;
 use super::constants::EXITED_STATES;
+use super::constants::FDINFO_BYTES;
 use super::constants::NAME_BYTES;
+use super::constants::OPEN_FILES;
 use super::constants::PARENT_FIELD;
 use super::constants::PROCESSES;
 use super::constants::RECORD_BYTES;
@@ -120,6 +126,87 @@ pub(crate) fn arguments(pid: Pid, budget: &mut Budget) -> Result<Vec<Vec<u8>>, P
     Ok(text.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
 }
 
+/// Visits regular files that match `wanted` and that the process has open for writing.
+pub(crate) fn visit_writable_files(
+    pid: Pid,
+    budget: &mut Budget,
+    wanted: impl Fn(&Path) -> bool,
+    visit: impl FnMut(&Metadata),
+) -> Result<(), ProcessError> {
+    let folder = format!("{PROCESSES}/{pid}/fd");
+    let files = fs::read_dir(folder).map_err(|error| read_error(pid, error))?;
+    visit_files(pid, budget, files, wanted, visit, OPEN_FILES)
+}
+
+fn visit_files(
+    pid: Pid,
+    budget: &mut Budget,
+    files: impl Iterator<Item = io::Result<DirEntry>>,
+    wanted: impl Fn(&Path) -> bool,
+    mut visit: impl FnMut(&Metadata),
+    limit: usize,
+) -> Result<(), ProcessError> {
+    for (index, entry) in files.enumerate() {
+        if index >= limit {
+            return Err(ProcessError::Unreadable {
+                pid,
+                source: Error::other("the process has too many open files"),
+            });
+        }
+        budget
+            .deadline
+            .remaining()
+            .map_err(|error| read_failure(pid, error.into()))?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(read_error(pid, error)),
+        };
+        // The process can close a descriptor at any time during this visit.
+        match writable_file(pid, &entry, &wanted, budget) {
+            Ok(Some(metadata)) => visit(&metadata),
+            Ok(None) | Err(ProcessError::Gone(_)) => {},
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+fn writable_file(
+    pid: Pid,
+    entry: &DirEntry,
+    wanted: &impl Fn(&Path) -> bool,
+    budget: &mut Budget,
+) -> Result<Option<Metadata>, ProcessError> {
+    let path = entry.path();
+    let target = fs::read_link(&path).map_err(|error| read_error(pid, error))?;
+    if !wanted(&target) {
+        return Ok(None);
+    }
+    let metadata = fs::metadata(&path).map_err(|error| read_error(pid, error))?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let info = PathBuf::from(format!("{PROCESSES}/{pid}/fdinfo")).join(entry.file_name());
+    let file = File::open(info).map_err(|error| read_error(pid, error))?;
+    let bytes = bounded::read_start(file, FDINFO_BYTES, budget)
+        .map_err(|error| read_failure(pid, error))?;
+    let Some(value) = bytes
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"flags:"))
+    else {
+        return Ok(None);
+    };
+    let flags = str::from_utf8(value.trim_ascii())
+        .ok()
+        .and_then(|value| u32::from_str_radix(value, 8).ok())
+        .ok_or(ProcessError::Malformed(pid))?;
+    let mode = OFlags::from_bits_retain(flags) & OFlags::ACCMODE;
+    // A new file can have the same descriptor.
+    let same = fs::read_link(path).map_err(|error| read_error(pid, error))? == target;
+    Ok((same && (mode == OFlags::WRONLY || mode == OFlags::RDWR)).then_some(metadata))
+}
+
 /// Gives each variable with its value to `visit`, until it stops the read. An environment can be
 /// larger than the other facts of a process.
 pub(crate) fn visit_environment(
@@ -163,8 +250,14 @@ fn read_failure(pid: Pid, error: ReadError) -> ProcessError {
 
 fn read_error(pid: Pid, source: Error) -> ProcessError {
     // An exit between the open and the read gives `ESRCH`.
-    if source.kind() == ErrorKind::NotFound
-        || source.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+    let gone = |error: &Error| {
+        error.kind() == ErrorKind::NotFound
+            || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+    };
+    // During exit, the kernel can restrict access to fd after it removes the exe link.
+    if gone(&source)
+        || (source.kind() == ErrorKind::PermissionDenied
+            && fs::read_link(format!("{PROCESSES}/{pid}/exe")).is_err_and(|error| gone(&error)))
     {
         ProcessError::Gone(pid)
     } else {
@@ -174,11 +267,22 @@ fn read_error(pid: Pid, source: Error) -> ProcessError {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::io;
+    use std::io::ErrorKind;
+    use std::process::Command;
+
+    use rustix::process;
+    use rustix::process::WaitId;
+    use rustix::process::WaitIdOptions;
+
     use super::Pid;
     use super::ProcessError;
     use super::ProcessRecord;
     use super::ProcessStart;
     use super::parse;
+    use super::visit_files;
+    use crate::budget::tests;
 
     const PID: Pid = Pid(7);
 
@@ -186,6 +290,43 @@ mod tests {
         let text =
             format!("7 (a) b) {state} 3 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 500 0 0\n");
         parse(PID, text.as_bytes())
+    }
+
+    #[test]
+    fn permission_denied_means_gone_only_after_exit() -> io::Result<()> {
+        let denied = |pid| super::read_error(pid, ErrorKind::PermissionDenied.into());
+        let own = Pid::from(std::process::id());
+        assert!(matches!(denied(own), ProcessError::Unreadable { pid, .. } if pid == own));
+
+        let mut child = Command::new("true").spawn()?;
+        let exited = Pid::from(child.id());
+        process::waitid(
+            WaitId::Pid(process::Pid::from_child(&child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )?;
+        let error = denied(exited);
+        child.wait()?;
+        assert!(matches!(error, ProcessError::Gone(pid) if pid == exited));
+        Ok(())
+    }
+
+    #[test]
+    fn one_descriptor_above_the_limit_stops_the_visit() -> io::Result<()> {
+        let pid = Pid::from(std::process::id());
+        let visit = |limit| {
+            let files = fs::read_dir("/proc/self/fd")?.take(2);
+            io::Result::Ok(visit_files(
+                pid,
+                &mut tests::ample(),
+                files,
+                |_| false,
+                |_| {},
+                limit,
+            ))
+        };
+        assert!(visit(2)?.is_ok());
+        assert!(matches!(visit(1)?, Err(ProcessError::Unreadable { .. })));
+        Ok(())
     }
 
     #[test]

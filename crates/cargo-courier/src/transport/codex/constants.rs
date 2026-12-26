@@ -1,6 +1,8 @@
 //! The words and the limits of the connection to a Codex server.
 
 use crate::bounded::json_shape::ShapeLimits;
+use crate::process::FDINFO_BYTES;
+use crate::process::RECORD_BYTES;
 
 // client
 pub(super) const CLIENT_NAME: &str = env!("CARGO_PKG_NAME");
@@ -20,36 +22,40 @@ pub(super) const REPLY_LIMITS: ShapeLimits = ShapeLimits {
 pub(super) const USER_SOURCE: &str = "user";
 
 // client process
+#[cfg(target_os = "linux")]
+pub(super) const APP_SERVER: &[u8] = b"app-server";
 /// The variable with the folder of the account.
 #[cfg(target_os = "linux")]
 pub(super) const CODEX_HOME: &[u8] = b"CODEX_HOME=";
-/// The start of each option that changes the configuration of a client.
-#[cfg(target_os = "linux")]
-pub(super) const CONFIGURATION_OPTIONS: [&str; 2] = ["-c", "--config"];
 /// The folder of an account without a name, in the folder of the user.
 #[cfg(target_os = "linux")]
 pub(super) const DEFAULT_HOME: &str = ".codex";
-/// The option of a client that does not use the server of its account.
-#[cfg(target_os = "linux")]
-pub(super) const NO_DAEMON: &str = "--no-daemon";
 #[cfg(target_os = "linux")]
 pub(super) const PROGRAM_NAME: &str = "codex";
-/// The command that opens a thread by its ID.
-#[cfg(target_os = "linux")]
-pub(super) const RESUME: &str = "resume";
 /// The variable with the folder of the user.
 #[cfg(target_os = "linux")]
 pub(super) const USER_HOME: &[u8] = b"HOME=";
+
+// history
+pub(super) const ARCHIVE: &str = "archived_sessions";
+/// The total number of entries in all folders of one search.
+pub(super) const HISTORY_ENTRIES: usize = 4_096;
+pub(super) const HISTORY_PREFIX: &str = "rollout-";
+pub(super) const HISTORY_SUFFIX: &str = ".jsonl";
+pub(super) const SESSIONS: &str = "sessions";
+#[cfg(target_os = "linux")]
+pub(super) const THREAD_LENGTH: usize = 36;
 
 // route
 /// What the connection for a submission can read before its request.
 pub(super) const CONNECT_BYTES: u64 = 16_384;
 /// The socket of the server in the folder of its account.
 pub(super) const CONTROL_SOCKET: &str = "app-server-control/app-server-control.sock";
-/// What the search for the owner of a thread can read: the names of the processes, the facts of the
-/// clients and the replies of the server. The environment of one client can have more than 50,000
-/// bytes.
-pub(super) const PROOF_BYTES: u64 = 81_920;
+/// The cursor, process records, flags, arguments, environment and server replies share this limit.
+/// The environment of one client can exceed 50,000 bytes.
+pub(super) const PROOF_BYTES: u64 = 79_872;
+/// The server start, two client starts and two reads of descriptor flags before the write.
+pub(super) const RECHECK_BYTES: u64 = 3 * RECORD_BYTES as u64 + 2 * FDINFO_BYTES;
 /// What the reply to a submission can read.
 pub(super) const REPLY_BYTES: u64 = 65_536;
 

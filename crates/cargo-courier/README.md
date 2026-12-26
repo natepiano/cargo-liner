@@ -3,7 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `review`, `prompt record`, `listen`, `hook-check`, `measure` and `move` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `review`, `prompt`, `listen`, `hook-check`, `measure` and `move` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -77,7 +77,7 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 `SENT` means that the session of the recipient has the message. With `confirmed`, the conversation recorded it. With `submitted`, only the input queue of the session is proved to have it.
 `submitted` does not prove that the conversation read the message. A complete write alone proves nothing, and its result is `PENDING`.
 The receipt checks use the time that is left of `courier.urgent.total_seconds` after the write, and it can be zero.
-After `SENT` with `submitted`, the message waits in the input queue of the session. The session can end before it reads the message. Do not send the message again. `status` has no record of direct mail. The line `SEND_ACTION` says if a later check follows.
+After `SENT` with `submitted`, the message waits in the input queue of the session. A Claude session can end before it reads the message. The Codex queue keeps the message after the process ends. Do not send the message again. `status` has no record of direct mail. The line `SEND_ACTION` says if a later check follows.
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again. Only a [repeat](#repeat-a-send) of stored mail is safe.
 `status` knows only stored mail. For direct mail, ask the recipient.
 A `send` that is stopped before its end prints no result. The message can be stored or delivered. With `--id`, ask `status` for stored mail. For direct mail, or without `--id`, ask the recipient before you send it again. A direct message then has no notice, or gets it later.
@@ -502,10 +502,15 @@ Two forms change one delivery. The command prints the IDs of its messages. It ne
 | `review --mailbox <name> --delivery <delivery ID> --evidence <file>` | End an `uncertain` or `damaged` delivery as `confirmed`, and remove its messages |
 | `review --mailbox <name> --delivery <delivery ID> --action retry` | Give the messages of a `failed` delivery to a new delivery with a first attempt, and start a `wake` |
 
+With the default settings, one `review --evidence` reads at most 46,456,930 bytes for a delivery of up to 32 messages.
+The sum is 2,097,152 for general reads + 1,048,576 for evidence + 32 × 131,072 for message files +
+64 × 401,409 to find receipts + 32 × 401,409 to store receipts + 2 × 290,817 for the claim.
+Each receipt page and claim read includes one byte to check the end of the file.
+
 A stopped mailbox refuses `review --action retry` with `REFUSED` and exit code 2.
 It changes no file and starts no timer. The list and `review --evidence` still work.
 
-The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. No evidence for a Codex conversation is accepted now.
+The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. For Codex, supply the completed user input from the history of the thread.
 A damaged delivery does not name its conversation. The record must then come from the current conversation of the recipient.
 An `uncertain` or `damaged` delivery has no `retry`, because the recipient can have its messages. To send such a text again, send a new message.
 A `retry` also ends the notice about the failed delivery, also when no person got it.
@@ -536,6 +541,39 @@ It returns 3 when it cannot confirm this, and stderr names each cause. These are
 - Another process holds a mailbox for one second, or a mailbox is damaged, for example when it holds mail and has no schedule. The other mailbox still gets the time.
 
 After the repair of the cause, the same call is safe.
+
+## `prompt hold` and `prompt settle`
+
+Use these commands for Codex. They control the quiet period for routine mail and retries. Neither command confirms delivery.
+
+1. Run `prompt hold --thread <id> --turn <id> --at <time> --digest <sha256>` when the `UserPromptSubmit` hook starts.
+2. Run `prompt settle --thread <id> --turn <id>` after the hook returns.
+
+Use the bare UUID of the thread and a nonempty turn ID of at most 64 bytes.
+Use the time rules of `prompt record`.
+Give the SHA-256 digest of the exact prompt text as 64 lowercase hexadecimal digits without a prefix.
+Both commands leave stdout empty. A thread without a mailbox needs no action.
+Both commands return 2 for invalid options. They return 3 if the search of the staff member or a mailbox update fails.
+If an earlier timer fails to start, `settle` reports the error on stderr and keeps the later timer.
+
+`hold` checks the same mailboxes as `prompt record`. It stores a hold only for routine mail and reads no history.
+The latest prompt or hold sets the quiet period. Each mailbox keeps up to 64 holds.
+When another hold arrives, the mailbox counts the oldest as a user prompt.
+
+`settle` checks the last 64 KiB of the thread history.
+A user turn counts as a prompt, even when the user pastes a copy of a delivery.
+For a queue turn, the completed input must match the thread, turn and digest.
+Its client ID must name a claim or a direct delivery record in that mailbox.
+Only then does the mailbox remove the hold without counting a user prompt.
+If this makes routine mail due earlier, the command can start an earlier timer.
+
+Each wake pass also checks holds before it selects due work.
+A pass does not check them if the staff member is not in the staff record or if its recovery has more work.
+`settle` keeps the hold of a thread without a staff entry.
+A retry that the mailbox postponed during a hold keeps its later time.
+Without proof, the hold lasts one quiet period. The next pass removes expired holds.
+This can happen when delivery ends before `settle` or when a direct send confirms delivery immediately.
+The commands do not search receipt pages. A receipt page needs the message ID, and the input gives only the delivery ID.
 
 ## Routing index
 
@@ -642,6 +680,20 @@ The check decides about a request in 5 seconds or less. Keep the time limit of t
 Claude lets the tool call run when the hook reaches its time limit, when a signal ends the hook and when the program is absent.
 The Courier then gets no approval from the check, and the sender refuses the request.
 
+## Receipt from a Codex conversation
+
+The account server must run before delivery. The command starts no server.
+The staff record must name the account, also for a `codex:<id>` address.
+The server must have the thread loaded, or one Linux client must have its history file open for writing.
+Two different history files open for writing in one client give no proof of ownership.
+A new standalone client opens its history file on its first turn. Until then, stored mail waits and direct mail fails.
+
+The command saves the end of the newest history file before submission.
+Only an `item_completed` event for a `UserMessage` in that thread can confirm the delivery.
+The event must have the delivery ID and the exact text that the command sent.
+A queue reply proves only that the queue accepted the message. The queue keeps it after the process ends.
+If a file moves to the archive during a check, the check stops. The command never repeats a possible write.
+
 ## Receipt from a Claude conversation
 
 A message is `confirmed` only when the transcript of the conversation has its complete text.
@@ -651,7 +703,7 @@ A record of the input queue never makes a message `confirmed`. For direct mail i
 A conversation with no transcript, or with two different ones, gets no delivery.
 
 `courier.receipt.check_offsets_seconds` gives the times of the checks after the submission. Direct mail uses the times that come after the end of `send`. More numbers give more checks.
-The default is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a message up to 15 minutes later, and the last check can still find it.
+The default for both Claude and Codex is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a message up to 15 minutes later, and the last check can still find it.
 During `send`, direct mail has one check each second until its time limit `courier.urgent.total_seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
 
 Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most. The default is 1,048,576.
@@ -675,6 +727,8 @@ After the last check with no proof, the sender gets one urgent notice, and the r
 | The process that had the conversation at the submission ended, and no record in the transcript of that conversation shows that it read the message | You can send the message again. A second copy is possible. |
 | This process still runs, and the message was in its input queue | Do not send it again. The process can read it later. |
 | This process still runs, and the transcript of that conversation has no record of the message | Ask the recipient before you send it again. |
+| The Codex queue accepted the message | It can still arrive. Do not send it again. |
+| No reply shows that the Codex queue accepted the message | It can still arrive. Ask the recipient before you send it again. |
 | The check did not end, and the notice has the cause | Ask the recipient before you send it again. |
 
 A conversation that starts again after the submission is another process, so it does not count as the process that had the conversation at the submission.
@@ -730,7 +784,7 @@ The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_rep
 The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr. The missing settings of one file are in one line.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
-Only Linux has the search for a Codex client that runs without the local server. On macOS, a message to the conversation of such a client gives `FAILED` when the server does not have the conversation too.
+On macOS, only the account server can prove that it has the Codex thread.
 A changed `courier.receipt.pages` applies to new mailboxes only.
 These counts have a largest value. A value outside its range is not valid.
 

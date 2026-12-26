@@ -81,6 +81,22 @@ pub(crate) struct Cursor {
     position: Position,
 }
 
+impl Cursor {
+    /// The bytes that the reader checks before the tail.
+    pub(crate) const fn check_bytes(&self) -> u64 {
+        match self.position {
+            Position::StartOfFile => 0,
+            Position::After { .. } => 1,
+        }
+    }
+
+    /// Whether the open file has the device and inode of this cursor.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn identifies(&self, metadata: &Metadata) -> bool {
+        self.identity == FileIdentity::from(metadata)
+    }
+}
+
 /// The limits of the records that `read_records` holds in memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecordLimits {
@@ -98,7 +114,7 @@ pub(crate) enum Visit {
     Stop,
 }
 
-/// Why `cursor_at_end` gave no `Cursor`.
+/// Why `cursor_at_end` or `cursor_before_end` gave no `Cursor`.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TailError {
     #[error("the file became shorter during the read")]
@@ -153,16 +169,27 @@ enum Progress {
 /// The position after the last byte of the file. It reads the first bytes, which show whether the
 /// file is compressed, and the last byte.
 pub(crate) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
+    cursor_before_end(path, 0, budget)
+}
+
+/// Starts at most `bytes` before the end. Rejects compressed files even for a short tail.
+pub(crate) fn cursor_before_end(
+    path: &Path,
+    bytes: u64,
+    budget: &mut Budget,
+) -> Result<Cursor, TailError> {
     let mut file = regular_file::open(path).map_err(CountedReadError::from)?;
     let metadata = file.metadata().map_err(CountedReadError::from)?;
-    let position = match NonZeroU64::new(metadata.len()) {
+    if metadata.len() != 0 {
+        let mut start = [0; COMPRESSED_MARK_BYTES];
+        let count = CountedReader::new(&file, budget).read(&mut start)?;
+        if is_compressed(&start[..count]) {
+            return Err(TailError::Compressed);
+        }
+    }
+    let position = match NonZeroU64::new(metadata.len().saturating_sub(bytes)) {
         None => Position::StartOfFile,
         Some(offset) => {
-            let mut start = [0; COMPRESSED_MARK_BYTES];
-            let count = CountedReader::new(&file, budget).read(&mut start)?;
-            if is_compressed(&start[..count]) {
-                return Err(TailError::Compressed);
-            }
             file.seek(SeekFrom::Start(offset.get() - 1))
                 .map_err(CountedReadError::from)?;
             let mut byte = [0];
@@ -188,8 +215,8 @@ pub(crate) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, 
 /// for the next call. When `cursor` is inside a record, the rest of that record is skipped, and the
 /// returned `Cursor` can be inside it.
 ///
-/// Only a read from the start of the file finds a compressed file. `cursor_at_end` gives no
-/// `Cursor` for one.
+/// Only a read from the start of the file detects compression.
+/// Both `cursor_at_end` and `cursor_before_end` reject compressed files.
 pub(crate) fn read_records(
     cursor: &Cursor,
     limits: RecordLimits,
