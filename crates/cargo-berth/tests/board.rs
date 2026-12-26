@@ -30,8 +30,11 @@ use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::deferring_run_scope;
 use cargo_berth_test_support::is_merge_extent_observation;
+use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::last_journal_event;
 use cargo_berth_test_support::observes_merge_extent_of;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::reservation_row;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
@@ -199,6 +202,24 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
             }),
         "{response}"
     );
+
+    // The alert names these two steps, and they end the wait.
+    let steps = "Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`.";
+    assert!(board["presentation"].to_string().contains(steps), "{board}");
+    repo.git(
+        repo.root(),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            repo.integration.to_str().expect("UTF-8 worktree"),
+            "integration",
+        ],
+    );
+    let released = repo.run(&lane, &["release", &id, "--json"]);
+    assert_success(&released);
+    let response = json(&released);
+    assert_eq!(response["status"], "integrated", "{response}");
 }
 
 #[test]
@@ -607,20 +628,18 @@ fn assert_board_retains_pending_phase(work: PendingPhaseWork) {
     assert_eq!(report["race_extent"]["status"], "ended");
     assert_eq!(report["merge_extent"]["scopes"], expected_paths);
     assert_eq!(presentation[MERGE_EXTENT_LABEL]["scopes"], expected_paths);
-    let events = fs::read_to_string(trunk.join(JOURNAL_PATH)).expect("phase journal");
+    let events = read_journal(trunk);
     for (id, name) in [(first, first_name), (second, second_name)] {
-        assert!(events.lines().any(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("journal event");
+        assert!(events.iter().any(|event| {
             event["op"] == "claim"
                 && event["reservation_id"] == *id
                 && event["resolved_session"]["session_id"] == name
         }));
     }
     assert!(
-        !events.lines().any(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("journal event");
-            event["op"] == "release" && event["reservation_id"] == *second
-        }),
+        !events
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == *second),
         "board reconciliation must retain pending own work"
     );
 }
@@ -1156,10 +1175,8 @@ fn released_legacy_reservation_report_preserves_its_not_derived_declaration() {
 
     // Legacy ledgers retain dispositions without ever recording a derived merge extent.
     let journal_path = repository.path().join(JOURNAL_PATH);
-    let legacy_events = fs::read_to_string(&journal_path)
-        .expect("isolated journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
+    let legacy_events = read_journal(repository.path())
+        .into_iter()
         .filter(|event| !is_merge_extent_observation(event))
         .enumerate()
         .map(|(index, mut event)| {
@@ -2192,12 +2209,9 @@ fn renew_is_activity_but_unrelated_events_and_head_movement_are_not() {
         String::from_utf8_lossy(&renewed.stdout)
     );
     rewrite_operation_times(repository.path(), "claim", "2020-01-01T00:00:00.000Z");
-    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))
-        .expect("freshness journal should read");
-    let stale_claim = journal
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should parse"))
-        .find(|event| event["op"] == "claim" && event["reservation_id"] == stale_id)
+    let stale_claim = journal_events(repository.path(), "claim")
+        .into_iter()
+        .find(|event| event["reservation_id"] == stale_id)
         .expect("stale claim should remain in the journal");
     assert_eq!(stale_claim["at"], "2020-01-01T00:00:00.000Z");
     append_journal_operation(
@@ -3242,12 +3256,9 @@ fn drift_widen_under_existing_answers_adds_no_overlap_answer_or_ordering() {
         serde_json::json!([])
     );
     assert_eq!(data["waiting"]["entries"], serde_json::json!([]));
-    let journal =
-        fs::read_to_string(repository.path().join(JOURNAL_PATH)).expect("journal should read");
-    let widen_event = journal
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should parse"))
-        .find(|event| event["op"] == "widen" && event["reservation_id"] == subject_id)
+    let widen_event = journal_events(repository.path(), "widen")
+        .into_iter()
+        .find(|event| event["reservation_id"] == subject_id)
         .expect("drift widen should be journalled");
     assert_eq!(
         widen_event["authorization"]["kind"],
@@ -3715,14 +3726,9 @@ fn explicit_release_preserves_historical_evidence_for_an_integrated_disposition(
     );
     expected_evidence["proof"] = serde_json::json!("rewritten_witness_ancestor");
     assert_eq!(released["payload"]["data"]["evidence"], expected_evidence);
-    let evidence = fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("release journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .filter(|event| {
-            event["op"] == "evidence_revalidated"
-                && event["reservation_id"] == fixture.reservation_id
-        })
+    let evidence = journal_events(root, "evidence_revalidated")
+        .into_iter()
+        .filter(|event| event["reservation_id"] == fixture.reservation_id)
         .collect::<Vec<_>>();
     assert!(
         evidence
@@ -3977,14 +3983,9 @@ fn historical_candidate_queries(traced: &TracedBoard) -> usize {
 
 /// Read the durable comparison history for one reservation.
 fn reservation_verdicts(root: &Path, reservation_id: &str) -> Vec<serde_json::Value> {
-    fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .filter(|event| {
-            event["op"] == "scoped_patch_equivalence_checked"
-                && event["reservation_id"] == reservation_id
-        })
+    journal_events(root, "scoped_patch_equivalence_checked")
+        .into_iter()
+        .filter(|event| event["reservation_id"] == reservation_id)
         .collect()
 }
 
@@ -4096,12 +4097,10 @@ fn retained_historical_witness_fixture() -> (RewrittenReservationFixture, String
             "witness": {"kind": "historical", "commit": fixture.target},
         }),
     );
-    let seeded = fs::read_to_string(root.join(JOURNAL_PATH)).expect("seeded journal should read");
     assert!(
-        seeded.lines().all(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("event should decode");
-            event["op"] != "evidence_revalidated" || event["status"]["trunk_oid"] != evaluated_trunk
-        }),
+        journal_events(root, "evidence_revalidated")
+            .iter()
+            .all(|event| event["status"]["trunk_oid"] != evaluated_trunk),
         "the retained verdict must supply the evidence on the first restart"
     );
     (fixture, evaluated_trunk)
@@ -4113,11 +4112,7 @@ fn assert_historical_witness_settlement_journal(
     expected_evidence: &serde_json::Value,
     witness: &str,
 ) {
-    let events = fs::read_to_string(fixture.repository.path().join(JOURNAL_PATH))
-        .expect("settled journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .collect::<Vec<_>>();
+    let events = read_journal(fixture.repository.path());
     let release_index = events
         .iter()
         .position(|event| {
@@ -4295,13 +4290,9 @@ fn assert_retained_negative_verdict(negative: &RewrittenReservationFixture) {
         1
     );
 
-    let appended_operations = fs::read_to_string(negative.repository.path().join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
+    let appended_operations = read_journal(negative.repository.path())
+        .into_iter()
         .skip(before)
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record).expect("journal record should parse")
-        })
         .map(|record| {
             record["op"]
                 .as_str()
@@ -4582,11 +4573,7 @@ fn reachability_integrates_every_outstanding_subject_without_scoped_comparisons(
 
 /// Each automatic ancestry release follows an affirmative record for the actual trunk.
 fn assert_ancestry_settlement_journal(fixture: &OutstandingReservationFixture) {
-    let settled_events = fs::read_to_string(fixture.repository.path().join(JOURNAL_PATH))
-        .expect("settled journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .collect::<Vec<_>>();
+    let settled_events = read_journal(fixture.repository.path());
     for reservation_id in &fixture.reservation_ids {
         let release_index = settled_events
             .iter()
@@ -5329,11 +5316,7 @@ fn release_records_a_budget_deferred_proof_before_its_integrated_disposition() {
         answer["payload"]["data"]["disposition"]["kind"], "integrated",
         "{answer}"
     );
-    let events = fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal event"))
-        .collect::<Vec<_>>();
+    let events = read_journal(root);
     assert!(
         !events
             .iter()
@@ -5961,13 +5944,9 @@ fn append_pending_mapped_subject(fixture: &HistoricalIntegrationFixture) -> Stri
         &mapped_worktree_id,
     )
     .expect("mapped worktree identity should write");
-    let claim = fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .find(|event| {
-            event["op"] == "claim" && event["reservation_id"] == reservation.reservation_id
-        })
+    let claim = journal_events(root, "claim")
+        .into_iter()
+        .find(|event| event["reservation_id"] == reservation.reservation_id)
         .expect("historical holder claim should exist");
     let mapped_id = uuid::Uuid::now_v7().to_string();
     let mut mapped_claim = claim;
@@ -6735,15 +6714,13 @@ fn commit_unprotected_target(repository_root: &Path) -> String {
 }
 
 fn assert_available_subjects_compared(fixture: &PersistentUnavailableComparisonFixture) {
-    let compared_reservations = fs::read_to_string(fixture.repository.path().join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record).expect("journal record should parse")
-        })
-        .filter(|record| {
-            record["op"] == "scoped_patch_equivalence_checked" && record["target"] == fixture.target
-        })
+    let comparisons = journal_events(
+        fixture.repository.path(),
+        "scoped_patch_equivalence_checked",
+    );
+    let compared_reservations = comparisons
+        .into_iter()
+        .filter(|record| record["target"] == fixture.target)
         .map(|record| {
             record["reservation_id"]
                 .as_str()
@@ -7469,12 +7446,9 @@ fn append_prepared_released_competitor(
 }
 
 fn comparison_claim(fixture: &RewrittenReservationFixture) -> serde_json::Value {
-    let journal = fs::read_to_string(fixture.repository.path().join(JOURNAL_PATH))
-        .expect("journal should read");
-    journal
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should parse"))
-        .find(|event| event["op"] == "claim")
+    journal_events(fixture.repository.path(), "claim")
+        .into_iter()
+        .next()
         .expect("fixture should contain a claim")
 }
 
@@ -7944,12 +7918,7 @@ fn append_journal_operation_with_actor(
     actor_fixture: ActorFixture,
 ) -> serde_json::Value {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let text = fs::read_to_string(&journal_path).expect("journal should read");
-    let previous = text
-        .lines()
-        .last()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should parse"))
-        .expect("fixture requires one existing event");
+    let previous = last_journal_event(repository_root);
     let mut event = operation
         .as_object()
         .expect("operation should be an object")
@@ -7999,12 +7968,9 @@ fn append_journal_operation_with_actor(
 
 fn rewrite_operation_times(repository_root: &Path, operation: &str, at: &str) {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let rewritten = fs::read_to_string(&journal_path)
-        .expect("journal should read")
-        .lines()
-        .map(|line| {
-            let mut event =
-                serde_json::from_str::<serde_json::Value>(line).expect("event should parse");
+    let rewritten = read_journal(repository_root)
+        .into_iter()
+        .map(|mut event| {
             if event["op"] == operation {
                 event["at"] = serde_json::json!(at);
             }
@@ -8022,12 +7988,9 @@ fn rewrite_checkpoint_protected_tip(
     protected_tip: &str,
 ) {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let rewritten = fs::read_to_string(&journal_path)
-        .expect("journal should read")
-        .lines()
-        .map(|line| {
-            let mut event =
-                serde_json::from_str::<serde_json::Value>(line).expect("event should parse");
+    let rewritten = read_journal(repository_root)
+        .into_iter()
+        .map(|mut event| {
             if event["op"] == "checkpoint" && event["reservation_id"] == reservation_id {
                 event["protected_tip"] = serde_json::json!(protected_tip);
             }
@@ -8060,12 +8023,7 @@ fn reservation_id(output: &Output) -> String {
 }
 
 fn journal_operation_count(repository_root: &Path, operation: &str) -> usize {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["op"] == operation)
-        .count()
+    journal_events(repository_root, operation).len()
 }
 
 fn journal_operation_count_for_reservation(
@@ -8073,11 +8031,9 @@ fn journal_operation_count_for_reservation(
     operation: &str,
     reservation_id: &str,
 ) -> usize {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-        .filter(|event| event["op"] == operation && event["reservation_id"] == reservation_id)
+    journal_events(repository_root, operation)
+        .iter()
+        .filter(|event| event["reservation_id"] == reservation_id)
         .count()
 }
 
@@ -8086,22 +8042,16 @@ fn assert_recorded_merge_extent_failure(
     reservation_id: &str,
     expected: &str,
 ) {
-    let journal =
-        fs::read_to_string(repository_root.join(JOURNAL_PATH)).expect("journal should read");
-    let observation = journal
-        .lines()
-        .rev()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .find(|event| observes_merge_extent_of(event, reservation_id))
+    let observation = read_journal(repository_root)
+        .into_iter()
+        .rfind(|event| observes_merge_extent_of(event, reservation_id))
         .expect("journal should record the reservation's merge extent");
     assert_eq!(observation["extent"]["failure"], expected);
 }
 
 fn merge_extent_observation_count(repository_root: &Path, reservation_id: &str) -> usize {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    read_journal(repository_root)
+        .iter()
         .filter(|event| observes_merge_extent_of(event, reservation_id))
         .count()
 }

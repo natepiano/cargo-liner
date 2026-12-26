@@ -197,13 +197,7 @@ fn build_released_stacked_claims(root: &Path) {
 /// Rebase the `phase` branch with its commits in the opposite order, then check out `main`. The
 /// hooks record the rewrite.
 fn reverse_the_phase_commits(root: &Path) {
-    let rebase = GIT.output_with_environment(
-        root,
-        &["rebase", "--quiet", "-i", "main"],
-        "GIT_SEQUENCE_EDITOR",
-        r#"reverse() { sed '1!G;h;$!d' "$1" > "$1.new" && mv "$1.new" "$1"; }; reverse"#,
-    );
-    assert_success(&rebase);
+    GIT.rebase_in_reverse_order(root, "main");
     let changed = GIT.stdout(root, ["diff", "--name-only", "HEAD~1", "HEAD"]);
     assert_eq!(changed, FIRST_FILE);
     assert_rewrite_is_pending(root);

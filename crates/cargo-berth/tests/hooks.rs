@@ -61,13 +61,17 @@ use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::ObservedIncursion;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::capture_git_trace;
 use cargo_berth_test_support::git_command;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::last_journal_event;
 use cargo_berth_test_support::lock_reference;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
@@ -447,7 +451,7 @@ fn silent_allow_emits_nothing() -> TestResult {
 fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> TestResult {
     let repository = HELD_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
-    let journal = journal_events(root)?;
+    let journal = read_journal(root);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
         .read(true)
@@ -480,7 +484,7 @@ fn pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held() -> T
         !ready_path.with_extension("acquisitions").try_exists()?,
         "the held edit attempted to acquire the mutation lock"
     );
-    assert_eq!(journal_events(root)?, journal);
+    assert_eq!(read_journal(root), journal);
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH))?, mappings);
     Ok(())
 }
@@ -492,7 +496,7 @@ fn pre_tool_use_under_an_unmapped_session_joins_the_only_active_reservation() ->
     let claimed = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "phase-15")?;
     require_success(&claimed, "the sole reservation")?;
     let reservation_id = claimed_reservation_id(&claimed)?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
 
     let output = run_pre_tool_use(
         root,
@@ -500,7 +504,7 @@ fn pre_tool_use_under_an_unmapped_session_joins_the_only_active_reservation() ->
     )?;
 
     assert_hook_output(&output, 0, b"", b"")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let appended = &events[before.len()..];
     assert_eq!(
         appended.len(),
@@ -824,7 +828,7 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
         all_queued,
         "every hook and reconciliation must enter the same held ledger queue"
     );
-    let events = journal_events(repository.path())?;
+    let events = read_journal(repository.path());
     for index in 0..WRITERS {
         assert_hook_writer_acquisitions_are_bounded(signals.path(), index)?;
         for path in 0..PATHS_PER_WRITER {
@@ -894,7 +898,7 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
     let repository = BUSY_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
     let foreign_id = fs::read_to_string(root.join(BUSY_EDIT_FOREIGN_ID_PATH))?;
-    let journal = journal_events(root)?;
+    let journal = read_journal(root);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH))?;
     let lock = File::options()
         .read(true)
@@ -965,7 +969,7 @@ fn pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder() -
     assert!(!diagnostic.contains(&foreign_id), "{diagnostic}");
     assert!(!diagnostic.contains("Holder"), "{diagnostic}");
     assert!(!diagnostic.contains("overlap"), "{diagnostic}");
-    assert_eq!(journal_events(root)?, journal);
+    assert_eq!(read_journal(root), journal);
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH))?, mappings);
     Ok(())
 }
@@ -1601,15 +1605,16 @@ fn edit_check_uses_the_supplied_work_name() -> TestResult {
     let other = run_berth_with_session(&lane, &["claim", "file:other.rs", "--json"], "director")?;
     require_success(&other, "claim under the harness session")?;
 
-    let before = journal_events(home)?;
+    let before = read_journal(home);
     let refused = run_pre_tool_use(home, &edit_payload(home, "next.rs", Some("director")))?;
     assert_eq!(refused.status.code(), Some(2));
-    assert_eq!(journal_events(home)?.len(), before.len());
+    assert_eq!(read_journal(home).len(), before.len());
 
     let checked =
         run_berth_with_session(home, &["check", "--path", "file:next.rs", "--json"], name)?;
     require_success(&checked, "edit check under the stored work name")?;
-    assert_one_widen_under(home, before.len(), &reservation, name)
+    assert_one_widen_under(home, before.len(), &reservation, name);
+    Ok(())
 }
 
 /// Exactly one widen follows `first_new_event`, on `reservation_id` under `session_id`.
@@ -1618,8 +1623,8 @@ fn assert_one_widen_under(
     first_new_event: usize,
     reservation_id: &str,
     session_id: &str,
-) -> TestResult {
-    let events = journal_events(root)?;
+) {
+    let events = read_journal(root);
     let widened = events[first_new_event..]
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -1627,7 +1632,6 @@ fn assert_one_widen_under(
     assert_eq!(widened.len(), 1, "{widened:?}");
     assert_eq!(widened[0]["reservation_id"], reservation_id);
     assert_eq!(widened[0]["resolved_session"]["session_id"], session_id);
-    Ok(())
 }
 
 #[test]
@@ -2269,13 +2273,7 @@ fn append_unknown_release(repository_root: &Path) -> TestResult {
 /// Append one journal record with the fields of `event`.
 fn append_operation(repository_root: &Path, mut event: Value) -> TestResult {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&journal_path)?;
-    let previous: Value = serde_json::from_str(
-        journal
-            .lines()
-            .last()
-            .ok_or_else(|| failure("the fixture should have one journal event"))?,
-    )?;
+    let previous = last_journal_event(repository_root);
     let generation = previous["projection_generation"]
         .as_u64()
         .ok_or_else(|| failure("journal generation should be numeric"))?
@@ -2655,11 +2653,9 @@ fn pre_tool_use_honors_the_environment_bypass_and_records_it() -> TestResult<()>
             .is_some_and(|reason| reason.contains("CARGO_BERTH_BYPASS=1")),
         "{notice}"
     );
-    let journal = fs::read_to_string(repository.path().join(".git/cargo-berth/journal.ndjson"))?;
-    let bypass = journal
-        .lines()
-        .filter_map(|record| serde_json::from_str::<Value>(record).ok())
-        .find(|record| record["op"] == "bypass")
+    let bypass = journal_events(repository.path(), "bypass")
+        .into_iter()
+        .next()
         .ok_or_else(|| failure("the bypass should be journalled"))?;
     assert_eq!(bypass["action"], "editing");
     assert_eq!(bypass["cause"]["kind"], "environment_override");
@@ -2782,13 +2778,6 @@ fn assert_hook_output(output: &Output, exit_code: i32, stdout: &[u8], stderr: &[
             String::from_utf8_lossy(&output.stderr)
         )))
     }
-}
-
-fn journal_events(repository_root: &Path) -> TestResult<Vec<Value>> {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))?
-        .lines()
-        .map(|line| serde_json::from_str(line).map_err(Into::into))
-        .collect()
 }
 
 /// One identifier a real run produced, beside the identifier the corpus froze for it.
@@ -3731,7 +3720,7 @@ fn a_lock_timeout_writes_no_quiet_note() -> TestResult {
     assert_foreign_files_unavailable(&output)?;
     assert_eq!(quiet_note_contents(root)?, notes);
     run_post_tool_use(root, &payload)?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events.iter().any(|event| event["op"] == "claim"
             && event["scopes"] == serde_json::json!([{"kind": "file", "path": "new.rs"}])),
@@ -3968,7 +3957,7 @@ fn a_session_finds_its_own_claim_under_a_phase_name() -> TestResult {
 
     let answer = String::from_utf8(named.answer.stdout)?;
     assert!(!answer.contains("session_worktree_mismatch"), "{answer}");
-    let events = journal_events(named.repository.path())?;
+    let events = read_journal(named.repository.path());
     assert!(
         events.iter().any(|event| event["op"] == "widen"
             && event["reservation_id"] == named.reservation_ids[0]
@@ -4924,13 +4913,13 @@ fn a_plan_shrink_after_checkpoint_never_makes_the_next_phases_drift_ambiguous() 
         add_worktree_without_configuration(&repository, "plan-shrink-holder")?;
     checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
     assert!(
-        journal_events(trunk)?
+        read_journal(trunk)
             .iter()
             .all(|event| event["source"]["kind"] != "work_plan")
     );
     let next_path = "next.rs";
     let next_unclaimed = "next-unclaimed.rs";
-    let before = journal_events(trunk)?.len();
+    let before = read_journal(trunk).len();
 
     let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
     require_success(&edit, "the plan shrink edit")?;
@@ -4964,7 +4953,7 @@ fn a_plan_shrink_after_checkpoint_never_makes_the_next_phases_drift_ambiguous() 
     let drift = run_post_tool_use(&holder, &bash_payload(&holder, "director"))?;
     require_success(&drift, "the director's drift after the next phase starts")?;
     let feedback = String::from_utf8(drift.stdout)?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let plan_reservations = plan_reservations_with_extents(&events[before..], plan)?;
     assert!(
         !feedback.contains("DRIFT ATTRIBUTION REQUIRED"),
@@ -4993,7 +4982,7 @@ fn a_plan_shrink_after_checkpoint_never_makes_the_next_phases_drift_ambiguous() 
         json_output(&settled)?["payload"]["data"]["lifecycle"]["status"],
         "released_after_checkpoint"
     );
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     assert!(
         events.iter().any(|event| {
             event["op"] == "release"
@@ -5054,7 +5043,7 @@ fn a_bash_write_after_checkpoint_creates_an_exact_path_hold() -> TestResult {
         ],
     )?;
     begin_bash(&holder, "director")?;
-    let before = journal_events(trunk)?.len();
+    let before = read_journal(trunk).len();
     fs::write(
         holder.join(plan),
         "# Phase one as built
@@ -5062,7 +5051,7 @@ fn a_bash_write_after_checkpoint_creates_an_exact_path_hold() -> TestResult {
     )?;
     let output = run_post_tool_use(&holder, &bash_payload(&holder, "director"))?;
     require_success(&output, "the Bash write after checkpoint")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let claims = events[before..]
         .iter()
         .filter(|event| event["op"] == "claim")
@@ -5085,13 +5074,13 @@ fn a_bash_write_after_checkpoint_creates_one_hold_per_free_path() -> TestResult 
     checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
     let paths = ["README.md", "README-next.md"];
     begin_bash(&holder, "director")?;
-    let before = journal_events(trunk)?.len();
+    let before = read_journal(trunk).len();
     for path in paths {
         fs::write(holder.join(path), "# Phase one as built\n")?;
     }
     let output = run_post_tool_use(&holder, &bash_payload(&holder, "director"))?;
     require_success(&output, "the Bash write after checkpoint")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let claims = events[before..]
         .iter()
         .filter(|event| event["op"] == "claim")
@@ -5122,7 +5111,7 @@ fn the_next_phase_check_acquires_a_path_from_a_checkpoint_gap_hold() -> TestResu
         &edit_payload(&holder, "README.md", Some("director")),
     )?;
     require_success(&edit, "the plan shrink edit")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let hold = events
         .iter()
         .find(|event| event["source"]["kind"] == "plan_shrink")
@@ -5143,7 +5132,7 @@ fn the_next_phase_check_acquires_a_path_from_a_checkpoint_gap_hold() -> TestResu
         acquisition["session_mapping_publication"]["status"],
         "published"
     );
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let appended = &events[events
         .iter()
         .position(|event| event["op"] == "claim" && event["reservation_id"] == phase_id)
@@ -5184,7 +5173,7 @@ fn explicit_check_updates_the_session_index_when_it_releases_a_plan_hold() -> Te
         &edit_payload(&holder, "README.md", Some("director")),
     )?;
     require_success(&edit, "the plan shrink edit")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let hold = events
         .iter()
         .find(|event| event["source"]["kind"] == "plan_shrink")
@@ -5203,7 +5192,7 @@ fn explicit_check_updates_the_session_index_when_it_releases_a_plan_hold() -> Te
     let index = root.join(SESSION_MAPPING_PATH);
     let before: Value = serde_json::from_slice(&fs::read(&index)?)?;
     assert_eq!(before["identities"][session]["reservation_id"], second_id);
-    let count = journal_events(root)?.len();
+    let count = read_journal(root).len();
     let check = run_berth_with_session(
         &holder,
         &[
@@ -5221,7 +5210,7 @@ fn explicit_check_updates_the_session_index_when_it_releases_a_plan_hold() -> Te
         response["payload"]["data"]["acquisition"]["kind"], "already_held",
         "{response}"
     );
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events[count..]
             .iter()
@@ -5254,7 +5243,7 @@ fn assert_checkpoint_after_hold_transfer(journal_format: HoldTransferJournal) ->
     let trunk = repository.path();
     let holder = trunk.join(TRANSFERRED_PLAN_HOLD_CHECKOUT);
     let phase_id = fs::read_to_string(trunk.join(TRANSFERRED_PLAN_HOLD_PHASE))?;
-    let mut events = journal_events(trunk)?;
+    let mut events = read_journal(trunk);
     let transfer = events
         .iter_mut()
         .find(|event| {
@@ -5298,7 +5287,7 @@ fn an_active_phase_edit_widens_the_phase_and_releases_the_checkpoint_gap_hold() 
     checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
     let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
     require_success(&edit, "the plan shrink edit")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let hold = events
         .iter()
         .find(|event| event["source"]["kind"] == "plan_shrink")
@@ -5313,12 +5302,12 @@ fn an_active_phase_edit_widens_the_phase_and_releases_the_checkpoint_gap_hold() 
         "/payload/data/acquisition/reservation_id",
         "the next phase's check",
     )?;
-    let before = journal_events(trunk)?.len();
+    let before = read_journal(trunk).len();
 
     let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some(session)))?;
     require_success(&edit, "the active phase's plan edit")?;
 
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let mutations = events[before..]
         .iter()
         .filter(|event| matches!(event["op"].as_str(), Some("claim" | "widen" | "release")))
@@ -5359,7 +5348,7 @@ fn a_plan_shrink_hold_releases_after_squash_integration() -> TestResult {
     )?;
     let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
     require_success(&edit, "the plan shrink edit")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let hold = events
         .iter()
         .find(|event| event["source"]["kind"] == "plan_shrink")
@@ -5382,7 +5371,7 @@ fn a_plan_shrink_hold_releases_after_squash_integration() -> TestResult {
         json_output(&settled)?["payload"]["data"]["lifecycle"]["status"],
         "released_after_checkpoint"
     );
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     assert!(events.iter().any(|event| {
         event["op"] == "release"
             && event["reservation_id"] == id
@@ -5414,7 +5403,7 @@ fn a_plan_shrink_hold_keeps_a_commit_with_a_file_that_did_not_land() -> TestResu
     )?;
     let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
     require_success(&edit, "the plan shrink edit")?;
-    let events = journal_events(trunk)?;
+    let events = read_journal(trunk);
     let hold = events
         .iter()
         .find(|event| event["source"]["kind"] == "plan_shrink")
@@ -5442,7 +5431,7 @@ fn a_plan_shrink_hold_keeps_a_commit_with_a_file_that_did_not_land() -> TestResu
     let settled = run_berth(trunk, &["board", "--json"])?;
     require_success(&settled, "the board after the landing")?;
     assert!(
-        journal_events(trunk)?
+        read_journal(trunk)
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == id)
     );
@@ -5532,12 +5521,12 @@ fn pre_tool_use_adds_a_plan_shrink_to_the_active_markerless_worktree_reservation
         "the running phase's check",
     )?;
     fs::remove_file(root.join(RUN_MARKER_PATH))?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
 
     let output = run_pre_tool_use(root, &edit_payload(root, plan, Some("director")))?;
 
     require_success(&output, "the plan shrink edit")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let acquisitions = events[before.len()..]
         .iter()
         .filter(|event| matches!(event["op"].as_str(), Some("claim" | "widen")))
@@ -5560,7 +5549,7 @@ fn post_tool_use_under_an_unmapped_session_widens_the_only_active_reservation() 
     let claimed = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "phase-15")?;
     require_success(&claimed, "the sole reservation")?;
     let reservation_id = claimed_reservation_id(&claimed)?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     let payload = begin_bash(root, "fresh-bash-session")?;
     fs::write(root.join("bash-write.rs"), "// written by Bash\n")?;
 
@@ -5574,7 +5563,7 @@ fn post_tool_use_under_an_unmapped_session_widens_the_only_active_reservation() 
     let added = format!("cargo-berth added bash-write.rs to reservation {reservation_id}");
     assert_eq!(feedback.system_message, added);
     assert_eq!(feedback.additional_context, added);
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let widens = events[before.len()..]
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -5608,7 +5597,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
         claimed_reservation_id(&newer)?,
     ];
     candidates.sort();
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     begin_bash(root, "unmapped-director")?;
     fs::write(root.join("unheld.rs"), "// unattributed Bash write\n")?;
     let payload = bash_payload(root, "unmapped-director");
@@ -5627,7 +5616,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
     assert_eq!(feedback.additional_context, expected);
     assert_eq!(feedback.additional_context.lines().count(), 1);
     assert_stop_causes(&output, &["attribution_required"])?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         !events[before.len()..]
             .iter()
@@ -5635,7 +5624,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
     );
     let repeated = run_post_tool_use(root, &bash_payload(root, "another-reader"))?;
     assert_quiet_post_tool_use(&repeated)?;
-    assert_eq!(journal_events(root)?, events);
+    assert_eq!(read_journal(root), events);
     Ok(())
 }
 
@@ -5647,14 +5636,14 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
     require_success(&claimed, "the incumbent reservation")?;
     let incumbent_id = claimed_reservation_id(&claimed)?;
     fs::remove_file(root.join(RUN_MARKER_PATH))?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     begin_bash(root, "unidentified-director")?;
     fs::write(root.join("unheld.rs"), "// unidentified Bash write\n")?;
 
     let output = run_post_tool_use(root, &bash_payload(root, "unidentified-director"))?;
 
     require_success(&output, "the unidentified director's hook")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let appended = &events[before.len()..];
     assert!(
         !appended.iter().any(|event| event["op"] == "widen"),
@@ -5687,13 +5676,7 @@ fn post_tool_use_names_the_paths_a_first_touch_reserved() -> TestResult {
         &bash_payload(repository.path(), WIDENING_SESSION),
     )?;
 
-    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))?;
-    let claim: Value = serde_json::from_str(
-        journal
-            .lines()
-            .last()
-            .ok_or_else(|| failure("the first touch should append its claim"))?,
-    )?;
+    let claim = last_journal_event(repository.path());
     assert_eq!(claim["op"], "claim");
     let reservation_id = required_string(&claim, "/reservation_id", "first-touch claim")?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "first touch")?;
@@ -5709,20 +5692,20 @@ fn post_tool_use_names_the_paths_a_first_touch_reserved() -> TestResult {
 fn post_tool_use_defers_a_background_bash_launch() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     fs::write(repository.path().join("README.md"), "still being written\n")?;
-    let before = journal_events(repository.path())?;
+    let before = read_journal(repository.path());
     let mut payload = bash_payload(repository.path(), WIDENING_SESSION);
     payload["tool_input"]["run_in_background"] = Value::Bool(true);
     let output = run_post_tool_use(repository.path(), &payload)?;
     require_success(&output, "background launch")?;
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert_eq!(journal_events(repository.path())?, before);
+    assert_eq!(read_journal(repository.path()), before);
 
     payload["tool_input"]["run_in_background"] = Value::Bool(false);
     payload["tool_response"] = serde_json::json!({"backgroundTaskId": "bash-task"});
     let output = run_post_tool_use(repository.path(), &payload)?;
     require_success(&output, "automatically backgrounded launch")?;
     assert!(output.stdout.is_empty(), "{output:?}");
-    assert_eq!(journal_events(repository.path())?, before);
+    assert_eq!(read_journal(repository.path()), before);
 
     begin_bash(repository.path(), WIDENING_SESSION)?;
     fs::write(
@@ -5733,7 +5716,7 @@ fn post_tool_use_defers_a_background_bash_launch() -> TestResult {
     let output = run_post_tool_use(repository.path(), &payload)?;
     require_success(&output, "foreground write")?;
     assert!(
-        journal_events(repository.path())?[before.len()..]
+        read_journal(repository.path())[before.len()..]
             .iter()
             .any(|event| {
                 event["op"] == "claim"
@@ -5763,11 +5746,11 @@ fn post_tool_use_ignores_another_worktrees_index_lock() -> TestResult {
     let (_worktrees, holder) = add_worktree(&repository, "independent-writer")?;
     fs::write(holder.join("README.md"), "independent edit\n")?;
     fs::write(repository.path().join(".git/index.lock"), "")?;
-    let before = journal_events(repository.path())?;
+    let before = read_journal(repository.path());
     let output = run_post_tool_use(&holder, &bash_payload(&holder, WIDENING_SESSION))?;
     require_success(&output, "independent worktree write")?;
     assert!(
-        journal_events(repository.path())?[before.len()..]
+        read_journal(repository.path())[before.len()..]
             .iter()
             .any(|event| {
                 event["op"] == "claim"
@@ -5788,7 +5771,7 @@ fn assert_index_lock_defers_first_touch(repository: &Path, holder: &Path) -> Tes
     let index_lock =
         PathBuf::from(String::from_utf8(git_directory.stdout)?.trim()).join("index.lock");
     fs::write(&index_lock, "")?;
-    let before = journal_events(repository)?;
+    let before = read_journal(repository);
     let payload = bash_payload(holder, WIDENING_SESSION);
     let output = run_post_tool_use(holder, &payload)?;
     require_success(&output, "unsettled index")?;
@@ -5798,13 +5781,13 @@ fn assert_index_lock_defers_first_touch(repository: &Path, holder: &Path) -> Tes
             .get("foreign_held_files")
             .is_none()
     );
-    assert_eq!(journal_events(repository)?, before);
+    assert_eq!(read_journal(repository), before);
 
     fs::remove_file(index_lock)?;
     let output = run_post_tool_use(holder, &payload)?;
     require_success(&output, "settled write")?;
     assert!(
-        journal_events(repository)?[before.len()..]
+        read_journal(repository)[before.len()..]
             .iter()
             .any(|event| {
                 event["op"] == "claim"
@@ -7189,7 +7172,7 @@ fn post_tool_use_leaves_a_trial_merge_unreserved_and_its_abort_clear() -> TestRe
     // This case intentionally has no subject claim to enroll the clean checkout.
     let enrolled = run_berth(trial.repository.path(), &["init", "--json"])?;
     require_success(&enrolled, "enroll clean operation worktrees")?;
-    let before = journal_events(trial.repository.path())?;
+    let before = read_journal(trial.repository.path());
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
@@ -7213,7 +7196,7 @@ fn post_tool_use_leaves_a_trial_merge_unreserved_and_its_abort_clear() -> TestRe
     fs::write(trial.subject_root.join("after-abort.rs"), "// real edit\n")?;
     let resumed = trial.check()?;
     require_success(&resumed, "post-abort first touch")?;
-    let events = journal_events(trial.repository.path())?;
+    let events = read_journal(trial.repository.path());
     assert!(
         events[before.len()..].iter().any(|event| {
             event["op"] == "claim"
@@ -7229,7 +7212,7 @@ fn post_tool_use_leaves_a_trial_merge_unreserved_and_its_abort_clear() -> TestRe
 fn post_tool_use_does_not_charge_a_trial_merge_to_an_active_reservation() -> TestResult {
     let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
     trial.claim_subject()?;
-    let before = journal_events(trial.repository.path())?;
+    let before = read_journal(trial.repository.path());
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
 
@@ -7240,7 +7223,7 @@ fn post_tool_use_does_not_charge_a_trial_merge_to_an_active_reservation() -> Tes
 fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult {
     let trial = PendingPeerOperation::new(&PeerOperationSetup::ConflictingCherryPick)?;
     trial.claim_subject()?;
-    let before = journal_events(trial.repository.path())?;
+    let before = read_journal(trial.repository.path());
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     let picked = GIT.output(
         &trial.subject_root,
@@ -7270,7 +7253,7 @@ fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> Tes
     let subject_id = trial.claim_subject()?;
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     assert_quiet_post_tool_use(&trial.check()?)?;
-    let before = journal_events(trial.repository.path())?;
+    let before = read_journal(trial.repository.path());
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
     trial.assert_silent_without_edit_records(&before)?;
@@ -7287,7 +7270,7 @@ fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> Tes
         warning.contains("Incursion") && warning.contains(&subject_id),
         "{observed:?}"
     );
-    let events = journal_events(trial.repository.path())?;
+    let events = read_journal(trial.repository.path());
     let incident = events
         .iter()
         .find(|event| event["op"] == "incursion" && event["reservation_id"] == subject_id)
@@ -7431,7 +7414,7 @@ impl PendingPeerOperation {
 
     fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult {
         assert_quiet_post_tool_use(&self.check()?)?;
-        let events = journal_events(self.repository.path())?;
+        let events = read_journal(self.repository.path());
         let edit_records = events[before.len()..]
             .iter()
             .filter(|event| {
@@ -8059,7 +8042,7 @@ impl CoveredBranchHook {
             !text.to_lowercase().contains("incursion") && !text.contains(STOP_MARKER),
             "{output:?}"
         );
-        let events = journal_events(self.repository.root())?;
+        let events = read_journal(self.repository.root());
         assert!(
             !events.iter().any(|event| event["op"] == "incursion"),
             "{events:?}"
@@ -8070,7 +8053,7 @@ impl CoveredBranchHook {
     fn assert_incursion(&self, output: &Output, holder: &str) -> TestResult {
         require_success(output, "foreign contribution post-write hook")?;
         let text = String::from_utf8_lossy(&output.stdout);
-        let events = journal_events(self.repository.root())?;
+        let events = read_journal(self.repository.root());
         assert!(
             text.to_lowercase().contains("incursion") && text.contains(holder),
             "{output:?}; journal: {events:?}"
@@ -8283,12 +8266,12 @@ fn a_refused_target_run_without_covered_evidence_reports_the_cover_incursion() -
 }
 
 fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
-    let before = journal_events(ledger_root)?;
+    let before = read_journal(ledger_root);
     let mappings = fs::read(ledger_root.join(SESSION_MAPPING_PATH))?;
     let payload = bash_payload(root, "reader");
     let output = run_post_tool_use(root, &payload)?;
     require_success(&output, "Bash read")?;
-    assert_only_merge_observations(ledger_root, before.len())?;
+    assert_only_merge_observations(ledger_root, before.len());
     assert_eq!(fs::read(ledger_root.join(SESSION_MAPPING_PATH))?, mappings);
     assert_quiet_post_tool_use(&output)?;
     Ok(())
@@ -8297,7 +8280,7 @@ fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
 /// Start with a valid drift path set. The first Bash read can then record content
 /// without acquiring files that were dirty before this call.
 fn existing_dirty_paths(root: &Path, tracked: &[&str], untracked: &[&str]) -> TestResult<PathBuf> {
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let claim = events
         .iter()
         .rev()
@@ -8326,7 +8309,7 @@ fn table_original_reader_without_either_baseline_matches_f828() -> TestResult {
     let output = run_post_tool_use(root, &bash_payload(root, "reader"))?;
     require_success(&output, "read without either baseline")?;
     assert!(bash_fingerprint(root)?["files"]["other.rs"].is_object());
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let widen = events
         .iter()
         .find(|event| event["op"] == "widen")
@@ -8530,7 +8513,7 @@ fn a_bash_call_finds_an_unrecorded_foreign_file_beside_a_current_extent() -> Tes
         true
     );
     assert_foreign_files(&output, &["loose.rs"])?;
-    let widened = journal_events(root)?
+    let widened = read_journal(root)
         .into_iter()
         .filter(|event| event["op"] == "widen")
         .map(|event| event["added_scopes"].clone())
@@ -8900,7 +8883,7 @@ fn bash_write_widens_only_the_dirty_file_that_changed() -> TestResult {
     fs::write(root.join("other.rs"), "unchanged")?;
     let output = run_post_tool_use(root, &payload)?;
     require_success(&output, "dirty edit")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let widens = events
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -8940,18 +8923,14 @@ fn codex_shell_write_widens_through_check_without_a_bash_pre_hook() -> TestResul
     fs::write(root.join("codex.rs"), "Codex shell write")?;
     let check = run_berth_with_session(root, &["check", "codex.rs", "--json"], "codex.phase")?;
     require_success(&check, "List 2818 shell check")?;
-    assert!(
-        journal_events(root)?
-            .iter()
-            .any(|event| event["op"] == "widen"
-                && event["reservation_id"] == id
-                && event["added_scopes"] == serde_json::json!([{"kind":"file","path":"codex.rs"}]))
-    );
+    assert!(read_journal(root).iter().any(|event| event["op"] == "widen"
+        && event["reservation_id"] == id
+        && event["added_scopes"] == serde_json::json!([{"kind":"file","path":"codex.rs"}])));
     Ok(())
 }
 
 fn assert_hooked_write(root: &Path) -> TestResult {
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let owner = events
         .iter()
         .find(|event| event["op"] == "claim")
@@ -8998,13 +8977,8 @@ fn marker_only_bash_write_widens_without_selecting_a_session() -> TestResult {
     fs::write(root.join("marker-only.rs"), "new work")?;
     let output = run_post_tool_use(root, &bash_payload(root, "marker-only"))?;
     require_success(&output, "marker-only write")?;
-    assert!(
-        journal_events(root)?
-            .iter()
-            .any(|event| event["op"] == "widen"
-                && event["added_scopes"]
-                    == serde_json::json!([{"kind":"file","path":"marker-only.rs"}]))
-    );
+    assert!(read_journal(root).iter().any(|event| event["op"] == "widen"
+        && event["added_scopes"] == serde_json::json!([{"kind":"file","path":"marker-only.rs"}])));
     let after: Value = serde_json::from_slice(&fs::read(root.join(SESSION_MAPPING_PATH))?)?;
     assert_eq!(after["identities"], before["identities"]);
     assert_eq!(after["owned_reservations"], before["owned_reservations"]);
@@ -9093,7 +9067,7 @@ fn assert_clean_bash_move(operation: BashMove, holder: BashHolder) -> TestResult
 
 fn assert_unchanged_bash_ledger(root: &Path, payload: &Value) -> TestResult {
     let start = if root.join(JOURNAL_PATH).exists() {
-        journal_events(root)?.len()
+        read_journal(root).len()
     } else {
         0
     };
@@ -9101,7 +9075,7 @@ fn assert_unchanged_bash_ledger(root: &Path, payload: &Value) -> TestResult {
     let output = run_post_tool_use(root, payload)?;
     require_success(&output, "Bash after a HEAD move")?;
     if root.join(JOURNAL_PATH).exists() {
-        assert_only_merge_observations(root, start)?;
+        assert_only_merge_observations(root, start);
     }
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH)).ok(), mappings);
     assert_quiet_post_tool_use(&output)?;
@@ -9143,8 +9117,8 @@ fn bash_rebase_foreign() -> TestResult {
     assert_clean_bash_move(BashMove::Rebase, BashHolder::Foreign)
 }
 
-fn assert_single_widen(root: &Path, path: &str) -> TestResult {
-    let events = journal_events(root)?;
+fn assert_single_widen(root: &Path, path: &str) {
+    let events = read_journal(root);
     let widens: Vec<_> = events
         .iter()
         .filter(|event| event["op"] == "widen")
@@ -9155,7 +9129,6 @@ fn assert_single_widen(root: &Path, path: &str) -> TestResult {
         serde_json::json!([{"kind":"file","path":path}])
     );
     assert!(!events.iter().any(|event| event["op"] == "incursion"));
-    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -9212,7 +9185,7 @@ fn assert_bash_commit_kind(commit: BashCommit, hooks: GitHooks) -> TestResult {
         },
     };
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     assert!(
         !before.iter().any(|event| event["op"] == "widen"),
         "{before:?}"
@@ -9230,12 +9203,13 @@ fn assert_bash_commit_kind(commit: BashCommit, hooks: GitHooks) -> TestResult {
     let entry = String::from_utf8(reflog.stdout)?;
     assert!(entry.starts_with(prefix), "{entry}");
     match (commit, hooks) {
-        (BashCommit::Merge, GitHooks::On) => assert_single_widen(root, "incoming.rs")?,
-        (_, GitHooks::Off) => assert_eq!(journal_events(root)?, before),
-        (_, GitHooks::On) => assert_only_merge_observations(root, before.len())?,
+        (BashCommit::Merge, GitHooks::On) => assert_single_widen(root, "incoming.rs"),
+        (_, GitHooks::Off) => assert_eq!(read_journal(root), before),
+        (_, GitHooks::On) => assert_only_merge_observations(root, before.len()),
     }
     require_success(&run_post_tool_use(root, &payload)?, "Bash after commit")?;
-    assert_single_widen(root, "incoming.rs")
+    assert_single_widen(root, "incoming.rs");
+    Ok(())
 }
 
 #[test]
@@ -9288,7 +9262,7 @@ fn bash_known_gap_both_head_reads_before_update_ref_claim_incoming_file() -> Tes
         &run_post_tool_use(root, &payload)?,
         "Bash before update-ref",
     )?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events.iter().any(|event| event["op"] == "claim"
             && event["scopes"] == serde_json::json!([{"kind":"file","path":"incoming.rs"}])),
@@ -9320,7 +9294,8 @@ fn bash_head_move_widens_only_the_dirty_edit() -> TestResult {
     GIT.run_without_hooks(root, ["merge", "--ff-only", "incoming"]);
     fs::write(root.join("edit.rs"), "local edit\n")?;
     require_success(&run_post_tool_use(root, &payload)?, "Bash edit")?;
-    assert_single_widen(root, "edit.rs")
+    assert_single_widen(root, "edit.rs");
+    Ok(())
 }
 
 #[test]
@@ -9351,19 +9326,19 @@ fn review_1_head_advances_while_first_touch_waits_for_the_lock() -> TestResult {
         &call.child.wait_with_output()?,
         "first touch after checkout",
     )?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
-fn assert_no_incoming_claim(root: &Path) -> TestResult {
+fn assert_no_incoming_claim(root: &Path) {
     if root.join(JOURNAL_PATH).exists() {
-        let events = journal_events(root)?;
+        let events = read_journal(root);
         assert!(
             !events.iter().any(|event| event["op"] == "claim"
                 && event["scopes"] == serde_json::json!([{"kind":"file","path":"incoming.rs"}])),
             "{events:?}"
         );
     }
-    Ok(())
 }
 
 #[test]
@@ -9379,11 +9354,12 @@ fn table_review_2_message_only_amend_after_fast_forward() -> TestResult {
         git_revision(root, "HEAD^{tree}")?
     );
     require_success(&run_post_tool_use(root, &payload)?, "message-only amend")?;
-    assert_only_merge_observations(root, 1)
+    assert_only_merge_observations(root, 1);
+    Ok(())
 }
 
-fn assert_only_merge_observations(root: &Path, start: usize) -> TestResult {
-    let events = journal_events(root)?;
+fn assert_only_merge_observations(root: &Path, start: usize) {
+    let events = read_journal(root);
     let updates = &events[start..];
     assert!(
         updates
@@ -9391,7 +9367,6 @@ fn assert_only_merge_observations(root: &Path, start: usize) -> TestResult {
             .all(|event| event["op"] == "holder_merge_extent_observed"),
         "{updates:?}"
     );
-    Ok(())
 }
 
 #[test]
@@ -9413,7 +9388,7 @@ fn table_review_3_two_commits_after_target_advances() -> TestResult {
     commit_fixture_file(root, "first.rs")?;
     commit_fixture_file(root, "second.rs")?;
     require_success(&run_post_tool_use(root, &payload)?, "two commits")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let mut widens = events.iter().filter(|event| event["op"] == "widen");
     let paths =
         serde_json::json!([{"kind":"file","path":"first.rs"},{"kind":"file","path":"second.rs"}]);
@@ -9436,7 +9411,8 @@ fn table_review_4_repeated_head_does_not_hide_caller_commit() -> TestResult {
     GIT.run_without_hooks(root, ["switch", "-q", "main"]);
     GIT.run_without_hooks(root, ["merge", "--ff-only", "topic"]);
     require_success(&run_post_tool_use(root, &payload)?, "repeated HEAD")?;
-    assert_single_widen(root, "caller.rs")
+    assert_single_widen(root, "caller.rs");
+    Ok(())
 }
 
 #[test]
@@ -9459,7 +9435,8 @@ fn table_review_5_unborn_head_becomes_valid_before_first_touch() -> TestResult {
     assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
     GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
     require_success(&call.continue_and_wait()?, "unborn checkout")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9486,9 +9463,10 @@ fn review_6_retry_preserves_the_caller_commit() -> TestResult {
     assert_eq!(git_revision(root, "HEAD")?, committed);
     GIT.run_without_hooks(root, ["update-ref", "HEAD", tip.trim()]);
     require_success(&call.continue_and_wait()?, "commit before HEAD moves")?;
-    assert_single_widen(root, "caller.rs")?;
+    assert_single_widen(root, "caller.rs");
     require_success(&run_post_tool_use(root, &payload)?, "next Bash call")?;
-    assert_single_widen(root, "caller.rs")
+    assert_single_widen(root, "caller.rs");
+    Ok(())
 }
 
 #[test]
@@ -9510,7 +9488,8 @@ fn table_review2_1_import_with_commit_message() -> TestResult {
         &["update-ref", "-m", "commit: incoming", "HEAD", "incoming"],
     )?;
     require_success(&run_post_tool_use(root, &payload)?, "import")?;
-    assert_only_merge_observations(root, 1)
+    assert_only_merge_observations(root, 1);
+    Ok(())
 }
 
 #[test]
@@ -9570,7 +9549,7 @@ fn review2_2_incoming_descendant_after_foreign_claim() -> TestResult {
     let tip = String::from_utf8(tip.stdout)?;
     run_git(root, &["reset", "--hard", tip.trim()])?;
     require_success(&call.continue_and_wait()?, "retry after incoming commit")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         !events.iter().any(|event| event["op"] == "incursion"),
         "{events:?}"
@@ -9588,12 +9567,13 @@ fn table_review2_3_failed_head_does_not_transfer_a_write() -> TestResult {
     let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "failed-head")?;
     call.wait_until_paused()?;
     require_success(&call.continue_and_wait()?, "failed HEAD")?;
-    assert_no_incoming_claim(root)?;
+    assert_no_incoming_claim(root);
     require_success(
         &run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?,
         "second reader",
     )?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9615,7 +9595,8 @@ fn review2_4_failed_validation_prevents_retry() -> TestResult {
     call.wait_until_paused()?;
     run_git(root, &["update-ref", "HEAD", "incoming"])?;
     require_success(&call.continue_and_wait()?, "failed validation")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9640,7 +9621,8 @@ fn table_review2_5_identical_commits_after_reset() -> TestResult {
     require_success(&commit()?, "repeated commit")?;
     assert_eq!(git_revision(root, "HEAD")?, id);
     require_success(&run_post_tool_use(root, &payload)?, "duplicate commits")?;
-    assert_single_widen(root, "caller.rs")
+    assert_single_widen(root, "caller.rs");
+    Ok(())
 }
 
 #[test]
@@ -9652,7 +9634,8 @@ fn table_review2_6_message_only_amend_of_caller_commit() -> TestResult {
     commit_fixture_file(root, "caller.rs")?;
     GIT.run_without_hooks(root, ["commit", "--amend", "-qm", "new message"]);
     require_success(&run_post_tool_use(root, &payload)?, "caller amend")?;
-    assert_single_widen(root, "caller.rs")
+    assert_single_widen(root, "caller.rs");
+    Ok(())
 }
 
 fn assert_discarded_baseline(root: &Path) -> TestResult {
@@ -9690,7 +9673,7 @@ fn assert_no_reported_incursion(root: &Path, output: &Output) -> TestResult {
     require_success(output, "Bash reader")?;
     let feedback = String::from_utf8_lossy(&output.stdout);
     assert!(!feedback.to_lowercase().contains("incursion"), "{feedback}");
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         !events.iter().any(|event| event["op"] == "incursion"),
         "{events:?}"
@@ -9773,7 +9756,7 @@ fn table_review3_3_managed_amend_after_fast_forward() -> TestResult {
     review_incoming_tip(root, "incoming.rs")?;
     begin_bash(root, HELD_EDIT_SESSION)?;
     run_git(root, &["merge", "--ff-only", "incoming"])?;
-    let before = journal_events(root)?.len();
+    let before = read_journal(root).len();
     let amend = git_command(BERTH_EXECUTABLE)
         .current_dir(root)
         .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HELD_EDIT_SESSION)
@@ -9784,7 +9767,7 @@ fn table_review3_3_managed_amend_after_fast_forward() -> TestResult {
         git_revision(root, "HEAD^{tree}")?,
         git_revision(root, "incoming^{tree}")?
     );
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         !events[before..].iter().any(|event| event["op"] == "widen"),
         "{events:?}"
@@ -9795,7 +9778,8 @@ fn table_review3_3_managed_amend_after_fast_forward() -> TestResult {
 fn review_reader(root: &Path) -> TestResult {
     let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
     require_success(&output, "read by another session")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9827,7 +9811,7 @@ fn table_review3_4_reader_after_index_lock_skips_the_writer() -> TestResult {
     require_success(&add, "Git holds the index lock")?;
     assert_eq!(fs::read(root.join(".git/answer"))?, [] as [u8; 0]);
     assert_eq!(fs::read(root.join("incoming.rs"))?, b"write\n");
-    assert_no_incoming_claim(root)?;
+    assert_no_incoming_claim(root);
     review_reader(root)
 }
 
@@ -9856,7 +9840,8 @@ fn table_review3_6_reader_between_index_and_ref_publication() -> TestResult {
     let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
     run_git(root, &["update-ref", "HEAD", "incoming"])?;
     require_success(&output, "reader before ref publication")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9883,7 +9868,7 @@ fn review3_7_failed_validation_survives_journal_change() -> TestResult {
     )?;
     require_success(&claim, "concurrent journal append")?;
     require_success(&call.continue_and_wait()?, "repeated validation")?;
-    assert_no_incoming_claim(root)?;
+    assert_no_incoming_claim(root);
     assert_discarded_baseline(root)
 }
 
@@ -9900,7 +9885,7 @@ fn table_review3_8_reader_after_repository_discovery_failure() -> TestResult {
     let output = run_post_tool_use(root, &payload)?;
     fs::rename(saved, head)?;
     require_success(&output, "missing HEAD")?;
-    assert_no_incoming_claim(root)?;
+    assert_no_incoming_claim(root);
     review_reader(root)
 }
 
@@ -9917,7 +9902,8 @@ fn table_review3_9_reflog_without_timestamp_or_zone() -> TestResult {
         .open(root.join(".git/logs/HEAD"))?;
     writeln!(log, "{head} {head} <>")?;
     require_success(&run_post_tool_use(root, &payload)?, "invalid log")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9939,7 +9925,8 @@ fn review3_10_retry_rejects_a_replacement_baseline() -> TestResult {
     assert_discarded_baseline(root)?;
     review_reader(root)?;
     require_success(&call.continue_and_wait()?, "retry with new baseline")?;
-    assert_no_incoming_claim(root)
+    assert_no_incoming_claim(root);
+    Ok(())
 }
 
 #[test]
@@ -9971,7 +9958,7 @@ fn table_review3_11_ledger_read_failure_discards_the_observation() -> TestResult
     assert_discarded_baseline(root)?;
     // The first successful call after the failure uses the original drift comparison.
     require_success(&run_post_tool_use(root, &payload)?, "writer retry")?;
-    assert_single_widen(root, "incoming.rs")?;
+    assert_single_widen(root, "incoming.rs");
     assert_bash_read(root, root)
 }
 
@@ -9993,9 +9980,9 @@ fn table_review3_8_reader_after_inaccessible_fingerprint() -> TestResult {
         fs::set_permissions(path, original)?;
     }
     require_success(&output, "inaccessible fingerprint")?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     review_reader(root)?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         !events[before.len()..].iter().any(|event| {
             event["op"] == "widen" || event["op"] == "claim" || event["op"] == "incursion"
@@ -10020,11 +10007,11 @@ fn managed_move(arguments: &[&str], divergent: bool) -> TestResult {
     )?;
     require_success(&claim, "topic claim")?;
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
-    let before = journal_events(root)?.len();
+    let before = read_journal(root).len();
     let head = git_revision(root, "HEAD")?;
     run_git(root, arguments)?;
     assert_ne!(head, git_revision(root, "HEAD")?);
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let updates = &events[before..];
     assert!(
         updates.iter().all(|event| {
@@ -10102,7 +10089,7 @@ fn xrev_2_first_bash_write_creates_one_claim() -> TestResult {
     let payload = bash_payload(root, WIDENING_SESSION);
     require_success(&run_post_tool_use(root, &payload)?, "first write")?;
     assert!(bash_fingerprint(root)?["files"]["first.rs"].is_object());
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let claims = events
         .iter()
         .filter(|event| event["op"] == "claim")
@@ -10137,13 +10124,13 @@ fn xrev_3_restore_of_a_foreign_file_reports_an_incursion() -> TestResult {
     existing_dirty_paths(root, &["README.md"], &[])?;
     let payload = begin_bash(root, WIDENING_SESSION)?;
     assert!(bash_fingerprint(root)?["files"]["README.md"].is_object());
-    let before = journal_events(root)?;
+    let before = read_journal(root);
     assert!(!before.iter().any(|event| event["op"] == "incursion"));
     let start = before.len();
     run_git(root, &["restore", "--worktree", "README.md"])?;
     let output = run_post_tool_use(root, &payload)?;
     require_success(&output, "restore")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events[start..]
             .iter()
@@ -10169,7 +10156,7 @@ fn xrev_4_unreadable_file_does_not_hide_a_readable_write() -> TestResult {
         Some(std::io::ErrorKind::PermissionDenied)
     );
     require_success(&run_post_tool_use(root, &payload)?, "two writes")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events.iter().any(|event| event["op"] == "widen"
             && event["added_scopes"]
@@ -10212,7 +10199,8 @@ fn xrev2_2_refused_post_commit_preserves_the_writers_edit() -> TestResult {
         "refused_to_second_run"
     );
     require_success(&run_post_tool_use(root, &payload)?, "owner observation")?;
-    assert_single_widen(root, "new.rs")
+    assert_single_widen(root, "new.rs");
+    Ok(())
 }
 
 #[test]
@@ -10225,18 +10213,18 @@ fn xrev2_3_pre_epoch_timestamp_preserves_both_writes() -> TestResult {
     old.set_modified(std::time::UNIX_EPOCH - Duration::from_secs(1))?;
     assert!(old.metadata()?.modified()? < std::time::UNIX_EPOCH);
     require_success(&run_post_tool_use(root, &payload)?, "two writes")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(events.iter().any(|event| event["op"] == "widen" &&
         event["added_scopes"] == serde_json::json!([{"kind":"file","path":"ok.rs"},{"kind":"file","path":"old.rs"}])), "{events:?}");
     Ok(())
 }
 
 fn assert_first_bash_claim(root: &Path, ledger_root: &Path) -> TestResult {
-    let start = journal_events(ledger_root)?.len();
+    let start = read_journal(ledger_root).len();
     fs::write(root.join("new.rs"), "independent write")?;
     let payload = bash_payload(root, WIDENING_SESSION);
     require_success(&run_post_tool_use(root, &payload)?, "first Bash write")?;
-    let events = journal_events(ledger_root)?;
+    let events = read_journal(ledger_root);
     assert!(
         events[start..].iter().any(|event| event["op"] == "claim"
             && event["scopes"] == serde_json::json!([{"kind":"file","path":"new.rs"}])),
@@ -10253,7 +10241,7 @@ fn xrev2_4_release_ends_the_check_exclusion() -> TestResult {
     begin_bash(root, HOLDER_SESSION)?;
     let check = run_berth_with_session(root, &["check", "new.rs", "--json"], HOLDER_SESSION)?;
     require_success(&check, "check without a write")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let claim = events
         .iter()
         .find(|event| event["op"] == "claim")
@@ -10268,7 +10256,8 @@ fn assert_first_bash_widen(root: &Path) -> TestResult {
     fs::write(root.join("new.rs"), "first write")?;
     let payload = bash_payload(root, HOLDER_SESSION);
     require_success(&run_post_tool_use(root, &payload)?, "first Bash write")?;
-    assert_single_widen(root, "new.rs")
+    assert_single_widen(root, "new.rs");
+    Ok(())
 }
 
 #[test]
@@ -10453,7 +10442,7 @@ fn xrev3_1() -> TestResult {
     let refused = run_post_tool_use(root, &payload)?;
     require_success(&refused, "hook at capacity")?;
     assert!(
-        !journal_events(root)?
+        !read_journal(root)
             .iter()
             .any(|event| event["op"] == "claim")
     );
@@ -10461,7 +10450,7 @@ fn xrev3_1() -> TestResult {
     fs::write(config, original)?;
     let retry = run_post_tool_use(root, &payload)?;
     require_success(&retry, "retry after capacity returns")?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     assert!(
         events.iter().any(|event| event["op"] == "claim"
             && event["scopes"] == serde_json::json!([{"kind":"file","path":"new.rs"}])),
@@ -10550,11 +10539,11 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
             claim_seed(root)?;
         }
         assert!(!root.join(".git/cargo-berth-bash.json").exists());
-        let before = journal_events(root)?;
+        let before = read_journal(root);
         let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
         require_success(&output, "first clean Bash call")?;
         assert_quiet_post_tool_use(&output)?;
-        assert_only_merge_observations(root, before.len())?;
+        assert_only_merge_observations(root, before.len());
         assert_eq!(bash_fingerprint(root)?["files"], serde_json::json!({}));
     }
     Ok(())
@@ -10734,7 +10723,7 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     let first = run_pre_tool_use(root, &edit)?;
     require_success(&first, "the first edit")?;
     assert!(first.stdout.is_empty(), "{first:?}");
-    let claims = journal_events(root)?;
+    let claims = read_journal(root);
     let claim = claims
         .iter()
         .find(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "first.rs")
@@ -10743,7 +10732,7 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     claim_path(root, "other.rs", "other-session")?;
     fs::write(&index, behind)?;
     fs::remove_file(root.join(RUN_MARKER_PATH))?;
-    let before = journal_events(root)?;
+    let before = read_journal(root);
 
     for payload in [
         &edit_payload(root, "second.rs", Some("interrupted-session")),
@@ -10755,7 +10744,7 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     }
 
     // The next file goes to the claim of this session. The repeated edit needs no new claim.
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let acquisitions = events[before.len()..]
         .iter()
         .filter(|event| matches!(event["op"].as_str(), Some("claim" | "widen")))
@@ -10803,7 +10792,7 @@ fn a_moved_worktree_keeps_its_files_when_a_new_worktree_takes_its_folder() -> Te
         "an edit of a free file in the old folder",
     )?;
 
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let claims = events
         .iter()
         .filter(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "held.rs")
@@ -10829,7 +10818,7 @@ fn a_moved_worktree_keeps_its_files_when_a_new_worktree_takes_its_folder() -> Te
         &edit(&moved, "held.rs", "team-session")?,
         "the next team edit",
     )?;
-    let after = journal_events(root)?;
+    let after = read_journal(root);
     assert!(
         after[events.len()..]
             .iter()
@@ -10881,14 +10870,14 @@ fn the_small_state_ends_a_merged_run_while_it_states_an_incursion() -> TestResul
     claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
     let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
     save_state(root)?;
-    let releases = operation_count(root, "release")?;
+    let releases = operation_count(root, "release");
     GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "merged"]);
     fs::write(root.join("seed.rs"), "own work")?;
     fs::write(root.join("held.rs"), "stray work")?;
 
     let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
     assert_states_an_incursion(&output)?;
-    let ended = journal_events(root)?
+    let ended = read_journal(root)
         .into_iter()
         .filter(|event| event["op"] == "release")
         .skip(releases)
@@ -11113,7 +11102,7 @@ fn the_small_state_keeps_an_incursion_answered_after_its_claim_is_abandoned() ->
     let repository = INCURSION_ANSWERED_LOST_EVIDENCE.instantiate();
     let root = repository.path();
     let straying_root = root.join(STRAYING_CHECKOUT);
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let straying = events
         .iter()
         .find(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "straying.rs")
@@ -11185,11 +11174,11 @@ fn the_small_state_claims_a_first_write() -> TestResult {
     let root = repository.path();
     let payload = begin_bash(root, "writer")?;
     save_state(root)?;
-    let claims = operation_count(root, "claim")?;
+    let claims = operation_count(root, "claim");
     fs::write(root.join("free.rs"), "first write")?;
     // The claim opens the ledger again and validates against the complete state.
     answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
-    assert_eq!(operation_count(root, "claim")?, claims + 1);
+    assert_eq!(operation_count(root, "claim"), claims + 1);
     Ok(())
 }
 
@@ -11200,10 +11189,10 @@ fn the_small_state_widens_a_claim_over_a_new_write() -> TestResult {
     claim_path(root, "seed.rs", "writer")?;
     let payload = begin_bash(root, "writer")?;
     save_state(root)?;
-    let widens = operation_count(root, "widen")?;
+    let widens = operation_count(root, "widen");
     fs::write(root.join("free.rs"), "new write")?;
     answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
-    assert_eq!(operation_count(root, "widen")?, widens + 1);
+    assert_eq!(operation_count(root, "widen"), widens + 1);
     Ok(())
 }
 
@@ -11218,7 +11207,7 @@ fn the_small_state_records_a_pending_bypass() -> TestResult {
     fs::write(root.join("seed.rs"), "own work")?;
     // An older record of the complete state can already hold the import.
     answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
-    assert_eq!(operation_count(root, "bypass")?, 1);
+    assert_eq!(operation_count(root, "bypass"), 1);
     Ok(())
 }
 
@@ -11229,7 +11218,9 @@ fn write_pending_bypass(root: &Path) -> TestResult {
         "occurrence_time": {"status": "unavailable"},
     });
     fs::write(
-        root.join(".git/cargo-berth-pending-bypass-01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a99.json"),
+        root.join(format!(
+            ".git/{PENDING_PREFIX}01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a99.json"
+        )),
         format!("{marker}\n"),
     )?;
     Ok(())
@@ -11267,12 +11258,12 @@ fn answer_with_a_second_observation(path: &str) -> TestResult<(Output, usize)> {
     claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
     let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
     save_state(root)?;
-    let widens = operation_count(root, "widen")?;
+    let widens = operation_count(root, "widen");
     write_pending_bypass(root)?;
     fs::write(root.join(path), "new write")?;
     let output = run_post_tool_use(root, &payload)?;
-    assert_eq!(operation_count(root, "bypass")?, 1);
-    Ok((output, operation_count(root, "widen")? - widens))
+    assert_eq!(operation_count(root, "bypass"), 1);
+    Ok((output, operation_count(root, "widen") - widens))
 }
 
 /// Only the recorded HEAD keeps the commit of this released work after its branch is gone. The
@@ -11303,7 +11294,7 @@ fn the_small_state_keeps_the_recorded_head_of_unloaded_work() -> TestResult {
         ],
     )?;
     require_success(&kept, "release and keep the work")?;
-    let release = journal_events(root)?
+    let release = read_journal(root)
         .into_iter()
         .find(|event| event["op"] == "release" && event["reservation_id"] == subject)
         .ok_or_else(|| failure("the journal should hold the kept release"))?;
@@ -11320,22 +11311,17 @@ fn the_small_state_keeps_the_recorded_head_of_unloaded_work() -> TestResult {
     assert_eq!(git_revision(root, &recorded_head)?, tip);
 
     // This call appends a record, so it compares the references with the new state.
-    let widens = operation_count(root, "widen")?;
+    let widens = operation_count(root, "widen");
     fs::write(root.join("free.rs"), "new write")?;
     let widened = run_post_tool_use(root, &payload)?;
     require_success(&widened, "the call that widens the claim")?;
-    assert_eq!(operation_count(root, "widen")?, widens + 1);
+    assert_eq!(operation_count(root, "widen"), widens + 1);
     assert_eq!(git_revision(root, &recorded_head)?, tip);
     Ok(())
 }
 
 /// The number of journal records of one operation.
-fn operation_count(root: &Path, operation: &str) -> TestResult<usize> {
-    Ok(journal_events(root)?
-        .iter()
-        .filter(|event| event["op"] == operation)
-        .count())
-}
+fn operation_count(root: &Path, operation: &str) -> usize { journal_events(root, operation).len() }
 
 // ---------------------------------------------------------------------------
 // Alerts of a Bash call whose subject is in another worktree
@@ -11511,26 +11497,26 @@ impl UnrecordedLoss {
     /// Answer the reader's Bash call, and return the number of evidence records that it adds.
     fn records_of_reader_call(&self) -> TestResult<usize> {
         let root = self.repository.path();
-        let before = evidence_statuses(root, &self.subject)?.len();
+        let before = evidence_statuses(root, &self.subject).len();
         answer_from_both_states(
             root,
             &self.reader,
             &self.payload,
             FirstAnswer::SmallStateAlone,
         )?;
-        Ok(evidence_statuses(root, &self.subject)?.len() - before)
+        Ok(evidence_statuses(root, &self.subject).len() - before)
     }
 }
 
 /// The integration statuses that the journal records for one reservation, oldest first.
-fn evidence_statuses(root: &Path, reservation_id: &str) -> TestResult<Vec<Value>> {
-    Ok(journal_events(root)?
+fn evidence_statuses(root: &Path, reservation_id: &str) -> Vec<Value> {
+    read_journal(root)
         .into_iter()
         .filter(|event| {
             event["op"] == "evidence_revalidated" && event["reservation_id"] == reservation_id
         })
         .map(|event| event["status"]["status"].clone())
-        .collect())
+        .collect()
 }
 
 /// A Bash call leaves released work of another worktree to its holder, in both states.
@@ -11592,7 +11578,7 @@ fn calls_of_two_scopes_record_one_status_for_lost_released_work() -> TestResult 
     // The first call records the loss, and the second one judges the work without a proof.
     board()?;
     board()?;
-    let recorded = evidence_statuses(root, &subject)?;
+    let recorded = evidence_statuses(root, &subject);
     assert_eq!(
         recorded.last().and_then(Value::as_str),
         Some("not_integrated")
@@ -11604,7 +11590,7 @@ fn calls_of_two_scopes_record_one_status_for_lost_released_work() -> TestResult 
         board()?;
     }
 
-    assert_eq!(evidence_statuses(root, &subject)?, recorded);
+    assert_eq!(evidence_statuses(root, &subject), recorded);
     Ok(())
 }
 
@@ -11728,11 +11714,7 @@ impl UnsavedState {
 fn append_renewals(root: &Path, reservation_id: &str) -> TestResult {
     let path = root.join(JOURNAL_PATH);
     let mut journal = fs::read_to_string(&path)?;
-    let last = journal
-        .lines()
-        .last()
-        .ok_or_else(|| failure("the journal should hold a record"))?;
-    let mut record: Value = serde_json::from_str(last)?;
+    let mut record = last_journal_event(root);
     let mut generation = record["projection_generation"]
         .as_u64()
         .ok_or_else(|| failure("the last record should carry a generation"))?;
@@ -11887,11 +11869,11 @@ fn answer_with_a_stopped_incursion_check(own_files: &[&str]) -> TestResult<Outpu
     command.env(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, "20");
     let (_worktrees, hook, rebuild) = state.start_stray_call(command, own_files)?;
     let answer = hook.wait_with_output()?;
-    assert_eq!(operation_count(root, "incursion")?, 1);
+    assert_eq!(operation_count(root, "incursion"), 1);
 
     drop(rebuild);
     assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
-    assert_eq!(operation_count(root, "incursion")?, 1);
+    assert_eq!(operation_count(root, "incursion"), 1);
     Ok(answer)
 }
 
@@ -11971,7 +11953,7 @@ fn a_second_failed_check_without_a_new_incident_stops_the_run() -> TestResult {
     save_state(root)?;
     let (hook, rebuild) = state.start_held_call(berth_command(BERTH_EXECUTABLE), &["later.rs"])?;
     fail_the_incursion_check(root, hook, rebuild, 2)?;
-    assert_eq!(operation_count(root, "incursion")?, 1);
+    assert_eq!(operation_count(root, "incursion"), 1);
 
     assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
     assert_quiet_post_tool_use(&run_post_tool_use(root, &state.payload)?)
@@ -12002,7 +11984,7 @@ fn an_incursion_answer_adds_only_open_incidents_of_its_worktree() -> TestResult 
     let (worktrees, hook, rebuild) =
         state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
     fail_the_incursion_check(root, hook, rebuild, 1)?;
-    let events = journal_events(root)?;
+    let events = read_journal(root);
     let incident = events
         .iter()
         .find(|event| event["op"] == "incursion")
@@ -12159,7 +12141,7 @@ fn enter_second_file(root: &Path, worktrees: &TempDir) -> TestResult {
 fn assert_states_both_incidents(root: &Path, payload: &Value) -> TestResult {
     let stated = run_post_tool_use(root, payload)?;
     assert_states_an_incursion(&stated)?;
-    let incidents = journal_events(root)?
+    let incidents = read_journal(root)
         .into_iter()
         .filter(|event| event["op"] == "incursion")
         .map(|event| required_string(&event, "/incident_id", "incursion").map(str::to_owned))
@@ -12177,8 +12159,8 @@ fn assert_states_both_incidents(root: &Path, payload: &Value) -> TestResult {
 fn wait_for_recorded_drift(repository_root: &Path, widenings: usize) -> TestResult {
     let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
     while Instant::now() < deadline {
-        if operation_count(repository_root, "incursion")? > 0
-            && operation_count(repository_root, "widen")? >= widenings
+        if operation_count(repository_root, "incursion") > 0
+            && operation_count(repository_root, "widen") >= widenings
         {
             return Ok(());
         }
@@ -12349,10 +12331,8 @@ fn a_bypassed_edit_during_a_rebuild_is_allowed_and_leaves_a_marker() -> TestResu
     let markers = after
         .keys()
         .filter(|path| {
-            path.file_name().is_some_and(|name| {
-                name.to_string_lossy()
-                    .starts_with("cargo-berth-pending-bypass-")
-            })
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .count();
     assert_eq!(markers, 1);

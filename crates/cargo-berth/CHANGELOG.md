@@ -204,6 +204,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
 
+- The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
+
+- When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
+
 - A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
 
 - An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).

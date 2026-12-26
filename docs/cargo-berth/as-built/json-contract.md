@@ -532,7 +532,7 @@ branch of a merged reservation:
 
 - `Branch <name> has no upstream. cargo-berth compared with the local branch only.`
   The command ended a reservation on a branch that has no upstream.
-- `Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>`
+- ``Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: <Git error>``
   The fetch of the upstream failed. The `status` and `exit_code` do not change.
 - `No branch <name> exists on <remote>. Merged reservations on it stay open for now.`
   The remote deleted the branch. The line also gives the `retarget` and
@@ -1127,8 +1127,10 @@ and does not publish a fingerprint cache entry.
 The `PostToolUse` hook states each such reservation and its phase start as a
 notice, also beside other drift results. The notice is no stop cause.
 When a result has an incursion, `presentation` does not state the incursion.
-It then has one block for the collisions and one block for the unreadable phase
-starts, if the report has them.
+It then has one block for the collisions and the ambiguous attribution, and one
+block for the unreadable phase starts, if the report has them. The line of the
+ambiguous attribution starts with `DRIFT ATTRIBUTION REQUIRED`. The `status`
+and the `message` state the incursion.
 
 A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
 "removed_scopes": [...] }` names files that drift added before and that hold no
@@ -1303,7 +1305,7 @@ reservation, it returns `outstanding` with exit code `8` and the status
 `open`. For `remote_failed`, the `message` is:
 
 ```text
-Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <Git error>
 ```
 
 With `--keep-work` or `--abandon`, the release does not read the upstream.

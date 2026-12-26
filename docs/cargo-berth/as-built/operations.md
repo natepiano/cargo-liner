@@ -155,14 +155,14 @@ If the fetch fails, the merged reservation stays open. `board` and `claim` give
 their usual answer and exit code, and add this line:
 
 ```text
-Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: <Git error>
 ```
 
 A `release <id>` of that reservation keeps it open. This is also the answer when
 the holder is absent, or when only the release itself can prove the merge:
 
 ```text
-Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <Git error>
 [exit 8]
 ```
 
@@ -243,7 +243,7 @@ reservation's target. If the session has no mapped reservation, drift uses
 each reporting reservation's target. Drift reports commits on that target as
 upstream history.
 
-A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
+A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. Its text gives two steps: register a worktree for the target, then run `cargo-berth release <id>` when the target has the work. That command ends the reservation, or it tells why the reservation stays open. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
 

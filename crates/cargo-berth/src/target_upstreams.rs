@@ -127,7 +127,7 @@ impl UnreadTargetUpstream {
     pub(crate) fn release_step(&self, reservation_id: ReservationId) -> String {
         match &self.reason {
             UnreadTargetReason::RemoteFailed { detail } => format!(
-                "Run `cargo-berth release {reservation_id}` again when the network works. Cause: {detail}"
+                "When Git can read the remote, run `cargo-berth release {reservation_id}` again. Cause: {detail}"
             ),
             UnreadTargetReason::BranchMissing => format!(
                 "If the work goes to a different branch, run `cargo-berth retarget {reservation_id} --target <branch>`. If the work landed, run `cargo-berth resolve {reservation_id} --integrated-as <commit>`."
@@ -142,7 +142,11 @@ impl UnreadTargetUpstream {
     fn board_step(&self, awaiting: Option<&BTreeSet<ReservationId>>) -> String {
         let open = "Merged reservations on it stay open for now.";
         match &self.reason {
-            UnreadTargetReason::RemoteFailed { detail } => format!("{open} Cause: {detail}"),
+            UnreadTargetReason::RemoteFailed { detail } => {
+                format!(
+                    "{open} When Git can read the remote, run `cargo-berth board`. Cause: {detail}"
+                )
+            },
             UnreadTargetReason::BranchMissing => {
                 awaiting
                     .into_iter()

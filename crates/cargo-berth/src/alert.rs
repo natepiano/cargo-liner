@@ -166,16 +166,7 @@ impl Display for Alert {
             Self::TargetUncovered {
                 target,
                 waiting_reservations,
-            } => write!(
-                formatter,
-                "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. Run `cargo-berth board --json` to verify coverage.",
-                target.short_name(),
-                waiting_reservations
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+            } => formatter.write_str(&target_uncovered_detail(target, waiting_reservations)),
             Self::MergeExtentUnavailable {
                 reservation_id,
                 failure,
@@ -382,6 +373,36 @@ pub(crate) fn target_missing_detail(
     format!(
         "TARGET MISSING: reservation {reservation_id} targets {}, which no longer resolves. Run `cargo-berth retarget {reservation_id} --target <branch>`.",
         target.short_name()
+    )
+}
+
+/// Render the shared human guidance for a present integration branch without a registered checkout.
+///
+/// `release` first runs the reconciliation that covers the new worktree, so one command is
+/// sufficient. It can also end an `Outstanding` reservation whose holder worktree is removed, which
+/// the reconciliation of `board` keeps.
+pub(crate) fn target_uncovered_detail(
+    target: &IntegrationTarget,
+    waiting_reservations: &[ReservationId],
+) -> String {
+    format!(
+        "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. When the target has the work of a listed reservation, {}",
+        target.short_name(),
+        waiting_reservations
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", "),
+        waiting_proof_step("<id>")
+    )
+}
+
+/// Name the command that ends `reservation` after its proof, or tells why it stays open.
+///
+/// The text completes a sentence that starts with the condition for the command.
+pub(crate) fn waiting_proof_step(reservation: &str) -> String {
+    format!(
+        "run `cargo-berth release {reservation}`. That command ends the reservation, or it tells why the reservation stays open."
     )
 }
 

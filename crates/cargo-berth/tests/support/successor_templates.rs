@@ -15,6 +15,7 @@ use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
+use cargo_berth_test_support::last_journal_event;
 use cargo_berth_test_support::write_file;
 
 use super::edges_templates;
@@ -236,14 +237,4 @@ fn run_berth(root: &Path, args: &[&str]) -> Output {
 
 fn journal_text(root: &Path) -> String {
     fs::read_to_string(root.join(JOURNAL_PATH)).expect("journal should read")
-}
-
-fn last_journal_event(root: &Path) -> serde_json::Value {
-    serde_json::from_str(
-        journal_text(root)
-            .lines()
-            .last()
-            .expect("journal should have an event"),
-    )
-    .expect("event should decode")
 }
