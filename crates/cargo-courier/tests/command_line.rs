@@ -81,9 +81,21 @@ fn no_command_prints_the_usage_to_stderr() -> io::Result<()> {
     Ok(())
 }
 
+/// Requires the exit code and the last line of each command.
+fn assert_usage_errors(cases: &[(&[&str], &str)]) -> io::Result<()> {
+    for (words, message) in cases {
+        let output = courier(words, b"")?;
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, b"", "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(stderr.lines().last(), Some(*message));
+    }
+    Ok(())
+}
+
 #[test]
 fn a_usage_error_names_the_command() -> io::Result<()> {
-    for (words, message) in [
+    assert_usage_errors(&[
         (
             &["send", "--tex", "body"][..],
             "cargo-courier send: unknown option `--tex`",
@@ -139,6 +151,12 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             &["prompt", "hold", "--id=1"],
             "cargo-courier prompt hold: unknown option `--id`",
         ),
+    ])
+}
+
+#[test]
+fn a_usage_error_of_measure_names_the_command() -> io::Result<()> {
+    assert_usage_errors(&[
         (
             &["measure"],
             "cargo-courier measure: the scenario is missing",
@@ -148,7 +166,8 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             "cargo-courier measure: unknown scenario `other`. The scenarios are: startup, \
              send-stored, send-direct-claude, claude-stored, hook-check, listen-idle, \
              listen-short, receipt-checks, status, prompt-record, urgent-deadline, wake-not-live, \
-             restore-paused, limits",
+             restore-paused, limits, mailbox-full, receipts-day, cleanup, wake-empty, wake-batch, \
+             batches-20, repair, restore-130, traffic-day",
         ),
         (
             &["measure", "startup"],
@@ -175,14 +194,7 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             &["measure", "startup", "--out", "/a:b"],
             "cargo-courier measure: `--out`: `/a:b` has a `:`, which ends a folder name in `PATH`",
         ),
-    ] {
-        let output = courier(words, b"")?;
-        assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert_eq!(output.stdout, b"", "{output:?}");
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(stderr.lines().last(), Some(message));
-    }
-    Ok(())
+    ])
 }
 
 #[test]

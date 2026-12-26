@@ -137,4 +137,6 @@
 - Say in the `SEND_ACTION` line of a direct message if a later check follows.
 - Name the missing settings of one file in one line on stderr. Before, each missing setting had its own line.
 - Add the scenario `listen-short` to `measure`: the work of `listen-idle` with no idle time and with fewer messages.
+- Add nine scenarios for the storage to `measure`: `mailbox-full`, `receipts-day`, `cleanup`, `wake-empty`, `wake-batch`, `batches-20`, `repair`, `restore-130` and `traffic-day`.
+- Show the changed settings, the sums of equal commands and the size of each part of the mailbox in the report of `measure`.
 - Remove the settings `courier.helper.target_bytes`, `courier.helper.maximum_bytes`, `courier.program` and `courier.settings.version`. A line with one of these names in `send.conf` changes nothing.
