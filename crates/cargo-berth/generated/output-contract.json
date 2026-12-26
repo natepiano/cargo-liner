@@ -4432,7 +4432,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit. The phase has no proof of sole authorship.",
               "type": "string"
             },
             {
@@ -13373,7 +13378,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit. The phase has no proof of sole authorship.",
               "type": "string"
             },
             {

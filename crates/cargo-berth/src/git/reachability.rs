@@ -199,6 +199,13 @@ enum HistoricalCandidateHistory {
     NeedsGitQuery,
 }
 
+/// A holder can have a known empty chain when its tip equals its phase start.
+#[derive(Clone)]
+pub(crate) enum HolderChain {
+    Known(HashSet<GitObjectId>),
+    Unavailable,
+}
+
 impl PhaseStartTargetFirstParentHistories {
     /// Use retained parent links to decide whether write selection needs path history.
     pub(crate) fn phase_merge_history(&self, phase_start: &GitObjectId) -> PhaseMergeHistory {
@@ -270,6 +277,31 @@ impl PhaseStartTargetFirstParentHistories {
             TargetMergeContributions::NotAMerge => false,
             TargetMergeContributions::Entering(commits) => commits.contains(commit),
         }
+    }
+
+    /// Use the observed graph first. Read all other holder tips together.
+    pub(crate) fn holder_first_parent_chains(
+        &self,
+        root: &Path,
+        intervals: &[(&GitObjectId, &GitObjectId)],
+    ) -> Vec<HolderChain> {
+        let mut chains = vec![HolderChain::Unavailable; intervals.len()];
+        let mut missing = Vec::new();
+        for (index, &(start, tip)) in intervals.iter().enumerate() {
+            if start == tip {
+                chains[index] = HolderChain::Known(HashSet::new());
+                continue;
+            }
+            if let HistoricalCandidateHistory::Available(history) = &self.candidate_history
+                && history.graph.contains(tip)
+            {
+                chains[index] = history.graph.holder_chain(start, tip);
+            } else {
+                missing.push((index, start, tip));
+            }
+        }
+        read_missing_holder_chains(root, &missing, &mut chains);
+        chains
     }
 
     /// The commits of `phase_start..checkpoint` that the merge at the target received.
@@ -570,6 +602,23 @@ impl CommitAncestryGraph {
             .parent_graph
             .get_or_init(|| Arc::new(ParentGraph::new(&self.parents_by_commit)));
         AncestorSet::new(parent_graph, tip)
+    }
+
+    /// Require the chain to reach the phase start through first parents.
+    fn holder_chain(&self, start: &GitObjectId, tip: &GitObjectId) -> HolderChain {
+        if !self.contains(start) || !self.contains(tip) {
+            return HolderChain::Unavailable;
+        }
+        let commits = self.first_parent_commits_after(tip, start);
+        let boundary = commits
+            .last()
+            .and_then(|oldest| self.parents_by_commit.get(oldest))
+            .and_then(|parents| parents.first());
+        if boundary == Some(start) {
+            HolderChain::Known(commits.into_iter().collect())
+        } else {
+            HolderChain::Unavailable
+        }
     }
 
     fn first_parent_commits_after(
@@ -1966,6 +2015,27 @@ fn git_phase_range(graph: &CommitAncestryGraph, phase: &PhaseTips<'_>) -> Rewrit
     )
 }
 
+/// Split a failed read to isolate damaged history from readable tips.
+fn read_missing_holder_chains(
+    root: &Path,
+    missing: &[(usize, &GitObjectId, &GitObjectId)],
+    chains: &mut [HolderChain],
+) {
+    if missing.is_empty() {
+        return;
+    }
+    let tips = missing.iter().map(|&(_, _, tip)| tip).collect::<Vec<_>>();
+    if let Ok(graph) = tip_ancestry_graph(root, &tips) {
+        for &(index, start, tip) in missing {
+            chains[index] = graph.holder_chain(start, tip);
+        }
+    } else if missing.len() > 1 {
+        let (left, right) = missing.split_at(missing.len() / 2);
+        read_missing_holder_chains(root, left, chains);
+        read_missing_holder_chains(root, right, chains);
+    }
+}
+
 /// Read the parent links reachable from exact tips in one walk. Git walks only the
 /// histories that the in-process reader leaves to Git.
 fn tip_ancestry_graph(
@@ -3068,6 +3138,49 @@ mod tests {
         let work = crate::test_work::WorkCounter::start();
         super::RewritePhase::read_all(fixture.root(), &mut judged);
         assert_eq!(work.finish().history_reads, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_rewrite_history_retries_each_phase_after_a_shared_git_failure() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        let start = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "readable\n")?;
+        let readable = fixture.commit("readable")?;
+        fixture.write(PRIMARY_PATH, "parent\n")?;
+        let parent = fixture.commit("parent")?.to_string();
+        fixture.write(PRIMARY_PATH, "broken\n")?;
+        let broken = fixture.commit("broken")?;
+
+        // The graft requires Git. Only the broken tip needs the missing parent.
+        std::fs::create_dir_all(root.join(".git/info"))?;
+        std::fs::write(root.join(".git/info/grafts"), format!("{start}\n"))?;
+        let objects = root.join(".git/objects");
+        std::fs::remove_file(objects.join(&parent[..2]).join(&parent[2..]))?;
+        let phases = [
+            PhaseTips {
+                start,
+                tips: &[&broken],
+            },
+            PhaseTips {
+                start,
+                tips: &[&readable],
+            },
+        ];
+        assert!(matches!(
+            super::history::rewrite_ranges(root, &phases)?,
+            super::RepositoryRead::GitRequired(_)
+        ));
+        let ranges = super::rewrite_phase_ranges(root, &phases);
+        let [
+            RewritePhaseRange::Unavailable,
+            RewritePhaseRange::Known(commits),
+        ] = ranges.as_slice()
+        else {
+            return Err("the retry must recover the readable phase alone".into());
+        };
+        assert_eq!(commits, &HashSet::from([readable]));
         Ok(())
     }
 

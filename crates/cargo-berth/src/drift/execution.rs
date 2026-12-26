@@ -1188,7 +1188,7 @@ fn classify_foreign_paths_before_lock(
         &observation.changes,
         acting_identity,
         repository_snapshot,
-        &classification.committed_foreign_paths(),
+        &classification,
     )?;
     Ok(classification.with_committed_history(committed_foreign_path_history))
 }

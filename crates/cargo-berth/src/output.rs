@@ -6346,6 +6346,7 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
                 commit.subject,
                 match commit.origin {
                     IncursionCommitOrigin::PhaseAuthored => "this phase authored it",
+                    IncursionCommitOrigin::NotOnTarget => "not on the integration target",
                     IncursionCommitOrigin::AlreadyOnTrunk =>
                         "already on the integration target, so this phase received it",
                     IncursionCommitOrigin::Unknown => "origin undetermined",

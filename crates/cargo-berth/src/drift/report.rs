@@ -468,8 +468,10 @@ declare_wire_enum! {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub(crate) enum IncursionCommitOrigin {
-        /// The integration target does not carry the commit, so this phase authored it.
+        /// The phase has the commit on its first-parent chain. No named holder does.
         PhaseAuthored => "phase_authored";
+        /// The integration target lacks the commit. The phase has no proof of sole authorship.
+        NotOnTarget => "not_on_target";
         /// The integration target already carried the commit, so the phase received it rather
         /// than wrote it.
         AlreadyOnTrunk => "already_on_trunk";

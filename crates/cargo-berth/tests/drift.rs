@@ -4575,6 +4575,23 @@ fn a_resolution_in_an_unrecorded_merge_branch_merge_still_enters_the_held_path()
     assert_entering_commit(&entered, &resolution);
 }
 
+fn checkpoint_reservation(worktree: &Path, reservation_id: &str) {
+    let checkpointed = run_berth(worktree, &["release", reservation_id, "--json"]);
+    assert_reservation_open(&checkpointed);
+    assert_eq!(
+        json(&checkpointed)["payload"]["data"]["status"],
+        "checkpointed"
+    );
+}
+
+fn assert_received_work(repository_root: &Path, response: &serde_json::Value) {
+    assert!(incursion_effects(response).is_empty(), "{response}");
+    assert!(
+        journal_events(repository_root, "incursion").is_empty(),
+        "{response}"
+    );
+}
+
 /// Peer work that enters a lane below the other parent of a merge.
 ///
 /// The main checkout holds `HELD_PATH` and still edits it. The peer changes that file after an
@@ -4632,14 +4649,7 @@ impl FinishedPeerWork {
         }
     }
 
-    fn checkpoint_peer(&self) {
-        let checkpointed = run_berth(&self.peer, &["release", &self.peer_id, "--json"]);
-        assert_reservation_open(&checkpointed);
-        assert_eq!(
-            json(&checkpointed)["payload"]["data"]["status"],
-            "checkpointed"
-        );
-    }
+    fn checkpoint_peer(&self) { checkpoint_reservation(&self.peer, &self.peer_id); }
 
     /// Put one more commit on `peer_commit`, merge that branch into the lane and check the merge.
     fn merge_below_a_later_commit(&self, peer_commit: &str) -> serde_json::Value {
@@ -4653,11 +4663,7 @@ impl FinishedPeerWork {
     }
 
     fn assert_received(&self, response: &serde_json::Value) {
-        assert!(incursion_effects(response).is_empty(), "{response}");
-        assert!(
-            journal_events(self.repository.path(), "incursion").is_empty(),
-            "{response}"
-        );
+        assert_received_work(self.repository.path(), response);
     }
 
     fn assert_entered_by(&self, response: &serde_json::Value, commit: &str) {
@@ -4672,6 +4678,257 @@ impl FinishedPeerWork {
         );
         assert_entering_commit(&entered, commit);
     }
+}
+
+/// The holder and the lane each have work outside the target.
+struct HolderMerge {
+    repository:   TempDir,
+    _directories: [TempDir; 2],
+    holder:       PathBuf,
+    holder_id:    String,
+    lane:         PathBuf,
+}
+
+impl HolderMerge {
+    fn new() -> Self {
+        let fixture = Self::at_phase_start();
+        commit_path_without_hooks(&fixture.lane, "own.txt", "lane work\n");
+        fixture
+    }
+
+    fn at_phase_start() -> Self {
+        let repository = initialized_repository();
+        let (holder_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
+        let (lane_directory, lane) = foreign_worktree(&repository, RECEIVING_BRANCH);
+        let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
+        claim(&lane, "file:own.txt", SECOND_RUN);
+        Self {
+            repository,
+            _directories: [holder_directory, lane_directory],
+            holder,
+            holder_id,
+            lane,
+        }
+    }
+
+    fn checkpoint(&self) {
+        commit_path_without_hooks(&self.holder, HELD_PATH, "old work\n");
+        checkpoint_reservation(&self.holder, &self.holder_id);
+    }
+
+    /// `ActingHeadContainment::remaining_protection` excludes clean work that the lane already has.
+    /// Record a later change to the held file before drift or worktree removal.
+    fn record_later_work(&self) {
+        commit_path_without_hooks(&self.holder, HELD_PATH, "later holder work\n");
+        assert_success(&run_berth(&self.holder, &["board", "--json"]));
+    }
+
+    fn drift_with_holder_edit(&self) -> Output {
+        self.record_later_work();
+        dirty_source(&self.holder, HELD_PATH);
+        post_commit_drift(&self.lane, &[])
+    }
+
+    fn remove_holder(&self) {
+        self.record_later_work();
+        git(
+            self.repository.path(),
+            &[
+                "worktree",
+                "remove",
+                self.holder.to_str().expect("holder path"),
+            ],
+        );
+    }
+
+    fn assert_received(&self) {
+        let response = json(&self.drift_with_holder_edit());
+        assert_received_work(self.repository.path(), &response);
+    }
+}
+
+#[test]
+fn holder_merge_after_an_old_checkpoint() {
+    let fixture = HolderMerge::new();
+    fixture.checkpoint();
+    commit_entering_path(&fixture.holder, HELD_PATH, "new work\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    fixture.assert_received();
+}
+
+#[test]
+fn holder_merge_with_an_active_head() {
+    let fixture = HolderMerge::new();
+    commit_entering_path(&fixture.holder, HELD_PATH, "active work\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    fixture.assert_received();
+}
+
+#[test]
+fn holder_merge_with_a_manual_write_names_only_the_merge() {
+    let fixture = HolderMerge::new();
+    commit_entering_path(&fixture.holder, HELD_PATH, "active work\n");
+    GIT.run_without_hooks(
+        &fixture.lane,
+        ["merge", "--no-ff", "--no-commit", ACTIVE_BRANCH],
+    );
+    let merge = commit_entering_path(&fixture.lane, HELD_PATH, "manual edit\n");
+    let response = json(&fixture.drift_with_holder_edit());
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_eq!(
+        entered["commits"].as_array().map(Vec::len),
+        Some(1),
+        "{entered}"
+    );
+    assert_eq!(entered["commits"][0]["commit"], merge);
+    assert_eq!(entered["commits"][0]["origin"], "phase_authored");
+}
+
+#[test]
+fn holder_merge_keeps_third_party_work() {
+    let fixture = HolderMerge::new();
+    let (_directory, third) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
+    let change = commit_entering_path(&third, HELD_PATH, "third party work\n");
+    merge_without_hooks(&fixture.holder, PRODUCTION_BRANCH);
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    let report = fixture.drift_with_holder_edit();
+    let response = json(&report);
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_entering_commit(&entered, &change);
+    assert_eq!(entered["commits"][0]["origin"], "not_on_target");
+    let rendered = format!("{response}{}", String::from_utf8_lossy(&report.stderr));
+    assert!(
+        rendered.contains("not on the integration target"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn holder_merge_without_a_readable_head_keeps_the_incursion() {
+    let fixture = HolderMerge::new();
+    fixture.checkpoint();
+    let change = commit_entering_path(&fixture.holder, HELD_PATH, "new work\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    fixture.remove_holder();
+    let response = json(&post_commit_drift(&fixture.lane, &[]));
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_entering_commit(&entered, &change);
+}
+
+#[test]
+fn holder_merge_that_drops_the_lane_change_keeps_only_the_original_incident() {
+    let fixture = HolderMerge::new();
+    commit_entering_path(&fixture.holder, HELD_PATH, "holder work\n");
+    let own = commit_entering_path(&fixture.lane, HELD_PATH, "lane work\n");
+    dirty_source(&fixture.holder, HELD_PATH);
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    let before = json(&post_commit_drift(&fixture.lane, &[]));
+    let entered = incursion_for(&incursion_effects(&before), HELD_PATH);
+    assert_eq!(
+        entered["commits"].as_array().map(Vec::len),
+        Some(1),
+        "{entered}"
+    );
+    assert_eq!(entered["commits"][0]["commit"], own);
+    assert_eq!(entered["commits"][0]["origin"], "phase_authored");
+    let original = journal_events(fixture.repository.path(), "incursion");
+    assert_eq!(original.len(), 1, "{before}");
+    let incident = original[0]["incident_id"].as_str().expect("incident ID");
+    assert_eq!(entered["incident_id"], incident);
+
+    merge_into_conflict(&fixture.lane, ACTIVE_BRANCH);
+    commit_entering_path(&fixture.lane, HELD_PATH, "holder work\n");
+    let after = json(&fixture.drift_with_holder_edit());
+    assert!(incursion_effects(&after).is_empty(), "{after}");
+    assert_eq!(
+        journal_events(fixture.repository.path(), "incursion"),
+        original
+    );
+
+    let board = json(&run_berth(&fixture.lane, &["board", "--json"]));
+    let open = &board["payload"]["data"]["outstanding_incursions"]["entries"];
+    assert_eq!(open.as_array().map(Vec::len), Some(1), "{board}");
+    assert_eq!(open[0]["incident_id"], incident, "{board}");
+}
+
+#[test]
+fn holder_merge_by_fast_forward_keeps_the_incursion_without_proof_of_authorship() {
+    for remove_holder in [false, true] {
+        let fixture = HolderMerge::at_phase_start();
+        fixture.checkpoint();
+        let change = commit_entering_path(&fixture.holder, HELD_PATH, "new work\n");
+        GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+        let report = if remove_holder {
+            fixture.remove_holder();
+            post_commit_drift(&fixture.lane, &[])
+        } else {
+            fixture.drift_with_holder_edit()
+        };
+        let response = json(&report);
+        let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+        let commit = entered["commits"]
+            .as_array()
+            .expect("entering commits")
+            .iter()
+            .find(|commit| commit["commit"] == change)
+            .expect("the fast-forward must retain the new commit");
+        assert_eq!(commit["origin"], "not_on_target", "{entered}");
+    }
+}
+
+#[test]
+fn holder_merge_enters_only_the_holder_without_proof() {
+    let fixture = HolderMerge::new();
+    fixture.checkpoint();
+    let (_directory, peer) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
+    claim_with_overlap_answer(
+        &peer,
+        &format!("file:{HELD_PATH}"),
+        THIRD_RUN,
+        &[
+            "--after",
+            &fixture.holder_id,
+            "--overlap-why",
+            "the holder lands first",
+        ],
+    );
+    let change = commit_entering_path(&peer, HELD_PATH, "peer work\n");
+    dirty_source(&peer, HELD_PATH);
+    merge_without_hooks(&fixture.lane, PRODUCTION_BRANCH);
+    fixture.remove_holder();
+
+    let response = json(&post_commit_drift(&fixture.lane, &[]));
+    let effects = incursion_effects(&response);
+    assert_eq!(effects.len(), 1, "{response}");
+    let entered = incursion_for(&effects, HELD_PATH);
+    assert_eq!(
+        entered["foreign_reservation_ids"],
+        serde_json::json!([fixture.holder_id]),
+        "{response}"
+    );
+    assert_entering_commit(&entered, &change);
+}
+
+#[test]
+fn holder_merge_in_the_target_checkout_does_not_claim_third_party_work() {
+    let repository = initialized_repository();
+    let target = repository.path();
+    let (_holder_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
+    let (_third_directory, third) = foreign_worktree(&repository, PRODUCTION_BRANCH);
+    claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
+    dirty_source(&holder, HELD_PATH);
+    claim(target, "file:own.txt", SECOND_RUN);
+    commit_path_without_hooks(target, "own.txt", "target work\n");
+    let change = commit_entering_path(&third, HELD_PATH, "third party work\n");
+    merge_without_hooks(target, PRODUCTION_BRANCH);
+
+    let response = json(&post_commit_drift(target, &[]));
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_eq!(entered["commits"][0]["commit"], change, "{entered}");
+    assert_eq!(
+        entered["commits"][0]["origin"], "not_on_target",
+        "{entered}"
+    );
 }
 
 fn assert_finished_peer_work_is_received(earlier_merge: EarlierLaneMerge) {
@@ -4730,12 +4987,10 @@ fn a_part_of_finished_peer_work_is_a_unit_write() {
     fixture.assert_entered_by(&response, &part);
 }
 
-/// The peer merges the work of an active reservation, and the incursion belongs to the peer. The
-/// peer cannot checkpoint while the active branch still has that commit. After the active unit
-/// rewrites its commit, the peer can checkpoint. The lane then receives finished work and has
-/// nothing to correct.
+/// The peer receives the active holder's own commit without an incursion.
+/// The active branch must still release that commit before the peer can checkpoint.
 #[test]
-fn active_work_in_finished_peer_work_enters_only_through_the_peer() {
+fn active_work_in_finished_peer_work_blocks_release_without_an_incursion() {
     let fixture = FinishedPeerWork::new(EarlierLaneMerge::None);
     let (_active_directory, active) = foreign_worktree(&fixture.repository, ACTIVE_BRANCH);
     let active_id = claim(&active, &format!("file:{ACTIVE_PATH}"), ACTIVE_RUN);
@@ -4745,18 +5000,19 @@ fn active_work_in_finished_peer_work_enters_only_through_the_peer() {
 
     let peer = json(&post_commit_drift(&fixture.peer, &[]));
 
-    let entered = incursion_for(&incursion_effects(&peer), ACTIVE_PATH);
-    assert_eq!(
-        entered["foreign_reservation_ids"],
-        serde_json::json!([active_id]),
-        "{peer}"
-    );
-    assert_eq!(entered["commits"][0]["commit"], unfinished, "{peer}");
-    assert_success(&run_berth_with_run(
+    fixture.assert_received(&peer);
+    let resolution = run_berth_with_run(
         &fixture.peer,
         &["resolve", &fixture.peer_id, "--every-incursion", "--json"],
         SECOND_RUN,
-    ));
+    );
+    assert!(!resolution.status.success(), "{resolution:?}");
+    assert!(
+        json(&resolution)
+            .to_string()
+            .contains("no outstanding incursion incident"),
+        "{resolution:?}"
+    );
     let refused = run_berth(&fixture.peer, &["release", &fixture.peer_id, "--json"]);
     assert_eq!(
         refused.status.code(),
@@ -4780,12 +5036,7 @@ fn active_work_in_finished_peer_work_enters_only_through_the_peer() {
 
     let lane = fixture.merge_below_a_later_commit(&finished);
 
-    assert!(incursion_effects(&lane).is_empty(), "{lane}");
-    let charged = journal_events(fixture.repository.path(), "incursion")
-        .into_iter()
-        .map(|event| event["reservation_id"].clone())
-        .collect::<Vec<_>>();
-    assert_eq!(charged, [serde_json::json!(fixture.peer_id)], "{lane}");
+    fixture.assert_received(&lane);
 }
 
 /// The order "holder before peer" still holds after the lane receives the peer's work. The

@@ -198,9 +198,10 @@ A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for e
 - A pass without a stopped rewrite has no second comparison.
 - The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
 - Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
-- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work. Only a possible match or an unavailable range needs an ordered `rev-list` for that phase and marker (`protected_phase_commits`).
-- While a marker is pending, the pass reads the reservation refs once. It reuses the commits from judgments and walks the remaining tips once per phase.
-- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed Git read causes separate retries.
+- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work.
+- During judgment, `PendingRewrite::candidate` in `reconcile.rs` calls `protected_phase_commits` for a possible match or an unavailable range. This starts an ordered Git `rev-list` for that phase and marker.
+- While a marker is pending, the pass reads the reservation refs once. `RewritePhase::read_all` reuses the commits from judgments and walks the remaining tips once per phase. If the read in the process fails, the range is `Unavailable`. This step does not start Git after that failure. The phase keeps only its recorded tips, held commits and commits from earlier judgments.
+- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed shared Git read causes separate retries for each phase.
 - The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
 
 Measured for List 6407 and List 6510: a debug build on natedev, one `board` command in a test repository with 7000 commits, 100 outstanding reservations and 10 worktrees. Each cell has the Git processes of one counted pass and the median time of the 9 passes after it. The second pass has no time of its own. Each column is one run. The load of the machine can change a time by much more than 10 %, so the number of processes is the reliable value.
@@ -213,7 +214,7 @@ Measured for List 6407 and List 6510: a debug build on natedev, one `board` comm
 | Refused ref, later passes | 9, 315 ms | 100, 528 ms | 181, 578 ms | 10, 508 ms |
 
 - Refused ref: on main, the first pass deletes the marker, and the record of the new commit is lost. Now the marker stays, so each later pass judges it again. The programs in turn in one repository gave 336 ms for main and 531 ms now. Without the marker, both programs need the same time. The kept marker thus costs about 200 ms in each pass, until a person removes the lock of the ref.
-- Stopped rebase, second pass: the amended commit now gets a ref for 8 more reservations of its worktree. `kept_work` compares each new ref with the target one time, with about 6 Git processes, for at most 8 refs in one pass. Then it keeps the answer. The number of processes is thus higher than on main in the second and the third pass. From the fourth pass, it is the same as on main.
+- On the second pass of the stopped rebase, the amended commit gets a ref for 8 more reservations in its worktree. `kept_work` compares at most 8 refs per pass. Each comparison starts about 6 Git processes. `KeptCommit::is_due` reuses an `Unproved` result only while the target commit and holder tip stay the same. Each move of either tip makes the comparison due again. A moving target can therefore cause the higher process count to return. In this measurement, the second and third passes used more processes than main. From the fourth pass, the counts matched main.
 
 ## How it works
 

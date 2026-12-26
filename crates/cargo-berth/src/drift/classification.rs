@@ -57,6 +57,7 @@ enum WideningAttempt {
 
 /// One observed path the ledger's present holders would call foreign.
 struct ForeignPathCandidate {
+    holders:        Vec<ReservationId>,
     reservation_id: ReservationId,
     path:           ReservationScopePath,
     write_origin:   ForeignPathWriteOrigin,
@@ -136,8 +137,12 @@ impl PreLockForeignPathClassification {
                 match blocking_coverage(&drift_coverage_probe, None, path) {
                     DriftBlockingCoverage::NoForeignStanding | DriftBlockingCoverage::Unclaimed => {
                     },
-                    DriftBlockingCoverage::Foreign(_) => {
+                    DriftBlockingCoverage::Foreign(conflicts) => {
                         candidates.push(ForeignPathCandidate {
+                            holders:        conflicts
+                                .iter()
+                                .map(|holder| holder.reservation_id)
+                                .collect(),
                             reservation_id: *reservation_id,
                             path:           path.clone(),
                             write_origin:   ForeignPathWriteOrigin::from_changes(
@@ -156,15 +161,22 @@ impl PreLockForeignPathClassification {
         })
     }
 
+    fn committed_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
+        self.candidates.iter().filter(|candidate| {
+            !matches!(candidate.write_origin, ForeignPathWriteOrigin::WorkingTree)
+        })
+    }
+
     /// The paths a phase committed into a present foreign holder's scope, by subject.
     pub(super) fn committed_foreign_paths(&self) -> Vec<(ReservationId, ReservationScopePath)> {
-        self.candidates
-            .iter()
-            .filter(|candidate| {
-                !matches!(candidate.write_origin, ForeignPathWriteOrigin::WorkingTree)
-            })
+        self.committed_candidates()
             .map(|candidate| (candidate.reservation_id, candidate.path.clone()))
             .collect()
+    }
+
+    pub(super) fn committed_holders(&self) -> impl Iterator<Item = ReservationId> + '_ {
+        self.committed_candidates()
+            .flat_map(|candidate| candidate.holders.iter().copied())
     }
 
     /// Attach the commits read for [`Self::committed_foreign_paths`].
@@ -208,12 +220,13 @@ impl PreLockForeignPathClassification {
                 ) && candidate.reservation_id == subject.id()
                     && candidate.path == *path
             })
-            .and_then(|_| {
+            .and_then(|candidate| {
                 provenance::latest_commit(
                     batch,
                     subject.id(),
                     subject.phase_start_head().as_ref(),
                     path,
+                    &candidate.holders,
                 )
             })
     }

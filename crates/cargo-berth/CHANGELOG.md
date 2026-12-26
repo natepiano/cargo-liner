@@ -550,6 +550,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that does not exist (List 6291).
 - A refusal can name a holder that did not reserve the file, but its saved commit changed
   it. The refusal then names the `release` command that frees the file (List 6291).
+- A merge commit that brings in the holder's own commit to a held file no longer opens an
+  incursion. If the merging unit changed the file itself, also in the merge commit, or if
+  the proof cannot be read, the incursion stays. It also stays after a fast-forward
+  (List 6533).
+- An incursion says "this phase authored it" only when that is proved. A commit without
+  that proof has the text "not on the integration target" and the JSON value
+  `not_on_target`. If the target cannot be read, the text is "origin undetermined", as
+  before (List 6533).
 
 ### Notes
 
