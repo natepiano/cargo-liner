@@ -82,6 +82,7 @@ use super::snapshot::MergeCommitOrigin;
 use super::snapshot::RepositorySnapshot;
 use super::work;
 use crate::ids::GitObjectId;
+use crate::ids::RecordedAt;
 use crate::ids::ReservationScopePath;
 #[cfg(test)]
 use crate::test_work;
@@ -201,11 +202,20 @@ enum HistoricalCandidateHistory {
     NeedsGitQuery,
 }
 
-/// A holder can have a known empty chain when its tip equals its phase start.
-#[derive(Clone)]
-pub(crate) enum HolderChain {
+/// A chain is empty when the tip equals the phase start.
+pub(crate) enum FirstParentChain {
     Known(HashSet<GitObjectId>),
     Unavailable,
+}
+
+impl FirstParentChain {
+    pub(crate) fn contains(&self, commit: &GitObjectId) -> bool {
+        matches!(self, Self::Known(commits) if commits.contains(commit))
+    }
+
+    pub(crate) fn excludes(&self, commit: &GitObjectId) -> bool {
+        matches!(self, Self::Known(commits) if !commits.contains(commit))
+    }
 }
 
 impl PhaseStartTargetFirstParentHistories {
@@ -288,28 +298,119 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    fn observed_holder_chain<'a>(
+        &self,
+        index: usize,
+        start: &'a GitObjectId,
+        tip: &'a GitObjectId,
+        missing: &mut Vec<(usize, &'a GitObjectId, &'a GitObjectId)>,
+    ) -> FirstParentChain {
+        if let HistoricalCandidateHistory::Available(history) = &self.candidate_history
+            && history.graph.contains(tip)
+        {
+            history.graph.holder_chain(start, tip)
+        } else {
+            missing.push((index, start, tip));
+            FirstParentChain::Unavailable
+        }
+    }
+
     /// Use the observed graph first. Read all other holder tips together.
     pub(crate) fn holder_first_parent_chains(
         &self,
         root: &Path,
         intervals: &[(&GitObjectId, &GitObjectId)],
-    ) -> Vec<HolderChain> {
-        let mut chains = vec![HolderChain::Unavailable; intervals.len()];
+    ) -> Vec<FirstParentChain> {
         let mut missing = Vec::new();
-        for (index, &(start, tip)) in intervals.iter().enumerate() {
-            if start == tip {
-                chains[index] = HolderChain::Known(HashSet::new());
-                continue;
-            }
-            if let HistoricalCandidateHistory::Available(history) = &self.candidate_history
-                && history.graph.contains(tip)
-            {
-                chains[index] = history.graph.holder_chain(start, tip);
-            } else {
-                missing.push((index, start, tip));
-            }
-        }
+        let mut chains: Vec<_> = intervals
+            .iter()
+            .enumerate()
+            .map(|(index, &(start, tip))| {
+                if start == tip {
+                    FirstParentChain::Known(HashSet::new())
+                } else {
+                    self.observed_holder_chain(index, start, tip, &mut missing)
+                }
+            })
+            .collect();
         read_missing_holder_chains(root, &missing, &mut chains);
+        chains
+    }
+
+    /// Follow the claim branch to the original claim head. A rebase can move the phase start.
+    /// Only an amend or a rebase supplies an earlier tip. A reset supplies no proof.
+    pub(crate) fn rewritten_holder_chains(
+        &self,
+        root: &Path,
+        branch: &str,
+        claimed_at: &RecordedAt,
+        start: &GitObjectId,
+        head: &GitObjectId,
+    ) -> Vec<FirstParentChain> {
+        let Ok(RepositoryRead::InProcess(repository)) = read::open(root) else {
+            return Vec::new();
+        };
+        // A detached head or a different branch can point to the same commit.
+        let Ok(attachment) = repository.head() else {
+            return Vec::new();
+        };
+        if attachment
+            .referent_name()
+            .is_none_or(|name| name.as_bstr() != branch)
+        {
+            return Vec::new();
+        }
+        let Ok(reference) = repository.find_reference(branch) else {
+            return Vec::new();
+        };
+        let mut log = reference.log_iter();
+        let Ok(Some(entries)) = log.rev() else {
+            return Vec::new();
+        };
+        let mut expected = head.clone();
+        let mut tips = Vec::new();
+        for entry in entries {
+            if &expected == start {
+                break;
+            }
+            let Ok(entry) = entry else {
+                return Vec::new();
+            };
+            let Ok(time) = entry.signature.time.seconds.to_string().parse() else {
+                return Vec::new();
+            };
+            if claimed_at.follows(time) {
+                break;
+            }
+            if entry.new_oid != expected.to_string() {
+                return Vec::new();
+            }
+            let Ok(previous) = entry.previous_oid.to_string().parse::<GitObjectId>() else {
+                return Vec::new();
+            };
+            if entry.message.starts_with(b"commit (amend):")
+                || entry.message.starts_with(b"rebase (finish):")
+            {
+                tips.push(previous.clone());
+            }
+            expected = previous;
+        }
+        let mut missing = Vec::new();
+        let mut chains: Vec<_> = tips
+            .iter()
+            .enumerate()
+            .map(|(index, tip)| self.observed_holder_chain(index, start, tip, &mut missing))
+            .collect();
+        // Never start Git to recover a former tip.
+        if !missing.is_empty()
+            && !matches!(
+                history::holder_chains(root, &missing, &mut chains),
+                Ok(RepositoryRead::InProcess(()))
+            )
+        {
+            return Vec::new();
+        }
+        chains.retain(|chain| matches!(chain, FirstParentChain::Known(_)));
         chains
     }
 
@@ -614,9 +715,9 @@ impl CommitAncestryGraph {
     }
 
     /// Require the chain to reach the phase start through first parents.
-    fn holder_chain(&self, start: &GitObjectId, tip: &GitObjectId) -> HolderChain {
+    fn holder_chain(&self, start: &GitObjectId, tip: &GitObjectId) -> FirstParentChain {
         if !self.contains(start) || !self.contains(tip) {
-            return HolderChain::Unavailable;
+            return FirstParentChain::Unavailable;
         }
         let commits = self.first_parent_commits_after(tip, start);
         let boundary = commits
@@ -624,9 +725,9 @@ impl CommitAncestryGraph {
             .and_then(|oldest| self.parents_by_commit.get(oldest))
             .and_then(|parents| parents.first());
         if boundary == Some(start) {
-            HolderChain::Known(commits.into_iter().collect())
+            FirstParentChain::Known(commits.into_iter().collect())
         } else {
-            HolderChain::Unavailable
+            FirstParentChain::Unavailable
         }
     }
 
@@ -2038,12 +2139,12 @@ fn git_phase_range(graph: &CommitAncestryGraph, phase: &PhaseTips<'_>) -> Rewrit
     )
 }
 
-/// Keep `HolderChain::Unavailable` for each interval that `history::holder_chains` or
+/// Keep `FirstParentChain::Unavailable` for each interval that `history::holder_chains` or
 /// `git_holder_chain` cannot prove.
 fn read_missing_holder_chains(
     root: &Path,
     missing: &[(usize, &GitObjectId, &GitObjectId)],
-    chains: &mut [HolderChain],
+    chains: &mut [FirstParentChain],
 ) {
     if missing.is_empty() {
         return;
@@ -2056,7 +2157,7 @@ fn read_missing_holder_chains(
     for &(index, start, tip) in missing {
         chains[index] = reason
             .execute(|| git_holder_chain(root, start, tip))
-            .unwrap_or(HolderChain::Unavailable);
+            .unwrap_or(FirstParentChain::Unavailable);
     }
 }
 
@@ -2065,7 +2166,7 @@ fn git_holder_chain(
     root: &Path,
     start: &GitObjectId,
     tip: &GitObjectId,
-) -> Result<HolderChain, GitError> {
+) -> Result<FirstParentChain, GitError> {
     let reply = command::query(
         root,
         [
@@ -2087,11 +2188,11 @@ fn git_holder_chain(
         .map(|id| source.object_id(id))
         .transpose()?;
     if boundary.as_ref() == Some(start) && graph.contains(tip) {
-        Ok(HolderChain::Known(
+        Ok(FirstParentChain::Known(
             graph.parents_by_commit.into_keys().collect(),
         ))
     } else {
-        Ok(HolderChain::Unavailable)
+        Ok(FirstParentChain::Unavailable)
     }
 }
 
@@ -3221,7 +3322,7 @@ mod tests {
             .holder_first_parent_chains(root, &[(start, merge), (side, merge)]);
         assert!(matches!(
             chains.as_slice(),
-            [super::HolderChain::Known(chain), super::HolderChain::Unavailable]
+            [super::FirstParentChain::Known(chain), super::FirstParentChain::Unavailable]
                 if *chain == HashSet::from([linear.clone(), merge.clone()])
         ));
         Ok(())

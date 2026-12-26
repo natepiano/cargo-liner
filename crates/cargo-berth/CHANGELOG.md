@@ -592,6 +592,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A merge commit of more than two branches keeps the incursion for the holder's commit, also
   if the merge drops nothing. The commits of a holder's checkpoint give no incursion there
   (List 6533).
+- After a merge of the holder's commit, a later commit in a checkout of the target opens no
+  incursion for that work. An amend or a rebase of the holder also opens none, if the reflog
+  of the claim branch names the earlier commit (List 6533).
+- The first `cargo-berth drift --full` after a merge no longer reports a collision for a
+  file that the holder held before the merge. A holder that appears during the command still
+  gives a collision (List 6554).
+- A merge that keeps a held file as it is in the first parent opens no incursion for a holder
+  that has the same version of the file (List 6554).
+- If `git diff-tree` fails for a merge at `HEAD`, drift keeps the incursion (List 6554).
+- One `git merge -X ours` or `git merge -s ours` command starts no post-commit hook. If no
+  full drift runs before the next commit, a dropped change of a holder gives no incursion
+  (List 6554).
 - An incursion no longer says "this phase authored it". The text for `phase_authored` is
   "on this phase's own line, not on the first-parent line of a named holder". A different
   commit that the target does not have gets the text "not on the integration target" and the

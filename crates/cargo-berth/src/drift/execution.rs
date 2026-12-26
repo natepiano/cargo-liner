@@ -900,6 +900,58 @@ fn foreign_holder_read(
     ForeignHolderRead::Judged(files)
 }
 
+struct PreLockDrift<'drift> {
+    containment:                 DriftContainment,
+    initial_reservations:        Arc<RetainedReservationSet>,
+    reporting:                   &'drift [ReservationId],
+    observation:                 &'drift FingerprintObservation,
+    acting_identity:             DriftActingIdentity,
+    resolved_edit_authorization: ResolvedEditAuthorization,
+    path_case:                   PathCase,
+}
+
+fn pre_lock_reservations_and_classification(
+    repository: &crate::git::RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
+    drift: PreLockDrift<'_>,
+) -> Result<(PreLockReservations, PreLockForeignPathClassification), DriftExecutionError> {
+    let classify = |reservations: &RetainedReservationSet| {
+        classify_foreign_paths_before_lock(
+            repository,
+            reservations,
+            drift.reporting,
+            drift.observation,
+            drift.acting_identity,
+            &reconciliation_report.repository_snapshot,
+            drift.path_case,
+        )
+    };
+    let prepare = |initial_reservations| {
+        prepare_pre_lock_reservations(
+            drift.containment,
+            initial_reservations,
+            &reconciliation_report.journal_snapshot,
+            repository,
+            drift.resolved_edit_authorization,
+            &drift.observation.changes,
+            drift.path_case,
+        )
+    };
+    // Reconciliation can replace a contained extent before the locked read.
+    let initial_reservations = drift.initial_reservations;
+    Ok(match &drift.observation.changes {
+        ObservedDriftChanges::Full(_) => {
+            let classification = classify(&initial_reservations)?;
+            (prepare(initial_reservations), classification)
+        },
+        ObservedDriftChanges::Cheap(_) => {
+            let prepared = prepare(initial_reservations);
+            let classification = classify(&prepared.reservations)?;
+            (prepared, classification)
+        },
+    })
+}
+
 fn execute_inner(
     request: DriftRequest,
     repository: &crate::git::RepositorySnapshot,
@@ -973,24 +1025,20 @@ fn execute_inner(
         return Ok(Enrollment::Enrolled(report));
     }
     let path_case = PathCase::read(repository.context().common_git_directory())?;
-    let pre_lock_reservations = prepare_pre_lock_reservations(
-        containment,
-        initial_reservations,
-        &reconciliation_report.journal_snapshot,
-        repository,
-        resolved_edit_authorization,
-        &observation.changes,
-        path_case,
-    );
-    let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
-        repository,
-        &pre_lock_reservations.reservations,
-        reporting,
-        &observation,
-        acting_identity,
-        &reconciliation_report.repository_snapshot,
-        path_case,
-    )?;
+    let (pre_lock_reservations, pre_lock_foreign_path_classification) =
+        pre_lock_reservations_and_classification(
+            repository,
+            reconciliation_report,
+            PreLockDrift {
+                containment,
+                initial_reservations,
+                reporting,
+                observation: &observation,
+                acting_identity,
+                resolved_edit_authorization,
+                path_case,
+            },
+        )?;
     let drift_mutation_context = DriftMutationContext {
         request,
         ledger,

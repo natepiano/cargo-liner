@@ -6448,7 +6448,7 @@ fn drift_message(report: &DriftReport) -> String {
     }
     if !report.unreserved_files.is_empty() {
         statements.push(format!(
-            "Earlier commits changed files that no reservation holds: {}.",
+            "Committed changes are in files that no reservation holds: {}.",
             joined_paths(&report.unreserved_files)
         ));
     }

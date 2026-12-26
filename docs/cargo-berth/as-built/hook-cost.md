@@ -67,8 +67,18 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
 Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
 Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
-When the combined diff omits a manual change to a queried file at `HEAD`, each drift run also starts one `git diff-tree`.
+A full drift run starts at most one `git diff-tree` to compare the merge with its second parent.
+This check applies when the combined diff omits a possible manual change at `HEAD`.
 Both checks share that result within the run.
+Drift compares the merge, first parent and holder trees in process.
+If the comparison with the second parent fails, drift reads the merge details in process.
+Neither read starts a Git process.
+
+Drift uses the observed graph for holder history and reads missing intervals in process.
+If an interval needs Git, drift starts one `git rev-list --first-parent` for that interval.
+If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
+It also runs `git rev-parse` if the ref exists.
+The reflog and earlier tips of a rewritten claim branch never start Git.
 
 The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
