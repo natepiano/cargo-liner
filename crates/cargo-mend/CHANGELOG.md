@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Add new imports to the first import block. `--fix` could put them after a test import near the end of the file.
 - Keep modules visible when a re-export needs them, including glob imports and feature-gated paths.
 - Ignore the files of modules that no build compiles, such as `#[cfg(false)] mod old;`. Such a declaration no longer causes a false `prefer_module_import` warning in another file.
 - Keep a re-export that only feature-gated code uses when the crate also has a constant predicate, such as `#[cfg(false)]`. `--fix-compiler` stopped using `--all-features` for such a crate and deleted the re-export.
