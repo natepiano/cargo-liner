@@ -27,6 +27,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
+use std::process::Stdio;
 use std::thread;
 use std::time::SystemTime;
 
@@ -672,6 +673,35 @@ fn a_repair_opens_one_request_and_arms_one_wake() -> io::Result<()> {
     assert_done(&machine.run(&words, b"")?);
     assert_eq!(armed_wake(&machine)?, next);
     assert_eq!(fs::read(repair_request(&machine))?, stored);
+    Ok(())
+}
+
+#[test]
+fn a_repair_stores_its_request_with_a_real_flush() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let used = armed_wake(&machine)?;
+    let version = unit_version(&used);
+    let instance = format!("{THERE}:{BUILDER}:{version}");
+    let repair = ["repair", "--instance", &instance];
+    assert_done(&machine.run(&repair, b"")?);
+
+    let path = repair_request(&machine);
+    let mut request: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    request["alert"] = json!("none");
+    fs::write(&path, request.to_string())?;
+
+    // Remove the test setting so the program flushes the request and its folder.
+    let output = machine
+        .command(&repair)
+        .env_remove("COURIER_TEST_NO_FLUSH")
+        .stdin(Stdio::null())
+        .output()?;
+    assert_done(&output);
+    request["alert"] = json!("open");
+    let stored: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    assert_eq!(stored, request);
+    assert_eq!(fs::read_dir(path.with_file_name("tmp"))?.count(), 0);
     Ok(())
 }
 
