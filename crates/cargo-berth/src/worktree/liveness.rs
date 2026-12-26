@@ -778,6 +778,15 @@ fn read_heads_of_shared_roots(
     }
     for registration in registrations {
         if let Some(CheckoutHead { head, attachment }) = heads.get(&registration.root) {
+            // A later read can open the checkout and find no identity.
+            if matches!(attachment, WorktreeBranchAttachment::Unreported)
+                && matches!(
+                    registration.attachment,
+                    WorktreeBranchAttachment::UnreadableHead
+                )
+            {
+                continue;
+            }
             registration.head = head.clone();
             registration.attachment = attachment.clone();
         }
@@ -916,6 +925,7 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
+    use super::CheckoutHead;
     use super::RegisteredWorktreeLocation;
     use super::WorktreeBranchAttachment;
     use super::WorktreeHead;
@@ -1124,15 +1134,29 @@ mod tests {
             .join("HEAD");
         let saved = fs::read(&head).expect("read the checkout HEAD");
         fs::write(&head, []).expect("empty the HEAD of the shared checkout");
-        let checkout = super::CheckoutHead::read(&shared_root, &common);
+        let checkout = CheckoutHead::read(&shared_root, &common);
         assert_eq!(checkout.head, WorktreeHead::Unavailable);
         assert!(matches!(
             checkout.attachment,
             WorktreeBranchAttachment::UnreadableHead
         ));
+        let unread = snapshot.fresh_observation();
+        let list = unread
+            .worktree_list_porcelain()
+            .expect("list the empty HEAD");
         fs::write(head, saved).expect("restore the checkout HEAD");
 
         fs::remove_file(shared_root.join(".git")).expect("remove the link to the Git directory");
+        let registry = WorktreeRegistry::from_porcelain(&root, &common, list)
+            .expect("read the shared root without its Git link");
+        assert!(registry.registrations.iter().any(|registration| {
+            registration.root == shared_root
+                && matches!(
+                    registration.attachment,
+                    WorktreeBranchAttachment::UnreadableHead
+                )
+                && registration.head == WorktreeHead::Unavailable
+        }));
         let snapshot = RepositorySnapshot::discover(&root).expect("open the repository");
         let heads = WorktreeRegistry::read_heads(&snapshot).expect("read each HEAD");
         assert_eq!(heads.get(&shared_root), Some(&WorktreeHead::Unavailable));

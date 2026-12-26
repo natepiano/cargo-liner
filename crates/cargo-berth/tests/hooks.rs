@@ -10992,6 +10992,8 @@ fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() ->
     let id = claim_peer_file(&repository, &holder)?;
     let own = claim_path(root, "seed.rs", "reader")?;
     let payload = begin_bash(root, "reader")?;
+    commit_fixture_file(&holder, "peer.rs")?;
+    let peer_commit = git_revision(&holder, "HEAD")?;
     let holder_refs = || -> TestResult<Vec<u8>> {
         let output = git_command(BERTH_EXECUTABLE)
             .args(["for-each-ref", &format!("refs/cargo-berth/heads/{id}/")])
@@ -11010,6 +11012,8 @@ fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() ->
     let drift =
         run_berth_with_session(root, &["drift", "--reservation", &own, "--json"], "reader")?;
     require_success(&drift, "read drift with an empty peer HEAD")?;
+    let refs = String::from_utf8(holder_refs()?)?;
+    assert!(!refs.contains(&peer_commit), "{refs}");
     let notice = retained_merge_protection_line(&json_output(&drift)?, &id)?;
     let path = holder.canonicalize()?;
     assert!(
