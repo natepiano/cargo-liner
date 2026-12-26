@@ -4,15 +4,25 @@ use crate::call::Attachment;
 use crate::call::GpuTests;
 use crate::call::SavedResults;
 use crate::call::System;
+use crate::constants::FLAG_ATTACHED;
 use crate::constants::FLAG_BIN;
+use crate::constants::FLAG_ENV;
 use crate::constants::FLAG_EXAMPLE;
 use crate::constants::FLAG_FEATURES;
+use crate::constants::FLAG_FETCH;
+use crate::constants::FLAG_FILTER;
 use crate::constants::FLAG_GPU_TESTS;
+use crate::constants::FLAG_LINUX_ONLY;
+use crate::constants::FLAG_LOCAL;
+use crate::constants::FLAG_MAC;
+use crate::constants::FLAG_NAME;
 use crate::constants::FLAG_NO_CACHE;
+use crate::constants::FLAG_OUTSIDE_DAILY_LIMIT;
 use crate::constants::FLAG_RUN_IGNORED;
 use crate::constants::FLAG_SAVED;
 use crate::constants::FLAG_TARGET;
 use crate::constants::FLAG_TEST;
+use crate::constants::FLAG_TREE;
 
 pub(super) struct Routed<'a> {
     pub(super) words:         Vec<&'a str>,
@@ -47,23 +57,23 @@ enum FlagValue<'a> {
 pub(super) fn takes_value(word: &str) -> bool {
     matches!(
         word,
-        "--tree"
+        FLAG_TREE
             | FLAG_TEST
-            | "--name"
+            | FLAG_NAME
             | FLAG_RUN_IGNORED
             | FLAG_FEATURES
-            | "--filter"
+            | FLAG_FILTER
             | FLAG_GPU_TESTS
             | FLAG_BIN
             | FLAG_EXAMPLE
             | FLAG_TARGET
-            | "--env"
-            | "--fetch"
-            | "--mac"
-            | "--local"
+            | FLAG_ENV
+            | FLAG_FETCH
+            | FLAG_MAC
+            | FLAG_LOCAL
             | "--box-type"
             | "--region"
-            | "--outside-daily-limit"
+            | FLAG_OUTSIDE_DAILY_LIMIT
     )
 }
 
@@ -74,15 +84,15 @@ fn validate_route_flag(
 ) -> Result<(), Refusal> {
     let FlagValue::Given(value) = value else {
         return Err(match flag {
-            "--env" => Refusal::Variable(String::new()),
-            "--fetch" if matches!(fetched, Fetch::Given) => Refusal::RepeatedFetch,
-            "--fetch" => Refusal::Fetch,
-            "--outside-daily-limit" => Refusal::DailyLimit,
+            FLAG_ENV => Refusal::Variable(String::new()),
+            FLAG_FETCH if matches!(fetched, Fetch::Given) => Refusal::RepeatedFetch,
+            FLAG_FETCH => Refusal::Fetch,
+            FLAG_OUTSIDE_DAILY_LIMIT => Refusal::DailyLimit,
             _ => Refusal::Machine(flag.into()),
         });
     };
     match flag {
-        "--env" => {
+        FLAG_ENV => {
             if value.is_empty()
                 || value.starts_with(|c: char| c.is_ascii_digit())
                 || !value
@@ -92,13 +102,13 @@ fn validate_route_flag(
                 return Err(Refusal::Variable(value.into()));
             }
         },
-        "--fetch" if matches!(fetched, Fetch::Given) => return Err(Refusal::RepeatedFetch),
-        "--fetch" if value.is_empty() || value.starts_with("--") => return Err(Refusal::Fetch),
-        "--fetch" => *fetched = Fetch::Given,
-        "--outside-daily-limit" if value.trim().is_empty() || value.starts_with("--") => {
+        FLAG_FETCH if matches!(fetched, Fetch::Given) => return Err(Refusal::RepeatedFetch),
+        FLAG_FETCH if value.is_empty() || value.starts_with("--") => return Err(Refusal::Fetch),
+        FLAG_FETCH => *fetched = Fetch::Given,
+        FLAG_OUTSIDE_DAILY_LIMIT if value.trim().is_empty() || value.starts_with("--") => {
             return Err(Refusal::DailyLimit);
         },
-        "--outside-daily-limit" => {},
+        FLAG_OUTSIDE_DAILY_LIMIT => {},
         _ => return Err(Refusal::Machine(flag.into())),
     }
     Ok(())
@@ -168,18 +178,23 @@ pub(super) fn route<'a>(
     // A routing flag can occupy the value position of a command flag.
     while let Some(word) = iter.next() {
         match word {
-            "--mac" | "--local" | FLAG_TARGET | "--env" | "--fetch" | "--outside-daily-limit" => {
+            FLAG_MAC
+            | FLAG_LOCAL
+            | FLAG_TARGET
+            | FLAG_ENV
+            | FLAG_FETCH
+            | FLAG_OUTSIDE_DAILY_LIMIT => {
                 validate_route_flag(
                     word,
                     iter.next().map_or(FlagValue::Absent, FlagValue::Given),
                     &mut fetched,
                 )?;
             },
-            "--attached" | "--linux-only" if verb != Verb::Build => {
+            FLAG_ATTACHED | FLAG_LINUX_ONLY if verb != Verb::Build => {
                 return Err(Refusal::BuildFlag(word.into()));
             },
-            "--attached" => command.attachment = Attachment::Attached,
-            "--linux-only" => command.system = System::LinuxOnly,
+            FLAG_ATTACHED => command.attachment = Attachment::Attached,
+            FLAG_LINUX_ONLY => command.system = System::LinuxOnly,
             FLAG_NO_CACHE => command.saved_results = SavedResults::Ignore,
             FLAG_GPU_TESTS => {
                 let _ = iter.next();

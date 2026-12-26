@@ -222,7 +222,7 @@ fn prebuilds(
         .collect()
 }
 
-pub(super) fn test(
+pub(crate) fn test(
     step: &Test,
     facts: &WorkspaceFacts,
     dev: &DevTable,
@@ -297,7 +297,7 @@ pub(super) fn test(
     Ok(commands)
 }
 
-pub(super) fn final_step(
+pub(crate) fn final_step(
     step: &Final,
     facts: &WorkspaceFacts,
     dev: &DevTable,
@@ -309,7 +309,11 @@ pub(super) fn final_step(
         Vec::new(),
         &dev.features,
     );
-    let mut commands = vec![command::check(facts, FailureMode::Stop, names.with_dev())];
+    let mut commands = vec![command::check_with_features(
+        facts,
+        FailureMode::Stop,
+        names.with_dev(),
+    )];
     commands.extend(prebuilds(facts, dev, inputs));
     let mut command = CargoCommand::cargo(facts, &["nextest", "run", FLAG_WORKSPACE, FLAG_TESTS]);
     let packages = step.scope.packages();

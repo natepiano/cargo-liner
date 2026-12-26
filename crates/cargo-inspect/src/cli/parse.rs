@@ -13,6 +13,8 @@ use crate::call::HelpTopic;
 use crate::call::Request;
 use crate::call::SessionFolderChoice;
 use crate::call::WaitingRunNumber;
+use crate::constants::FLAG_HELP;
+use crate::constants::FLAG_SHORT_HELP;
 use crate::workspace::DevUse;
 use crate::workspace::WorkspaceError;
 
@@ -64,7 +66,7 @@ pub(crate) fn parse<Workspace>(
         .map(|step| routing::gpu_options(step))
         .collect::<Result<Vec<_>, _>>()?;
     match words.as_slice() {
-        [] | ["-h" | "--help" | "help" | "", ..] => return Err(Refusal::Usage),
+        [] | [FLAG_SHORT_HELP | FLAG_HELP | "help" | "", ..] => return Err(Refusal::Usage),
         ["example-test", ..] => return Err(Refusal::ExampleTest),
         ["final-pass", ..] => return Err(Refusal::Help(HelpTopic::Final)),
         _ => {},
@@ -109,7 +111,7 @@ pub(crate) fn parse<Workspace>(
 /// Find the topic of a call that only prints help.
 fn help_topic(words: &[&str]) -> Result<FirstWords, Refusal> {
     match words {
-        ["-h" | "--help", ..] => Ok(FirstWords::Help(HelpTopic::Usage)),
+        [FLAG_SHORT_HELP | FLAG_HELP, ..] => Ok(FirstWords::Help(HelpTopic::Usage)),
         ["help", verb] => Ok(FirstWords::Help(Verb::try_from(*verb)?.into())),
         [] | ["help" | "", ..] => Err(Refusal::Usage),
         _ => Ok(FirstWords::Command),

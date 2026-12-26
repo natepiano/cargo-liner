@@ -45,7 +45,7 @@ pub(crate) struct LintPlan {
 }
 
 impl LintPlan {
-    pub(super) fn new(step: &Lint, facts: &WorkspaceFacts) -> Self {
+    pub(crate) fn new(step: &Lint, facts: &WorkspaceFacts) -> Self {
         let scope = match &step.scope {
             Scope::Workspace => FormatScope::All,
             Scope::Package(name) => FormatScope::ChangedAnd(name.as_ref().into()),
