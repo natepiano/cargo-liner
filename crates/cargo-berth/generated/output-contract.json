@@ -3605,11 +3605,11 @@
               "type": "object"
             },
             {
-              "description": "A path that was initially unheld gained a blocker before the widening lock.",
+              "description": "A reservation that did not hold the path at the first read blocks it under the lock.",
               "properties": {
                 "foreign_reservation_ids": {
                   "$ref": "#/$defs/ForeignReservationIdSet",
-                  "description": "The reservations that prevented the locked widening."
+                  "description": "The reservations that became blockers after the first read."
                 },
                 "kind": {
                   "const": "collision",
@@ -3617,7 +3617,7 @@
                 },
                 "paths": {
                   "$ref": "#/$defs/CollisionPathSet",
-                  "description": "The paths that could not be widened."
+                  "description": "The paths that these reservations now block."
                 }
               },
               "required": [
@@ -12595,11 +12595,11 @@
               "type": "object"
             },
             {
-              "description": "A path that was initially unheld gained a blocker before the widening lock.",
+              "description": "A reservation that did not hold the path at the first read blocks it under the lock.",
               "properties": {
                 "foreign_reservation_ids": {
                   "$ref": "#/$defs/ForeignReservationIdSet",
-                  "description": "The reservations that prevented the locked widening."
+                  "description": "The reservations that became blockers after the first read."
                 },
                 "kind": {
                   "const": "collision",
@@ -12607,7 +12607,7 @@
                 },
                 "paths": {
                   "$ref": "#/$defs/CollisionPathSet",
-                  "description": "The paths that could not be widened."
+                  "description": "The paths that these reservations now block."
                 }
               },
               "required": [

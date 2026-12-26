@@ -427,11 +427,11 @@ pub(crate) enum DriftEffect {
         /// that caused it is the one the reader just made.
         commits:                 Vec<IncursionCommit>,
     },
-    /// A path that was initially unheld gained a blocker before the widening lock.
+    /// A reservation that did not hold the path at the first read blocks it under the lock.
     Collision {
-        /// The reservations that prevented the locked widening.
+        /// The reservations that became blockers after the first read.
         foreign_reservation_ids: ForeignReservationIdSet,
-        /// The paths that could not be widened.
+        /// The paths that these reservations now block.
         paths:                   CollisionPathSet,
     },
 }
