@@ -3,6 +3,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::UNIX_EPOCH;
 
@@ -34,13 +35,33 @@ fn environment(root: &Path) -> Result<Environment, Box<dyn Error>> {
 }
 
 fn start(root: &Path, packages: &[&Package]) -> Result<Watch, Box<dyn Error>> {
+    start_with_env(root, &environment(root)?, packages)
+}
+
+fn start_with_env(
+    root: &Path,
+    env: &Environment,
+    packages: &[&Package],
+) -> Result<Watch, Box<dyn Error>> {
     let scope = WatchScope::new(&tests::workspace(root)?, packages)?;
     Ok(Watch::start(
         root,
-        &environment(root)?,
+        env,
         &SessionFolders::default(),
         Rc::new(scope),
     )?)
+}
+
+fn changed_inputs(root: &Path, packages: &[&Package], paths: &[&str]) -> TestResult {
+    let mut watch = start(root, packages)?;
+    for path in paths.iter().rev() {
+        let before = watch.current_facts()?;
+        fs::write(root.join(path), "changed")?;
+        assert_ne!(watch.current_facts()?, before, "{path}");
+    }
+    let expected: Vec<_> = paths.iter().map(PathBuf::from).collect();
+    assert_eq!(watch.changed_paths()?, expected);
+    Ok(())
 }
 
 #[test]
@@ -48,36 +69,33 @@ fn cargo_inputs() -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
     fs::create_dir(root.join(".cargo"))?;
-    for path in [
-        "Cargo.toml",
-        "Cargo.lock",
-        "rust-toolchain",
-        "rust-toolchain.toml",
-        ".cargo/config.toml",
-    ] {
-        let mut watch = start(root, &[])?;
-        fs::write(root.join(path), "changed")?;
-        assert_eq!(watch.check(), Check::Changed(path.into()), "{path}");
-    }
-    Ok(())
+    changed_inputs(
+        root,
+        &[],
+        &[
+            ".cargo/config.toml",
+            "Cargo.lock",
+            "Cargo.toml",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+        ],
+    )
 }
 
 #[test]
 fn member_inputs() -> TestResult {
     let dir = tests::repository()?;
-    let root = dir.path();
-    let a = package("a")?;
-    for (packages, path) in [
-        (&[&a][..], "a/src/lib.rs"),
-        (&[&a], "b/src/lib.rs"),
-        (&[&a], "c/Cargo.toml"),
-        (&[], "c/src/lib.rs"),
-    ] {
-        let mut watch = start(root, packages)?;
-        fs::write(root.join(path), "changed")?;
-        assert_eq!(watch.check(), Check::Changed(path.into()), "{path}");
-    }
-    Ok(())
+    changed_inputs(
+        dir.path(),
+        &[&package("a")?],
+        &["a/src/lib.rs", "b/src/lib.rs", "c/Cargo.toml"],
+    )
+}
+
+#[test]
+fn workspace_inputs() -> TestResult {
+    let dir = tests::repository()?;
+    changed_inputs(dir.path(), &[], &["c/src/lib.rs"])
 }
 
 #[test]
@@ -114,89 +132,135 @@ fn outside_scope() -> TestResult {
         tree::read(root, &env, &folders)?.source(&scope).finish(),
         before
     );
+    Ok(())
+}
+
+#[test]
+fn unwatched_root_files() -> TestResult {
+    let dir = tests::repository()?;
+    let root = dir.path();
+    let mut watch = start(root, &[&package("a")?])?;
     for path in ["notes", "Cargo.toml.bak", ".cargo"] {
         fs::write(root.join(path), "changed")?;
-        assert_eq!(watch.check(), Check::Same, "{path}");
     }
+    assert_eq!(watch.changed_paths()?, [] as [std::path::PathBuf; 0]);
+    assert_eq!(watch.check(), Check::Same);
     Ok(())
 }
 
 #[test]
 fn nested_workspace() -> TestResult {
-    let dir = tests::repository()?;
+    let dir = tests::repository_with_workspace("inner")?;
     let root = dir.path();
     let inner = root.join("inner");
-    fs::create_dir(&inner)?;
-    for name in ["Cargo.toml", "a", "b", "c"] {
-        fs::rename(root.join(name), inner.join(name))?;
-    }
     let mut watch = start(&inner, &[&package("a")?])?;
     fs::write(root.join("Cargo.lock"), "outer")?;
-    assert_eq!(watch.check(), Check::Same);
     fs::write(inner.join("Cargo.lock"), "inner")?;
     assert_eq!(watch.check(), Check::Changed("inner/Cargo.lock".into()));
     Ok(())
 }
 
-#[test]
-fn git_changes() -> TestResult {
+fn git_change(expected: &str, change: impl FnOnce(&Path) -> TestResult) -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
     let mut watch = start(root, &[&package("a")?])?;
-    fs::set_permissions(root.join("a/src/lib.rs"), fs::Permissions::from_mode(0o755))?;
-    assert_eq!(watch.check(), Check::Changed("a/src/lib.rs".into()));
-
-    let mut watch = start(root, &[&package("a")?])?;
-    fs::write(root.join("a/src/new.rs"), "new")?;
-    tests::git(root, &["add", "a/src/new.rs"])?;
-    assert_eq!(watch.check(), Check::Changed("a/src/new.rs".into()));
-
-    for (added, deleted, first) in [
-        ("b/src/second.rs", "a/src/lib.rs", "a/src/lib.rs"),
-        ("a/src/first.rs", "b/src/lib.rs", "a/src/first.rs"),
-    ] {
-        let mut watch = start(root, &[&package("a")?])?;
-        fs::write(root.join(added), "other")?;
-        fs::remove_file(root.join(deleted))?;
-        assert_eq!(watch.check(), Check::Changed(first.into()));
-    }
+    change(root)?;
+    assert_eq!(watch.check(), Check::Changed(expected.into()));
     Ok(())
 }
 
 #[test]
-fn global_excludes() -> TestResult {
+fn executable_bit() -> TestResult {
+    git_change("a/src/lib.rs", |root| {
+        fs::set_permissions(root.join("a/src/lib.rs"), fs::Permissions::from_mode(0o755))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn staged_file() -> TestResult {
+    git_change("a/src/new.rs", |root| {
+        fs::write(root.join("a/src/new.rs"), "new")?;
+        tests::git(root, &["add", "a/src/new.rs"])
+    })
+}
+
+#[test]
+fn deletion_sorts_first() -> TestResult {
+    git_change("a/src/lib.rs", |root| {
+        fs::write(root.join("b/src/second.rs"), "other")?;
+        fs::remove_file(root.join("a/src/lib.rs"))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn addition_sorts_first() -> TestResult {
+    git_change("a/src/first.rs", |root| {
+        fs::write(root.join("a/src/first.rs"), "other")?;
+        fs::remove_file(root.join("b/src/lib.rs"))?;
+        Ok(())
+    })
+}
+
+#[test]
+fn deleted_file_returns() -> TestResult {
+    let dir = tests::repository()?;
+    let root = dir.path();
+    let path = root.join("a/src/lib.rs");
+    fs::remove_file(&path)?;
+    let mut watch = start(root, &[&package("a")?])?;
+    fs::write(path, "restored")?;
+    assert_eq!(watch.check(), Check::Changed("a/src/lib.rs".into()));
+    Ok(())
+}
+
+fn global_excludes(configured: &Path, created: &Path) -> TestResult {
     let dir = tests::repository()?;
     let root = dir.path();
     fs::write(root.join("a/local.rs"), "local")?;
+    tests::git(
+        root,
+        &[
+            "config",
+            "core.excludesFile",
+            &configured.display().to_string(),
+        ],
+    )?;
+    let mut watch = start(root, &[&package("a")?])?;
+    fs::write(created, "local.rs\n")?;
+    assert_eq!(
+        watch.check(),
+        Check::Changed("a/local.rs".into()),
+        "{configured:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn excludes_file() -> TestResult {
+    let config = tempfile::TempDir::new()?;
+    let direct = config.path().join("excludes");
+    global_excludes(&direct, &direct)
+}
+
+#[test]
+fn excludes_file_link() -> TestResult {
     let config = tempfile::TempDir::new()?;
     let target = tempfile::TempDir::new()?;
-    let direct = config.path().join("excludes");
     let link = config.path().join("link");
+    let file = target.path().join("file");
+    symlink(&file, &link)?;
+    global_excludes(&link, &file)
+}
+
+#[test]
+fn excludes_folder_link() -> TestResult {
+    let config = tempfile::TempDir::new()?;
+    let target = tempfile::TempDir::new()?;
     let folder = config.path().join("folder");
-    symlink(target.path().join("file"), &link)?;
     symlink(target.path(), &folder)?;
-    for (configured, created) in [
-        (direct.clone(), direct),
-        (link, target.path().join("file")),
-        (folder.join("ignore"), target.path().join("ignore")),
-    ] {
-        tests::git(
-            root,
-            &[
-                "config",
-                "core.excludesFile",
-                &configured.display().to_string(),
-            ],
-        )?;
-        let mut watch = start(root, &[&package("a")?])?;
-        fs::write(created, "local.rs\n")?;
-        assert_eq!(
-            watch.check(),
-            Check::Changed("a/local.rs".into()),
-            "{configured:?}"
-        );
-    }
-    Ok(())
+    global_excludes(&folder.join("ignore"), &target.path().join("ignore"))
 }
 
 #[test]
@@ -219,7 +283,7 @@ fn unreadable_folder_outside_scope() -> TestResult {
 
 #[test]
 fn unknown_package_scope() -> TestResult {
-    let dir = tests::repository()?;
+    let dir = tempfile::TempDir::new()?;
     let facts = tests::workspace(dir.path())?;
     let missing =
         Package::new("missing", &[PackageName::new("missing".into())]).map_err(Refusal::from)?;
@@ -230,10 +294,7 @@ fn unknown_package_scope() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn git_reads() -> TestResult {
-    let dir = tests::repository()?;
-    let root = dir.path();
+fn git_environment(root: &Path) -> Result<Environment, Box<dyn Error>> {
     let bin = root.join("ignored");
     fs::create_dir(&bin)?;
     tests::executable(
@@ -241,7 +302,6 @@ fn git_reads() -> TestResult {
         &format!(
             r#"
 printf x >> "$HOME/ignored/starts"
-[ ! -f "$HOME/ignored/offline" ] || exit 1
 if [ "$2" = ls-files ] && [ -f "$HOME/ignored/no-stats" ]; then exit 1; fi
 export PATH="$ORIGINAL_PATH"
 exec {GIT} "$@"
@@ -252,36 +312,67 @@ exec {GIT} "$@"
     let path = env["PATH"].clone();
     env.insert("PATH".into(), format!("{}:{path}", bin.display()));
     env.insert("ORIGINAL_PATH".into(), path);
-    let folders = SessionFolders::default();
-    let facts = tests::workspace(root)?;
-    let scope = Rc::new(WatchScope::new(&facts, &[])?);
-    let start_watch = || Watch::start(root, &env, &folders, Rc::clone(&scope));
-    let offline = bin.join("offline");
-    fs::write(&offline, "stop")?;
-    assert!(start_watch().is_err());
-    fs::remove_file(&offline)?;
-    let no_stats = bin.join("no-stats");
+    Ok(env)
+}
+
+fn starts(root: &Path) -> std::io::Result<u64> {
+    fs::metadata(root.join("ignored/starts")).map(|metadata| metadata.len())
+}
+
+#[test]
+fn missing_file_facts() -> TestResult {
+    let dir = tests::repository()?;
+    let root = dir.path();
+    let env = git_environment(root)?;
+    let no_stats = root.join("ignored/no-stats");
     fs::write(&no_stats, "stop")?;
-    let mut watch = start_watch()?;
-    let starts = || fs::metadata(bin.join("starts")).map(|metadata| metadata.len());
-    let without_stats = starts()?;
+    let mut watch = start_with_env(root, &env, &[])?;
+    let without_stats = starts(root)?;
     fs::remove_file(no_stats)?;
     assert_eq!(watch.check(), Check::Same);
-    let initial = starts()?;
+    let initial = starts(root)?;
     assert!(initial > without_stats);
     assert_eq!(watch.check(), Check::Same);
-    assert_eq!(starts()?, initial);
+    assert_eq!(starts(root)?, initial);
+    Ok(())
+}
+
+#[test]
+fn touched_file() -> TestResult {
+    let dir = tests::repository()?;
+    let root = dir.path();
+    let mut watch = start_with_env(root, &git_environment(root)?, &[])?;
+    let initial = starts(root)?;
+    assert_eq!(watch.check(), Check::Same);
+    assert_eq!(starts(root)?, initial);
     let path = root.join("a/src/lib.rs");
     fs::File::open(&path)?.set_modified(UNIX_EPOCH)?;
     assert_eq!(watch.check(), Check::Same);
-    let refreshed = starts()?;
+    let refreshed = starts(root)?;
     assert!(refreshed > initial);
     assert_eq!(watch.check(), Check::Same);
-    assert_eq!(starts()?, refreshed);
-    fs::write(&offline, "stop")?;
-    fs::write(path, "edited")?;
+    assert_eq!(starts(root)?, refreshed);
+    Ok(())
+}
+
+#[test]
+fn git_recovers() -> TestResult {
+    let dir = tests::repository()?;
+    let root = dir.path();
+    let git = root.join(".git");
+    let offline = root.join("offline");
+    let mut env = environment(root)?;
+    // Prevent Git from finding a parent repository while .git is absent.
+    env.insert("GIT_DIR".into(), git.display().to_string());
+    fs::rename(&git, &offline)?;
+    assert!(start_with_env(root, &env, &[]).is_err());
+    fs::rename(&offline, &git)?;
+    let mut watch = start_with_env(root, &env, &[])?;
+    assert_eq!(watch.check(), Check::Same);
+    fs::rename(&git, &offline)?;
+    fs::write(root.join("a/src/lib.rs"), "edited")?;
     assert_eq!(watch.check(), Check::Unreadable);
-    fs::remove_file(offline)?;
+    fs::rename(offline, git)?;
     assert_eq!(watch.check(), Check::Changed("a/src/lib.rs".into()));
     Ok(())
 }
