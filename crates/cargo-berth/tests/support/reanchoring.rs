@@ -18,6 +18,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::lock_reference;
 use cargo_berth_test_support::pending_markers;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -31,7 +32,6 @@ use super::THIRD_RUN;
 use super::age_claims;
 use super::gate_mode;
 use super::git_command;
-use super::journal_events;
 use super::json_output;
 use super::loose_refs;
 use super::reanchoring_templates;
@@ -57,6 +57,7 @@ use super::reanchoring_templates::DRAINED_SPLIT_SWITCHED_CHECKPOINT;
 use super::reanchoring_templates::DrainedSplitCheckpointState;
 use super::reanchoring_templates::LOWER_FIRST_SPLIT;
 use super::reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use super::reanchoring_templates::REBASE_STOPPED_AFTER_SKIPPED_COMMIT;
 use super::reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use super::reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
@@ -70,7 +71,6 @@ use super::reanchoring_templates::SplitRefChange;
 use super::reanchoring_templates::SplitReservationStage;
 use super::reanchoring_templates::SplitWorkflow;
 use super::reanchoring_templates::StackedBranchWriteOrder;
-use super::reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
 use super::reanchoring_templates::TWO_CHECKPOINTS_WITH_PENDING_AMENDS;
 use super::reanchoring_templates::TWO_REBASE_HISTORY;
 use super::reanchoring_templates::TwoRebaseHistoryState;
@@ -239,7 +239,7 @@ fn checkpoint_ranges_with_reconciliation(timing: ReconciliationTiming) {
             "{settled}"
         );
         assert_eq!(
-            journal_events(fixture.root())
+            read_journal(fixture.root())
                 .iter()
                 .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
                 .count(),
@@ -346,7 +346,7 @@ pub(super) fn a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_fi
         } else {
             assert_reservation_open(&release);
         }
-        let ended = journal_events(fixture.root())
+        let ended = read_journal(fixture.root())
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == id);
         assert_eq!(ended, ends, "{file}");
@@ -355,7 +355,7 @@ pub(super) fn a_rebase_that_puts_a_later_commit_first_protects_its_unreserved_fi
 
 /// The start of the latest checkpoint in the journal.
 fn latest_phase_start(fixture: &RewriteFixture, id: &str) -> Value {
-    journal_events(fixture.root())
+    read_journal(fixture.root())
         .iter()
         .rev()
         .find(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
@@ -487,7 +487,7 @@ fn assert_ref_holds_commit(root: &Path, id: &str, commit: &str) {
 }
 
 fn has_ended(root: &Path, id: &str) -> bool {
-    journal_events(root)
+    read_journal(root)
         .iter()
         .any(|event| event["op"] == "release" && event["reservation_id"] == id)
 }
@@ -743,9 +743,9 @@ pub(super) fn a_refused_ref_puts_no_end_of_its_reservation_in_the_journal() {
     let amend = UnprotectedAmend::with_landed_old_commits();
     let root = amend.fixture.root();
     amend.lock_reference();
-    let earlier = journal_events(root).len();
+    let earlier = read_journal(root).len();
     reanchoring_templates::board(root);
-    let added = journal_events(root).split_off(earlier);
+    let added = read_journal(root).split_off(earlier);
     assert!(
         !added.iter().any(|event| {
             event["reservation_id"] == amend.id
@@ -1317,7 +1317,7 @@ pub(super) fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
         GIT.stdout(root, ["rev-parse", "main"]),
         GIT.stdout(&other, ["rev-parse", "HEAD"])
     );
-    let used_permits = journal_events(root)
+    let used_permits = read_journal(root)
         .iter()
         .filter(|event| event["op"] == "consume_forced_integration_permit")
         .count();
@@ -1458,51 +1458,45 @@ pub(super) fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protect
 
 /// The new range does not change the accepted file, because the user skipped its commit.
 pub(super) fn a_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
-    assert_rebase_keeps_the_checkpoint(ACCEPTED_FILE_CHECKPOINT, |holder| {
-        GIT.run(holder, ["rebase", "--skip"]);
-    });
+    let fixture = RewriteFixture::from_repository(ACCEPTED_FILE_CHECKPOINT.instantiate());
+    reanchoring_templates::stop_rebase_at_the_accepted_file(&fixture.holder);
+
+    GIT.run(&fixture.holder, ["rebase", "--skip"]);
+
+    assert_finished_rebase_keeps_the_checkpoint(&fixture);
 }
 
 /// The user skips the first commit and resolves the second, so the new range still changes the
 /// accepted file.
 pub(super) fn one_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
-    assert_rebase_keeps_the_checkpoint(TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT, |holder| {
-        let skipped = GIT.output(holder, ["rebase", "--skip"]);
-        assert!(
-            !skipped.status.success(),
-            "the second commit should conflict"
-        );
-        fs::write(
-            holder.join("unreserved.txt"),
-            "trunk addition\nlater addition\n",
-        )
-        .expect("resolution should keep both additions");
-        GIT.run(holder, ["add", "unreserved.txt"]);
-        GIT.run(holder, ["-c", "core.editor=true", "rebase", "--continue"]);
-    });
+    let fixture =
+        RewriteFixture::from_repository(REBASE_STOPPED_AFTER_SKIPPED_COMMIT.instantiate());
+    fs::write(
+        fixture.holder.join("unreserved.txt"),
+        "trunk addition\nlater addition\n",
+    )
+    .expect("resolution should keep both additions");
+    GIT.run(&fixture.holder, ["add", "unreserved.txt"]);
+
+    GIT.run(
+        &fixture.holder,
+        ["-c", "core.editor=true", "rebase", "--continue"],
+    );
+
+    assert_finished_rebase_keeps_the_checkpoint(&fixture);
 }
 
-/// Rebase the `checkpoint` on a trunk that added the accepted file too. Assert that the protected
-/// tip stays after `finish_rebase`, and that the release names the file.
-fn assert_rebase_keeps_the_checkpoint(
-    checkpoint: LedgerTemplate,
-    finish_rebase: impl FnOnce(&Path),
-) {
-    let fixture = RewriteFixture::from_repository(checkpoint.instantiate());
+/// Assert that the protected tip stays after the finished rebase, and that the release names the
+/// accepted file.
+#[track_caller]
+fn assert_finished_rebase_keeps_the_checkpoint(fixture: &RewriteFixture) {
     let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
         reanchoring_templates::read_state(fixture.root());
-
-    let stopped = GIT.output(&fixture.holder, ["rebase", "main"]);
-    assert!(
-        !stopped.status.success(),
-        "the first commit should conflict"
-    );
-    finish_rebase(&fixture.holder);
     assert_ne!(fixture.head(), old_tip);
 
     reanchoring_templates::board(fixture.root());
-    assert_eq!(retained_tip(&fixture, &id), old_tip);
-    assert_release_names_the_accepted_file(&fixture, &id);
+    assert_eq!(retained_tip(fixture, &id), old_tip);
+    assert_release_names_the_accepted_file(fixture, &id);
 }
 
 /// Release `id`. Assert that it stays open, and that the message names the accepted file and the
@@ -1591,7 +1585,7 @@ fn assert_reanchored_checkpoint_is_outstanding(
     trunk: &str,
     rewritten_tip: &str,
 ) {
-    let events = journal_events(fixture.root());
+    let events = read_journal(fixture.root());
     let accepted = events
         .iter()
         .rev()
@@ -1865,7 +1859,7 @@ pub(super) fn aborted_rebase_does_not_leave_a_rewrite_marker() {
     assert_eq!(fixture.head(), old_head);
     assert_eq!(pending_markers(fixture.root()), [] as [PathBuf; 0]);
     assert!(
-        !journal_events(fixture.root())
+        !read_journal(fixture.root())
             .iter()
             .any(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
     );
@@ -1921,7 +1915,7 @@ fn rebase_onto_another_reservation(stage: SplitReservationStage) {
     );
     assert_eq!(protected_paths, "phase.txt");
     assert!(
-        !journal_events(fixture.root()).iter().any(|event| {
+        !read_journal(fixture.root()).iter().any(|event| {
             event["reservation_id"] == other_id
                 && matches!(event["op"].as_str(), Some("resnapshot" | "release"))
         }),
@@ -1989,7 +1983,7 @@ pub(super) fn stopped_rebase_defers_a_pending_reanchor() {
     );
     assert_eq!(retained_tip(&fixture, &id), old_tip);
     assert!(
-        !journal_events(fixture.root())
+        !read_journal(fixture.root())
             .iter()
             .any(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
     );
@@ -2062,7 +2056,7 @@ pub(super) fn refused_reanchor_preserves_live_and_orphaned_checkpoint_anchors() 
         );
         assert_eq!(retained_tip(&fixture, &id), old_tip);
         assert!(
-            !journal_events(fixture.root())
+            !read_journal(fixture.root())
                 .iter()
                 .any(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
         );
@@ -2123,7 +2117,7 @@ pub(super) fn mixed_rewrite_and_bypass_markers_report_only_the_bypass() {
         1
     );
     assert_eq!(
-        journal_events(fixture.root())
+        read_journal(fixture.root())
             .iter()
             .filter(|event| event["op"] == "bypass")
             .count(),
@@ -2156,7 +2150,7 @@ pub(super) fn drift_cleans_up_rewrite_markers_without_reporting_bypasses() {
     );
     reanchoring_templates::assert_latest_anchors(&fixture, &id, &fixture.head());
     assert_eq!(
-        journal_events(fixture.root())
+        read_journal(fixture.root())
             .iter()
             .filter(|event| event["op"] == "bypass")
             .count(),
@@ -2268,18 +2262,7 @@ fn assert_lost_split_hunk_stays_outstanding(
     } = state;
     let editor = fixture.worktrees.path().join("sequence-editor");
 
-    split_rebase::write_first_rebase_action(&editor, "drop");
-    let dropped = git_command(BERTH_EXECUTABLE)
-        .args(["rebase", "-i", &expected_start])
-        .env("GIT_SEQUENCE_EDITOR", &editor)
-        .current_dir(&fixture.holder)
-        .bounded_output()
-        .expect("second rebase should run");
-    assert!(
-        dropped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dropped.stderr)
-    );
+    drop_first_rebased_commit(fixture, &editor, &expected_start);
     assert_eq!(
         fs::read_to_string(fixture.holder.join("phase.txt")).expect("split source should read"),
         reanchoring_templates::contents("base", "two")
@@ -2292,7 +2275,7 @@ fn assert_lost_split_hunk_stays_outstanding(
         "lost first hunk must block settlement: {observed}"
     );
     assert!(
-        !journal_events(fixture.root())
+        !read_journal(fixture.root())
             .iter()
             .any(|event| event["op"] == "release" && event["reservation_id"] == id)
     );
@@ -2464,6 +2447,23 @@ fn split_checkpoint_before_ref_change(
     }
 }
 
+/// Rebase the holder onto `base` and drop the first commit above it.
+#[track_caller]
+fn drop_first_rebased_commit(fixture: &RewriteFixture, editor: &Path, base: &str) {
+    split_rebase::write_first_rebase_action(editor, "drop");
+    let dropped = git_command(BERTH_EXECUTABLE)
+        .args(["rebase", "-i", base])
+        .env("GIT_SEQUENCE_EDITOR", editor)
+        .current_dir(&fixture.holder)
+        .bounded_output()
+        .expect("the rebase should run");
+    assert!(
+        dropped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dropped.stderr)
+    );
+}
+
 /// Losing S1 must preserve the accepted interval and block actual-trunk settlement.
 fn assert_dropping_split_preserves_checkpoint(
     fixture: &RewriteFixture,
@@ -2473,18 +2473,7 @@ fn assert_dropping_split_preserves_checkpoint(
     first_split: &str,
     editor: &Path,
 ) {
-    split_rebase::write_first_rebase_action(editor, "drop");
-    let dropped = git_command(BERTH_EXECUTABLE)
-        .args(["rebase", "-i", trunk])
-        .env("GIT_SEQUENCE_EDITOR", editor)
-        .current_dir(&fixture.holder)
-        .bounded_output()
-        .expect("later rebase should drop the first split commit");
-    assert!(
-        dropped.status.success(),
-        "{}",
-        String::from_utf8_lossy(&dropped.stderr)
-    );
+    drop_first_rebased_commit(fixture, editor, trunk);
     assert!(
         fs::read_to_string(fixture.holder.join("phase.txt"))
             .expect("rewritten phase should read")
@@ -2507,7 +2496,7 @@ fn assert_dropping_split_preserves_checkpoint(
         "outstanding"
     );
     assert!(
-        !journal_events(fixture.root())
+        !read_journal(fixture.root())
             .iter()
             .any(|event| { event["op"] == "release" && event["reservation_id"] == id }),
         "dropping the first protected hunk must never release the checkpoint"
@@ -2683,7 +2672,7 @@ fn assert_capture_read_failure_writes_no_marker(failure: CaptureReadFailure) {
     );
     assert_eq!(retained_tip(&fixture, &id), old_tip);
     assert!(
-        !journal_events(fixture.root())
+        !read_journal(fixture.root())
             .iter()
             .any(|event| { event["op"] == "resnapshot" && event["reservation_id"] == id })
     );
@@ -2889,7 +2878,7 @@ fn assert_failed_rewrite_read_is_retried(
 
 /// Released subjects may stop consuming maps once a full actual-trunk proof exists.
 fn assert_final_checkpoint(fixture: &RewriteFixture, id: &str, tip: &str, trunk: &str) {
-    let events = journal_events(fixture.root());
+    let events = read_journal(fixture.root());
     let accepted = events
         .iter()
         .rev()

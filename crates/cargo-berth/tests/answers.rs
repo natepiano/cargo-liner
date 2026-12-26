@@ -64,7 +64,10 @@ use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::HOLDER_MERGE_EXTENT_OBSERVED;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::last_journal_event;
 use cargo_berth_test_support::observes_merge_extent_of;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::spawn_hook_verb;
 use overlap_refusal::assert_one_refusal_appended;
@@ -628,7 +631,7 @@ fn an_answer_to_a_holder_with_many_scopes_records() {
     let refusal = json_output(&refused);
     assert_eq!(refusal["blocked_by"], serde_json::json!([holder_id]));
 
-    let protection = journal_events(repository.path())
+    let protection = read_journal(repository.path())
         .into_iter()
         .rev()
         .find(|event| observes_merge_extent_of(event, &holder_id))
@@ -1119,7 +1122,7 @@ fn named_claim_with_default_answer_records_absent_trees_and_lockfile() {
     let envelope = json_output(&claim);
     assert!(claim.status.success(), "{envelope:#}");
     assert_eq!(envelope["status"], "widened", "{envelope:#}");
-    let events = journal_events(repository.path());
+    let events = read_journal(repository.path());
     assert!(events.iter().any(|event| {
         event["op"] == "answer"
             && event["reservation_id"] == reservation
@@ -1219,7 +1222,7 @@ fn edit_hook_uses_the_path_owner_with_another_runs_stale_reservation() {
         FIRST_RUN,
         "hold other work",
     ));
-    let mut events = journal_events(root);
+    let mut events = read_journal(root);
     for event in &mut events {
         if event["reservation_id"] == stale {
             event["actor"]["run"] = serde_json::json!(SECOND_RUN);
@@ -1829,7 +1832,7 @@ fn bash_drift_preserves_the_selected_worktree_after_session_index_recovery() {
     bash();
     fs::write(root.join("added.rs"), "new work").expect("write a free path");
     bash();
-    assert!(journal_events(root).iter().any(|event| {
+    assert!(read_journal(root).iter().any(|event| {
         event["op"] == "widen"
             && event["reservation_id"] == first
             && event["added_scopes"]
@@ -3300,7 +3303,7 @@ fn assert_answer_marker_revalidation(repository: &TempDir, second_root: &Path) {
         &["reconcile_and_sweep_marker"],
     );
     assert_eq!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["op"] == "claim")
             .count(),
@@ -3512,13 +3515,7 @@ fn identity_clear_session_removes_only_the_current_mapping() {
     );
     assert!(mappings["identities"].get(first_session).is_none());
     assert!(mappings["identities"].get(second_session).is_some());
-    let journal = fs::read_to_string(repository.path().join(JOURNAL_PATH))
-        .expect("journal should read after removal");
-    let removals: Vec<serde_json::Value> = journal
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event"))
-        .filter(|event: &serde_json::Value| event["op"] == "clear_session_selection")
-        .collect();
+    let removals = journal_events(repository.path(), "clear_session_selection");
     assert_eq!(removals.len(), 1);
     assert_eq!(removals[0]["session_id"], first_session);
 
@@ -3917,7 +3914,7 @@ fn a_defer_answer_adds_no_blocking_holder() {
     assert_eq!(answered_json["status"], "answered");
     assert!(answered_json["payload"]["data"]["reservation_id"].is_null());
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .filter(|event| event["actor"]["run"] == SECOND_RUN)
             .all(|event| event["op"] != "claim" && event["op"] != "widen"),
@@ -4326,7 +4323,7 @@ fn assert_only_answer_reservation_acquires_scope(
     repository_root: &Path,
     answered_reservation_id: &str,
 ) {
-    let answered_scope_acquisitions = journal_events(repository_root)
+    let answered_scope_acquisitions = read_journal(repository_root)
         .into_iter()
         .filter(|event| event["actor"]["run"] == SECOND_RUN)
         .filter(|event| {
@@ -4424,7 +4421,7 @@ fn assert_coordination_identity_rejection(
 
 fn append_widen(repository_root: &Path, reservation_id: &str, added_scope: &str) {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let events = journal_events(repository_root);
+    let events = read_journal(repository_root);
     let claim = events
         .iter()
         .find(|event| event["reservation_id"] == reservation_id)
@@ -4460,21 +4457,6 @@ fn append_widen(repository_root: &Path, reservation_id: &str, added_scope: &str)
     journal
         .write_all(b"\n")
         .expect("widen record terminator should write");
-}
-
-fn journal_events(repository_root: &Path) -> Vec<serde_json::Value> {
-    fs::read_to_string(repository_root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .collect()
-}
-
-fn last_journal_event(repository_root: &Path) -> serde_json::Value {
-    journal_events(repository_root)
-        .into_iter()
-        .last()
-        .expect("journal should contain an event")
 }
 
 fn journal_bytes(repository_root: &Path) -> Vec<u8> {
@@ -5031,7 +5013,7 @@ fn a_default_answer_overrides_an_overlapping_claim_for_every_holder() {
         answered_json["payload"]["data"]["blockers"],
         serde_json::json!(holders)
     );
-    let answers = journal_events(repository.path())
+    let answers = read_journal(repository.path())
         .into_iter()
         .filter(|event| event["op"] == "answer")
         .collect::<Vec<_>>();
@@ -5142,7 +5124,7 @@ fn without_a_default_answer_an_overlapping_claim_still_stops() {
     );
     assert_eq!(json_output(&refused)["status"], "blocked_by_overlap");
     assert!(
-        journal_events(repository.path())
+        read_journal(repository.path())
             .iter()
             .all(|event| event["op"] != "answer")
     );
