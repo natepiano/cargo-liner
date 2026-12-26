@@ -3,6 +3,9 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Write as _;
+use std::process::Command;
+use std::process::Stdio;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -12,7 +15,6 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks::Marks;
-use super::fold::Member;
 use super::write_error::WriteError;
 use super::write_error::WriteError::Refused;
 
@@ -42,9 +44,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-finding-hold" => hold(db, input),
         "decide-finding-site" => site_keys(input),
         "decide-finding-fold" => fold_candidates(db, input),
-        "decide-finding-destination" => fold_destination(input),
         "decide-finding-moves" => fold_moves(db, input),
         "decide-finding-anchor" => anchor(input),
+        "decide-finding-renames" => program_decision(action, input),
         "decide-finding-later" => later(db, input),
         "decide-finding-current" => {
             let (judgment, ancestor, matched): (Value, bool, bool) = serde_json::from_str(input)?;
@@ -83,105 +85,163 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
     }
 }
 
+fn program_decision(action: &str, input: &str) -> Result<Value, WriteError> {
+    let program = super::PROGRAM
+        .get()
+        .ok_or_else(|| Refused("cannot locate cargo-style".into()))?;
+    let mut child = Command::new(program)
+        .args(["ticket", action, env!("CARGO_STYLE_PROGRAM_VERSION")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| Refused(error.to_string()))?;
+    let sent = child
+        .stdin
+        .take()
+        .ok_or_else(|| Refused("missing ticket input pipe".into()))
+        .and_then(|mut pipe| {
+            pipe.write_all(input.as_bytes())
+                .map_err(|error| Refused(error.to_string()))
+        });
+    let answer = child
+        .wait_with_output()
+        .map_err(|error| Refused(error.to_string()))?;
+    if !answer.status.success() {
+        return Err(Refused(
+            String::from_utf8_lossy(&answer.stderr)
+                .trim_end()
+                .to_owned(),
+        ));
+    }
+    sent?;
+    Ok(serde_json::from_slice(&answer.stdout)?)
+}
+
 #[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
+struct AnchorBatch {
+    repo:     String,
+    resolved: HashMap<String, String>,
+    findings: Vec<AnchorEvidence>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "read", rename_all = "snake_case")]
 enum AnchorRead {
     Judgment,
-    Proof,
+    Proof {
+        path:     String,
+        line:     i64,
+        expected: String,
+    },
 }
 
 #[derive(Deserialize)]
 struct AnchorEvidence {
-    read:       AnchorRead,
+    #[serde(flatten)]
+    read:     AnchorRead,
+    follow:   Option<String>,
     #[serde(default)]
-    follow:     Option<String>,
-    #[serde(default)]
-    recorded:   String,
-    judging:    Vec<[String; 2]>,
-    #[serde(default)]
-    resolved:   HashMap<String, String>,
-    #[serde(default)]
-    blobs:      HashMap<String, String>,
-    #[serde(default)]
-    lines:      HashMap<String, String>,
-    #[serde(default)]
-    expected:   String,
-    #[serde(default)]
-    continuity: Option<bool>,
+    recorded: String,
+    judging:  Vec<[String; 2]>,
 }
 
-fn trimmed(line: &str) -> &str {
-    line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+impl AnchorEvidence {
+    fn revisions(&self) -> (&[String], &str) {
+        if let Some(commit) = &self.follow {
+            (
+                std::slice::from_ref(commit),
+                "last follow commit is missing",
+            )
+        } else if !self.recorded.is_empty() {
+            (
+                std::slice::from_ref(&self.recorded),
+                "recorded anchor commit is missing",
+            )
+        } else if let Some(pair) = self.judging.first() {
+            (pair, "")
+        } else {
+            (&[], "no judging ticket for source anchor")
+        }
+    }
 }
 
 fn anchor(input: &str) -> Result<Value, WriteError> {
-    let [proof]: [AnchorEvidence; 1] = serde_json::from_str(input)?;
-    let (revisions, missing): (&[String], &str) = if let Some(commit) = &proof.follow {
-        (
-            std::slice::from_ref(commit),
-            "last follow commit is missing",
-        )
-    } else if !proof.recorded.is_empty() {
-        (
-            std::slice::from_ref(&proof.recorded),
-            "recorded anchor commit is missing",
-        )
-    } else if let Some(pair) = proof.judging.first() {
-        (pair, "")
-    } else {
-        (&[], "no judging ticket for source anchor")
-    };
-    let mut candidates = Vec::new();
-    for revision in revisions.iter().filter(|value| !value.is_empty()) {
-        let Some(commit) = proof.resolved.get(revision) else {
-            return Ok(json!({"resolve":revision}));
-        };
-        if !commit.is_empty() && !candidates.contains(&commit) {
-            if matches!(proof.read, AnchorRead::Judgment) {
-                return Ok(json!({"commit":commit}));
+    let [batch]: [AnchorBatch; 1] =
+        serde_json::from_str(input).map_err(|error| Refused(error.to_string()))?;
+    let mut resolve = Vec::new();
+    let mut requested = HashSet::new();
+    let mut answers = Vec::with_capacity(batch.findings.len());
+    let mut sites = Vec::new();
+    let mut positions = Vec::new();
+    for finding in &batch.findings {
+        let (revisions, missing) = finding.revisions();
+        let mut candidates = Vec::new();
+        for revision in revisions.iter().filter(|value| !value.is_empty()) {
+            let Some(commit) = batch.resolved.get(revision) else {
+                if requested.insert(revision) {
+                    resolve.push(revision);
+                }
+                if matches!(finding.read, AnchorRead::Judgment) {
+                    break;
+                }
+                continue;
+            };
+            if !commit.is_empty() && !candidates.contains(&commit) {
+                candidates.push(commit);
+                if matches!(finding.read, AnchorRead::Judgment) {
+                    break;
+                }
             }
-            candidates.push(commit);
         }
-    }
-    match proof.read {
-        AnchorRead::Judgment => return Ok(json!({"commit":""})),
-        AnchorRead::Proof => {},
-    }
-    if !missing.is_empty() {
-        return Ok(candidates.first().map_or_else(
-            || json!({"reason":missing}),
-            |commit| json!({"commit":commit}),
-        ));
-    }
-    if let [checkpoint, base] = candidates.as_slice() {
-        let Some(blob) = proof.blobs.get(*base) else {
-            return Ok(json!({"blobs":[base,checkpoint]}));
-        };
-        if !blob.is_empty() && proof.blobs.get(*checkpoint) == Some(blob) {
-            return Ok(json!({"commit":base}));
+        if !resolve.is_empty() {
+            continue;
         }
-    }
-    let expected = trimmed(&proof.expected);
-    let mut matches = Vec::new();
-    for commit in &candidates {
-        let Some(line) = proof.lines.get(*commit) else {
-            return Ok(json!({"lines":candidates}));
-        };
-        if !expected.is_empty() && trimmed(line) == expected {
-            matches.push(*commit);
-        }
-    }
-    Ok(match matches.as_slice() {
-        [] => json!({"reason":"no source anchor matches the stored coordinate"}),
-        [commit] => json!({"commit":commit}),
-        [checkpoint, base, ..] => match proof.continuity {
-            None => json!({"continuity":[base,checkpoint]}),
-            Some(true) => json!({"commit":base}),
-            Some(false) => {
-                json!({"reason":"source anchor is ambiguous between base and checkpoint"})
+        let answer = match &finding.read {
+            AnchorRead::Judgment => {
+                let commit = candidates.first().map_or("", |id| id.as_str());
+                json!({"commit":commit,"objects":[],"commits":[]})
             },
-        },
-    })
+            AnchorRead::Proof { .. } if !missing.is_empty() => candidates.first().map_or_else(
+                || json!({"reason":missing,"objects":[],"commits":[]}),
+                |commit| json!({"commit":commit,"objects":[],"commits":[]}),
+            ),
+            AnchorRead::Proof { .. } if candidates.is_empty() => {
+                json!({"reason":"no source anchor matches the stored coordinate","objects":[],"commits":[]})
+            },
+            AnchorRead::Proof {
+                path,
+                line,
+                expected,
+            } => {
+                positions.push(answers.len());
+                sites.push(json!({"candidates":candidates,"path":path,
+                    "line":usize::try_from(*line).unwrap_or_default(),"expected":expected}));
+                Value::Null
+            },
+        };
+        answers.push(answer);
+    }
+    if !resolve.is_empty() {
+        return Ok(json!({"resolve":resolve}));
+    }
+    if !sites.is_empty() {
+        let request = json!({"repo":batch.repo,"sites":sites});
+        let mut reply = program_decision("decide-finding-anchor", &request.to_string())?;
+        if reply["git_error"].is_string() {
+            return Ok(reply);
+        }
+        let Value::Array(proofs) = reply["anchors"].take() else {
+            return Err(Refused("missing source anchors".into()));
+        };
+        if proofs.len() != positions.len() {
+            return Err(Refused("wrong number of source anchors".into()));
+        }
+        for (position, proof) in positions.into_iter().zip(proofs) {
+            answers[position] = proof;
+        }
+    }
+    Ok(json!({"anchors":answers}))
 }
 
 #[derive(Deserialize)]
@@ -259,7 +319,7 @@ fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (id, filing, families): FoldRequest = serde_json::from_str(input)?;
+    let (id, filing): (Option<String>, bool) = serde_json::from_str(input)?;
 
     if let Some(key) = &id {
         let eligible = db.query_row(
@@ -272,68 +332,7 @@ fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
             return Ok(json!([]));
         }
     }
-    let rows = super::fold::members(db, id.as_deref())?;
-    let Some(families) = families else {
-        return Ok(json!(rows));
-    };
-    let mut indices = HashMap::new();
-    let mut groups: Vec<Vec<Member>> = Vec::new();
-    for row in rows {
-        let rule = row.rule.strip_suffix("#uncovered").unwrap_or(&row.rule);
-        if families.get(rule).and_then(|family| family.as_deref()) != Some("modules") {
-            continue;
-        }
-        let index = *indices
-            .entry((row.rule.clone(), row.path.clone()))
-            .or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-        groups[index].push(row);
-    }
-    Ok(json!(groups))
-}
-
-fn lead(rows: &[Member]) -> Option<&Member> {
-    rows.iter().find(|row| row.filed).or_else(|| rows.first())
-}
-
-// An execution checkout can supply a different catalog from the repository.
-fn fold_destination(input: &str) -> Result<Value, WriteError> {
-    let (mut rows, evidence): (Vec<Member>, Value) = serde_json::from_str(input)?;
-    let Some(first) = lead(&rows) else {
-        return Ok(Value::Null);
-    };
-    if evidence.is_null() {
-        return Ok(
-            json!({"tree":if first.anchor.is_empty(){"HEAD"}else{&first.anchor},"path":first.path}),
-        );
-    }
-    let Some(owner) = evidence["path"].as_str() else {
-        return Ok(Value::Null);
-    };
-    let module = evidence["module"].as_str().unwrap_or_default();
-    let files = super::unfold::file_names().map_err(|error| Refused(error.to_string()))?;
-    rows.retain(|row| super::unfold::moves(&files, &row.description, &row.path, owner));
-    let Some(first) = lead(&rows) else {
-        return Ok(Value::Null);
-    };
-    let anchor = if first.anchor.is_empty() {
-        let Some(head) = evidence["head"].as_str() else {
-            return Ok(json!({"head":true}));
-        };
-        head
-    } else {
-        &first.anchor
-    };
-    let path = &first.path;
-    let text = format!("Move the whole file {path} into the inline {module} module in {owner}.");
-    Ok(
-        json!({"key":[first.rule,path,"test-file-move",owner,module,first.pin,anchor],
-        "first":first.id,"anchor":anchor,"text":text,"before":format!("The whole test file {path} is a separate sibling module."),
-        "after":format!("{text} Replace its external module declaration. Keep all items, imports, attributes and comments. Remove the sibling file."),
-        "members":rows.iter().map(|row|&row.id).collect::<Vec<_>>() }),
-    )
+    Ok(json!(super::fold::members(db, id.as_deref())?))
 }
 
 fn fold_moves(db: &Connection, input: &str) -> Result<Value, WriteError> {
@@ -955,11 +954,6 @@ fn owner<'a>(site: &'a str, crates: Option<&'a [String]>) -> &'a str {
 
 type RestoreCell = (String, String, String, String);
 type PinHistory = HashMap<String, (String, HashMap<String, String>)>;
-type FoldRequest = (
-    Option<String>,
-    bool,
-    Option<HashMap<String, Option<String>>>,
-);
 type DeclineCell = (String, String, Vec<String>, String);
 fn reopen_hint(input: &str) -> Result<Value, WriteError> {
     let (proof, tip, proposal): (String, String, String) = serde_json::from_str(input)?;
