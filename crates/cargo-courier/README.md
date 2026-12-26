@@ -181,9 +181,19 @@ A repeated stop gives the current list. Run `restore` to arm the cleanup timer o
 
 To return to this service, run `cargo-courier move start --mailbox <mailbox>`.
 The command keeps claims for uncertain messages and final failures in the mailbox.
-It moves waiting files to `moved/` and prints `taking mail`.
-`moved/` also holds waiting texts that the list marks as failed because they changed or the tool could not read them.
-Then set the staff field `mailbox` to `cargo-courier`.
+It moves waiting texts to `moved/`. These include texts that the list marks as failed because they changed or the command could not read them.
+
+On success, `move start` prints `taking mail` to stdout.
+If the command moves no text, this is the only line.
+Otherwise, the second line gives the number of messages.
+
+- For one message, it prints `1 waiting message is in moved/. This service does not deliver it.`
+- For more messages, it prints `<n> waiting messages are in moved/. This service does not deliver them.`
+
+Do not use `move stop` and `move start` as pause and continue.
+This service never delivers the waiting messages that `move start` puts in `moved/`.
+
+After a successful start, set the staff field `mailbox` to `cargo-courier`.
 Conversation addresses use the route switch of their family.
 A notice goes only to a receiver that uses this service.
 If either command prints `PENDING` (exit 5), repeat the command after the active attempt ends.
@@ -192,6 +202,28 @@ The default limits permit 264 messages and 2,359,296 bytes of bodies per move.
 The files include message metadata. Each move can add more files.
 The program never removes `moved/` or its contents. A person must remove them.
 While a file remains there, `send --id` refuses its ID.
+
+### Read limits
+
+These sums give the largest number of bytes that one command reads with the default settings.
+
+| Command | Sum | Bytes |
+| --- | --- | ---: |
+| `move stop` | 393,221 + 802,818 + 37,020,175 + 3 × 280 × 290,817 | 282,502,494 |
+| `move start` | 393,221 + 802,818 + 1,614,085 + 4 × 280 × 290,817 + 136 × 401,409 | 383,116,788 |
+
+- The settings and the time zone use 5 × 65,537 + 65,536 = 393,221 bytes.
+- The recovery reads the schedule and the index: 270,337 + 532,481 = 802,818 bytes.
+- The other reads of `move stop` are the schedule, the index and 264 messages: 5 × 270,337 + 2 × 532,481 + 256 + 264 × 131,073 = 37,020,175 bytes.
+- The other reads of `move start` are the schedule and the index: 4 × 270,337 + 532,481 + 256 = 1,614,085 bytes.
+- One claim uses 290,817 bytes. A mailbox has a claim for each of the 264 messages at most, and 16 claims of direct mail. `move stop` reads each claim three times, and `move start` four times.
+- One receipt page uses 401,409 bytes. `move start` reads 136 pages at most.
+
+The sums do not include folder entries.
+They apply to a mailbox with no unfinished change of a stopped process.
+Such a change needs more reads, and the number of its files has no limit.
+Each recovery step can then read 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes and its claims.
+A step repairs `courier.wake.cleanup_entries` files at most. All steps together end after 30 seconds.
 
 ## `wake`
 

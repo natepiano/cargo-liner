@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Error;
 
+use super::transition;
 use super::transition::ClaimState;
-use super::transition::state_of;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::identity::DeliveryId;
@@ -121,7 +121,7 @@ pub(super) fn list_mail(
     entries.sort_by_key(|entry| (entry.sent_at, entry.id));
     let mut mail = Mail::default();
     for entry in entries {
-        let state = state_of(entry.state, claims);
+        let state = transition::state_of(entry.state, claims);
         let from = match pending::read(&books.mailbox.folder, entry.id, budget) {
             Err(
                 error @ PendingError::Record(

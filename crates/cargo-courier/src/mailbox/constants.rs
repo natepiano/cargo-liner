@@ -164,6 +164,10 @@ pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
 pub(super) const LOG_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 // move command
+pub(super) const MOVED_MESSAGE: &str =
+    "waiting message is in moved/. This service does not deliver it.";
+pub(super) const MOVED_MESSAGES: &str =
+    "waiting messages are in moved/. This service does not deliver them.";
 pub(super) const MOVE_LIST_FORM: u64 = 1;
 pub(super) const MOVE_OPTIONS: [(&str, OptionForm); 1] = [(MAILBOX_OPTION, OptionForm::Value)];
 pub(super) const MOVE_START: &str = "start";

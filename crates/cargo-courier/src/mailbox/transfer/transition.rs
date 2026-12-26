@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::Error;
 
+use super::list;
 use super::list::MailList;
-use super::list::list_mail;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -79,7 +79,9 @@ pub(in crate::mailbox) enum Stopped {
 /// What `move start` did.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::mailbox) enum Started {
-    TakingMail,
+    TakingMail {
+        moved: usize,
+    },
     /// Nothing changed, because the process of this delivery still runs.
     Attempt(DeliveryId),
 }
@@ -156,7 +158,7 @@ impl Transfer<'_> {
             Inspection::Ready(claims) => Stopped::Listed(MailList {
                 mailbox:    self.mailbox.clone(),
                 generation: books.schedule.writer_generation,
-                mail:       list_mail(&books, &claims, budget)?,
+                mail:       list::list_mail(&books, &claims, budget)?,
             }),
         })
     }
@@ -167,7 +169,7 @@ impl Transfer<'_> {
         let budget = &mut self.budget();
         let mailbox = Mailbox::at(self.root, self.mailbox);
         if matches!(mailbox.stored_schedule(budget)?, StoredSchedule::Absent) {
-            return Ok(Started::TakingMail);
+            return Ok(Started::TakingMail { moved: 0 });
         }
         let lock = mailbox.lock(budget)?;
         match mailbox.stored_schedule(budget)? {
@@ -175,9 +177,9 @@ impl Transfer<'_> {
                 if schedule.writer_state() == WriterState::Stopped => {},
             StoredSchedule::Present(_) => {
                 flush_schedule(&lock)?;
-                return Ok(Started::TakingMail);
+                return Ok(Started::TakingMail { moved: 0 });
             },
-            StoredSchedule::Absent => return Ok(Started::TakingMail),
+            StoredSchedule::Absent => return Ok(Started::TakingMail { moved: 0 }),
         }
         self.recover(&mailbox, &lock)?;
         let mut books = Books::open(&mailbox, &lock, self.terms(), budget)?;
@@ -202,7 +204,7 @@ impl Transfer<'_> {
         books.move_out(&moved, budget.deadline)?;
         books.commit(budget)?;
         pending::remove(&lock, &moved).map_err(MailboxError::from)?;
-        Ok(Started::TakingMail)
+        Ok(Started::TakingMail { moved: moved.len() })
     }
 
     /// Ends the changes of stopped processes. The mailbox can take no pass before that.

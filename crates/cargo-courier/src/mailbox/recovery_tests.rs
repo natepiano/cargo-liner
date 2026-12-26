@@ -494,6 +494,7 @@ fn a_retry_after_a_stop_keeps_the_damaged_message_in_its_own_failed_claim() {
     assert_eq!(submissions.len(), 1);
     assert!(submissions[0].text.contains(&kept.body));
     assert!(!submissions[0].text.contains(&lost.body));
+    drop(submissions);
     assert_eq!(copy.receipt(kept.id), Some(ReceiptResult::Confirmed));
     copy.assert_failed_alone(lost.id, now, &DeliveryNoticeState::Open);
 }
