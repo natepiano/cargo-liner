@@ -1054,6 +1054,10 @@ integration target already contains them. If a write enters a holder's scope, dr
 incursion for a holder from the first read. For a new blocker, drift reports a collision even if
 another worktree already held the file.
 
+Known limit: a second reservation of a worktree can block a file for the first time under the lock.
+Drift has no history for that reservation from the first read. Then drift can report an incursion for
+work that the unit received from this worktree. This false stop is rare. No correct stop is lost.
+
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
 edits. For committed changes alone, it checks holders at the time of the commit.
@@ -1449,7 +1453,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 - A clone starts with no ledger. Ledger state is deliberately not committed to the repository.
 - `.claude/config/berth.toml` is not tracked, so `git worktree add` does not bring it along. A linked worktree without one reads the main worktree's file (`WorktreeContext::configuration_lookup` names both roots; `BerthConfig::read` tries them in that order), so a worktree added after `init` coordinates from its first edit. A file the linked worktree does have wins, except for `trunk`, `gate_mode`, and `approver`: whenever the main worktree's file exists, it alone supplies them, because the gate hook is installed once for the repository, `integrate` must judge under the same mode the hook enforces, and every worktree must route overlaps to the same approver. Only when neither exists is the worktree `unconfigured`, and the path it reports is the main worktree's, because `init` writes the file there from any worktree. A linked worktree of a bare repository has no main worktree and reads only its own file.
 - The `reference-transaction` hook fires for every ref update including ones no porcelain command names. Filtering on branch name alone is not sufficient; the trunk name comes from configuration and the other gated branches from `gate-targets`.
-- Git gives the `reference-transaction` hook no old commit for a new branch, and also for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. In `prepared`, `ReferenceMovement::classify` reads the present commit of the branch as the old commit. If it cannot read one, all history of the proposed commit is new. In `committed`, the branch already has the proposed commit, so such an update is `NoMove` and the audit does not run.
+- Git gives the `reference-transaction` hook no old commit for a new branch, and also for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. In `prepared`, `ReferenceMovement::classify` reads the present commit of the branch as the old commit. Only the exact full ref name can supply this commit. If it cannot read one, all history of the proposed commit is new. In `committed`, the branch already has the proposed commit, so such an update is `NoMove` and the audit does not run.
 - An overlap answer that leaves a conflicting holder unnamed, or names a reservation that does not conflict, is refused, not partially applied; the refusal prints the complete claim to copy. `--before`, `--after` and `--defer` repeat once per holder; `--override` names one holder, so it needs the requested scopes narrowed until one holder remains.
 - The board's `git_cost` block exists because board rendering is the most git-expensive operation; a change that adds queries shows up there.
 - `Alert::recovery_evidence_query_count` returns 4, 3, or 2 depending on branch status, so alert-heavy boards cost proportionally more.
