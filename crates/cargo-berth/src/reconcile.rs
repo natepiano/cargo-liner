@@ -158,8 +158,8 @@ use crate::reservation::ScopeChangeEvidence;
 use crate::reservation::ScopedPatchComparisonObservation;
 use crate::reservation::ScopedPatchEquivalenceVerdict;
 use crate::reservation::ScopedPatchEvaluationPriority;
-use crate::reservation::ScopedPatchEvaluatorVersion;
 use crate::reservation::ScopedPatchIntegrationEvaluation;
+use crate::reservation::ScopedPatchRules;
 use crate::reservation::ScopedPatchTargetVerdictAvailability;
 use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
@@ -8252,7 +8252,8 @@ fn append_scoped_patch_journal_update(
             target:            target.clone(),
             verdict:           *verdict,
             witness:           witness.clone(),
-            evaluator_version: ScopedPatchEvaluatorVersion::HistoricalCandidate,
+            evaluator_version: ScopedPatchRules::CURRENT.evaluator_version,
+            position_rules:    ScopedPatchRules::CURRENT.position_rules,
         }),
     }
 }
@@ -8627,7 +8628,8 @@ fn record_successor_scoped_patch_verdict(
                 subject:                    candidate.subject,
                 successor_head:             candidate.successor_head,
                 verdict:                    SuccessorScopedPatchEquivalenceVerdict::Equivalent,
-                evaluator_version:          ScopedPatchEvaluatorVersion::HistoricalCandidate,
+                evaluator_version:          ScopedPatchRules::CURRENT.evaluator_version,
+                position_rules:             ScopedPatchRules::CURRENT.position_rules,
             });
         },
         ScopedPatchComparison::Different => {
@@ -8636,7 +8638,8 @@ fn record_successor_scoped_patch_verdict(
                 subject:                    candidate.subject,
                 successor_head:             candidate.successor_head,
                 verdict:                    SuccessorScopedPatchEquivalenceVerdict::Different,
-                evaluator_version:          ScopedPatchEvaluatorVersion::HistoricalCandidate,
+                evaluator_version:          ScopedPatchRules::CURRENT.evaluator_version,
+                position_rules:             ScopedPatchRules::CURRENT.position_rules,
             });
         },
         ScopedPatchComparison::Unavailable => {

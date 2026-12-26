@@ -21,6 +21,15 @@ pub(super) struct TargetIntroductions {
 }
 
 impl TargetIntroductions {
+    /// Each change on a linear target enters through its own commit.
+    pub(super) fn linear<'a>(commits: impl Iterator<Item = &'a GitObjectId>) -> Self {
+        Self {
+            brought_by: commits
+                .map(|commit| (commit.clone(), commit.clone()))
+                .collect(),
+        }
+    }
+
     /// Read the parents of all these commits with one `rev-list`. `first_parent_commits` is newest
     /// first.
     pub(super) fn read(

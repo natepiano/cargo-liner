@@ -621,6 +621,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One `git merge -X ours` or `git merge -s ours` command starts no post-commit hook. If no
   full drift runs before the next commit, a dropped change of a holder gives no incursion
   (List 6554).
+- Automatic release and `resolve --integrated-as` now allow shared commits and
+  merges of shared work between copies (List 6543). Replay must find no change
+  or conflict. Main can take the first part by merge or fast-forward.
+- A rename within the reservation keeps the old check. If main copied a change
+  that the holder later removed, the old check applies when the replay list
+  includes the original holder commit.
+- The coverage check runs when cargo-berth would otherwise ignore shared history (List 6543).
+  It can run even if the first replay reports missing work.
+  A replay from the real merge base costs up to two Git processes.
+  If that replay finds no change or conflict, one process lists commits on
+  the holder's branch that changed reserved files during the phase.
+  cargo-berth excludes commits on the first-parent line of main.
+  Each listed commit costs up to two more processes for replay.
+  For N listed commits, coverage adds up to `2 + 1 + 2N` processes per comparison.
+  N has no limit.
+  One evaluation can compare a historical candidate and then the current target.
+  If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
+  Each comparison also runs `git rev-list --parents` if at least two target commits changed affected files and one was a merge.
+  If Git fails, exceeds its time limit or gives unreadable output, cargo-berth stores no verdict for that comparison.
+  The reservation stays open and the next pass repeats the check.
+- Automatic release checks older refusals again. If reconciliation records the
+  requested commit during `resolve`, the command reports success.
+- Main can miss a line that the holder kept during a merge or restored in
+  a later commit (List 6543). This can happen when main copies the other work
+  immediately. A squash counts as a copy. One intervening commit can give the
+  same result if the shared main commit also changed a file of the work.
+  `resolve --integrated-as` then accepts the state. Automatic release keeps the
+  reservation while a merge of the holder's current branch still changes a reserved file.
+  After the holder resets its branch to main, automatic release can also accept this state.
+  Automatic release can also accept this state when the worktree is at main and the holder
+  deleted or renamed the claim branch or claimed with a detached `HEAD`.
+  The reservation then ends, and the commit with the line stays in a saved ref.
+- Main can remove a line that the holder kept when main merges the holder's work (List 6543).
+  A later merge misses this loss only if main's history includes the holder
+  commit that kept the line.
+- A holder rename can hide an edit when main moves another file outside
+  the reservation (List 6543). `resolve --integrated-as` then accepts the state.
+  Automatic release keeps the reservation while its merge extent names the new path.
+  If another open reservation of the holder covers that path, automatic release can
+  also accept this state. The reservation then ends, and the commit with the edit
+  stays in a saved ref.
+- Main can copy a commit before the holder amends it to remove part of the work
+  (List 6543). If main copies the next commit immediately, cargo-berth can accept
+  the extra text. The history looks the same as if another author wrote that text on main.
+- Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff` (List 6543).
+  Main then copies the commit again.
+  Automatic release and `resolve --integrated-as` accept the text, because main made the
+  last decision.
+- Main can copy work before the holder removes part of it in a later commit (List 6543).
+  Automatic release and `resolve --integrated-as` can both accept if the copies follow each other or have one commit between them.
+  Main keeps the removed text even if the position check keeps all target commits.
+  This can happen without shared history or when one merge on main brought only part of the work.
+  A merge of the holder branch gives the same content because the branches changed the text in different orders.
+  If the holder removed a complete file change, a saved ref keeps the commit.
+- For an outstanding reservation, the `resolve --integrated-as` refusal for missing
+  work offers `--retire-orphan` only when cargo-berth confirms that the holder's
+  worktree is gone (List 6543).
 - An incursion no longer says "this phase authored it". The text for `phase_authored` is
   "on this phase's own line, not on the first-parent line of a named holder". A different
   commit that the target does not have gets the text "not on the integration target" and the
