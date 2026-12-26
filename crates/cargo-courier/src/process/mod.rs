@@ -25,6 +25,7 @@ use rustix::process as system_process;
 use serde::Deserialize;
 use serde::Serialize;
 
+pub(crate) use self::constants::FDINFO_BYTES;
 pub(crate) use self::constants::RECORD_BYTES;
 pub(crate) use self::error::ProcessError;
 #[cfg(target_os = "linux")]
@@ -35,6 +36,8 @@ pub(crate) use self::linux::arguments;
 pub(crate) use self::linux::named;
 #[cfg(target_os = "linux")]
 pub(crate) use self::linux::visit_environment;
+#[cfg(target_os = "linux")]
+pub(crate) use self::linux::visit_writable_files;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
 use crate::budget::Budget;

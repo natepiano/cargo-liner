@@ -1,5 +1,7 @@
 //! A Codex server on a local socket for the tests of the Codex route.
 
+use std::fs;
+use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -40,17 +42,21 @@ const TEXT_FRAME: u8 = 0x81;
 const WIDE_LENGTH: u8 = 127;
 
 /// What the server does with the queue request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Behavior {
-    Queue,
+    /// Records the completed input before the reply.
+    Complete(PathBuf),
+    /// Accepts the message without proof of a read.
+    Queue(PathBuf),
+    #[cfg(target_os = "linux")]
+    SwitchThread(Box<dyn Fn() -> io::Result<()> + Send>),
     Refuse,
     /// Reads nothing after `initialize` of each connection after the first one, and closes it. The
     /// program proves its route with the first connection, so no request can arrive.
     CloseBeforeRequest,
     /// Reads the request and closes the connection with no reply.
-    CloseAfterRequest,
+    CloseAfterRequest(PathBuf),
     /// Sends the header of a reply that is much too large.
-    DeclareLargeReply,
+    DeclareLargeReply(PathBuf),
     /// Refuses `initialize` with `experimentalApi`.
     RefuseExperimental,
 }
@@ -162,7 +168,25 @@ impl Connection {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(request.clone());
             let method = request["method"].as_str().unwrap_or_default();
-            let answer = match (method, self.behavior) {
+            if method == QUEUE_ADD {
+                match &self.behavior {
+                    Behavior::Complete(path) => append_input(path, &request["params"])?,
+                    Behavior::Queue(path)
+                    | Behavior::CloseAfterRequest(path)
+                    | Behavior::DeclareLargeReply(path) => {
+                        // Keep the original file for a later proof. Stop the current check.
+                        fs::rename(path, path.with_extension("original"))?;
+                        fs::write(path, b"")?;
+                    },
+                    _ => {},
+                }
+            }
+            let answer = match (method, &self.behavior) {
+                #[cfg(target_os = "linux")]
+                ("initialize", Behavior::SwitchThread(change)) if earlier == 1 => {
+                    change()?;
+                    json!({ "result": {} })
+                },
                 ("initialized", _) => continue,
                 ("initialize", Behavior::RefuseExperimental)
                     if request["params"]["capabilities"]["experimentalApi"] == true =>
@@ -170,8 +194,8 @@ impl Connection {
                     refused()
                 },
                 (QUEUE_ADD, Behavior::Refuse) => refused(),
-                (QUEUE_ADD, Behavior::CloseAfterRequest) => return Ok(()),
-                (QUEUE_ADD, Behavior::DeclareLargeReply) => {
+                (QUEUE_ADD, Behavior::CloseAfterRequest(_)) => return Ok(()),
+                (QUEUE_ADD, Behavior::DeclareLargeReply(_)) => {
                     stream.write_all(&[TEXT_FRAME, WIDE_LENGTH])?;
                     stream.write_all(&LARGE_REPLY_BYTES.to_be_bytes())?;
                     continue;
@@ -187,7 +211,7 @@ impl Connection {
                 ("initialize" | QUEUE_ADD, _) => json!({ "result": {} }),
                 _ => json!({ "error": { "code": -32_601, "message": "unknown" } }),
             };
-            if self.behavior == Behavior::CloseBeforeRequest && earlier > 0 {
+            if matches!(self.behavior, Behavior::CloseBeforeRequest) && earlier > 0 {
                 // The next write of the client fails, also before the close.
                 stream.shutdown(Shutdown::Read)?;
                 return write_reply(&mut stream, &request, answer);
@@ -195,6 +219,18 @@ impl Connection {
             write_reply(&mut stream, &request, answer)?;
         }
     }
+}
+
+/// Adds the completed user input for one queue request.
+pub(crate) fn append_input(path: &Path, params: &Value) -> io::Result<()> {
+    let mut record: Value =
+        serde_json::from_str(include_str!("../fixtures/codex_history/completed.jsonl"))?;
+    let payload = &mut record["payload"];
+    payload["thread_id"] = params["threadId"].clone();
+    payload["item"]["client_id"] = params["clientUserMessageId"].clone();
+    payload["item"]["content"][0]["text"] = params["input"][0]["text"].clone();
+    let mut file = OpenOptions::new().append(true).open(path)?;
+    writeln!(file, "{record}")
 }
 
 fn refused() -> Value { json!({ "error": { "code": -32_600, "message": "refused" } }) }

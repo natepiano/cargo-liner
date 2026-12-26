@@ -124,11 +124,6 @@ pub(super) const OK: &str = "HTTP/1.1 200 OK";
 pub(super) const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 
 // receipt
-/// The bytes that a read of one record needs beside the record: the byte before the cursor and the
-/// line end.
-pub(super) const ALLOWANCE_BESIDE_RECORD: u64 = 2;
-/// The quotes around a text in JSON.
-pub(super) const JSON_QUOTES: u64 = 2;
 /// The project folders that one search looks into. Folders of old projects stay, so this is much
 /// more than the number of projects in use.
 pub(super) const MAX_PROJECTS: usize = 4_096;

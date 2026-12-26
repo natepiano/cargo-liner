@@ -1,9 +1,11 @@
 //! The server end of a connection for the tests of this module.
 
+use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 
 use serde_json::Value;
 use serde_json::json;
@@ -21,6 +23,13 @@ use crate::budget::tests;
 /// The reply of a server that accepts a WebSocket.
 pub(super) const ACCEPTED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\n\r\n";
 pub(super) const THREAD: &str = "01a2ad8c-e206-71a3-8417-90727b49b2f6";
+
+/// Creates the history of the fixture thread on its start date.
+pub(super) fn write_history(home: &Path) {
+    let day = home.join("sessions/2026/12/25");
+    fs::create_dir_all(&day).unwrap();
+    fs::write(day.join(format!("rollout-time-{THREAD}.jsonl")), "").unwrap();
+}
 
 /// The client end and the server end of a connection. The server end already sent `bytes`. With
 /// `bytes` it sends no more, so the client sees the end after them.

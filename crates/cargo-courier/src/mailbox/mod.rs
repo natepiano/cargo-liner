@@ -120,6 +120,8 @@ pub(crate) use constants::DAMAGED_ITEMS;
 pub(crate) use constants::DELAY_MINUTES;
 pub(crate) use constants::DELIVERY_FOLDER;
 pub(crate) use constants::DIRECT_CLAIMS;
+#[cfg(test)]
+pub(crate) use constants::LAST_READ_BYTES;
 pub(crate) use constants::MAILBOX_MESSAGES;
 pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use constants::NOTICE_MESSAGES;

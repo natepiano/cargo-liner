@@ -557,7 +557,7 @@ impl MailboxNotices<'_> {
         }
     }
 
-    /// The text about a direct message. It says only what the process and the transcript show.
+    /// The text about a direct message. It gives only the facts of the route, queue and receipt.
     fn direct_text(&self, notice: &DirectNotice) -> String {
         let (sender, to) = self.names(&notice.mail);
         let head = format!(
@@ -581,6 +581,14 @@ impl MailboxNotices<'_> {
                 "{head} The process that had the conversation at the submission still runs, and \
                  the transcript of that conversation has no record of the message. Ask the \
                  recipient before you send it again."
+            ),
+            DirectResult::KeptInCodexQueue => format!(
+                "{head} The Codex queue of that conversation accepted the message and keeps it, \
+                 also when the process ends. It can still arrive. Do not send it again."
+            ),
+            DirectResult::CodexQueueUnknown => format!(
+                "{head} Nothing shows that the Codex queue of that conversation has the message. \
+                 It can still arrive. Ask the recipient before you send it again."
             ),
             DirectResult::CheckStopped(cause) => format!(
                 "{head} The last check did not end: {cause}. The result is not known. Ask the \

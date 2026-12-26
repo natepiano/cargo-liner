@@ -20,7 +20,7 @@ pub(super) const CLEANUP_RESERVATIONS: &str = "reservations";
 pub(super) const CLAIM_BASE_BYTES: u64 = 4_096;
 /// A failed read before the write with fewer bytes than this left ended at the read limit. A reader
 /// of the route can ask for a whole block of this size and then leaves the rest of the allowance.
-pub(super) const LAST_READ_BYTES: u64 = 4_096;
+pub(crate) const LAST_READ_BYTES: u64 = 4_096;
 /// The largest record of a process.
 pub(super) const PROCESS_BYTES: u64 = process::RECORD_BYTES as u64;
 /// Pays for all reads of the route before the write: the routing records, the session records, the

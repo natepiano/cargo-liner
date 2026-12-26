@@ -26,6 +26,7 @@ use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 use std::time::SystemTime;
 
@@ -289,6 +290,37 @@ fn assert_closed(file: impl FnOnce(&str, &str) -> String) -> io::Result<()> {
 fn the_record_of_the_input_ends_an_uncertain_delivery() -> io::Result<()> {
     let end = uncertain(&json!({ "kind": "no_stop" }));
     assert_closed(|delivery, message| claim_record(delivery, message, &end))
+}
+
+#[test]
+fn the_completed_input_ends_an_uncertain_codex_delivery() -> io::Result<()> {
+    let request = Request::new("text");
+    let message = request.id();
+    let machine = machine_with(&[request])?;
+    let mut end = uncertain(&json!({ "kind": "no_stop" }));
+    end["route"] = serde_json::from_str(include_str!("fixtures/codex_history/route.json"))?;
+    end["destination"] = json!({
+        "native_id": end["route"]["thread"],
+        "owner": { "kind": "staff", "staff_id": end["route"]["staff_id"] },
+    });
+    let delivery = claim(&machine, 0, |id| claim_record(id, &message, &end))?;
+    let text = submitted_text(&machine, &message, "text", &delivery)?;
+    let mut record: Value =
+        serde_json::from_str(include_str!("fixtures/codex_history/completed.jsonl"))?;
+    let item = &mut record["payload"]["item"];
+    item["client_id"] = json!(delivery);
+    item["content"][0]["text"] = json!(text);
+    let path = write_evidence(&machine, &record.to_string())?;
+    let evidence = path.to_string_lossy();
+    let options = ["--delivery", &delivery, "--evidence", &evidence];
+    let output = review_with(&machine, &options)?;
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!("closed {delivery}: messages {message}\n")
+    );
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    assert_review(&machine, "waiting: 0\n")
 }
 
 #[test]

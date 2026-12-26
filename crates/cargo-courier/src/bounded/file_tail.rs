@@ -81,6 +81,14 @@ pub(crate) struct Cursor {
     position: Position,
 }
 
+#[cfg(target_os = "linux")]
+impl Cursor {
+    /// Whether the open file has the device and inode of this cursor.
+    pub(crate) fn identifies(&self, metadata: &Metadata) -> bool {
+        self.identity == FileIdentity::from(metadata)
+    }
+}
+
 /// The limits of the records that `read_records` holds in memory.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RecordLimits {

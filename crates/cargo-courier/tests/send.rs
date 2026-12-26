@@ -43,6 +43,7 @@ use std::process::Output;
 use std::process::Stdio;
 use std::str;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 

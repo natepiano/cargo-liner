@@ -215,6 +215,33 @@ pub(crate) fn current_member(
     Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
 }
 
+/// The account of the staff member who has this conversation now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CurrentAccount {
+    Known {
+        staff_id: StaffId,
+        home:     PathBuf,
+    },
+    None,
+}
+
+/// Reads the member and the account from the same staff row.
+pub(crate) fn current_account(
+    native_id: &NativeId,
+    staff: &Path,
+    budget: &mut Budget,
+) -> Result<CurrentAccount, RoutingError> {
+    let rows = staff_index::lookup(staff, &IndexKey::from(native_id), budget)?;
+    let Some(row) = StaffRow::member(native_id, rows)? else {
+        return Ok(CurrentAccount::None);
+    };
+    let home = row.account_home()?;
+    Ok(CurrentAccount::Known {
+        staff_id: row.id,
+        home,
+    })
+}
+
 /// The configuration folder of the account of a staff member.
 pub(crate) fn account_home(
     staff_id: &StaffId,

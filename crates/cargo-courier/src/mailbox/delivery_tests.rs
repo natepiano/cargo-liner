@@ -267,6 +267,11 @@ pub(super) fn route(thread: &str) -> ProvenRoute {
     serde_json::from_value(json!({
         "kind": "codex",
         "thread": thread,
+        "cursor": {
+            "path": "/a/history.jsonl",
+            "identity": { "device": 1, "inode": 2 },
+            "position": "start_of_file",
+        },
         "staff_id": "s0a1b2c3d4e5",
         "home": "/a",
         "server": { "pid": 7, "start": "a" },
