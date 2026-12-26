@@ -20,6 +20,8 @@ use drift_fixtures::BERTH_EXECUTABLE;
 use drift_fixtures::BYPASS_ENVIRONMENT;
 use drift_fixtures::COMMITTED_INCURSION;
 use drift_fixtures::CommittedIncursionHistory;
+use drift_fixtures::DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE;
+use drift_fixtures::DriftAddedFileBesideAnotherWorktree;
 use drift_fixtures::FIRST_RUN;
 use drift_fixtures::GIT;
 use drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_CHECKPOINT;
@@ -39,8 +41,10 @@ use drift_fixtures::SECOND_RUN;
 use drift_fixtures::THIRD_RUN;
 use drift_fixtures::TempDir;
 use drift_fixtures::WideningOverAnOverlappedHolderHistory;
+use drift_fixtures::add_files_by_drift;
 use drift_fixtures::berth_command;
 use drift_fixtures::build_scratch_repository;
+use drift_fixtures::cheap_post_commit_drift;
 use drift_fixtures::claim;
 use drift_fixtures::claim_with_overlap_answer;
 use drift_fixtures::commit_entering_path;
@@ -1582,18 +1586,6 @@ fn resolve_incursion(repository_root: &Path, reservation_id: &str, incident_id: 
     )
 }
 
-fn cheap_post_commit_drift(repository_root: &Path) -> Output {
-    berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
-        .args(["drift", "--json"])
-        .current_dir(repository_root)
-        .env_remove(BYPASS_ENVIRONMENT)
-        .env_remove(RUN_ENVIRONMENT)
-        .env_remove(SESSION_ENVIRONMENT)
-        .env(POST_COMMIT_ENVIRONMENT, "1")
-        .output()
-        .expect("cheap post-commit drift should run")
-}
-
 fn text_post_commit_drift(repository_root: &Path, arguments: &[&str]) -> Output {
     let mut command_arguments = vec!["drift", "--full"];
     command_arguments.extend_from_slice(arguments);
@@ -2426,24 +2418,7 @@ impl DriftAddedFiles {
     /// Commit `files`, edit them after the claim, and let a cheap comparison add them.
     fn new(files: &[&str]) -> Self {
         let repository = initialized_repository();
-        let root = repository.path();
-        for file in files {
-            fs::write(root.join(file), "original\n").expect("tracked file should write");
-            git(root, &["add", file]);
-        }
-        git(root, &["commit", "--quiet", "-m", "tracked files"]);
-        let reservation_id = claim(root, "file:claimed.txt", FIRST_RUN);
-        assert_eq!(
-            json_output(&cheap_post_commit_drift(root))["status"],
-            "clear"
-        );
-        for file in files {
-            fs::write(root.join(file), "edited\n").expect("tracked file should edit");
-        }
-        assert_eq!(
-            json_output(&cheap_post_commit_drift(root))["status"],
-            "widened"
-        );
+        let reservation_id = add_files_by_drift(repository.path(), files);
         Self {
             repository,
             reservation_id,
@@ -2657,33 +2632,52 @@ fn a_file_with_an_answer_of_another_holder_stays() {
     }
 }
 
-/// A removal makes no new overlap, so the answer of the other holder still covers the claimed file.
 #[test]
-fn a_removal_asks_no_answered_overlap_again() {
-    for answer in ["--after", "--defer", "--override"] {
-        let work = DriftAddedFiles::new(&["design.md"]);
-        fs::write(work.root().join("claimed.txt"), "work\n").expect("claimed file should write");
-        let (_worktree, foreign_root) = foreign_worktree(&work.repository, "answered");
-        work.answer_from(&foreign_root, "file:claimed.txt", answer);
-        let check = || {
-            let checked = run_berth_with_run(
-                &foreign_root,
-                &["check", "file:claimed.txt", "--json"],
-                SECOND_RUN,
-            );
-            assert!(checked.status.success(), "{answer}: {checked:?}");
-            json_output(&checked)["status"].clone()
-        };
-        let before = check();
-        work.restore("design.md");
-        work.full_drift();
-        assert_eq!(work.removals(), [["design.md"]], "{answer}");
-        let recorded = read_journal(work.root()).len();
+fn a_removal_asks_no_answered_overlap_again_after_an_order() {
+    assert_removal_keeps_the_answer("--after");
+}
 
-        assert_eq!(check(), before, "{answer}");
+#[test]
+fn a_removal_asks_no_answered_overlap_again_after_a_deferral() {
+    assert_removal_keeps_the_answer("--defer");
+}
 
-        assert_eq!(read_journal(work.root()).len(), recorded, "{answer}");
-    }
+#[test]
+fn a_removal_asks_no_answered_overlap_again_after_an_override() {
+    assert_removal_keeps_the_answer("--override");
+}
+
+/// A removal makes no new overlap, so the `answer` of the other holder still covers the claimed
+/// file.
+fn assert_removal_keeps_the_answer(answer: &str) {
+    let repository = DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE.instantiate();
+    let DriftAddedFileBesideAnotherWorktree {
+        reservation_id,
+        foreign_root,
+    } = recorded_history::read(repository.path());
+    let work = DriftAddedFiles {
+        repository,
+        reservation_id,
+    };
+    work.answer_from(&foreign_root, "file:claimed.txt", answer);
+    let check = || {
+        let checked = run_berth_with_run(
+            &foreign_root,
+            &["check", "file:claimed.txt", "--json"],
+            SECOND_RUN,
+        );
+        assert!(checked.status.success(), "{answer}: {checked:?}");
+        json_output(&checked)["status"].clone()
+    };
+    let before = check();
+    work.restore("design.md");
+    work.full_drift();
+    assert_eq!(work.removals(), [["design.md"]], "{answer}");
+    let recorded = read_journal(work.root()).len();
+
+    assert_eq!(check(), before, "{answer}");
+
+    assert_eq!(read_journal(work.root()).len(), recorded, "{answer}");
 }
 
 /// The other holder answers for changed work before a drift check adds the file.

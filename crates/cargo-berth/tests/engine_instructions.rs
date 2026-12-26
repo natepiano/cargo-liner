@@ -15,6 +15,7 @@ use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::last_journal_event;
 use engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH;
 use engine_instruction_templates::BERTH_EXECUTABLE;
 use engine_instruction_templates::INITIALIZED_REPOSITORY;
@@ -222,13 +223,7 @@ fn replay_failure_envelope() -> TestResult<Value> {
 
 fn append_unknown_release(repository_root: &Path) -> TestResult {
     let journal_path = repository_root.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&journal_path)?;
-    let previous: Value = serde_json::from_str(
-        journal
-            .lines()
-            .last()
-            .ok_or_else(|| failure("replay fixture should have one journal event"))?,
-    )?;
+    let previous = last_journal_event(repository_root);
     let generation = previous["projection_generation"]
         .as_u64()
         .ok_or_else(|| failure("journal generation should be numeric"))?

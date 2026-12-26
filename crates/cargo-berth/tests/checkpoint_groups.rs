@@ -20,6 +20,7 @@ use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::read_journal;
 use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
 use checkpoint_group_templates::BUILDER_SESSION;
 use checkpoint_group_templates::CLAIM_SESSION;
@@ -117,7 +118,7 @@ fn later_selection_preserves_checkpoint_group_from_claims() {
         selector,
     );
     assert_success(&selected);
-    assert!(events(root).iter().any(|event| {
+    assert!(read_journal(root).iter().any(|event| {
         event["op"] == "select_session_reservation"
             && event["reservation_id"] == first
             && event["session_id"] == selector
@@ -130,7 +131,7 @@ fn later_selection_preserves_checkpoint_group_from_claims() {
 
     GIT.run_without_hooks(root, ["branch", "--force", "main", "HEAD"]);
     assert_integrated(root, &[&first, &second], selector);
-    let journal = events(root);
+    let journal = read_journal(root);
     for id in [&first, &second] {
         assert!(
             journal
@@ -153,7 +154,7 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
         assert_split_refusal(root, id, path, &commit, &[owner]);
     }
     assert!(
-        events(root)
+        read_journal(root)
             .iter()
             .all(|event| { !matches!(event["op"].as_str(), Some("checkpoint" | "release")) })
     );
@@ -300,7 +301,11 @@ fn a_release_waits_for_the_file_of_a_sibling_in_its_commit() {
         "reservation {first} does not hold: {SECOND_FILE} (held by reservation {second} in worktree "
     );
     assert!(message.contains(&named), "{message}");
-    assert!(events(root).iter().all(|event| event["op"] != "widen"));
+    assert!(
+        read_journal(root)
+            .iter()
+            .all(|event| event["op"] != "widen")
+    );
 
     GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
     GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
@@ -594,7 +599,7 @@ fn a_landed_commit_ends_the_first_claim_and_keeps_its_sibling_active() {
 
     assert_integrated(root, &[&first], CLAIM_SESSION);
     assert!(
-        events(root)
+        read_journal(root)
             .iter()
             .all(|event| event["op"] != "release" || event["reservation_id"] == first)
     );
@@ -963,7 +968,7 @@ fn different_starts(first_work: FirstWork) -> (TempDir, [String; 2]) {
 }
 
 fn has_ended(root: &Path, reservation: &str) -> bool {
-    events(root).iter().any(|event| {
+    read_journal(root).iter().any(|event| {
         matches!(event["op"].as_str(), Some("checkpoint" | "release"))
             && event["reservation_id"] == reservation
     })
@@ -1134,12 +1139,4 @@ fn commit_sibling_work(root: &Path) -> String {
         &[(SECOND_FILE, "// Later work of the sibling.\n")],
         "Sibling work",
     )
-}
-
-fn events(root: &Path) -> Vec<Value> {
-    fs::read_to_string(root.join(".git/cargo-berth/journal.ndjson"))
-        .expect("read the journal")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("decode the journal event"))
-        .collect()
 }

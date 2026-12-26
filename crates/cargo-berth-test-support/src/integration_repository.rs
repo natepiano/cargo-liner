@@ -957,12 +957,43 @@ pub fn journal_events(root: &Path, operation: &str) -> Vec<Value> {
 ///
 /// Panics when the journal cannot be read or an entry is not JSON.
 #[must_use]
-pub fn read_journal(root: &Path) -> Vec<Value> {
+pub fn read_journal(root: &Path) -> Vec<Value> { read_journal_file(&root.join(JOURNAL_PATH)) }
+
+/// Every event in the journal file at `path`, in recorded order.
+///
+/// A repository with a separate Git directory has its journal outside the working tree.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read or an entry is not JSON.
+#[must_use]
+pub fn read_journal_file(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .expect("journal reads")
+        .lines()
+        .map(decode_journal_entry)
+        .collect()
+}
+
+/// The last event in the journal of the repository at `root`.
+///
+/// Only the last line is decoded, so a fixture can append many events and read each one back.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read, has no entry, or its last entry is not JSON.
+#[must_use]
+pub fn last_journal_event(root: &Path) -> Value {
     fs::read_to_string(root.join(JOURNAL_PATH))
         .expect("journal reads")
         .lines()
-        .map(|line| serde_json::from_str(line).expect("journal entry decodes"))
-        .collect()
+        .next_back()
+        .map(decode_journal_entry)
+        .expect("journal has an entry")
+}
+
+fn decode_journal_entry(line: &str) -> Value {
+    serde_json::from_str(line).expect("journal entry decodes")
 }
 
 /// Each rewrite or bypass marker of the repository at `root` that no `cargo-berth` command settled.

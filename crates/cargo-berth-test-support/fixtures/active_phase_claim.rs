@@ -5,6 +5,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
+use cargo_berth_test_support::read_journal_file;
 use cargo_berth_test_support::reservation_row;
 use serde_json::Value;
 use serde_json::json;
@@ -15,10 +16,7 @@ pub(super) fn append_active_phase_claim(
     existing_id: &str,
     scope: &str,
 ) -> Result<String, Box<dyn Error>> {
-    let events = fs::read_to_string(journal_path)?
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let events = read_journal_file(journal_path);
     let mut claim = events
         .iter()
         .find(|event| event["op"] == "claim" && event["reservation_id"] == existing_id)

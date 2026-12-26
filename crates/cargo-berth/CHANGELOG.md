@@ -202,6 +202,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
+
+- When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
+
 - A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
 
 - An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).
@@ -550,6 +554,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that does not exist (List 6291).
 - A refusal can name a holder that did not reserve the file, but its saved commit changed
   it. The refusal then names the `release` command that frees the file (List 6291).
+- `release` no longer refuses a commit that is already on its target because another
+  open reservation with a different target protects that commit. The other reservation
+  does not change and still protects the commit (List 6440).
 - A merge commit that brings in the holder's own commit to a held file no longer opens an
   incursion. If the merging unit changed the file itself, also in the merge commit, or if
   the proof cannot be read, the incursion stays. It also stays after a fast-forward

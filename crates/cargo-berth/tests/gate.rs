@@ -13,11 +13,13 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::read_journal;
+use cargo_berth_test_support::remove_loose_object;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
 use gate_fixtures::AssertReferenceTransactionRejectsStaleMarkerHistory;
@@ -273,8 +275,6 @@ const HOOK_CONTEXT_PATH: &str = ".git/hooks/cargo-berth-hook-context";
 const GATE_TARGETS_PATH: &str = ".git/cargo-berth/gate-targets";
 
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-
-const PENDING_BYPASS_PREFIX: &str = "cargo-berth-pending-bypass-";
 
 /// Attribution and merge observations remain fixed for these two holder checkouts, including
 /// the acting HEAD read and the merge-tree and diff that narrow the foreign holder to work HEAD
@@ -892,12 +892,10 @@ fn assert_prepared_gate_requires_the_settled_predecessor_witness() {
     let denial = String::from_utf8_lossy(&first.stderr);
     assert!(denial.contains(&holder_id), "{denial}");
     assert!(denial.contains(&blocked_id), "{denial}");
-    let journal = journal_text(root);
     assert!(
-        journal.lines().any(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("event should decode");
-            event["op"] == "release" && event["reservation_id"] == holder_id
-        }),
+        journal_events(root, "release")
+            .iter()
+            .any(|event| event["reservation_id"] == holder_id),
         "actual-trunk settlement must commit even when the proposal is denied"
     );
     let board = run_berth(root, &["board", "--json"]);
@@ -1022,16 +1020,12 @@ fn pending_bypass_count(repository_root: &Path) -> usize {
         .expect("common git directory should read")
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with(PENDING_BYPASS_PREFIX))
+        .filter(|name| name.starts_with(PENDING_PREFIX))
         .count()
 }
 
 fn environment_bypass_record_count(repository_root: &Path) -> usize {
-    journal_text(repository_root)
-        .lines()
-        .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-        .filter(|record| record["op"] == "bypass")
-        .count()
+    journal_events(repository_root, "bypass").len()
 }
 
 fn pending_bypass_marker(repository_root: &Path) -> serde_json::Value {
@@ -1041,7 +1035,7 @@ fn pending_bypass_marker(repository_root: &Path) -> serde_json::Value {
         .map(|entry| entry.path())
         .find(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_BYPASS_PREFIX))
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .expect("pending bypass marker should exist");
     let marker = fs::read(marker_path).expect("pending bypass marker should read");
@@ -2684,6 +2678,66 @@ fn listed_target_recreation_is_gated_at_its_proposed_tip() {
         "{}",
         String::from_utf8_lossy(&admitted.stderr)
     );
+}
+
+/// Git gives the hook no old commit for these commands. The gate reads the present commit of the
+/// branch, so the work that the branch already has does not enter again.
+#[test]
+fn a_move_without_an_old_commit_enters_only_the_new_commits() {
+    let pair = target_pair(false);
+    let root = pair.repository.root();
+    let integration = &pair.repository.integration;
+    let landed = &pair.successor_tip;
+    let later = commit_with_head_tree(integration, landed, "later");
+    set_gate_mode(root, "enforce");
+    GIT.run_without_hooks(integration, ["switch", "--quiet", "--detach"]);
+    for command in [
+        ["update-ref", "refs/heads/integration", &later].as_slice(),
+        &["branch", "--force", "integration", &later],
+        &["checkout", "--quiet", "-B", "integration", &later],
+    ] {
+        GIT.run_without_hooks(root, ["update-ref", "refs/heads/integration", landed]);
+        let moved = git_output(integration, command);
+        assert!(
+            moved.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&moved.stderr)
+        );
+        assert_eq!(git_stdout(root, &["rev-parse", "integration"]), later);
+    }
+}
+
+/// Without an old commit from Git, the gate still refuses work that the branch does not have.
+#[test]
+fn a_move_without_an_old_commit_still_holds_an_ordered_successor() {
+    assert_successor_held_without_an_old_commit(&target_pair(false));
+}
+
+/// If the gate cannot read the present commit, it reads all history of the proposed commit.
+#[test]
+fn a_move_without_an_old_commit_from_an_unreadable_one_still_holds_an_ordered_successor() {
+    let pair = target_pair(false);
+    let root = pair.repository.root();
+    let unreadable = commit_with_head_tree(root, &pair.integration_before, "unreadable");
+    GIT.run_without_hooks(root, ["update-ref", "refs/heads/integration", &unreadable]);
+    remove_loose_object(root, &unreadable);
+    assert_successor_held_without_an_old_commit(&pair);
+}
+
+#[track_caller]
+fn assert_successor_held_without_an_old_commit(pair: &TargetPair) {
+    let root = pair.repository.root();
+    let present = git_stdout(root, &["rev-parse", "integration"]);
+    set_gate_mode(root, "enforce");
+    let refused = git_output(
+        root,
+        &["update-ref", "refs/heads/integration", &pair.successor_tip],
+    );
+    let text = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success(), "{text}");
+    assert!(text.contains(&pair.predecessor_id), "{text}");
+    assert!(text.contains(&pair.successor_id), "{text}");
+    assert_eq!(git_stdout(root, &["rev-parse", "integration"]), present);
 }
 
 #[test]
@@ -5428,7 +5482,7 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
     let repository = initialized_repository();
     let common_git_directory = repository.path().join(".git");
     fs::write(
-        common_git_directory.join("cargo-berth-pending-bypass-edit-test.json"),
+        common_git_directory.join(format!("{PENDING_PREFIX}edit-test.json")),
         concat!(
             r#"{"action":"editing","cause":{"kind":"environment_override","#,
             r#""bypassed_merge":"edit-hook-1"},"occurrence_time":{"status":"unavailable"}}"#,
@@ -5437,7 +5491,7 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
     )
     .expect("editing marker should write");
     fs::write(
-        common_git_directory.join("cargo-berth-pending-bypass-git-test.json"),
+        common_git_directory.join(format!("{PENDING_PREFIX}git-test.json")),
         concat!(
             r#"{"cause":{"kind":"environment_override","bypassed_merge":"git-process-1"},"#,
             r#""occurrence_time":{"status":"unavailable"}}"#,
@@ -5454,10 +5508,8 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
         String::from_utf8_lossy(&board.stderr)
     );
 
-    let mut actions: Vec<String> = journal_text(repository.path())
-        .lines()
-        .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-        .filter(|record| record["op"] == "bypass")
+    let mut actions: Vec<String> = journal_events(repository.path(), "bypass")
+        .into_iter()
         .map(|record| {
             assert_eq!(record["cause"]["kind"], "environment_override");
             record["action"]
@@ -5520,10 +5572,7 @@ fn an_unconfigured_worktree_bypasses_without_writing_shared_audit_state() {
         String::from_utf8_lossy(&bypassed.stderr)
     );
     assert!(
-        !journal_text(repository.path())
-            .lines()
-            .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-            .any(|record| record["op"] == "bypass"),
+        journal_events(repository.path(), "bypass").is_empty(),
         "an unenrolled worktree must not append a bypass record"
     );
     assert_eq!(pending_bypass_count(repository.path()), 0);
@@ -5555,10 +5604,7 @@ fn a_bypass_the_binary_cannot_record_still_leaves_a_marker() {
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
     assert_eq!(pending_bypass_count(repository.path()), 1);
     assert!(
-        !journal_text(repository.path())
-            .lines()
-            .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-            .any(|record| record["op"] == "bypass"),
+        journal_events(repository.path(), "bypass").is_empty(),
         "a bypass the binary never recorded must not appear in the journal"
     );
 }
@@ -6570,10 +6616,8 @@ fn forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_
     );
     assert!(repeated.status.success());
     assert_checkpoint_permit_audit(root, &fixture.blocked_id);
-    let journal = journal_text(root);
     assert!(
-        journal.lines().skip(before).all(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("event should decode");
+        read_journal(root).iter().skip(before).all(|event| {
             event["op"] != "release" || event["reservation_id"] != fixture.blocked_id
         }),
         "the committed hook must leave the checkpoint outstanding"
@@ -6713,17 +6757,15 @@ fn assert_prepared_witness_case(witness_location: WitnessLocation) {
         git_stdout(repository.path(), &["rev-parse", "main"]),
         actual
     );
-    let journal = journal_text(repository.path());
-    let operations = journal
-        .lines()
+    let operations = read_journal(repository.path())
+        .into_iter()
         .skip(before)
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
         .collect::<Vec<_>>();
     let settlements = operations
         .iter()
         .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
         .collect::<Vec<_>>();
-    assert_eq!(settlements.len(), expected_settlements, "{journal}");
+    assert_eq!(settlements.len(), expected_settlements, "{operations:?}");
     if matches!(witness_location, WitnessLocation::Actual) {
         assert_eq!(
             settlements[0]["disposition"]["kind"],
@@ -6994,15 +7036,7 @@ fn multi_ref_transactions_evaluate_only_the_trunk_update() {
         expected_projection,
     );
 
-    let (prefix, suffix) = trunk_ancestor.split_at(2);
-    fs::remove_file(
-        repository
-            .path()
-            .join(".git/objects")
-            .join(prefix)
-            .join(suffix),
-    )
-    .expect("remove the loose ancestor of the proposed trunk tip");
+    remove_loose_object(repository.path(), &trunk_ancestor);
     let broken = run_private_hook(repository.path(), "prepared", &input);
     let diagnostic = String::from_utf8_lossy(&broken.stderr);
     assert_eq!(broken.status.code(), Some(4), "{diagnostic}");
