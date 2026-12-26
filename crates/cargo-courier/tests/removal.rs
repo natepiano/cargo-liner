@@ -551,7 +551,7 @@ fn the_cleanup_removes_only_the_marks_of_absent_recipients() -> io::Result<()> {
 fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
     let sandbox = sandbox_with_mail("")?;
     empty_mailbox(&sandbox)?;
-    check_empty_mailbox(sandbox)
+    check_empty_mailbox(&sandbox)
 }
 
 #[test]
@@ -560,11 +560,11 @@ fn a_stopped_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<
     let sandbox = sandbox_with_mail("")?;
     empty_mailbox(&sandbox)?;
     run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
-    check_empty_mailbox(sandbox)
+    check_empty_mailbox(&sandbox)
 }
 
-fn check_empty_mailbox(sandbox: Sandbox) -> io::Result<()> {
-    let records = [INDEX, REPEAT, SCHEDULE].map(|name| mailbox(&sandbox, name));
+fn check_empty_mailbox(sandbox: &Sandbox) -> io::Result<()> {
+    let records = [INDEX, REPEAT, SCHEDULE].map(|name| mailbox(sandbox, name));
     for folder in [
         "",
         "tmp",
@@ -573,7 +573,7 @@ fn check_empty_mailbox(sandbox: Sandbox) -> io::Result<()> {
         "receipts",
         "receipts/routine",
     ] {
-        let folder = mailbox(&sandbox, folder);
+        let folder = mailbox(sandbox, folder);
         sandbox.plant(&folder, &UNKNOWN)?;
         // One entry of a kind is sufficient to keep the files.
         for name in [
@@ -582,8 +582,8 @@ fn check_empty_mailbox(sandbox: Sandbox) -> io::Result<()> {
             UNKNOWN.file,
             UNKNOWN.folder,
         ] {
-            make_cleanup_due(&sandbox, &Value::Null)?;
-            assert_cleanup_refused(&sandbox, &folder, name)?;
+            make_cleanup_due(sandbox, &Value::Null)?;
+            assert_cleanup_refused(sandbox, &folder, name)?;
             for record in &records {
                 assert!(record.exists(), "{name}: {}", record.display());
             }
@@ -595,8 +595,8 @@ fn check_empty_mailbox(sandbox: Sandbox) -> io::Result<()> {
             }
         }
     }
-    make_cleanup_due(&sandbox, &Value::Null)?;
-    run(&sandbox, &WAKE)?;
+    make_cleanup_due(sandbox, &Value::Null)?;
+    run(sandbox, &WAKE)?;
     let left = names(&sandbox.machine.mailbox(BUILDER))?;
     assert_eq!(left, BTreeSet::from([".lock".to_owned()]));
     Ok(())

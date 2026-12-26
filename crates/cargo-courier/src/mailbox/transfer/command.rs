@@ -1,6 +1,7 @@
 //! The options and results of the move command.
 
 use std::ffi::OsStr;
+use std::path::Path;
 use std::process::ExitCode;
 
 use super::transition::MoveError;
@@ -57,7 +58,7 @@ fn run_stop(arguments: Arguments, settings: &Settings) -> ExitCode {
         },
         Err(error) => return arguments.usage_error(error),
     };
-    let stopped = with_transfer(&mailbox, settings, |transfer| transfer.stop());
+    let stopped = stop(&mailbox, settings);
     let text = stopped.and_then(|stopped| match stopped {
         Stopped::Listed(list) => Ok(Ok(list.to_text()?)),
         Stopped::Attempt(delivery) => Ok(Err(still_runs(delivery))),
@@ -78,7 +79,7 @@ fn run_start(arguments: Arguments, settings: &Settings) -> ExitCode {
         Ok(mailbox) => mailbox,
         Err(error) => return arguments.usage_error(error),
     };
-    match with_transfer(&mailbox, settings, |transfer| transfer.start()) {
+    match start(&mailbox, settings) {
         Ok(Started::TakingMail) => cli::print_text(TAKING_MAIL),
         Ok(Started::Attempt(delivery)) => cli::print(&still_runs(delivery)),
         Err(error) => arguments.failure(format!("{:#}", anyhow::Error::from(error))),
@@ -91,19 +92,24 @@ fn read_mailbox(arguments: &Arguments) -> Result<MailboxId, OptionError> {
     Ok(MailboxId::try_from(read.required(MAILBOX_OPTION)?)?)
 }
 
-/// Does `step` for a mailbox of this machine.
-fn with_transfer<T>(
-    mailbox: &MailboxId,
-    settings: &Settings,
-    step: impl FnOnce(&Transfer<'_>) -> Result<T, MoveError>,
-) -> Result<T, MoveError> {
-    step(&Transfer {
-        root: &mailbox::root().map_err(MailboxError::from)?,
+fn stop(mailbox: &MailboxId, settings: &Settings) -> Result<Stopped, MoveError> {
+    let root = mailbox::root().map_err(MailboxError::from)?;
+    transfer(&root, mailbox, settings).stop()
+}
+
+fn start(mailbox: &MailboxId, settings: &Settings) -> Result<Started, MoveError> {
+    let root = mailbox::root().map_err(MailboxError::from)?;
+    transfer(&root, mailbox, settings).start()
+}
+
+fn transfer<'a>(root: &'a Path, mailbox: &'a MailboxId, settings: &'a Settings) -> Transfer<'a> {
+    Transfer {
+        root,
         mailbox,
         find_service: &routing::mail_service,
         settings,
         now: Timestamp::now(),
-    })
+    }
 }
 
 /// The report about an attempt whose process has the claim.

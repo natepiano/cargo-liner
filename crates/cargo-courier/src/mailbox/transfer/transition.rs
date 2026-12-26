@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use serde_json::Error;
 
+use super::list;
 use super::list::MailList;
-use super::list::list_mail;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -156,7 +156,7 @@ impl Transfer<'_> {
             Inspection::Ready(claims) => Stopped::Listed(MailList {
                 mailbox:    self.mailbox.clone(),
                 generation: books.schedule.writer_generation,
-                mail:       list_mail(&books, &claims, budget)?,
+                mail:       list::list_mail(&books, &claims, budget)?,
             }),
         })
     }

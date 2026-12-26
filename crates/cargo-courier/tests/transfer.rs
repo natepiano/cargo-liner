@@ -15,6 +15,7 @@ mod tree;
 
 use std::fs;
 use std::io;
+use std::path::PathBuf;
 use std::process::Output;
 
 use machine::BUILDER;
@@ -113,17 +114,17 @@ fn a_second_stop_gives_the_same_list_and_changes_no_file() -> io::Result<()> {
     fs::write(machine.staff_file(), r#"{"schema":2,"rows":[]}"#)?;
     let bytes = stop(&machine)?;
     let lines = std::str::from_utf8(&bytes).map_err(io::Error::other)?;
-    let list = lines
+    let actual = lines
         .lines()
         .map(serde_json::from_str::<Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    assert_eq!(list, expected);
+    assert_eq!(actual, expected);
     let before = tree::below(&folder)?;
     assert_eq!(stop(&machine)?, bytes);
     assert_eq!(tree::below(&folder)?, before);
     let review = ["review", "--mailbox", BUILDER];
-    let list = machine.run(&review, b"")?;
-    assert!(list.status.success(), "{list:?}");
+    let review_output = machine.run(&review, b"")?;
+    assert!(review_output.status.success(), "{review_output:?}");
     let timers = machine.calls(SYSTEMD_RUN)?;
     for missing in [false, true] {
         let mut command = machine.command(&[
@@ -154,7 +155,7 @@ fn a_stop_before_the_first_message_refuses_new_mail() -> io::Result<()> {
     assert_eq!(list, header(0, 0, 0));
     let timers = machine.calls(SYSTEMD_RUN)?;
     assert_refused(&send(&machine, &Uuid::now_v7().to_string(), "new")?);
-    assert!(machine.pending(BUILDER)?.is_empty());
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
     assert_eq!(machine.calls(SYSTEMD_RUN)?, timers);
     Ok(())
 }
@@ -211,7 +212,7 @@ fn a_repeat_gets_the_stored_result_until_the_message_moves() -> io::Result<()> {
     assert_refused(&direct);
     assert_eq!(direct.stdout, stored.stdout);
     assert_eq!(fs::read(folder.join("moved").join(name))?, original);
-    assert!(machine.pending(BUILDER)?.is_empty());
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
     keep(&machine, "new")?;
     Ok(())
 }
