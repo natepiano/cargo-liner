@@ -54,11 +54,11 @@ use super::replay::ReservationReplayError;
 use super::scoped_patch_evaluation::IntegrationProofSubjectRevision;
 use super::scoped_patch_evaluation::RetainedScopedPatchTargetVerdicts;
 use super::scoped_patch_evaluation::RetainedSuccessorScopedPatchTargetVerdicts;
-use super::scoped_patch_evaluation::ScopedPatchEvaluatorVersion;
+use super::scoped_patch_evaluation::ScopedPatchRules;
 use super::scoped_patch_evaluation::ScopedPatchTargetEvaluationSchedule;
 use super::scoped_patch_evaluation::ScopedPatchVerdictEvidence;
-use super::scoped_patch_evaluation::SuccessorScopedPatchEquivalenceVerdict;
 use super::scoped_patch_evaluation::SuccessorScopedPatchTargetEvaluationSchedule;
+use super::scoped_patch_evaluation::SuccessorScopedPatchVerdictEvidence;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ConflictAuthorization;
@@ -2017,14 +2017,18 @@ impl ReservationFacts {
                 verdict,
                 witness,
                 evaluator_version,
+                position_rules,
             } => self.apply_scoped_patch_equivalence_check(
                 *reservation_id,
                 *subject,
                 target,
                 &ScopedPatchVerdictEvidence {
-                    verdict:           *verdict,
-                    witness:           witness.clone(),
-                    evaluator_version: *evaluator_version,
+                    verdict: *verdict,
+                    witness: witness.clone(),
+                    rules:   ScopedPatchRules {
+                        evaluator_version: *evaluator_version,
+                        position_rules:    *position_rules,
+                    },
                 },
                 event.projection_generation(),
             ),
@@ -2044,12 +2048,18 @@ impl ReservationFacts {
                 successor_head,
                 verdict,
                 evaluator_version,
+                position_rules,
             } => self.apply_successor_scoped_patch_equivalence_check(
                 *predecessor_reservation_id,
                 *subject,
                 successor_head,
-                *verdict,
-                *evaluator_version,
+                &SuccessorScopedPatchVerdictEvidence {
+                    verdict: *verdict,
+                    rules:   ScopedPatchRules {
+                        evaluator_version: *evaluator_version,
+                        position_rules:    *position_rules,
+                    },
+                },
                 event.projection_generation(),
             ),
             JournalOperation::SuccessorScopedPatchComparisonAttempted {
@@ -2520,13 +2530,9 @@ impl ReservationFacts {
         generation: ProjectionGeneration,
     ) -> Result<(), ReservationReplayError> {
         let reservation = self.scoped_patch_comparison_subject_mut(reservation_id, subject)?;
-        reservation.retained_scoped_patch_target_verdicts.record(
-            subject,
-            target,
-            evidence.verdict,
-            &evidence.witness,
-            evidence.evaluator_version,
-        );
+        reservation
+            .retained_scoped_patch_target_verdicts
+            .record(subject, target, evidence);
         reservation
             .scoped_patch_target_evaluation_schedule
             .record(subject, target, generation);
@@ -2552,8 +2558,7 @@ impl ReservationFacts {
         predecessor_reservation_id: ReservationId,
         subject: IntegrationProofSubjectRevision,
         successor_head: &GitObjectId,
-        verdict: SuccessorScopedPatchEquivalenceVerdict,
-        evaluator_version: ScopedPatchEvaluatorVersion,
+        evidence: &SuccessorScopedPatchVerdictEvidence,
         generation: ProjectionGeneration,
     ) -> Result<(), ReservationReplayError> {
         let predecessor =
@@ -2561,8 +2566,7 @@ impl ReservationFacts {
         predecessor.retained_successor_scoped_patch_verdicts.record(
             subject,
             successor_head,
-            verdict,
-            evaluator_version,
+            evidence,
         );
         predecessor
             .successor_scoped_patch_target_evaluation_schedule
@@ -3794,6 +3798,7 @@ mod tests {
                 };
                 let mut current = versioned_verdict_operation(domain, current_comparison);
                 current["evaluator_version"] = json!("historical_candidate");
+                current["position_rules"] = json!("shared_history");
                 let legacy = versioned_verdict_operation(domain, legacy_comparison);
                 let decoded: JournalOperation = serde_json::from_value(legacy.clone())?;
                 assert!(
@@ -5599,6 +5604,7 @@ mod tests {
             &json!({
                 "op": "scoped_patch_equivalence_checked",
                 "evaluator_version": "historical_candidate",
+                "position_rules": "shared_history",
                 "reservation_id": RESERVATION_ID,
                 "subject": subject,
                 "target": TRUNK_OID,
@@ -5617,6 +5623,7 @@ mod tests {
             &json!({
                 "op": "scoped_patch_equivalence_checked",
                 "evaluator_version": "historical_candidate",
+                "position_rules": "shared_history",
                 "reservation_id": RESERVATION_ID,
                 "subject": 1,
                 "target": target,

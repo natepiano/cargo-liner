@@ -768,6 +768,81 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
 
+For a checkpoint, automatic release and `resolve --integrated-as` use the same
+test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
+requires both checks.
+
+1. Git replays the complete change from `phase_start_head` to `protected_tip`
+   on the candidate commit. No protected file can have a conflict or change.
+2. The target commits that brought the work must follow each other in the
+   first-parent history of the affected files. This rule also applies when
+   different commits brought different files.
+
+The position check normally ignores a target commit that the protected tip contains.
+It also ignores a target merge if the protected tip contains all parents after the first.
+These commits neither count as copies nor separate copies.
+The check normally excludes holder merges from unmatched work.
+
+The check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
+
+- No scoped target commit would remain.
+- No protected patch needs a copy outside the shared history.
+- The holder renamed a file within the reservation.
+- Git cannot list the commits on the holder's branch that changed reserved files during the phase.
+- A replay from the real merge base or a listed commit changes a reserved file,
+  causes a conflict in the reservation or gives no usable result.
+
+Main can copy a change that the holder later removes.
+The check then keeps all target commits if the replay list includes the original commit in the holder's history.
+Only when the check would ignore shared history does it start extra Git processes.
+It skips these steps for a protected rename.
+
+1. Git merges the protected tip into the target from the real merge base.
+   This checks every reserved file, including files that match the phase start.
+   The replay costs up to two processes, `git merge-tree` and `git diff`.
+2. One `git rev-list --full-history` process runs if the replay finds no change or conflict.
+   It lists commits on the holder's branch that changed reserved files during the phase.
+   cargo-berth excludes commits on the first-parent line of main.
+   It keeps commits that main received through a merge.
+   The list can grow if the holder merged main after main merged many branches.
+3. Git repeats the replay from each listed commit, at up to two processes per commit.
+   The check stops at the first replay that fails to confirm the work.
+
+A failure to start or read a replay process leaves the reservation in place.
+A conflict that the holder resolved earlier does not by itself make the check keep all commits.
+
+Five limits remain.
+
+- Main can delete a line that the holder keeps in a merge or restores in a later commit.
+  If main copies the other work immediately, both checks can accept the work without that line.
+  A squash counts as a copy.
+  One intervening commit can give the same result if the shared main commit also changed a file of the work.
+  `resolve --integrated-as` then accepts the state.
+  Automatic release keeps the reservation while a merge of the holder's current branch still changes a reserved file.
+  After the holder resets its branch to main, automatic release can also accept this state.
+  The reservation then ends, and the commit with the line stays in a saved ref ([Kept commits](#kept-commits)).
+- Main can merge the holder's work and remove a line that the holder kept.
+  A later merge misses this loss only if main's history includes the holder commit that kept the line.
+- A holder rename can make replay follow another file that main moved outside the reservation.
+  Without an intervening main change, both checks can miss the holder's edit to that file.
+  `resolve --integrated-as` then accepts the state.
+  Automatic release keeps the reservation while its merge extent names the new path outside the reservation.
+  If another open reservation of the holder covers that path, automatic release can also accept this state.
+  The reservation then ends, and the commit with the edit stays in a saved ref.
+- Main can copy a commit before the holder amends it to remove part of the work.
+  If main copies the next commit immediately, both checks can accept the extra text.
+  The original commit no longer appears in the holder's history.
+  The history looks the same as if another author wrote that text on main.
+  After main copied a commit, do not amend it. Make a new commit for a removal.
+- Main can take a commit and its revert by fast-forward and then copy the commit again.
+  Both checks accept the text, because main made the last decision.
+
+If reconciliation during `resolve` records the requested witness, the command reports that release.
+When the comparison finds missing work, the refusal asks for a target commit that carries the work.
+For an outstanding reservation, the refusal offers `--retire-orphan` only
+when cargo-berth verifies that the holder is absent. For a released reservation
+with lost evidence, the refusal always offers `--retire-orphan`.
+
 Explicit `resolve --integrated-as` can release an active reservation without a
 checkpoint. The named commit must be reachable from the reservation's target
 proof commit and the repository trunk. It must contain the clean work head and

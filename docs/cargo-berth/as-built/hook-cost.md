@@ -397,6 +397,7 @@ Measured for List 6407 and List 6510: a release build on natedev, one `board` co
 `crates/cargo-berth/src/git/read.rs`:
 
 - `CommitRepositoryReader<'root> { root, repository: OnceCell<Result<RepositoryRead<Repository>, Arc<GitError>>> }` opens the gix repository on first use and keeps it. `commit(expression)` resolves exact object ids, full refs and `HEAD` through it. Other expressions return `GitRequired(RevisionExpression)` and open nothing.
+- In a repository that only Git can read, `OperationObjectReader::resolve` (`git/object.rs`) starts one more `git show-ref` for each full ref name (List 6503).
 - Each worker makes its own reader and drops it with its batch: `history::read` makes one per history read, and `OperationObjectReader::resolve` (`git/object.rs`) makes one per batch of candidates. A batch of N candidates opens the repository once, not N times.
 
 `crates/cargo-berth/src/git/work.rs`:
