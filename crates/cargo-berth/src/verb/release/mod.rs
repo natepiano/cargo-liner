@@ -3,6 +3,7 @@
 mod checkpoint_recovery;
 mod kept_tip;
 mod older_claim;
+mod open_reason;
 mod removed_holder;
 
 use std::borrow::Cow;
@@ -10,6 +11,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write as _;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -38,6 +40,7 @@ use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::GitError;
+use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
@@ -78,8 +81,11 @@ use crate::output::CheckpointOwnershipFinding;
 use crate::output::CheckpointOwnershipPath;
 use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
+use crate::output::JudgedBranch;
 use crate::output::LaterWorkSource;
+use crate::output::OpenReservationReason;
 use crate::output::OutputEnvelope;
+use crate::output::PendingFiles;
 use crate::output::PendingPathsUnavailableCause;
 use crate::output::ProtectedPathAdvice;
 use crate::output::ReleaseDiagnostic;
@@ -1200,6 +1206,7 @@ fn operation_for_state(
                 &trunk_snapshot,
                 &integration_status,
             );
+            let append = with_unconfirmed_work(&release_repository_context, reservation, append);
             Ok(ReleasePlan::from(with_unlanded_accepted_files(
                 &release_repository_context,
                 reservation,
@@ -1231,6 +1238,37 @@ fn operation_for_state(
             integration_status,
         )),
     }
+}
+
+/// Name the branch that has the work or the fetch that supplies the missing ref.
+/// Skip this step when the outcome or a rewrite notice already gives the reason.
+fn with_unconfirmed_work(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    append: ReleaseAppend,
+) -> ReleaseAppend {
+    let ReleaseRetentionPlan::RetainProtectedTip { protected_tip, .. } = &append.retention_plan
+    else {
+        return append;
+    };
+    let reason = match &append.payload_seed {
+        ReleasePayloadSeed::WithNotice {
+            notice: ReleaseNotice::NextReleaseMoves(_),
+            ..
+        } => None,
+        ReleasePayloadSeed::EvidenceRevalidated {
+            evidence: IntegrationEvidenceStatus::ObjectUnknown,
+            ..
+        } => open_reason::missing_copy(release_repository_context, reservation.id()),
+        seed if matches!(seed.unlanded_file_report(), UnlandedFileReport::AllFiles) => {
+            open_reason::landed_elsewhere(release_repository_context, reservation, protected_tip)
+        },
+        _ => None,
+    };
+    let Some(reason) = reason else {
+        return append;
+    };
+    append.with_notice(ReleaseNotice::UnconfirmedWork(reason))
 }
 
 /// Name the files that keep the reservation open.
@@ -1358,10 +1396,8 @@ fn checkpoint_operation(
         reservation_id,
         protected_tip: protected_tip.clone(),
         trunk_oid: trunk_oid.clone(),
-        pending_paths: ReleasePendingPaths::from_extent(
-            release_repository_context.merge_extent,
-            reservation.worktree_root(),
-        ),
+        pending_paths: release_repository_context
+            .pending_paths(reservation, &first_checkpoint.unreserved_files),
         unreserved_files: first_checkpoint.unreserved_files,
     };
     let mut append = ReleaseAppend::new(
@@ -1560,6 +1596,86 @@ impl ReleaseRepositoryContext<'_> {
         .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))
     }
 
+    /// The short name of the ref that supplies the proof, such as `origin/main` or `main`.
+    fn judged_reference(&self) -> String {
+        let target = self.judging_branch.target();
+        IntegrationProofRef::resolve(&self.repository.object_reader(), target.short_name())
+            .map_or_else(
+                |_| target.short_name().to_owned(),
+                |proof| proof.short_name().to_owned(),
+            )
+    }
+
+    /// Read the path case for `RepositoryTrunk` and `ReservationTarget`.
+    /// Skip the read for `MissingTargetFallback`.
+    fn judge_checkpoint(
+        &self,
+        reservation: &Reservation,
+        protected_tip: &ProtectedReservationTip,
+        evidence: &IntegrationEvidenceStatus,
+    ) -> ReservationIntegrationJudgment {
+        let observed_target_path_case = match self.judging_branch {
+            ReservationJudgingBranch::MissingTargetFallback(_) => None,
+            ReservationJudgingBranch::RepositoryTrunk(_)
+            | ReservationJudgingBranch::ReservationTarget(_) => {
+                PathCase::read(self.repository.context().common_git_directory()).ok()
+            },
+        };
+        reservation::judge_checkpoint_integration(
+            evidence,
+            self.merge_extent,
+            protected_tip,
+            reservation.scopes(),
+            observed_target_path_case,
+        )
+    }
+
+    /// The branch that judges `reservation` at `commit`.
+    fn judged_branch(&self, reservation: &Reservation, commit: &GitObjectId) -> JudgedBranch {
+        match self.judging_branch {
+            ReservationJudgingBranch::MissingTargetFallback(_) => JudgedBranch::TrunkInPlaceOf {
+                missing: reservation.target().or_trunk(self.repository_trunk).clone(),
+                commit:  commit.clone(),
+            },
+            ReservationJudgingBranch::RepositoryTrunk(_)
+            | ReservationJudgingBranch::ReservationTarget(_) => JudgedBranch::RecordedTarget {
+                target: self.judging_branch.target().clone(),
+                commit: commit.clone(),
+            },
+        }
+    }
+
+    /// Divide the files that differ into files of the reservation and other files.
+    ///
+    /// `unreserved_files` are the files that a new checkpoint accepts, which the journal does not
+    /// have yet.
+    fn pending_files(
+        &self,
+        paths: Vec<ReservationScopePath>,
+        unreserved_files: &[UnreservedCheckpointFile],
+    ) -> PendingFiles {
+        let path_case = PathCase::read(self.repository.context().common_git_directory())
+            .unwrap_or(PathCase::Insensitive);
+        PendingFiles::new(self.judged_reference(), paths, |path| {
+            self.scopes
+                .as_slice()
+                .iter()
+                .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), path_case))
+                || unreserved_files.iter().any(|file| file.path == *path)
+        })
+    }
+
+    /// Read the pending work of `reservation` from its merge extent.
+    fn pending_paths(
+        &self,
+        reservation: &Reservation,
+        unreserved_files: &[UnreservedCheckpointFile],
+    ) -> ReleasePendingPaths {
+        ReleasePendingPaths::from_extent(self.merge_extent, reservation.worktree_root(), |paths| {
+            self.pending_files(paths, unreserved_files)
+        })
+    }
+
     fn check_tip(
         &self,
         tip: &ProtectedReservationTip,
@@ -1620,14 +1736,19 @@ fn outstanding_operation(
         Ok(trunk) => trunk,
         Err(diagnostic) => {
             return judged_evidence_operation(
-                release_repository_context.judging_branch.target(),
+                release_repository_context,
                 reservation,
                 reservation::judge_integration(
                     &IntegrationEvidenceStatus::ObjectUnknown,
                     release_repository_context.merge_extent,
                 ),
-                protected_tip.clone(),
+                protected_tip,
                 diagnostic,
+                JudgedBranch::Unread,
+                NextStep::OpenReason {
+                    evidence: &IntegrationEvidenceStatus::ObjectUnknown,
+                    notices:  Vec::new(),
+                },
             );
         },
     };
@@ -1654,24 +1775,8 @@ fn outstanding_operation(
             diagnostic,
         );
     }
-    let observed_target_path_case = match release_repository_context.judging_branch {
-        ReservationJudgingBranch::MissingTargetFallback(_) => None,
-        ReservationJudgingBranch::RepositoryTrunk(_)
-        | ReservationJudgingBranch::ReservationTarget(_) => PathCase::read(
-            release_repository_context
-                .repository
-                .context()
-                .common_git_directory(),
-        )
-        .ok(),
-    };
-    let judgment = reservation::judge_checkpoint_integration(
-        &evidence,
-        release_repository_context.merge_extent,
-        protected_tip,
-        reservation.scopes(),
-        observed_target_path_case,
-    );
+    let judgment =
+        release_repository_context.judge_checkpoint(reservation, protected_tip, &evidence);
     if let ReservationIntegrationJudgment::Integrated { witness, .. } = &judgment {
         return proven_release_operation(
             reservation_id,
@@ -1688,27 +1793,26 @@ fn outstanding_operation(
         &evidence,
         materialized_status,
     );
-    let notices = match second_checkpoint {
-        SecondCheckpoint::Moved(append) => return *append,
-        SecondCheckpoint::Kept { notices } => notices,
+    let next_step = match second_checkpoint.into_next_step(&evidence) {
+        ControlFlow::Break(append) => return *append,
+        ControlFlow::Continue(step) => step,
     };
     if matches!(judgment, ReservationIntegrationJudgment::ObjectUnknown)
         && matches!(diagnostic, ReleaseDiagnostic::Conclusive)
     {
-        diagnostic = ReleasePendingPaths::from_extent(
-            release_repository_context.merge_extent,
-            reservation.worktree_root(),
-        )
-        .diagnostic();
+        diagnostic = release_repository_context
+            .pending_paths(reservation, &[])
+            .diagnostic();
     }
     judged_evidence_operation(
-        release_repository_context.judging_branch.target(),
+        release_repository_context,
         reservation,
         judgment,
-        protected_tip.clone(),
+        protected_tip,
         diagnostic,
+        release_repository_context.judged_branch(reservation, &current_trunk),
+        next_step,
     )
-    .with_kept_tip_notices(notices)
 }
 
 /// Read again whether the current target has the protected tip.
@@ -1845,6 +1949,20 @@ enum SecondCheckpoint {
     Moved(Box<ReleaseAppend>),
     /// The protected tip stays. Each notice names later work that has no protection, or the cause.
     Kept { notices: Vec<String> },
+    /// The next release moves the protected tip to the rewritten commits. `notice` gives this step.
+    NextReleaseMoves { notice: String },
+}
+
+/// How the release selects the next step for an open reservation.
+enum NextStep<'evidence> {
+    /// Use the evidence for committed work to determine whether the target has the protected tip.
+    /// The judgment also includes pending paths, so it cannot answer that question.
+    OpenReason {
+        evidence: &'evidence IntegrationEvidenceStatus,
+        notices:  Vec<String>,
+    },
+    /// The notice of [`SecondCheckpoint::NextReleaseMoves`].
+    RewriteNotice { notice: String },
 }
 
 impl SecondCheckpoint {
@@ -1852,6 +1970,22 @@ impl SecondCheckpoint {
     const UNCHANGED: Self = Self::Kept {
         notices: Vec::new(),
     };
+
+    /// Return the completed release if the tip moved. Otherwise select the next step and notice.
+    fn into_next_step(
+        self,
+        evidence: &IntegrationEvidenceStatus,
+    ) -> ControlFlow<Box<ReleaseAppend>, NextStep<'_>> {
+        match self {
+            Self::Moved(append) => ControlFlow::Break(append),
+            Self::Kept { notices } => {
+                ControlFlow::Continue(NextStep::OpenReason { evidence, notices })
+            },
+            Self::NextReleaseMoves { notice } => {
+                ControlFlow::Continue(NextStep::RewriteNotice { notice })
+            },
+        }
+    }
 }
 
 /// Read from the evidence whether a second release can move `protected_tip`.
@@ -1998,10 +2132,8 @@ fn moved_checkpoint_operation(
             },
         },
         ReleasePayloadSeed::Resnapshotted {
-            pending_paths: ReleasePendingPaths::from_extent(
-                release_repository_context.merge_extent,
-                reservation.worktree_root(),
-            ),
+            pending_paths: release_repository_context
+                .pending_paths(reservation, &checkpoint.unreserved_files),
             reservation_id,
             protected_tip: replacement_tip.clone(),
             trunk_oid: current_trunk.clone(),
@@ -2018,7 +2150,7 @@ fn moved_checkpoint_operation(
 /// commits that did not land and that the protected tip does not contain.
 ///
 /// If a rewrite of the protected commits waits, a notice names the cause and the next command. A
-/// rewrite that the next command can move is the full reason, so `head` then gets no notice. When
+/// rewrite that the next release can move is the full reason, so `head` then gets no notice. When
 /// Git cannot read the history of the rewrite, only the notice for `head` stays.
 fn separate_head_checkpoint(
     release_repository_context: &ReleaseRepositoryContext<'_>,
@@ -2048,26 +2180,32 @@ fn separate_head_checkpoint(
         current_trunk,
         repository_trunk,
     );
-    let head_needs_notice = !matches!(waiting_rewrite, Some(WaitingRewrite::NextPass))
-        && reservation::phase_boundary::has_unlanded_commits(
-            repository,
-            head,
-            current_trunk,
-            repository_trunk,
-        );
-    let rewrite_notice = waiting_rewrite.map(|waiting| {
-        kept_tip::waiting_rewrite_notice(
+    let mut notices = Vec::new();
+    if let Some(waiting) = waiting_rewrite {
+        let notice = kept_tip::waiting_rewrite_notice(
             repository.repository_root(),
             &waiting,
             reservation_id,
             protected_tip,
-        )
-    });
-    let head_notice = head_needs_notice
-        .then(|| kept_tip::separate_head_notice(head, reservation_id, protected_tip));
-    SecondCheckpoint::Kept {
-        notices: rewrite_notice.into_iter().chain(head_notice).collect(),
+        );
+        if matches!(waiting, WaitingRewrite::NextPass) {
+            return SecondCheckpoint::NextReleaseMoves { notice };
+        }
+        notices.push(notice);
     }
+    if reservation::phase_boundary::has_unlanded_commits(
+        repository,
+        head,
+        current_trunk,
+        repository_trunk,
+    ) {
+        notices.push(kept_tip::separate_head_notice(
+            head,
+            reservation_id,
+            protected_tip,
+        ));
+    }
+    SecondCheckpoint::Kept { notices }
 }
 
 fn released_evidence_plan(
@@ -2201,26 +2339,49 @@ impl HolderWorktree {
 
 /// Keep known pending paths visible even when the committed-work proof is unavailable.
 fn judged_evidence_operation(
-    target: &IntegrationTarget,
+    release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     judgment: ReservationIntegrationJudgment,
-    protected_tip: ProtectedReservationTip,
+    protected_tip: &ProtectedReservationTip,
     diagnostic: ReleaseDiagnostic,
+    judged_branch: JudgedBranch,
+    next_step: NextStep<'_>,
 ) -> ReleaseAppend {
     let mut append = evidence_operation(
-        target,
+        release_repository_context.judging_branch.target(),
         reservation,
         judgment.evidence_status(),
-        protected_tip,
+        protected_tip.clone(),
         diagnostic,
     );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
+        let pending_files = release_repository_context.pending_files(pending_paths, &[]);
+        let reason = match &next_step {
+            NextStep::OpenReason { evidence, .. } => {
+                OpenReservationReason::Inline(open_reason::open_reason(
+                    release_repository_context,
+                    reservation,
+                    protected_tip,
+                    evidence,
+                    &pending_files,
+                ))
+            },
+            NextStep::RewriteNotice { .. } => OpenReservationReason::RewriteNotice,
+        };
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
-            pending_paths,
+            pending_files,
+            judged_branch,
+            reason,
         };
     }
-    append
+    match next_step {
+        NextStep::OpenReason { notices, .. } if notices.is_empty() => append,
+        NextStep::OpenReason { notices, .. } => append.with_notice(ReleaseNotice::KeptTip(notices)),
+        NextStep::RewriteNotice { notice } => {
+            append.with_notice(ReleaseNotice::NextReleaseMoves(notice))
+        },
+    }
 }
 
 fn evidence_operation(
@@ -2323,14 +2484,6 @@ impl ReleaseAppend {
         };
         self
     }
-
-    /// Add `notices` to the response. Without a notice, the response stays the same.
-    fn with_kept_tip_notices(self, notices: Vec<String>) -> Self {
-        if notices.is_empty() {
-            return self;
-        }
-        self.with_notice(ReleaseNotice::KeptTip(notices))
-    }
 }
 
 /// The retention ref action admitted before appending release evidence.
@@ -2414,7 +2567,7 @@ impl ReleasePayloadPreparation {
 /// Whether release has a current observation of the reservation's pending work.
 enum ReleasePendingPaths {
     /// An observed empty extent has no pending paths; a protected extent names every path.
-    Observed(Vec<ReservationScopePath>),
+    Observed(PendingFiles),
     /// An acquisition declaration or retained observation cannot describe current pending work.
     Unavailable {
         worktree_root: CanonicalWorktreeRoot,
@@ -2445,8 +2598,8 @@ impl ReleasePendingPaths {
         session_mapping_publication: SessionIdentityMappingPublication,
     ) -> OutputEnvelope {
         match self {
-            Self::Observed(pending_paths) => OutputEnvelope::release_checkpointed(
-                pending_paths,
+            Self::Observed(pending_files) => OutputEnvelope::release_checkpointed(
+                pending_files,
                 reservation_id,
                 protected_tip,
                 trunk_oid,
@@ -2476,8 +2629,8 @@ impl ReleasePendingPaths {
         marker: CoordinationRunMarkerRetirement,
     ) -> OutputEnvelope {
         match self {
-            Self::Observed(pending_paths) => OutputEnvelope::release_resnapshotted(
-                pending_paths,
+            Self::Observed(pending_files) => OutputEnvelope::release_resnapshotted(
+                pending_files,
                 reservation_id,
                 protected_tip,
                 trunk_oid,
@@ -2497,16 +2650,22 @@ impl ReleasePendingPaths {
         }
     }
 
-    fn from_extent(extent: &MergeExtent, worktree_root: &CanonicalWorktreeRoot) -> Self {
+    /// Read the pending paths of `extent`. `divide` separates the files of the reservation from the
+    /// other files.
+    fn from_extent(
+        extent: &MergeExtent,
+        worktree_root: &CanonicalWorktreeRoot,
+        divide: impl FnOnce(Vec<ReservationScopePath>) -> PendingFiles,
+    ) -> Self {
         match extent {
-            MergeExtent::Protected { scopes, .. } => Self::Observed(
+            MergeExtent::Protected { scopes, .. } => Self::Observed(divide(
                 scopes
                     .as_slice()
                     .iter()
                     .map(|scope| scope.path.clone())
                     .collect(),
-            ),
-            MergeExtent::Empty { .. } => Self::Observed(Vec::new()),
+            )),
+            MergeExtent::Empty { .. } => Self::Observed(divide(Vec::new())),
             MergeExtent::NotDerived { .. } => Self::Unavailable {
                 worktree_root: worktree_root.clone(),
                 cause:         PendingPathsUnavailableCause::MergeExtentNotDerived,
@@ -2533,8 +2692,14 @@ enum ReleaseNotice {
         reservation_id: ReservationId,
         files:          UnlandedAcceptedFiles,
     },
+    /// The ref that supplies the proof does not have the work. This text names the local target
+    /// branch or the trunk that has it, or the fetch when Git has no copy of that ref.
+    UnconfirmedWork(String),
     /// A second release kept the protected tip, and later work has no protection.
     KeptTip(Vec<String>),
+    /// The next release moves the protected tip to the rewritten commits. This text gives the only
+    /// next step.
+    NextReleaseMoves(String),
     /// The claim branch `branch` can have work that the ref of `kept_tip` does not protect.
     ClaimBranchWork {
         reservation_id: ReservationId,
@@ -2555,7 +2720,9 @@ impl ReleaseNotice {
                 reservation_id,
                 files,
             } => output.with_unlanded_accepted_files(reservation_id, &files),
+            Self::UnconfirmedWork(reason) => output.with_unconfirmed_work(reason),
             Self::KeptTip(notices) => output.with_kept_tip_notices(notices),
+            Self::NextReleaseMoves(notice) => output.with_kept_tip_notices(vec![notice]),
             Self::ClaimBranchWork {
                 reservation_id,
                 kept_tip,
@@ -2578,7 +2745,9 @@ enum UnlandedFileReport {
 enum ReleasePayloadSeed {
     Outstanding {
         reservation_id: ReservationId,
-        pending_paths:  Vec<ReservationScopePath>,
+        pending_files:  PendingFiles,
+        judged_branch:  JudgedBranch,
+        reason:         OpenReservationReason,
     },
     /// The target has the saved commit, but not the later work of the holder.
     LaterWork {
@@ -2665,8 +2834,16 @@ impl ReleasePayloadSeed {
         match self {
             Self::Outstanding {
                 reservation_id,
-                pending_paths,
-            } => OutputEnvelope::release_outstanding(reservation_id, pending_paths, marker),
+                pending_files,
+                judged_branch,
+                reason,
+            } => OutputEnvelope::release_outstanding(
+                reservation_id,
+                pending_files,
+                marker,
+                &judged_branch,
+                reason,
+            ),
             Self::LaterWork {
                 reservation_id,
                 source,
@@ -3094,6 +3271,7 @@ mod tests {
 
     use super::BerthExit;
     use super::OutputEnvelope;
+    use super::PendingFiles;
     use super::ReleaseError;
     use super::ReleasePayloadSeed;
     use super::ReleasePendingPaths;
@@ -3783,7 +3961,11 @@ mod tests {
                 reservation_id,
                 protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
                 trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
-                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
+                pending_paths: ReleasePendingPaths::from_extent(
+                    &extent,
+                    &"/repo/phase".parse()?,
+                    |paths| PendingFiles::new("main".to_owned(), paths, |_| true),
+                ),
                 unreserved_files: Vec::new(),
             }
             .into_output(
@@ -3814,7 +3996,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, judged at main (aaaaaaaa){suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
                     )
                 );
             }
@@ -3846,7 +4028,11 @@ mod tests {
                 reservation_id,
                 protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
                 trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
-                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
+                pending_paths: ReleasePendingPaths::from_extent(
+                    &extent,
+                    &"/repo/phase".parse()?,
+                    |paths| PendingFiles::new("main".to_owned(), paths, |_| true),
+                ),
                 unreserved_files: Vec::new(),
             }
             .into_output(

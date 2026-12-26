@@ -358,15 +358,88 @@ impl TargetUpstreams {
     }
 }
 
+/// Whether the caller permits no remote read.
+pub(crate) fn remote_reads_disabled() -> bool {
+    env::var_os(NO_REMOTE_READ_ENVIRONMENT).is_some_and(|value| value == "1")
+}
+
 fn read_upstream(
     repository_root: &Path,
     target: &IntegrationTarget,
     deadline: RemoteReadDeadline,
 ) -> Result<IntegrationTarget, UnreadTargetUpstream> {
-    if env::var_os(NO_REMOTE_READ_ENVIRONMENT).is_some_and(|value| value == "1") {
+    if remote_reads_disabled() {
         return Err(UnreadTargetUpstream::reads_disabled(target));
     }
     git::fetch_upstream(repository_root, target.short_name(), deadline)
         .map(|()| target.clone())
         .map_err(|error| UnreadTargetUpstream::failed_fetch(target, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::error::Error;
+    use std::net::TcpListener;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use cargo_berth_test_support::GitDriver;
+    use cargo_berth_test_support::OptionalLocks;
+    use cargo_berth_test_support::build_scratch_repository;
+    use tempfile::tempdir;
+
+    use super::TargetUpstreams;
+    use super::UnreadTargetReason;
+    use super::UpstreamReadOutcome;
+    use crate::git::RemoteReadDeadline;
+    use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
+
+    /// The repository of this test has no hooks, so no hook uses the executable.
+    const GIT: GitDriver = GitDriver {
+        executable:          "cargo-berth",
+        optional_locks:      OptionalLocks::Refused,
+        cleared_environment: &[],
+    };
+
+    #[test]
+    fn a_silent_remote_leaves_a_merge_unread_at_the_deadline() -> Result<(), Box<dyn Error>> {
+        let silent = TcpListener::bind("127.0.0.1:0")?;
+        let port = silent.local_addr()?.port();
+        let url = format!("git://127.0.0.1:{port}/repository");
+        let root = tempdir()?;
+        build_scratch_repository(root.path(), GIT);
+        for arguments in [
+            ["config", "remote.origin.url", url.as_str()],
+            ["config", "branch.main.remote", "origin"],
+            ["config", "branch.main.merge", "refs/heads/main"],
+        ] {
+            GIT.run(root.path(), arguments);
+        }
+        let id = ReservationId::new();
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let started = Instant::now();
+        let mut upstreams = TargetUpstreams {
+            deadline: Some(RemoteReadDeadline::after(Duration::from_millis(100))),
+            ..TargetUpstreams::default()
+        };
+        upstreams.awaiting.insert(target, BTreeSet::from([id]));
+
+        assert!(matches!(
+            upstreams.read_awaited(root.path()),
+            UpstreamReadOutcome::Unchanged
+        ));
+        assert!(started.elapsed() < Duration::from_millis(900));
+        let unread = upstreams.unread_for(id).ok_or("the read must fail")?;
+        assert_eq!(
+            unread.to_string(),
+            "Cannot read the branch main from origin."
+        );
+        assert!(matches!(
+            unread.reason,
+            UnreadTargetReason::RemoteFailed { .. }
+        ));
+        Ok(())
+    }
 }
