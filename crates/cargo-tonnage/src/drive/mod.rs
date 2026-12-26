@@ -5,6 +5,9 @@ mod index_changes;
 mod index_root;
 mod index_samples;
 mod index_walk;
+#[cfg(test)]
+#[path = "../../tests/support/namespace_test.rs"]
+mod namespace_test;
 mod open_drive;
 mod worker;
 
@@ -344,25 +347,19 @@ mod tests {
     use std::os::fd::AsFd;
     use std::path::Path;
 
-    use rustix::mount::MountFlags;
-    use rustix::mount::mount;
-
     use super::Drive;
+    use super::namespace_test::Tmpfs;
     use crate::folder_contents::FolderContents;
-
-    fn mount_memory(path: &Path) {
-        mount("tmpfs", path, "tmpfs", MountFlags::empty(), None).expect("mount a drive");
-    }
 
     #[test]
     #[ignore = "needs CAP_SYS_ADMIN: run the test binary in `unshare -Urm`"]
     fn an_open_drive_has_no_mounts_below_it() {
-        let folder = crate::fixture::tempdir().expect("make the folder");
-        mount_memory(folder.path());
+        let folder = tempfile::tempdir().expect("make the folder");
+        let _outer = Tmpfs::mount(folder.path());
         let inner = folder.path().join("inner");
         fs::create_dir(&inner).expect("make the mount point");
         fs::write(inner.join("covered"), "below the mount").expect("write the covered file");
-        mount_memory(&inner);
+        let _inner = Tmpfs::mount(&inner);
 
         let drive = Drive::open(folder.path()).expect("open the drive");
 

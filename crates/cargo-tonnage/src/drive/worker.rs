@@ -468,7 +468,7 @@ mod tests {
     impl Worker {
         pub(in crate::drive) fn new() -> Self {
             Self::with_installer(
-                crate::fixture::tempdir().expect("make a drive folder"),
+                tempfile::tempdir().expect("make a drive folder"),
                 WatchInstaller::Test(Box::new(|| Ok(DriveWatch::test()))),
             )
         }

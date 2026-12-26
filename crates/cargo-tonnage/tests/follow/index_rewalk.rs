@@ -37,7 +37,6 @@ use rustix::io::Errno;
 use rustix::net;
 use serde_json::Value;
 
-use super::namespace_test::Tmpfs;
 use super::support;
 use crate::config::Config;
 use crate::constants::CONTROL_SOCKET_NAME;
@@ -49,6 +48,7 @@ use crate::drive::index_root::IndexRoot;
 use crate::drive::index_walk;
 use crate::drive::index_walk::IndexWalk;
 use crate::drive::index_walk::NameLookup;
+use crate::drive::namespace_test::Tmpfs;
 use crate::drive::worker;
 use crate::drive::worker::Worker;
 use crate::file_handle::FileHandle;
@@ -125,9 +125,10 @@ fn a_parent_read_removes_a_deleted_folder_during_an_index_rewalk() {
 }
 
 fn deleted_during_index_rewalk() {
-    let directory = fixture::tempdir().expect("create the test directory");
+    let directory = tempfile::tempdir().expect("create the test directory");
     let root = directory.path().join("index");
-    let runtime = directory.path().join("run");
+    let parent = File::open(directory.path()).expect("open the test folder");
+    let runtime = fixture::runtime_path(&parent);
     fs::create_dir(&root).expect("create the mount point");
     fs::create_dir(&runtime).expect("create the runtime directory");
     let _mounted = Tmpfs::mount(&root);
@@ -258,9 +259,10 @@ fn write_hard_link_settings(config: &Path, root: &Path, nested: &Path, runtime: 
 }
 
 fn hard_link_during_ownership_rewalk() {
-    let directory = fixture::tempdir().expect("create the test directory");
+    let directory = tempfile::tempdir().expect("create the test directory");
     let root = directory.path().join("index");
-    let runtime = directory.path().join("run");
+    let parent = File::open(directory.path()).expect("open the test folder");
+    let runtime = fixture::runtime_path(&parent);
     fs::create_dir(&root).expect("create a mount point");
     fs::create_dir(&runtime).expect("create the runtime folder");
     let _mounted = Tmpfs::mount(&root);
@@ -360,7 +362,7 @@ fn a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent() {
 }
 
 fn check_name_lookup() {
-    let folder = fixture::tempdir().expect("create the test directory");
+    let folder = tempfile::tempdir().expect("create the test directory");
     let _mount = Tmpfs::mount(folder.path());
     let root = folder.path().join("index");
     let holder = root.join("holder");
@@ -521,7 +523,7 @@ enum RecoveryEvent {
 }
 
 fn check_handle_recovery(event: RecoveryEvent) {
-    let mount = fixture::tempdir().expect("create the mount point");
+    let mount = tempfile::tempdir().expect("create the mount point");
     let _mounted = Tmpfs::mount(mount.path());
     let folder = tempfile::tempdir_in(mount.path()).expect("create the indexed root");
     let source = folder.path().join("source");
@@ -628,9 +630,9 @@ fn check_handle_recovery(event: RecoveryEvent) {
 
 #[test]
 fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
-    let directory = fixture::tempdir()?;
+    let directory = tempfile::tempdir()?;
     let runtime = directory.path();
-    let root = fixture::tempdir()?;
+    let root = tempfile::tempdir()?;
     let outer = root.path().to_path_buf();
     let nested = outer.join("nested");
     let config = ownership_settings(runtime, &outer, &nested)?;

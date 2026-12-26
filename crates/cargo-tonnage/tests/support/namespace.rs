@@ -1,6 +1,7 @@
 //! Runs the test in a private mount namespace.
 
 use std::env;
+use std::ffi::OsString;
 use std::process::Command;
 
 const CHILD: &str = "CARGO_TONNAGE_MEASURE_NAMESPACE";
@@ -80,6 +81,11 @@ pub(crate) fn in_namespace(test: &str, work: impl FnOnce()) {
     command.args(["env", &format!("{CHILD}=1")]);
     if namespace == MountNamespace::Sudo {
         command.arg("CARGO_TONNAGE_SUDO=1");
+        if let Some(folder) = env::var_os("TMPDIR") {
+            let mut setting = OsString::from("TMPDIR=");
+            setting.push(folder);
+            command.arg(setting);
+        }
     }
     let output = command
         .arg(env::current_exe().expect("locate the test binary"))

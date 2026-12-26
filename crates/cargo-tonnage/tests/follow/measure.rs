@@ -405,7 +405,7 @@ fn the_measure_worker_waits_for_both_limits() {
             worker_limits(Path::new(&trace));
             return;
         }
-        let folder = fixture::tempdir().expect("create the trace directory");
+        let folder = tempfile::tempdir().expect("create the trace directory");
         let trace = folder.path().join("limits.trace");
         let mut test = Command::new(env::current_exe().expect("locate the test binary"));
         test.args(["--exact", TEST, "--nocapture"]);

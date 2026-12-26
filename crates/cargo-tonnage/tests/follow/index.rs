@@ -153,7 +153,7 @@ fn an_indexed_shrink_replaces_a_nested_measure_charge_at_publication() {
             mixed_shrink(Path::new(&trace));
             return;
         }
-        let directory = fixture::tempdir().expect("create the trace directory");
+        let directory = tempfile::tempdir().expect("create the trace directory");
         let trace = directory.path().join("shrink.trace");
         let mut test = Command::new(env::current_exe().expect("locate the test binary"));
         test.args(["--exact", SHRINK_TEST, "--nocapture"]);
@@ -469,9 +469,9 @@ fn start(paths: &ServicePaths, root: &Path) -> (OwnedFd, TonnageProcess, Value) 
 }
 
 fn watch_publications(paths: &ServicePaths) -> OwnedFd {
-    fs::create_dir_all(&paths.runtime).expect("create the runtime folder");
+    fs::create_dir_all(paths.runtime()).expect("create the runtime folder");
     let changes = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
-    inotify::add_watch(&changes, &paths.runtime, inotify::WatchFlags::MOVED_TO)
+    inotify::add_watch(&changes, paths.runtime(), inotify::WatchFlags::MOVED_TO)
         .expect("watch for sizes file renames");
     changes
 }

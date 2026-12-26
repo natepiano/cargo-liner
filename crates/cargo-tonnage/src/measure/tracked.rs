@@ -647,7 +647,6 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::process::Command;
     use std::time::Duration;
     use std::time::Instant;
 
@@ -658,6 +657,7 @@ mod tests {
     use crate::drive::Drive;
     use crate::drive::DriveWake;
     use crate::measure::MeasureLimits;
+    use crate::measure::worker;
     use crate::output::FolderSampleLookup;
     use crate::output::FolderSizes;
     use crate::roots::Depth;
@@ -668,7 +668,7 @@ mod tests {
             (Duration::from_secs(10), 1.0),
             (Duration::from_nanos(1), 1e-10),
         ] {
-            let root = crate::fixture::tempdir()?;
+            let root = tempfile::tempdir()?;
             let drive = Drive::folder(root.path())?;
             let file = root.path().join("file");
             let limits = MeasureLimits::new(interval, share)?;
@@ -695,7 +695,7 @@ mod tests {
             FolderSampleLookup::OutsideReport => None,
         };
         for depth in [Depth::Children, Depth::Grandchildren] {
-            let root = crate::fixture::tempdir()?;
+            let root = tempfile::tempdir()?;
             let refused = root.path().join("refused");
             let sibling = root.path().join("sibling");
             fs::create_dir(&refused)?;
@@ -725,6 +725,10 @@ mod tests {
                 DriveWake::OnCommand
             ));
             assert_ne!(bytes_at(&changed, &sibling), bytes_at(&original, &sibling));
+            assert_eq!(
+                bytes_at(&changed, &sibling),
+                Some(worker::du_bytes(&sibling)?)
+            );
             assert!(folders.retry_folder(Path::new("refused")));
             folders.scan_due(&drive, depth, limits, MeasurePass::FirstWalkCompletion)?;
             assert!(folders.refusal().is_none());
@@ -748,15 +752,19 @@ mod tests {
                 bytes_at(&recovered, root.path()),
                 bytes_at(&original, root.path())
             );
+            assert_eq!(
+                bytes_at(&recovered, root.path()),
+                Some(worker::du_bytes(root.path())?)
+            );
+            assert_eq!(
+                bytes_at(&recovered, &refused),
+                Some(worker::du_bytes(&refused)?)
+            );
             if depth == Depth::Grandchildren {
-                let output = Command::new("du")
-                    .args(["-sx", "-B1"])
-                    .arg(&unseen)
-                    .output()?;
-                assert!(output.status.success(), "{output:?}");
-                let size = String::from_utf8(output.stdout)?;
-                let bytes = size.split_once('\t').expect("read the du size").0.parse()?;
-                assert_eq!(bytes_at(&recovered, &unseen), Some(bytes));
+                assert_eq!(
+                    bytes_at(&recovered, &unseen),
+                    Some(worker::du_bytes(&unseen)?)
+                );
             } else {
                 assert_eq!(recovered.get(&unseen), FolderSampleLookup::OutsideReport);
             }
@@ -766,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_measure_records_each_refusal_below_the_sample_depth() -> anyhow::Result<()> {
-        let root = crate::fixture::tempdir()?;
+        let root = tempfile::tempdir()?;
         let drive = Drive::folder(root.path())?;
         let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
         let paths = ["one/blocked", "two/blocked"];
@@ -802,7 +810,7 @@ mod tests {
 
     #[test]
     fn a_move_retries_only_the_refused_part() -> anyhow::Result<()> {
-        let root = crate::fixture::tempdir()?;
+        let root = tempfile::tempdir()?;
         let blocked = root.path().join("blocked");
         let current = root.path().join("current");
         fs::create_dir(&blocked)?;
@@ -836,13 +844,16 @@ mod tests {
         ));
         folders.scan_due(&drive, depth, limits, pass)?;
         assert!(folders.refusal().is_none());
-        assert!(folders.folders[Path::new("moved")].last.bytes() >= 8192);
+        assert_eq!(
+            folders.folders[Path::new("moved")].last.bytes(),
+            worker::du_bytes(&moved)?
+        );
         Ok(())
     }
 
     #[test]
     fn a_folder_that_moves_out_and_back_keeps_its_measure_window() -> anyhow::Result<()> {
-        let root = crate::fixture::tempdir()?;
+        let root = tempfile::tempdir()?;
         let scope = root.path().join("root");
         let relative = Path::new("tracked");
         let tracked = scope.join(relative);

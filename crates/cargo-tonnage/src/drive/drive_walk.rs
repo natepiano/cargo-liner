@@ -21,9 +21,6 @@ use crate::output::DriveState;
 use crate::output::WalkHistory;
 
 #[cfg(test)]
-#[path = "../../tests/support/namespace_test.rs"]
-mod namespace_test;
-#[cfg(test)]
 #[path = "../../tests/follow/index_rewalk.rs"]
 mod rewalk_test;
 #[cfg(test)]
@@ -124,7 +121,7 @@ mod tests {
 
     #[test]
     fn a_failed_completion_drain_keeps_the_last_complete_samples() -> anyhow::Result<()> {
-        let folder = crate::fixture::tempdir()?;
+        let folder = tempfile::tempdir()?;
         let file = folder.path().join("file");
         fs::write(&file, [1; 8192])?;
         let invalid = FileHandle::from_event(1, &[1])?;
@@ -156,7 +153,7 @@ mod tests {
 
     #[test]
     fn the_first_ready_report_after_the_completion_drain_gives_du_sizes() -> io::Result<()> {
-        let folder = crate::fixture::tempdir()?;
+        let folder = tempfile::tempdir()?;
         let root = folder.path().to_path_buf();
         for name in ["source", "target", "deleted"] {
             fs::create_dir(root.join(name))?;

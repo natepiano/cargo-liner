@@ -1,15 +1,19 @@
-//! Keeps test files in memory and limits waits for progress.
+//! Provides short socket paths and limits waits for progress.
 
 use std::fmt::Debug;
-use std::io;
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
-use tempfile::TempDir;
-
 pub(crate) const HANG_LIMIT: Duration = Duration::from_secs(5);
 
-pub(crate) fn tempdir() -> io::Result<TempDir> { tempfile::tempdir_in("/dev/shm") }
+/// Keep the parent open while the socket uses this path.
+/// The server uses `O_NOFOLLOW`, so the last component must be a real folder.
+pub(crate) fn runtime_path(parent: &File) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/run", parent.as_raw_fd()))
+}
 
 /// Give each attempt a short interval so it can check for an early exit.
 pub(crate) fn progress<T, D: Debug>(

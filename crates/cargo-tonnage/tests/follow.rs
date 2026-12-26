@@ -168,7 +168,7 @@ fn a_filesystem_watch_keeps_live_sizes_equal_to_du() {
         follow_changes(directory.path(), attribute_blocks);
     } else {
         support::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
-            let directory = fixture::tempdir().expect("create the mount point");
+            let directory = tempfile::tempdir().expect("create the mount point");
             let _mount = namespace_test::Tmpfs::mount(directory.path());
             follow_changes(directory.path(), |_| {});
         });

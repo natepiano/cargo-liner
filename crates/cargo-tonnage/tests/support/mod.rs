@@ -1,5 +1,8 @@
 //! Shares the cargo-tonnage process fixture and runtime paths.
 
+mod namespace;
+mod wrapped_command;
+
 use std::fs;
 use std::fs::File;
 use std::io;
@@ -16,10 +19,9 @@ use std::thread;
 use serde_json::Value;
 use tempfile::TempDir;
 
+pub(super) use self::namespace::in_namespace;
+pub(super) use self::wrapped_command::wrap;
 use crate::fixture;
-
-mod namespace;
-pub(super) use namespace::in_namespace;
 
 pub(super) const BINARY: &str = env!("CARGO_BIN_EXE_cargo-tonnage");
 pub(super) const TRACKED_DEPTH: u8 = 2;
@@ -27,19 +29,19 @@ pub(super) const TRACKED_DEPTH: u8 = 2;
 pub(super) struct ServicePaths {
     pub(super) directory: TempDir,
     pub(super) drive:     PathBuf,
-    pub(super) runtime:   PathBuf,
+    runtime_parent:       File,
 }
 
 impl ServicePaths {
     pub(super) fn new() -> Self {
-        let directory = fixture::tempdir().expect("create the test directory");
+        let directory = tempfile::tempdir().expect("create the test directory");
         let drive = directory.path().join("drive folder");
-        let runtime = directory.path().join("run");
+        let runtime_parent = File::open(directory.path()).expect("open the test folder");
         fs::create_dir(&drive).expect("create the drive folder");
         let paths = Self {
             directory,
             drive,
-            runtime,
+            runtime_parent,
         };
         paths.write_settings(&paths.settings(TRACKED_DEPTH));
         paths
@@ -60,13 +62,19 @@ impl ServicePaths {
             // Use the publication times from the README configuration sample.
             ("settle_seconds", "2".to_owned()),
             ("refresh_seconds", "60".to_owned()),
-            ("runtime_directory", quote_path(&self.runtime)),
+            // Each child uses the test folder as its working folder.
+            (
+                "runtime_directory",
+                quote_path(Path::new("/proc/self/cwd/run")),
+            ),
         ]
     }
 
     pub(super) fn config_path(&self) -> PathBuf { self.directory.path().join("tonnage.toml") }
 
-    pub(super) fn sizes_path(&self) -> PathBuf { self.runtime.join("sizes.json") }
+    pub(super) fn runtime(&self) -> PathBuf { fixture::runtime_path(&self.runtime_parent) }
+
+    pub(super) fn sizes_path(&self) -> PathBuf { self.runtime().join("sizes.json") }
 
     pub(super) fn write_settings(&self, settings: &[(&str, String)]) {
         let mut config = File::create(self.config_path()).expect("create the settings file");
@@ -78,6 +86,7 @@ impl ServicePaths {
     pub(super) fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(BINARY);
         command
+            .current_dir(self.directory.path())
             .args(arguments)
             .arg("--config")
             .arg(self.config_path());
@@ -201,8 +210,6 @@ pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> 
         .args(["-D", "-f", "-o"])
         .arg(trace_path)
         .args(options)
-        .arg("--")
-        .arg(command.get_program())
-        .args(command.get_args());
-    trace
+        .arg("--");
+    wrap(trace, command)
 }

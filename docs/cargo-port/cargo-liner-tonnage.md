@@ -399,7 +399,7 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `SingleNames` (`src/measure/single_names.rs`) keeps the inode numbers of the one-name files of each part, sorted and delta-encoded. A new link, or a link-count event, searches the sets and makes the part that holds the first name due. One batch starts one search.
 - A renamed tracked folder, and each tracked folder below it, is read again. The match uses the file handle, so a rename away and back is covered. A directory rename without a target handle starts a rewalk.
 - A failed change batch writes its error to the journal, waits for the settle time and starts a rewalk.
-- Test waits end on the event or on the exit of the service. `HANG_LIMIT` (5 s, `tests/support/fixture.rs`) is only a guard, and its error gives the last report. Incidental test folders are in `/dev/shm`.
+- Tests wait for the event or the service exit. `HANG_LIMIT` stops the wait after 5 seconds and gives the last report. The test tool selects disk or memory through `TMPDIR` (List 6634).
 - Measured on natedev for 22.5 million inodes: the sets take 1.01 bytes for each inode; one search of 1,000 numbers takes 20 ms median and 26 ms at most.
 
 **Files:**
@@ -407,7 +407,7 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `crates/cargo-tonnage/src/folder_contents.rs` — inode numbers and link counts of the names in a folder
 - `crates/cargo-tonnage/src/follow/` — `batch.rs` (handles of files whose link count changed), `fanotify.rs` (rename records)
 - `crates/cargo-tonnage/tests/follow/measure.rs` — folder reads for each change, and hard link changes against `du`
-- `crates/cargo-tonnage/tests/support/fixture.rs` — test folders in memory and the progress wait; the binary tests share it by `#[path]`
+- `crates/cargo-tonnage/tests/support/fixture.rs` — short socket paths and the progress wait. The binary tests share this module through `#[path]`
 - `crates/cargo-tonnage/README.md` — limits, refusals and hard links in measure roots
 
 **Binds later work:** the live acceptance installs 117bac785 or later. After a hard link change, a folder above both names can count the file two times until the first folder is read again; the README gives the longest time.
