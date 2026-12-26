@@ -507,6 +507,37 @@ pub(super) fn end_request(mailbox: &MailboxId, settings: &Settings) -> Result<()
     RequestFile::new(&constants::state_root()?, owner, mailbox).end(&pass::attempt_budget(settings))
 }
 
+/// What the owner of a mailbox sees about its repair request.
+pub(crate) enum OpenRequest {
+    Absent,
+    /// The content of its file gives no request. The next repair writes it again.
+    Damaged,
+    Open {
+        /// The error of the last pass, in one line.
+        error: String,
+    },
+}
+
+/// Reads the repair request of a mailbox of this machine. A machine with no known name has no
+/// request.
+pub(crate) fn open_request(
+    mailbox: &MailboxId,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<OpenRequest, StateError> {
+    let Some(owner) = &settings.machines.this else {
+        return Ok(OpenRequest::Absent);
+    };
+    let request = RequestFile::new(&constants::state_root()?, owner, mailbox).read(budget)?;
+    Ok(match request {
+        StoredState::Absent => OpenRequest::Absent,
+        StoredState::Damaged(_) => OpenRequest::Damaged,
+        StoredState::Present(request) => OpenRequest::Open {
+            error: notifier::error_text(&request.error),
+        },
+    })
+}
+
 /// Stores the error `text` of a pass of this machine that failed.
 pub(super) fn record_failure(
     mailbox: &MailboxId,

@@ -21,7 +21,7 @@ Each other command prints a `REFUSED` line and returns 2.
 | `prompt` | Record a user prompt (`record`, `hold`, `settle`) |
 | `hook-check` | Check one tool call before it sends |
 | `listen` | Wait for requests to the Claude Courier |
-| `review` | Show the mail that needs its owner |
+| `review` | Show the mail that needs its owner, and end or restart a delivery |
 | `measure` | Measure the resource use of each command |
 
 `cargo-courier --help` prints this list. `cargo-courier --version` prints the version.
@@ -82,7 +82,7 @@ After `PENDING`, do what `SEND_ACTION` says and do not send the message again. O
 A `send` that is stopped before its end prints no result. The message can be stored or delivered. With `--id`, ask `status` for stored mail. For direct mail, or without `--id`, ask the recipient before you send it again. A direct message then has no notice, or gets it later.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
-`courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. Only a write that waits for the disk can make this longer.
+`courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
 Routine mail has the time limit `--timeout`, or `delivery_timeout` without this option. When this limit is larger than `courier.urgent.total_seconds`, routine mail can run longer: the command then ends at most 5 seconds after the larger limit.
 A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
 
@@ -307,7 +307,7 @@ Another program can read the messages that wait in the state folder. These facts
 - `priority` is `urgent` for an alert and for the notice about a direct message. It is `routine` for each other notice.
 - An alert is always in the mailbox of the owner, which is the agent with the duty `courier.alert.duty`.
 - Each `mailboxes/<mailbox>/delivery/<delivery ID>.json` is one claim. `messages` has the IDs of the messages that this delivery takes.
-- When the `state` of a claim is `rejected` and `retry_at` is `null`, its messages are not sent again. With a time in `retry_at`, they are sent again.
+- When the `state` of a claim is `rejected` and `retry_at` is `null`, its messages are not sent again until the owner uses [`review --action retry`](#review). The claim is then absent, and a new claim takes its messages. With a time in `retry_at`, they are sent again.
 - The messages of an `uncertain` claim are not sent again while the claim has this state. In a rare case, a later proof that the recipient did not get them changes the state to `rejected`. So a reader must read the claim again at each check.
 - A claim with the `state` `direct` is the record of a direct message. `messages` has the ID of the direct message, and `retry_at` is `null`. This message has no file in `pending/`, and the program never sends it again.
 - A damaged claim stays in `delivery/` or goes to `damaged/` in the same mailbox, and its messages are not sent again.
@@ -403,6 +403,37 @@ systemctl --user enable --now --no-reload cargo-courier-restore.timer
 The second command starts the timer now and at each start of the user manager. After a boot, the user manager starts at the first login of the user, so the timer starts then too. If agents run before that login, also run `loginctl enable-linger`. The user manager then starts at each boot.
 To remove the units, run `systemctl --user disable --now --no-reload cargo-courier-restore.timer`, remove both files, and run `systemctl --user daemon-reload`.
 Without `--no-reload`, `enable` and `disable` each reload the user manager one more time. With it, `systemctl` can print the warning that a unit file changed on disk until the next reload. You can ignore this warning here.
+
+## `review`
+
+`review --mailbox <name>` shows the mail of one mailbox that needs its owner. It reads no message text and changes no file.
+
+| Line | Meaning |
+| --- | --- |
+| `uncertain <delivery ID>: messages <IDs>; <reason>` | The recipient can have the messages, and no receipt check found proof |
+| `failed <delivery ID>: messages <IDs>; <cause>` | The recipient did not get the messages, and no attempt remains |
+| `damaged <delivery ID>: messages <IDs>` | The record of the delivery cannot be read |
+| `damaged <ID>: <number> bytes in <path>` | This file cannot be used, and the program keeps it |
+| `repair: <error>` | The last `wake` of the mailbox failed |
+| `waiting: <number>` | The number of messages that no delivery has |
+
+Two forms change one delivery. The command prints the IDs of its messages. It never sends a message itself.
+
+| Command | Effect |
+| --- | --- |
+| `review --mailbox <name> --delivery <delivery ID> --evidence <file>` | End an `uncertain` or `damaged` delivery as `confirmed`, and remove its messages |
+| `review --mailbox <name> --delivery <delivery ID> --action retry` | Give the messages of a `failed` delivery to a new delivery with a first attempt, and start a `wake` |
+
+The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. No evidence for a Codex conversation is accepted now.
+A damaged delivery does not name its conversation. The record must then come from the current conversation of the recipient.
+An `uncertain` or `damaged` delivery has no `retry`, because the recipient can have its messages. To send such a text again, send a new message.
+A `retry` also ends the notice about the failed delivery, also when no person got it.
+The new delivery can end as `failed` too. Its sender and the owner then each get a new message about it.
+
+A refusal prints `REFUSED: <reason>`, changes no file and returns 2. A wrong option also returns 2, and stderr gives the reason. Each other failure returns 3.
+When only the timer does not start after a `retry`, the restart is stored. The messages wait until the next `restore` starts the timer.
+An earlier command can have stopped before it stored each file. The command then returns 3 and starts a `wake` that finishes the earlier change. Repeat the command after this `wake`. If the mailbox then has no such delivery, the earlier change is complete.
+When the earlier command ended a damaged delivery, its file can stay in `delivery/`. A repeat is then refused, because no message names this delivery. Its messages are `confirmed`.
 
 ## `prompt record`
 

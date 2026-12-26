@@ -40,7 +40,7 @@ mod restore_failure;
 )]
 mod restore_tests;
 pub(crate) mod slots;
-mod state_file;
+pub(crate) mod state_file;
 pub(crate) mod timer;
 #[cfg(test)]
 #[allow(

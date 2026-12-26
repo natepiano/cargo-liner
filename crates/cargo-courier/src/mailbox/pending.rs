@@ -143,6 +143,15 @@ pub(super) fn read(
     Ok(message)
 }
 
+/// The messages `ids` in this order.
+pub(super) fn read_all(
+    folder: &Path,
+    ids: &[MessageId],
+    budget: &mut Budget,
+) -> Result<Vec<StoredMessage>, PendingError> {
+    ids.iter().map(|id| read(folder, *id, budget)).collect()
+}
+
 /// The size of the disk blocks of the file of message `id`.
 pub(super) fn allocated_bytes(folder: &Path, id: MessageId) -> Result<u64, PendingError> {
     Ok(durable::allocated_bytes(&path(folder, id))?)

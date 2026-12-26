@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::capacity;
 use super::claim;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::DAMAGED_ITEMS;
@@ -115,6 +116,62 @@ impl Schedule {
             }
         }
         Ok(())
+    }
+}
+
+/// An item that gave no message and waits for the owner.
+pub(super) struct KeptItem {
+    pub(super) message: MessageId,
+    pub(super) path:    PathBuf,
+    /// The length of the item itself, also of a link.
+    pub(super) bytes:   u64,
+}
+
+impl KeptItem {
+    /// The item of `message` at `place`. It opens no item.
+    fn find(
+        folder: &Path,
+        message: MessageId,
+        place: ItemPlace,
+    ) -> Result<Option<Self>, DurableError> {
+        let Some(path) = place.item(folder, message)? else {
+            return Ok(None);
+        };
+        let metadata = fs::symlink_metadata(&path).map_err(DurableError::at(&path))?;
+        Ok(Some(Self {
+            message,
+            path,
+            bytes: metadata.len(),
+        }))
+    }
+}
+
+/// The items in `damaged/` in the order of their IDs, and then each item that stays in `pending/`
+/// and has a notice.
+pub(super) fn items(folder: &Path, schedule: &Schedule) -> Result<Vec<KeptItem>, DurableError> {
+    let mut items = Vec::new();
+    for message in moved(folder)? {
+        items.extend(KeptItem::find(folder, message, ItemPlace::Damaged)?);
+    }
+    for notice in schedule.requested_notices() {
+        if let NoticeCondition::Mailbox(MailboxCondition::Damaged {
+            message,
+            place: place @ ItemPlace::Pending,
+        }) = notice.condition()
+        {
+            items.extend(KeptItem::find(folder, message, place)?);
+        }
+    }
+    Ok(items)
+}
+
+/// The messages that have an item in `damaged/`, in the order of their IDs. The folder is absent
+/// before the first one.
+fn moved(folder: &Path) -> Result<Vec<MessageId>, DurableError> {
+    let folder = folder.join(DAMAGED_FOLDER);
+    match fs::read_dir(&folder).and_then(capacity::record_ids) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        messages => messages.map_err(DurableError::at(&folder)),
     }
 }
 

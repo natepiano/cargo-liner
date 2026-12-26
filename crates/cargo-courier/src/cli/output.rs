@@ -48,7 +48,7 @@ fn print_to(report: &Report, out: &mut impl Write) -> ExitCode {
 }
 
 /// Prints the text of a command that has no outcome.
-pub(super) fn print_text(text: impl Display) -> ExitCode {
+pub(crate) fn print_text(text: impl Display) -> ExitCode {
     match writeln!(io::stdout().lock(), "{text}") {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

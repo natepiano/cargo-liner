@@ -16,7 +16,6 @@ use super::claim::Cause;
 use super::claim::ClaimContent;
 use super::claim::ClaimError;
 use super::claim::ClaimFacts;
-use super::claim::ConfirmedClaim;
 use super::claim::EarlierAttempt;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
@@ -377,17 +376,27 @@ impl<'a> Books<'a> {
     }
 
     /// The mail of a claim waits again. The index names it, because the list of a claim can be
-    /// shorter than its mail after a stop.
-    fn release(&mut self, facts: &ClaimFacts) {
+    /// shorter than its mail after a stop. It gives the number of these messages.
+    pub(super) fn release(&mut self, facts: &ClaimFacts) -> u64 {
         let mut oldest = None;
+        let mut released = 0;
         for entry in &mut self.index.entries {
             if entry.state == EntryState::Claimed(facts.delivery) {
                 entry.state = EntryState::Pending;
                 oldest.get_or_insert(entry.sent_at);
+                released += 1;
             }
         }
+        self.wait_again(facts.priority, oldest);
+        self.ended.push(facts.delivery);
+        released
+    }
+
+    /// Sets the delivery deadline for released mail of `priority`, whose first message was sent at
+    /// `oldest`.
+    fn wait_again(&mut self, priority: Priority, oldest: Option<Timestamp>) {
         if let Some(oldest) = oldest {
-            match facts.priority {
+            match priority {
                 Priority::Routine => {
                     // The submission that did not come can have moved the start.
                     schedule::keep_earliest(&mut self.schedule.batch_start, oldest);
@@ -399,7 +408,32 @@ impl<'a> Books<'a> {
         }
         self.schedule
             .restore_delivery(&self.index, self.terms.quiet);
+    }
+
+    /// Ends a rejected claim whose messages `release` gave back in a change that stopped before its
+    /// last step. When its notice is there, the schedule of that change was not stored: its
+    /// `failed` receipts are in the count, and its messages have no deadline of their own.
+    pub(super) fn end_released(&mut self, facts: &ClaimFacts) {
+        let failed = DeliveryCondition::Failed {
+            delivery: facts.delivery,
+        };
+        if self.schedule.has_notice(failed) {
+            self.forget_failure(failed, facts.messages.len() as u64);
+            let released = facts.messages.iter().filter_map(|id| self.index.find(*id));
+            let oldest = released.map(|entry| entry.sent_at).min();
+            self.wait_again(facts.priority, oldest);
+        }
         self.ended.push(facts.delivery);
+    }
+
+    /// Takes back what the end of a rejected claim added for `messages` messages. Their receipts
+    /// stay until a later end replaces them and counts them again. The cleanup finds the time when
+    /// the first one expires.
+    pub(super) fn forget_failure(&mut self, failed: DeliveryCondition, messages: u64) {
+        self.schedule.clear_notice(failed);
+        let receipts = &mut self.schedule.counts.receipts.entries;
+        *receipts = receipts.saturating_sub(messages);
+        schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, self.terms.now);
     }
 
     /// Ends the doubt about a rejected attempt. When no attempt remains, the claim and the bodies
@@ -419,7 +453,12 @@ impl<'a> Books<'a> {
                     entry.state = EntryState::Claimed(delivery);
                 }
             }
-            self.record_receipts(&claim.facts, ReceiptResult::Failed, budget)?;
+            self.record_receipts(
+                delivery,
+                &claim.facts.messages,
+                ReceiptResult::Failed,
+                budget,
+            )?;
             self.request_delivery_notice(DeliveryCondition::Failed { delivery });
         }
         Ok(())
@@ -430,19 +469,21 @@ impl<'a> Books<'a> {
         self.request_delivery_notice(DeliveryCondition::Uncertain { delivery });
     }
 
-    /// Ends a stored claim whose messages the recipient has. Each step can run again after a stop.
+    /// Ends the delivery of `messages`, which the recipient has. Each step can run again after a
+    /// stop.
     pub(super) fn complete(
         &mut self,
-        ConfirmedClaim { facts }: &ConfirmedClaim,
+        delivery: DeliveryId,
+        messages: &[MessageId],
         budget: &mut Budget,
     ) -> Result<(), MailboxError> {
-        self.record_receipts(facts, ReceiptResult::Confirmed, budget)?;
-        let freed = pending::remove(self.lock, &facts.messages)?;
-        self.leave_markers(facts.delivery, &facts.messages);
+        self.record_receipts(delivery, messages, ReceiptResult::Confirmed, budget)?;
+        let freed = pending::remove(self.lock, messages)?;
+        self.leave_markers(delivery, messages);
 
         let schedule = &mut self.schedule;
         self.index.entries.retain(|entry| {
-            let ended = facts.messages.contains(&entry.id);
+            let ended = messages.contains(&entry.id);
             if ended {
                 schedule.usage(entry.priority).remove(entry.bytes);
             }
@@ -456,11 +497,11 @@ impl<'a> Books<'a> {
         {
             schedule.clear_notice(MailboxCondition::Full);
         }
-        schedule.clear_notice(DeliveryCondition::Uncertain {
-            delivery: facts.delivery,
-        });
+        schedule.clear_notice(DeliveryCondition::Uncertain { delivery });
+        // A claim that is damaged now can have failed before.
+        schedule.clear_notice(DeliveryCondition::Failed { delivery });
         schedule.clear_delivery(&self.index);
-        self.ended.push(facts.delivery);
+        self.ended.push(delivery);
         Ok(())
     }
 
@@ -492,18 +533,18 @@ impl<'a> Books<'a> {
     /// Adds the receipts of the messages that the index still has.
     fn record_receipts(
         &mut self,
-        facts: &ClaimFacts,
+        delivery: DeliveryId,
+        messages: &[MessageId],
         result: ReceiptResult,
         budget: &mut Budget,
     ) -> Result<(), MailboxError> {
         let Terms { settings, now, .. } = self.terms;
-        let entries: Vec<_> = facts
-            .messages
+        let entries: Vec<_> = messages
             .iter()
             .filter_map(|id| self.index.find(*id))
             .map(|entry| {
                 let recipient = &self.mailbox.id;
-                ReceiptEntry::new(entry, recipient, facts.delivery, result, now, settings)
+                ReceiptEntry::new(entry, recipient, delivery, result, now, settings)
             })
             .collect();
         let pages = self.schedule.receipt_pages;

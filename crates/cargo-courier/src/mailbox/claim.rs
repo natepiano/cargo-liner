@@ -544,13 +544,9 @@ impl TryFrom<ClaimRecord> for StoredClaim {
 
 /// The deliveries that have a claim, in the order of their IDs.
 pub(super) fn list(folder: &Path) -> Result<Vec<DeliveryId>, ClaimError> {
-    let mut deliveries = Vec::new();
-    for file in fs::read_dir(folder.join(DELIVERY_FOLDER)).map_err(ClaimError::List)? {
-        let name = file.map_err(ClaimError::List)?.file_name();
-        deliveries.extend(name.to_str().and_then(capacity::record_id::<DeliveryId>));
-    }
-    deliveries.sort_unstable();
-    Ok(deliveries)
+    fs::read_dir(folder.join(DELIVERY_FOLDER))
+        .and_then(capacity::record_ids)
+        .map_err(ClaimError::List)
 }
 
 /// Removes the files of claims that ended.

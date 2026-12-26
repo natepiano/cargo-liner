@@ -344,7 +344,7 @@ impl DeliveryContext<'_> {
             messages.truncate(smaller);
         }
         let delivery = attempt.claim.facts.delivery;
-        let text = self.text(&messages, delivery);
+        let text = super::submission_text(&messages, delivery, &self.settings.zone);
         Ok(Preparation::Ready(Box::new(Ready {
             attempt,
             submission: Submission {

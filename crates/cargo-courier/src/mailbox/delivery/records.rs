@@ -120,7 +120,7 @@ impl DeliveryContext<'_> {
         let mut books = self.books(lock, Duration::ZERO, budget)?;
         match claim {
             StoredClaim::Confirmed(claim) => {
-                books.complete(claim, budget)?;
+                books.complete(facts.delivery, &claim.facts.messages, budget)?;
                 books.commit(budget)?;
                 return Ok(End::Done);
             },
