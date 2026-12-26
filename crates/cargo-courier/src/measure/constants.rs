@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use rustix::process::Signal;
+
 use super::peers::BUILDER;
 use crate::cli::Command;
 use crate::cli::arguments::OptionForm;
@@ -25,8 +27,11 @@ pub(super) const HOOK_CHECK: &str = Command::HookCheck.word();
 pub(super) const LISTEN: &str = Command::Listen.word();
 pub(super) const MEASURE: &str = Command::Measure.word();
 pub(super) const PROMPT_RECORD: [&str; 2] = [Command::Prompt.word(), RECORD];
+pub(super) const REPAIR: &str = Command::Repair.word();
 pub(super) const RESTORE: &str = Command::Restore.word();
 pub(super) const SEND: &str = Command::Send.word();
+/// The name of a `send` with an urgent message.
+pub(super) const SEND_URGENT: &str = "send urgent";
 pub(super) const STAFF_INDEX_BUILD: [&str; 2] = [Command::StaffIndex.word(), BUILD];
 pub(super) const STATUS: &str = Command::Status.word();
 /// The words of a pass over the mailbox of builder.
@@ -43,6 +48,8 @@ pub(super) const BUILDER_NAME: &str = "builder";
 pub(super) const CODEX_CONVERSATION: &str = "c-1";
 /// The conversation that holds the duty of the Claude delivery.
 pub(super) const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
+/// The conversation and the turn of a prompt that a mailbox holds.
+pub(super) const HELD_PROMPT: &str = "00000000-0000-4000-8000-000000000009";
 /// The mailbox of planner.
 pub(super) const PLANNER: &str = "staff-s00000000004";
 /// The staff name of planner.
@@ -63,6 +70,8 @@ pub(super) const TESTER_NAME: &str = "tester";
 pub(super) const RECORDS_FOLDER: &str = "records";
 /// The folder of the sockets. The address of a socket has little room for a path.
 pub(super) const RUNTIME_PARENT: &str = "/tmp";
+/// The words of each call of a timer program, below the folder of a machine.
+pub(super) const TIMER_CALLS: &str = "timer-calls";
 
 // hook input
 /// The longest form of a character of one byte in JSON.
@@ -115,13 +124,42 @@ pub(super) const PEAK_UNIT: u64 = if cfg!(target_os = "macos") {
 pub(super) const SELF_IO: &str = "/proc/self/io";
 #[cfg(target_os = "linux")]
 pub(super) const SELF_STATUS: &str = "/proc/self/status";
+/// The helper reports this code when the timer stops the wake.
+pub(super) const KILLED_STATUS: i32 = SIGNAL_STATUS_BASE + Signal::KILL.as_raw();
 /// The exit code that a shell gives for a signal is this number and the number of the signal.
 pub(super) const SIGNAL_STATUS_BASE: i32 = 128;
 /// The type of a file system that has its files in memory only.
 #[cfg(target_os = "linux")]
 pub(super) const TMPFS_MAGIC: i64 = 0x0102_1994;
 
+// removal
+/// A process ID that no process has. It is above the largest one of the system.
+pub(super) const ABSENT_PROCESS: u32 = 4_194_305;
+/// The age of a temporary file that the cleanup removes. The default of
+/// `courier.temporary.expire_minutes` is shorter.
+pub(super) const EXPIRED_AGE: Duration = Duration::from_secs(3_600);
+/// More entries than the default of `courier.wake.cleanup_entries`, which is 64.
+pub(super) const EXPIRED_ENTRIES: u32 = 69;
+/// The system can give the timer another parent before the script starts.
+/// Use the system search path because the fixture has only its own programs.
+#[cfg(target_os = "linux")]
+pub(super) const CHECK_WAKE: &str =
+    r#"printf '%s\000' "$@" | command -p cmp -s - "/proc/$parent/cmdline" || exit 0"#;
+#[cfg(target_os = "macos")]
+pub(super) const CHECK_WAKE: &str = r#"actual=$(command -p ps -ww -p "$parent" -o command=) || exit 0
+[ -n "$actual" ] && [ "$actual" = "$*" ] || exit 0"#;
+/// A time that is over.
+pub(super) const PAST: &str = "2026-01-01T00:00:00Z";
+
 // report
+pub(super) const FACT_TABLE_HEAD: &str = "\
+| Result | Number |
+| --- | ---: |
+";
+pub(super) const GROUP_TABLE_HEAD: &str = "\
+| Commands | Number | Longest | Largest CPU | Largest Read | Largest Written | Largest Peak | CPU of all | Read of all | Written of all |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+";
 pub(super) const MEMORY_TABLE_HEAD: &str = "\
 | Memory of `listen` | Resident | Added | In swap |
 | --- | ---: | ---: | ---: |
@@ -148,6 +186,10 @@ The time of the first input ends at the approved request, before the command wri
 the recipient.
 ";
 pub(super) const REPORT_TABLE: &str = "report.md";
+pub(super) const STORAGE_TABLE_HEAD: &str = "\
+| Part of the mailbox | Files | Length | Largest file | On the disk |
+| --- | ---: | ---: | ---: | ---: |
+";
 pub(super) const TABLE_HEAD: &str = "\
 | Command | End | Elapsed | User CPU | System CPU | Peak | Floor | Read | Written | Counted | Started |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -174,9 +216,32 @@ pub(super) const STATUS_WITH_MANY_VALUES: &str = "status with too many values";
 pub(super) const STATUS_WITH_NO_VALUE: &str = "status with no value";
 pub(super) const WARM_START: &str = "warm start";
 
+// storage
+/// The routine batches of one recipient in one day, one for each quarter of an hour.
+pub(super) const DAY_BATCHES: u32 = 96;
+pub(super) const DAY_HOURS: u32 = 24;
+/// The time that the fixture recipient needs for one message.
+pub(super) const DELIVERY_DELAY: Duration = Duration::from_millis(25);
+/// The largest number of records of direct messages in one mailbox.
+pub(super) const DIRECT_RECORDS: u32 = 16;
+/// The mailboxes that are due at one time.
+pub(super) const DUE_MAILBOXES: u32 = 20;
+/// The prompts that a full mailbox holds.
+pub(super) const HELD_PROMPTS: usize = 64;
+/// The threads that prepare the mailboxes of a scenario.
+pub(super) const PREPARING_THREADS: usize = 8;
+pub(super) const RESTORED_MAILBOXES: u32 = 130;
+pub(super) const TRAFFIC_MAILBOXES: u32 = 8;
+/// The routine messages of one mailbox in one hour. They come in one batch.
+pub(super) const TRAFFIC_MESSAGES: u32 = 4;
+
 // text
 /// The text that fills a message to its size.
 pub(super) const FILL: &str = "a";
+/// A full mailbox has at most one tenth of its routine bytes free.
+pub(super) const TENTHS_PER_WHOLE: u64 = 10;
+/// The number of fill bytes in each routine message. The schedule also counts the other fields.
+pub(super) const FULL_ROUTINE_TEXT_BYTES: usize = 7_400;
 /// The two texts of a group. Together they have 30,720 bytes, which is below the default of
 /// `courier.batch.bytes`. The report gives the size of their notice, which also has the lines of
 /// the program.
@@ -191,3 +256,5 @@ pub(super) const SMALL_TEXT_BYTES: usize = 512;
 // time
 /// Longer than the quiet period of `SHORT_QUIET`.
 pub(super) const QUIET_WAIT: Duration = Duration::from_millis(100);
+/// The time between two looks at the calls of the timer programs.
+pub(super) const TIMER_INTERVAL: Duration = Duration::from_millis(1);
