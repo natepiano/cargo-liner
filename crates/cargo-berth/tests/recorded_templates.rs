@@ -95,6 +95,7 @@ use reanchoring_templates::INTERACTIVE_ACTIVE_FIRST_SPLIT;
 use reanchoring_templates::INTERACTIVE_CHECKPOINT_FIRST_SPLIT;
 use reanchoring_templates::LOWER_FIRST_SPLIT;
 use reanchoring_templates::ONE_HUNK_CHECKPOINT;
+use reanchoring_templates::REBASE_STOPPED_AFTER_SKIPPED_COMMIT;
 use reanchoring_templates::RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_ACTIVE_SPLIT;
 use reanchoring_templates::RECONCILED_SOFT_CHECKPOINT_SPLIT;
@@ -106,7 +107,6 @@ use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_SWITCHED_CHECKOUT;
 use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING;
 use reanchoring_templates::SPLIT_OUTSTANDING_PHASE;
 use reanchoring_templates::STACKED_UPPER_CHECKPOINT;
-use reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
 use reanchoring_templates::TWO_CHECKPOINTS_WITH_PENDING_AMENDS;
 use reanchoring_templates::TWO_REBASE_HISTORY;
 use reanchoring_templates::UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT;
@@ -508,7 +508,7 @@ const fn round_two_histories() -> [LedgerTemplate; 84] {
         APPLY_CONFLICTED_CHECKPOINT,
         APPLY_SIDE_BRANCH_CHECKPOINT,
         ACCEPTED_FILE_CHECKPOINT,
-        TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT,
+        REBASE_STOPPED_AFTER_SKIPPED_COMMIT,
         ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT,
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
@@ -830,6 +830,8 @@ const EDGES_SLOW_HISTORIES: &[LedgerTemplate] = &[
     edges_fixtures::BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
     edges_fixtures::BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS,
     edges_fixtures::HISTORY_CHECKPOINT_PAIR,
+    edges_fixtures::RELEASED_PREDECESSOR,
+    edges_fixtures::PARTLY_LANDED_PREDECESSOR,
 ];
 
 const OVERLAP_SLOW_HISTORIES: &[LedgerTemplate] = &[
@@ -883,6 +885,7 @@ const DRIFT_HELPER_HISTORIES: &[LedgerTemplate] = &[
     drift_fixtures::HISTORY_RELEASED_SIBLING,
     drift_fixtures::PHASE_BEFORE_REBASE,
     drift_fixtures::INTEGRATED_MERGE,
+    drift_fixtures::DRIFT_ADDED_FILE_BESIDE_ANOTHER_WORKTREE,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_CHECKPOINT,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_ENGINE,
     drift_fixtures::HISTORY_WIDENING_OVER_AN_OVERLAPPED_HOLDER_FOREIGN,

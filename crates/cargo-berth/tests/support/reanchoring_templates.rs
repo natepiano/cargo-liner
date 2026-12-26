@@ -21,6 +21,7 @@ use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::json as json_output;
 use cargo_berth_test_support::pending_markers;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::reservation_row;
 use serde::Deserialize;
 use serde::Serialize;
@@ -219,29 +220,7 @@ fn build_checkpoint_above_later_commit(root: &Path) {
     let fixture = RewriteRepository::at_root(root);
     stage_unreserved_file(&fixture.holder, "new.txt");
     GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("reverse-editor-");
-    let editor = editor_directory.path().join("sequence-editor");
-    DirectorySnapshot::write_shared_shell_script(
-        &editor,
-        r#"#!/bin/sh
-{
-    IFS= read -r first
-    IFS= read -r second
-} < "$1"
-printf '%s\n' "$second" "$first" > "$1"
-"#,
-    );
-    let rebased = git_command(BERTH_EXECUTABLE)
-        .args(["rebase", "--quiet", "-i", "main"])
-        .env("GIT_SEQUENCE_EDITOR", &editor)
-        .current_dir(&fixture.holder)
-        .bounded_output()
-        .expect("rebase should run");
-    assert!(
-        rebased.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rebased.stderr)
-    );
+    GIT.rebase_in_reverse_order(&fixture.holder, "main");
     assert_eq!(
         GIT.stdout(&fixture.holder, ["diff", "--name-only", "HEAD~2", "HEAD~1"]),
         "new.txt"
@@ -337,15 +316,23 @@ pub(super) const ACCEPTED_FILE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     ..TWO_REBASE_HISTORY
 };
 
-/// The same checkpoint after two commits changed the accepted file.
-pub(super) const TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+/// The same checkpoint after two commits changed the accepted file. A rebase onto `main` skipped
+/// the first of these commits and stopped at the second.
+pub(super) const REBASE_STOPPED_AFTER_SKIPPED_COMMIT: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
-        name: "twice-changed-accepted-file-checkpoint",
+        name: "rebase-stopped-after-skipped-commit",
         build: |root| {
             build_accepted_file_checkpoint(
                 root,
                 ApplyPreparation::Uninterrupted,
                 &["holder addition\n", "later addition\n"],
+            );
+            let fixture = RewriteRepository::at_root(root);
+            stop_rebase_at_the_accepted_file(&fixture.holder);
+            let skipped = GIT.output(&fixture.holder, ["rebase", "--skip"]);
+            assert!(
+                !skipped.status.success(),
+                "the second commit should conflict"
             );
         },
         ..REWRITE_MAIN
@@ -526,6 +513,15 @@ fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, ch
             old_tip,
             ..checkpoint
         },
+    );
+}
+
+/// Rebase the holder onto `main`, which added the accepted file too.
+pub(super) fn stop_rebase_at_the_accepted_file(holder: &Path) {
+    let stopped = GIT.output(holder, ["rebase", "main"]);
+    assert!(
+        !stopped.status.success(),
+        "the first commit should conflict"
     );
 }
 
@@ -819,7 +815,7 @@ fn build_two_rebase_history(root: &Path) {
     let first_rebased_tip = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD^"]);
     assert_ne!(first_old_tip, first_rebased_tip);
     assert_latest_anchors(&fixture, &first, &first_rebased_tip);
-    let events = journal_events(fixture.root());
+    let events = read_journal(fixture.root());
     let second_anchor = events.iter().rev().find(|event| {
         event["op"] == "resnapshot"
             && event["reservation_id"] == second
@@ -940,7 +936,7 @@ pub(super) fn snapshot<'board>(board: &'board Value, id: &str) -> &'board Value 
 }
 
 pub(super) fn assert_latest_anchors(fixture: &RewriteRepository, id: &str, tip: &str) {
-    let events = journal_events(fixture.root());
+    let events = read_journal(fixture.root());
     let accepted = events.iter().rev().find(|event| {
         event["op"] == "resnapshot"
             && event["reservation_id"] == id
@@ -978,9 +974,9 @@ pub(super) fn drain_markers(
     placement: CheckpointPlacement,
 ) {
     for _ in 0..=ids.len() {
-        let previous_events = journal_events(fixture.root()).len();
+        let previous_events = read_journal(fixture.root()).len();
         let observed = board_with_rewrite_trace(fixture.root());
-        let events = journal_events(fixture.root());
+        let events = read_journal(fixture.root());
         let accepted_count = events[previous_events..]
             .iter()
             .filter(|event| {
@@ -993,7 +989,7 @@ pub(super) fn drain_markers(
         );
         if placement == CheckpointPlacement::OnTrunk {
             for id in ids {
-                let events = journal_events(fixture.root());
+                let events = read_journal(fixture.root());
                 let accepted = events.iter().rev().find(|event| {
                     event["op"] == "resnapshot"
                         && event["reservation_id"] == *id
@@ -1065,14 +1061,6 @@ pub(super) fn reservation_id(output: &Output) -> String {
         .to_owned()
 }
 
-fn journal_events(root: &Path) -> Vec<Value> {
-    fs::read_to_string(root.join(JOURNAL_PATH))
-        .expect("journal should read")
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("journal event should decode"))
-        .collect()
-}
-
 /// Assert that the claim and the explicit widens of `id` do not name `unreserved.txt`.
 ///
 /// The checkpoint accepts this file and adds it with a `drift` widen.
@@ -1082,7 +1070,7 @@ pub(super) fn assert_unreserved_file_is_not_declared(root: &Path, id: &str) {
             .as_array()
             .is_some_and(|scopes| scopes.iter().any(|scope| scope["path"] == "unreserved.txt"))
     };
-    for event in journal_events(root) {
+    for event in read_journal(root) {
         if event["reservation_id"] != id || event["cause"]["kind"] == "drift" {
             continue;
         }
@@ -1328,7 +1316,7 @@ pub(super) fn assert_split_anchors(
     first_split_tip: &str,
     stage: SplitReservationStage,
 ) {
-    let events = journal_events(fixture.root());
+    let events = read_journal(fixture.root());
     let accepted = events
         .iter()
         .rev()

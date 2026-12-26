@@ -4,6 +4,7 @@ pub(super) use cargo_berth_test_support::FIRST_RUN;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::read_journal;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -2883,20 +2884,11 @@ pub(super) fn assert_prepared_subject_pass(fixture: &PreparedGateScopedCompariso
     let added = after
         .strip_prefix(&before)
         .expect("a prepared call must preserve prior records");
-    let previous = before
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("prior record should decode")
-        })
-        .filter(|record| record["op"] == "scoped_patch_equivalence_checked")
-        .collect::<Vec<_>>();
-    let comparisons = added
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("new record should decode")
-        })
-        .filter(|record| record["op"] == "scoped_patch_equivalence_checked")
-        .collect::<Vec<_>>();
+    let mut previous = read_journal(fixture.repository.path());
+    let mut comparisons = previous.split_off(before.lines().count());
+    for records in [&mut previous, &mut comparisons] {
+        records.retain(|record| record["op"] == "scoped_patch_equivalence_checked");
+    }
     let mut expected_comparisons = 0;
     for target in [&fixture.actual, &fixture.proposed] {
         let already_compared = previous

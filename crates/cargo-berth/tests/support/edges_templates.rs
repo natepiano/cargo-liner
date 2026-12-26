@@ -29,6 +29,9 @@ use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::last_journal_event;
+use cargo_berth_test_support::read_journal;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
@@ -304,11 +307,9 @@ fn build_legacy_negative(root: &Path, successor_gap: SuccessorGap) {
         "complete phase on trunk",
     );
     // Assemble the old checkpoint directly, before any evaluator sees the two-commit subject.
-    let journal = journal_text(root)
-        .lines()
-        .map(|line| {
-            let mut event: serde_json::Value =
-                serde_json::from_str(line).expect("event should decode");
+    let journal = read_journal(root)
+        .into_iter()
+        .map(|mut event| {
             if event["reservation_id"] == state.predecessor_id {
                 if event["op"] == "claim" {
                     event["scopes"] = serde_json::json!([{"path": "src", "kind": "tree"}]);
@@ -355,7 +356,10 @@ pub fn legacy_negative_state(root: &Path) -> RewrittenSuccessorState {
 /// # Panics
 /// Panics when the fixture journal cannot be read or rewritten.
 pub fn retain_release(root: &Path, predecessor_id: &str) {
-    assert_eq!(journal_operation_count(root, "release"), 0);
+    assert_eq!(
+        journal_events(root, "release"),
+        [] as [serde_json::Value; 0]
+    );
     let previous = last_journal_event(root);
     let mut generation = previous["projection_generation"]
         .as_u64()
@@ -444,24 +448,6 @@ fn defer_claim(root: &Path, scope: &str, run: &str, blocker: &str) -> Output {
 }
 fn journal_text(root: &Path) -> String {
     fs::read_to_string(root.join(JOURNAL_PATH)).expect("journal should read")
-}
-fn last_journal_event(root: &Path) -> serde_json::Value {
-    serde_json::from_str(
-        journal_text(root)
-            .lines()
-            .last()
-            .expect("journal should have an event"),
-    )
-    .expect("event should decode")
-}
-fn journal_operation_count(root: &Path, op: &str) -> usize {
-    journal_text(root)
-        .lines()
-        .filter(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("event should decode")["op"]
-                == op
-        })
-        .count()
 }
 
 /// Source trees and six empty linked lanes, before any reservation exists.

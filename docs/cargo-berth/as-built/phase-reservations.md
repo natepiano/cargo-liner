@@ -289,7 +289,7 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 | `tests/hooks.rs`, `tests/lifecycle.rs`, `tests/overlap.rs` | hook selection, single-phase lifecycle, refusal text, ambiguity session labels |
 | `tests/answers.rs` | incomplete answers: before, defer, named phase, mixed, recorded orders, `--replace`, chooser after holder facts |
 
-`tests/parallel_phases.rs` holds the shared helpers `initialized_repository`, `run_berth_with_session`, `run_post_tool_use`, `journal_events`, `open_phase`, `phase_board`, `session_mappings`, `SESSION_MAPPING_PATH` and `CONFIGURATION_PATH`.
+`tests/parallel_phases.rs` holds the shared helpers `initialized_repository`, `run_berth_with_session`, `run_post_tool_use`, `open_phase`, `phase_board`, `session_mappings`, `SESSION_MAPPING_PATH` and `CONFIGURATION_PATH`.
 
 ## Invariants
 

@@ -21,6 +21,9 @@ use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::EXECUTABLE_ENVIRONMENT;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::last_journal_event;
+use cargo_berth_test_support::read_journal;
 use cargo_berth_test_support::spawn_hook_verb;
 use reader_compat_hooks::HookResponseEvent;
 use reader_compat_hooks::begin_bash_with;
@@ -105,13 +108,8 @@ fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestRes
         after_first.starts_with(&before),
         "migration preserves the fixture prefix"
     );
-    let pin_events = |bytes: &[u8]| -> TestResult<Vec<Value>> {
-        Ok(journal_records(std::str::from_utf8(bytes)?)?
-            .into_iter()
-            .filter(|event| event["op"] == "unrecorded_targets_pinned")
-            .collect())
-    };
-    let pins = pin_events(&after_first)?;
+    let pin_events = || journal_events(root, "unrecorded_targets_pinned");
+    let pins = pin_events();
     assert_eq!(pins.len(), 1);
     assert_eq!(pins[0]["target"], "refs/heads/main");
 
@@ -122,7 +120,7 @@ fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestRes
         serde_json::from_slice::<Value>(&second.stdout)?["payload"]["data"]["targets_pinned"]
             .is_null()
     );
-    assert_eq!(pin_events(&fs::read(root.join(JOURNAL_PATH))?)?.len(), 1);
+    assert_eq!(pin_events().len(), 1);
 
     let branch = git_command(BUILT_EXECUTABLE)
         .args(["branch", "replacement-trunk"])
@@ -138,7 +136,7 @@ fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestRes
     let third = run_reader(Path::new(BUILT_EXECUTABLE), root, &["init", "--json"])?;
     require_readable(&third, "init after trunk edit")?;
     assert!(third.status.success());
-    assert_eq!(pin_events(&fs::read(root.join(JOURNAL_PATH))?)?, pins);
+    assert_eq!(pin_events(), pins);
     Ok(())
 }
 
@@ -281,10 +279,8 @@ fn a_removal_does_not_resume_an_earlier_reservation_of_the_session() -> TestResu
             .env_remove("CARGO_BERTH_BYPASS")
             .output()?;
         require_readable(&claimed, "claim a file for the session")?;
-        let journal = fs::read_to_string(root.join(JOURNAL_PATH))?;
-        journal_records(&journal)?
-            .iter()
-            .rfind(|event| event["op"] == "claim")
+        journal_events(root, "claim")
+            .last()
             .and_then(|event| event["reservation_id"].as_str())
             .map(str::to_owned)
             .ok_or_else(|| "the claim needs a record".into())
@@ -343,8 +339,7 @@ fn reader_answers_are_the_same_without_caller_data_in_derived_records() -> TestR
     let written = fs::read_to_string(root.join(JOURNAL_PATH))?;
     let mut with_caller_data = String::new();
     let mut without_caller_data = Vec::new();
-    for (index, line) in written.lines().enumerate() {
-        let mut record: Value = serde_json::from_str(line)?;
+    for (index, mut record) in read_journal(root).into_iter().enumerate() {
         // The two frozen records come from an older program.
         if index >= JOURNAL.lines().count() {
             let operation = record["op"]
@@ -489,8 +484,7 @@ fn journal_records(journal: &str) -> TestResult<Vec<Value>> {
 fn append_operations(root: &Path, operations: &[Value]) -> TestResult {
     let path = root.join(JOURNAL_PATH);
     let mut journal = fs::read_to_string(&path)?;
-    let previous: Value =
-        serde_json::from_str(journal.lines().last().ok_or("fixture needs a record")?)?;
+    let previous = last_journal_event(root);
     let mut generation = previous["projection_generation"]
         .as_u64()
         .ok_or("fixture needs a projection generation")?;

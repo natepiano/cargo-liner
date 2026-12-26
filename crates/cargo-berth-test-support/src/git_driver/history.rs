@@ -7,7 +7,29 @@ use tempfile::tempdir;
 
 use super::GitDriver;
 
+/// A sequence editor command that writes the lines of the rebase list in the opposite order.
+const REVERSE_REBASE_LIST: &str =
+    r#"reverse() { sed '1!G;h;$!d' "$1" > "$1.new" && mv "$1.new" "$1"; }; reverse"#;
+
 impl GitDriver {
+    /// Rebase the branch of `checkout` onto `base` with its commits in the opposite order.
+    ///
+    /// # Panics
+    /// Panics when the rebase fails.
+    pub fn rebase_in_reverse_order(self, checkout: &Path, base: &str) {
+        let rebase = self.output_with_environment(
+            checkout,
+            &["rebase", "--quiet", "-i", base],
+            "GIT_SEQUENCE_EDITOR",
+            REVERSE_REBASE_LIST,
+        );
+        assert!(
+            rebase.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rebase.stderr)
+        );
+    }
+
     /// Commit the library source on the selected base and return its tip.
     ///
     /// # Panics

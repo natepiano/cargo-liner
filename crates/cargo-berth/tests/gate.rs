@@ -13,6 +13,7 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::PENDING_PREFIX;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
@@ -273,8 +274,6 @@ const HOOK_CONTEXT_PATH: &str = ".git/hooks/cargo-berth-hook-context";
 const GATE_TARGETS_PATH: &str = ".git/cargo-berth/gate-targets";
 
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-
-const PENDING_BYPASS_PREFIX: &str = "cargo-berth-pending-bypass-";
 
 /// Attribution and merge observations remain fixed for these two holder checkouts, including
 /// the acting HEAD read and the merge-tree and diff that narrow the foreign holder to work HEAD
@@ -892,12 +891,10 @@ fn assert_prepared_gate_requires_the_settled_predecessor_witness() {
     let denial = String::from_utf8_lossy(&first.stderr);
     assert!(denial.contains(&holder_id), "{denial}");
     assert!(denial.contains(&blocked_id), "{denial}");
-    let journal = journal_text(root);
     assert!(
-        journal.lines().any(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("event should decode");
-            event["op"] == "release" && event["reservation_id"] == holder_id
-        }),
+        journal_events(root, "release")
+            .iter()
+            .any(|event| event["reservation_id"] == holder_id),
         "actual-trunk settlement must commit even when the proposal is denied"
     );
     let board = run_berth(root, &["board", "--json"]);
@@ -1022,16 +1019,12 @@ fn pending_bypass_count(repository_root: &Path) -> usize {
         .expect("common git directory should read")
         .filter_map(Result::ok)
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with(PENDING_BYPASS_PREFIX))
+        .filter(|name| name.starts_with(PENDING_PREFIX))
         .count()
 }
 
 fn environment_bypass_record_count(repository_root: &Path) -> usize {
-    journal_text(repository_root)
-        .lines()
-        .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-        .filter(|record| record["op"] == "bypass")
-        .count()
+    journal_events(repository_root, "bypass").len()
 }
 
 fn pending_bypass_marker(repository_root: &Path) -> serde_json::Value {
@@ -1041,7 +1034,7 @@ fn pending_bypass_marker(repository_root: &Path) -> serde_json::Value {
         .map(|entry| entry.path())
         .find(|path| {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_BYPASS_PREFIX))
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .expect("pending bypass marker should exist");
     let marker = fs::read(marker_path).expect("pending bypass marker should read");
@@ -5428,7 +5421,7 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
     let repository = initialized_repository();
     let common_git_directory = repository.path().join(".git");
     fs::write(
-        common_git_directory.join("cargo-berth-pending-bypass-edit-test.json"),
+        common_git_directory.join(format!("{PENDING_PREFIX}edit-test.json")),
         concat!(
             r#"{"action":"editing","cause":{"kind":"environment_override","#,
             r#""bypassed_merge":"edit-hook-1"},"occurrence_time":{"status":"unavailable"}}"#,
@@ -5437,7 +5430,7 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
     )
     .expect("editing marker should write");
     fs::write(
-        common_git_directory.join("cargo-berth-pending-bypass-git-test.json"),
+        common_git_directory.join(format!("{PENDING_PREFIX}git-test.json")),
         concat!(
             r#"{"cause":{"kind":"environment_override","bypassed_merge":"git-process-1"},"#,
             r#""occurrence_time":{"status":"unavailable"}}"#,
@@ -5454,10 +5447,8 @@ fn pending_markers_import_the_action_they_name_and_default_to_integration() {
         String::from_utf8_lossy(&board.stderr)
     );
 
-    let mut actions: Vec<String> = journal_text(repository.path())
-        .lines()
-        .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-        .filter(|record| record["op"] == "bypass")
+    let mut actions: Vec<String> = journal_events(repository.path(), "bypass")
+        .into_iter()
         .map(|record| {
             assert_eq!(record["cause"]["kind"], "environment_override");
             record["action"]
@@ -5520,10 +5511,7 @@ fn an_unconfigured_worktree_bypasses_without_writing_shared_audit_state() {
         String::from_utf8_lossy(&bypassed.stderr)
     );
     assert!(
-        !journal_text(repository.path())
-            .lines()
-            .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-            .any(|record| record["op"] == "bypass"),
+        journal_events(repository.path(), "bypass").is_empty(),
         "an unenrolled worktree must not append a bypass record"
     );
     assert_eq!(pending_bypass_count(repository.path()), 0);
@@ -5555,10 +5543,7 @@ fn a_bypass_the_binary_cannot_record_still_leaves_a_marker() {
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
     assert_eq!(pending_bypass_count(repository.path()), 1);
     assert!(
-        !journal_text(repository.path())
-            .lines()
-            .filter_map(|record| serde_json::from_str::<serde_json::Value>(record).ok())
-            .any(|record| record["op"] == "bypass"),
+        journal_events(repository.path(), "bypass").is_empty(),
         "a bypass the binary never recorded must not appear in the journal"
     );
 }
@@ -6570,10 +6555,8 @@ fn forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_
     );
     assert!(repeated.status.success());
     assert_checkpoint_permit_audit(root, &fixture.blocked_id);
-    let journal = journal_text(root);
     assert!(
-        journal.lines().skip(before).all(|line| {
-            let event: serde_json::Value = serde_json::from_str(line).expect("event should decode");
+        read_journal(root).iter().skip(before).all(|event| {
             event["op"] != "release" || event["reservation_id"] != fixture.blocked_id
         }),
         "the committed hook must leave the checkpoint outstanding"
@@ -6713,17 +6696,15 @@ fn assert_prepared_witness_case(witness_location: WitnessLocation) {
         git_stdout(repository.path(), &["rev-parse", "main"]),
         actual
     );
-    let journal = journal_text(repository.path());
-    let operations = journal
-        .lines()
+    let operations = read_journal(repository.path())
+        .into_iter()
         .skip(before)
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
         .collect::<Vec<_>>();
     let settlements = operations
         .iter()
         .filter(|event| event["op"] == "release" && event["reservation_id"] == id)
         .collect::<Vec<_>>();
-    assert_eq!(settlements.len(), expected_settlements, "{journal}");
+    assert_eq!(settlements.len(), expected_settlements, "{operations:?}");
     if matches!(witness_location, WitnessLocation::Actual) {
         assert_eq!(
             settlements[0]["disposition"]["kind"],
