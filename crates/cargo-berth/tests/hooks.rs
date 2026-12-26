@@ -9,7 +9,9 @@ mod prepared_lock_tests;
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::reservation_row;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
@@ -10803,6 +10805,162 @@ fn a_bash_call_states_an_incursion_when_only_the_board_has_a_fault() -> TestResu
             ))),
         "{board:?}"
     );
+    Ok(())
+}
+
+fn claim_peer_file(repository: &TempDir, holder: &Path) -> TestResult<String> {
+    add_named_worktree(repository, "peer", holder)?;
+    dirty_source(holder, "incoming.rs")?;
+    claim_path(holder, "incoming.rs", HOLDER_SESSION)
+}
+
+#[test]
+fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let own = claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    fs::write(root.join(".git/worktrees/peer/HEAD"), [])?;
+    dirty_source(root, "seed.rs")?;
+
+    let hook = run_post_tool_use(root, &payload)?;
+    require_success(&hook, "check the reader after the edit")?;
+    assert_stop_causes(&hook, &[])?;
+    let drift =
+        run_berth_with_session(root, &["drift", "--reservation", &own, "--json"], "reader")?;
+    require_success(&drift, "read drift with an empty peer HEAD")?;
+    let notice = retained_merge_protection_line(&json_output(&drift)?, &id)?;
+    let path = holder.canonicalize()?;
+    assert!(
+        notice.contains(&format!(
+            "holder worktree {} is unavailable",
+            path.display()
+        )),
+        "{notice}"
+    );
+
+    let board = run_berth(root, &["board", "--json"])?;
+    require_success(&board, "read the holder state")?;
+    let board = json_output(&board)?;
+    let peer = reservation_row(&board, &id);
+    assert_eq!(peer["holder"]["liveness"], "live", "{peer}");
+    assert_eq!(peer["lifecycle"]["stage"], "active", "{peer}");
+
+    let claim = run_berth_with_session(root, &["claim", "file:incoming.rs", "--json"], "reader")?;
+    let refusal = json_output(&claim)?;
+    assert_eq!(claim.status.code(), Some(1), "{refusal}");
+    assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+    assert_eq!(refusal["blocked_by"], serde_json::json!([id]), "{refusal}");
+    Ok(())
+}
+
+fn peer_reservation(root: &Path, id: &str) -> TestResult<Value> {
+    let board = run_berth(root, &["board", "--reservation", id, "--json"])?;
+    require_success(&board, "read the peer reservation")?;
+    let board = json_output(&board)?;
+    let reservation = &board["payload"]["data"];
+    assert_eq!(reservation["lifecycle"]["status"], "active", "{board}");
+    Ok(reservation.clone())
+}
+
+#[test]
+fn first_release_checks_reserved_paths_when_the_peer_head_is_empty() -> TestResult {
+    for paths in [&["own.rs"][..], &["own.rs", "incoming.rs"]] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let directory = TempDir::new()?;
+        let holder = directory.path().join("peer");
+        let foreign = claim_peer_file(&repository, &holder)?;
+        let other = directory.path().join("other");
+        add_named_worktree(&repository, "other", &other)?;
+        let id = claim_path(&other, "own.rs", "reader")?;
+        for path in paths {
+            dirty_source(&other, path)?;
+        }
+        GIT.run_without_hooks(&other, ["add", "-A"]);
+        GIT.run_without_hooks(&other, ["commit", "--quiet", "-m", "record the work"]);
+        fs::write(root.join(".git/worktrees/peer/HEAD"), [])?;
+        // Record the live holder's unavailable HEAD before we measure the effect of release.
+        peer_reservation(root, &foreign)?;
+        let journal = root.join(JOURNAL_PATH);
+        let before = fs::read(&journal)?;
+        let release = run_berth_with_session(&other, &["release", &id, "--json"], "reader")?;
+        let response = json_output(&release)?;
+        if paths.contains(&"incoming.rs") {
+            assert_eq!(
+                release.status.code(),
+                Some(USAGE_ERROR_EXIT_CODE),
+                "{response}"
+            );
+            assert_eq!(response["status"], "invalid_input", "{response}");
+            let message = required_string(&response, "/message", "checkpoint refusal")?;
+            assert!(
+                message.contains(&format!(
+                    "(holder of reservation {foreign}) for reservation {id}: the worktree registry has no resolved HEAD"
+                )),
+                "{message}"
+            );
+            assert!(message.contains(r#"changes "incoming.rs"."#), "{message}");
+            assert_eq!(fs::read(journal)?, before);
+        } else {
+            assert_reservation_open(&release);
+            assert_eq!(response["payload"]["data"]["status"], "checkpointed");
+            peer_reservation(root, &foreign)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn release_with_an_empty_head_refuses_and_preserves_the_reservation() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let before = peer_reservation(root, &id)?;
+    let head = root.join(".git/worktrees/peer/HEAD");
+    let saved = fs::read(&head)?;
+    fs::write(&head, [])?;
+    let release = run_berth_with_session(&holder, &["release", &id, "--json"], HOLDER_SESSION)?;
+    fs::write(head, saved)?;
+
+    let refusal = json_output(&release)?;
+    assert_eq!(release.status.code(), Some(4), "{refusal}");
+    assert_eq!(refusal["status"], "ledger_unreadable", "{refusal}");
+    assert!(
+        required_string(&refusal, "/message", "release refusal")?.contains("HEAD"),
+        "{refusal}"
+    );
+    assert_eq!(peer_reservation(root, &id)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_check_during_a_registration_rename_preserves_the_peer_reservation() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let before = peer_reservation(root, &id)?;
+    let registrations = root.join(".git/worktrees");
+    let peer = registrations.join("peer");
+    let removing = registrations.join(".removing-123-0123456789abcdef");
+    fs::rename(&peer, &removing)?;
+    let check = run_berth_with_session(root, &["check", "file:seed.rs", "--json"], "reader")?;
+    let overlap = run_berth_with_session(root, &["check", "file:incoming.rs", "--json"], "reader")?;
+    fs::rename(removing, peer)?;
+
+    require_success(&check, "check an unrelated path during the rename")?;
+    let refusal = json_output(&overlap)?;
+    assert_eq!(overlap.status.code(), Some(1), "{refusal}");
+    assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+    assert_eq!(refusal["blocked_by"], serde_json::json!([id]), "{refusal}");
+    assert_eq!(peer_reservation(root, &id)?, before);
     Ok(())
 }
 
