@@ -5,19 +5,19 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
 use support::output_with_input;
+use support::test_process::private_directory;
 
 #[test]
 fn finding_withdrawal_matches_python_and_keeps_builds() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-finding-withdrawal-");
+    let directory = private_directory("cargo-style-finding-withdrawal-");
     let root = directory.path();
     let oracle = python_reply(root)?;
     let database = root.join("ledger.sqlite");
@@ -39,7 +39,7 @@ fn finding_withdrawal_matches_python_and_keeps_builds() -> TestResult<()> {
 fn finding_withdrawal(root: &Path) -> TestResult<Value> {
     json_reply(
         &output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            Command::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
                 .args(["finding", "--withdraw", "--repo"])
                 .arg(root.join("repo"))
@@ -53,7 +53,7 @@ fn finding_withdrawal(root: &Path) -> TestResult<Value> {
 
 #[test]
 fn held_judgment_withdraws_no_older_finding() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-held-judgment-");
+    let directory = private_directory("cargo-style-held-judgment-");
     let root = directory.path();
     let _ = python_reply(root)?;
     let db = Connection::open(root.join("ledger.sqlite"))?;
@@ -127,7 +127,7 @@ fn json_reply(output: &Output, reader: &str) -> TestResult<Value> {
 fn withdrawal(root: &Path) -> TestResult<Value> {
     json_reply(
         &output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+            Command::new(env!("CARGO_BIN_EXE_cargo-style"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
                 .args(["ticket", "checkpoint", "--repo"])
                 .arg(root.join("repo"))
@@ -141,7 +141,7 @@ fn withdrawal(root: &Path) -> TestResult<Value> {
 
 #[test]
 fn withdrawal_cancels_stale_tickets_and_preserves_fresh_judgments() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-generation-");
+    let directory = private_directory("cargo-style-generation-");
     let root = directory.path();
     let oracle = python_reply(root)?;
     let db = Connection::open(root.join("ledger.sqlite"))?;

@@ -6,10 +6,9 @@ use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
@@ -29,6 +28,8 @@ use ledger_revision::observed_revision;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process;
+use support::parity::test_process::private_directory;
 
 const LEDGER_FILENAME: &str = "ledger #1.sqlite";
 
@@ -53,7 +54,7 @@ struct AnchorFixture {
 
 impl AnchorFixture {
     fn new() -> TestResult<Self> {
-        let directory = fixture_tempdir("cargo-style-finding-");
+        let directory = private_directory("cargo-style-finding-");
         let root = directory.path();
         let repository = root.join("repo");
         std::fs::create_dir(&repository)?;
@@ -80,9 +81,9 @@ impl AnchorFixture {
 
     fn ledger(&self, filename: &str) -> PathBuf { self.directory.path().join(filename) }
 
-    fn finding_command(&self, ledger: &Path, ids: &[&str]) -> FixtureCommand {
+    fn finding_command(&self, ledger: &Path, ids: &[&str]) -> Command {
         let root = self.directory.path();
-        let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
             .env("HOME", root.join("home"))
             .env_remove("CONF_DIR")
@@ -98,13 +99,12 @@ impl AnchorFixture {
         command
     }
 
-    fn run(&self, mut command: FixtureCommand, input: &[u8]) -> TestResult<Output> {
-        Ok(support::parity::process::start(
+    fn run(&self, mut command: Command) -> TestResult<Output> {
+        Ok(test_process::output(
             command
                 .env("HOME", self.ledger("home"))
                 .env_remove(support::parity::STATE_DIRECTORY),
-        )?
-        .output_with_input(input)?)
+        )?)
     }
 
     fn assert_reply(&self, filename: &str, ledger_revision: &Value) -> TestResult<()> {
@@ -246,7 +246,7 @@ fn assert_wal_ledger_directories(fixture: &AnchorFixture) -> TestResult<()> {
     );
     assert!(before.contains_key(&OsString::from("wal.sqlite-wal")));
     let command = fixture.finding_command(&orphan.join("wal.sqlite"), &[case.id()?]);
-    let reply = case.assert_answer(&fixture.run(command, &[])?)?;
+    let reply = case.assert_answer(&fixture.run(command)?)?;
     assert_eq!(
         reply["observed"]["ledger_revision"],
         json!({"revision":fixture.oracle.revision})
@@ -257,7 +257,7 @@ fn assert_wal_ledger_directories(fixture: &AnchorFixture) -> TestResult<()> {
     let before = directory_bytes(&closed)?;
     assert_eq!(before.len(), 1, "the fixture must start without sidecars");
     let command = fixture.finding_command(&closed.join("wal.sqlite"), &[case.id()?]);
-    let _ = case.assert_answer(&fixture.run(command, &[])?)?;
+    let _ = case.assert_answer(&fixture.run(command)?)?;
     assert_directory_bytes(&closed, &before)
 }
 
@@ -297,7 +297,7 @@ fn assert_finding_leaves_store_unchanged(fixture: &AnchorFixture) -> TestResult<
             .env("PATH", &search_path)
             .env("ANCHOR_GIT_PATH", &path)
             .env("ANCHOR_CAT_FILE", &marker);
-        fixture.run(command, &[])
+        fixture.run(command)
     };
     let cold = read()?;
     let _ = case.assert_answer(&cold)?;
@@ -345,7 +345,7 @@ fn only_wal_copies_require_build_settings() -> TestResult<()> {
     let missing = fixture.ledger("missing-config");
     let mut quiet = fixture.finding_command(&fixture.ledger("wal/wal.sqlite"), &[case.id()?]);
     quiet.env("CONF_DIR", &missing);
-    let _ = case.assert_answer(&fixture.run(quiet, &[])?)?;
+    let _ = case.assert_answer(&fixture.run(quiet)?)?;
 
     let mut command = fixture.finding_command(&fixture.ledger("orphan/wal.sqlite"), &[case.id()?]);
     command.env("CONF_DIR", &missing);

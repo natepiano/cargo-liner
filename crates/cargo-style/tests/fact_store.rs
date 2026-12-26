@@ -2,30 +2,35 @@
 
 #[path = "../src/cache_constants.rs"]
 mod cache_constants;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
 #[path = "support/git_command.rs"]
 mod git_command;
-#[path = "support/process.rs"]
-mod process;
 #[path = "../src/state_directory.rs"]
 mod state_directory;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
+#[path = "support/test_result.rs"]
+mod test_result;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 use std::slice;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use git_command::git_input;
-use process::TestResult;
-use process::start;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 use state_directory::STATE_DIRECTORY;
 use tempfile::TempDir;
+use test_process::TestProcess;
+use test_process::private_directory;
+use test_result::TestResult;
 
 const REPOSITORY_NAME: &str = "repository";
 const ALL_FACTS: [&str; 6] = [
@@ -44,7 +49,7 @@ struct RepositoryFixture {
 
 impl RepositoryFixture {
     fn new() -> TestResult<Self> {
-        let directory = fixture_tempdir("cargo-style-cache-");
+        let directory = private_directory("cargo-style-cache-");
         let fixture = Self { directory };
         let repository = fixture.repository();
         std::fs::create_dir(&repository)?;
@@ -100,8 +105,8 @@ impl RepositoryFixture {
     }
 }
 
-fn reader(state: &Path) -> FixtureCommand {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+fn reader(state: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env(STATE_DIRECTORY, state)
         .env_remove(PARSE_COUNT_ENV)
@@ -121,8 +126,8 @@ fn assert_success(output: &Output) {
     );
 }
 
-fn answer(command: &mut FixtureCommand, request: &Value) -> TestResult<Output> {
-    let output = start(command)?.output_with_input(&serde_json::to_vec(request)?)?;
+fn answer(command: &mut Command, request: &Value) -> TestResult<Output> {
+    let output = TestProcess::start(command)?.output_with_input(&serde_json::to_vec(request)?)?;
     assert_success(&output);
     Ok(output)
 }
@@ -157,7 +162,7 @@ fn coverage_ledger(path: &Path, commit: &str) -> TestResult<()> {
 
 fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Vec<u8>> {
     let root = fixture.directory.path();
-    let output = start(
+    let output = test_process::output(
         reader(state)
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
             .env("XDG_CONFIG_HOME", root.join("config"))
@@ -168,8 +173,7 @@ fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Vec<u
             .arg(root.join("ledger.sqlite"))
             .arg("--rules")
             .arg(root.join("rules.json")),
-    )?
-    .wait_with_output()?;
+    )?;
     assert_success(&output);
     Ok(output.stdout)
 }
@@ -381,8 +385,8 @@ fn a_facts_request_propagates_a_pack_index_error() -> TestResult<()> {
     std::fs::remove_file(&index)?;
     std::fs::write(index, b"invalid pack index")?;
 
-    let output =
-        start(&mut reader(&fixture.state()))?.output_with_input(&serde_json::to_vec(&request)?)?;
+    let output = TestProcess::start(&mut reader(&fixture.state()))?
+        .output_with_input(&serde_json::to_vec(&request)?)?;
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{diagnostic}");
     assert_eq!(output.stdout.as_slice(), b"");

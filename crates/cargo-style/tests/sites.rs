@@ -6,12 +6,11 @@ mod cache_constants;
 mod search;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::params;
 use serde::Deserialize;
@@ -23,7 +22,8 @@ mod support;
 
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::process;
+use support::test_process::TestProcess;
+use support::test_process::private_directory;
 
 const RIPGREP_CONFIG: &str = "RIPGREP_CONFIG_PATH";
 
@@ -71,7 +71,7 @@ impl SitesCase {
     fn run(&self, root: &Path, state: &Path) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
-        let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
         command
             .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
@@ -101,7 +101,7 @@ impl SitesCase {
                 command.env(RIPGREP_CONFIG, root.join("rg.conf"));
             },
         }
-        let output = process::start(&mut command)?.output_with_input(b"")?;
+        let output = TestProcess::start(&mut command)?.output_with_input(b"")?;
         assert_eq!(
             std::fs::read(ledger)?,
             before,
@@ -199,7 +199,7 @@ fn regex_sites_match_the_python_ledger_for_failures() -> TestResult<()> {
 }
 
 fn check_group(group: SitesGroup) -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-sites-");
+    let directory = private_directory("cargo-style-sites-");
     let root = directory.path();
     let state = root.join("state");
     let mut cases = oracle_cases(root)?;
@@ -311,7 +311,7 @@ fn set_memberships(database: &Path, membership: &str) -> TestResult<()> {
 
 fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResult<Output> {
     let database = root.join(&case.ledger);
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
@@ -325,12 +325,12 @@ fn candidate_output(root: &Path, case: &SitesCase, decision: &Value) -> TestResu
         .arg("--ledger")
         .arg(database);
     let request = json!({"operation":"candidates","decision":decision});
-    Ok(process::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
+    Ok(TestProcess::start(&mut command)?.output_with_input(&serde_json::to_vec(&request)?)?)
 }
 
 #[test]
 fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()> {
-    let directory = fixture_tempdir("candidate-mismatch-");
+    let directory = private_directory("candidate-mismatch-");
     let root = directory.path();
     let cases = oracle_cases(root)?;
     let (case, tip) = cases
@@ -379,7 +379,7 @@ fn candidate_decisions_reject_unavailable_and_changed_inputs() -> TestResult<()>
 
 #[test]
 fn candidate_decisions_match_the_python_listing() -> TestResult<()> {
-    let directory = fixture_tempdir("candidate-sites-");
+    let directory = private_directory("candidate-sites-");
     let root = directory.path();
     let cases = oracle_cases(root)?;
     let (case, value) = cases
