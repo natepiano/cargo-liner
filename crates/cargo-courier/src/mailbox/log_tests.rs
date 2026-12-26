@@ -24,6 +24,7 @@ use super::delivery_tests::ScriptedTransport;
 use super::delivery_tests::WriterState;
 use super::fixture;
 use super::fixture::Fixture;
+use super::fixture::FlushMode;
 use super::fixture::STARTS;
 use super::lock::LockedFile;
 use super::log;
@@ -213,6 +214,38 @@ fn a_busy_log_changes_no_result() {
     assert_eq!(log_text(fixture.state_root()), log);
 }
 
+fn event(scene: &Scene) -> LogEvent {
+    LogEvent {
+        at:      delivery_tests::arrival(),
+        command: LogCommand::Cleanup,
+        mailbox: scene.mailbox.id.clone(),
+        subject: LogSubject::Mailbox,
+        outcome: LogOutcome::Finished,
+    }
+}
+
+#[test]
+fn the_first_line_of_the_log_flushes_the_name_of_a_new_state_root() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let event = event(&scene);
+    let parent = fixture.state_root();
+    let state_root = parent.join("absent");
+    let append = || {
+        fixture::with_flushes(FlushMode::Counted, || {
+            log::append(&state_root, &event, &scene.settings);
+        })
+    };
+    let ((), flushes) = append();
+    assert_eq!(
+        (flushes, fixture::flushed()),
+        (1, vec![fixture::file_id(parent)])
+    );
+    let ((), flushes) = append();
+    assert_eq!(flushes, 0);
+    assert_eq!(log_lines(&state_root).len(), 2);
+}
+
 #[test]
 fn the_log_keeps_the_last_files_inside_their_size() {
     let fixture = Fixture::new();
@@ -221,13 +254,7 @@ fn the_log_keeps_the_last_files_inside_their_size() {
     let files = settings.log.files;
     let file_bytes = usize::try_from(settings.log.file_bytes).unwrap();
     let state_root = fixture.state_root();
-    let event = LogEvent {
-        at:      delivery_tests::arrival(),
-        command: LogCommand::Cleanup,
-        mailbox: scene.mailbox.id.clone(),
-        subject: LogSubject::Mailbox,
-        outcome: LogOutcome::Finished,
-    };
+    let event = event(&scene);
     log::append(state_root, &event, settings);
     let line = log_text(state_root);
     // Each round starts with a full file that has the number of the round.

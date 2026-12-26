@@ -1357,9 +1357,9 @@ fn an_alert_has_only_the_flushes_that_keep_it() {
     let machine = Machine::new();
     let settings = machine.mailbox().settings;
     let alerts = machine.failure_alerts(&settings, delivery_tests::arrival());
-    // The first alert also creates the mailbox of the owner, with four parents of its folders and
+    // The first alert also creates the mailbox of the owner, with five parents of its folders and
     // the content and the name of two files.
-    let creation = 4 + 2 * 2;
+    let creation = 5 + 2 * 2;
     // The content and the name of the schedule with the reservation, of the message, of the index
     // and of the last schedule.
     let store = 4 * 2;

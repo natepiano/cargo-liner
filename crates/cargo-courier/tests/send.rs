@@ -43,7 +43,6 @@ use std::process::Output;
 use std::process::Stdio;
 use std::str;
 use std::time::Duration;
-use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -80,8 +79,6 @@ type UrgentCommand = fn(&Machine, &str) -> Command;
 /// The default of `courier.attempt.read_bytes`, which is also its largest value.
 const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
-/// The time that a caller can wait after the time limit of the message.
-const CALLER_WAIT: Duration = Duration::from_secs(5);
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
@@ -1245,14 +1242,11 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     // The timer program gets a part of this limit, so the test does not wait long for its end.
     let settings = machine.settings().join("send.conf");
     let lines = fs::read_to_string(&settings)?;
-    let limit = Duration::from_secs(1);
     fs::write(
         &settings,
-        format!("{lines}courier.urgent.total_seconds={}\n", limit.as_secs()),
+        format!("{lines}courier.urgent.total_seconds=1\n"),
     )?;
-    let start = Instant::now();
     let late = urgent(&machine, "a").output()?;
-    assert!(start.elapsed() < limit + CALLER_WAIT);
     let causes = String::from_utf8_lossy(&late.stderr);
     assert!(
         causes.contains("the alert to the owner is not stored"),

@@ -410,9 +410,9 @@ fn a_newer_layout_can_have_another_shape() {
 
 #[test]
 fn a_creation_that_starts_again_flushes_the_folders_that_exist() {
-    // The folders have four parents: the state root, the folder of all mailboxes, the mailbox and
-    // `receipts`.
-    let parents = 4;
+    // The folders have five parents: the parent of the state root, the state root, the folder of
+    // all mailboxes, the mailbox and `receipts`.
+    let parents = 5;
     // Each of the two files has a flush of its content and one of its name.
     let files = 2 * 2;
 
@@ -452,8 +452,10 @@ fn a_creation_that_starts_again_flushes_the_folders_that_exist() {
         });
         again.unwrap();
         assert_eq!(flushes, parents + files, "after flush {stop}");
+        let state = root.parent().unwrap();
         let folders = [
-            root.parent().unwrap(),
+            state.parent().unwrap(),
+            state,
             &root,
             &folder,
             &folder.join(RECEIPTS_FOLDER),

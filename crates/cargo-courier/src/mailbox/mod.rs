@@ -378,10 +378,11 @@ impl Mailbox {
             durable::create_unflushed_folder_below(&self.folder, &self.folder.join(folder))?;
         }
         // The name of a folder can be not durable before this point, also when an interrupted call
-        // left the folder. So each call flushes each parent one time before the index and the
-        // schedule: the state root, the folder of all mailboxes, this folder and the folder of the
-        // receipts.
-        for folder in self.folder.ancestors().take(2) {
+        // left the folder. Another command can also have stopped between the creation of the state
+        // root and the flush of its name. So each call flushes each parent one time before the
+        // index and the schedule: the parent of the state root, the state root, the folder of all
+        // mailboxes, this folder and the folder of the receipts.
+        for folder in self.folder.ancestors().take(3) {
             durable::flush_parent(folder)?;
         }
         for folder in [PENDING_FOLDER, ROUTINE_RECEIPTS_FOLDER] {
