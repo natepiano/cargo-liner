@@ -240,4 +240,18 @@ mod tests {
         assert!(matches!(lines.line(3), SiteLine::Text("γ")));
         assert!(matches!(lines.line(4), SiteLine::Unavailable));
     }
+
+    #[test]
+    fn rare_python_line_endings_end_a_line_in_the_count() {
+        for (text, first) in [
+            ("a\u{1d}b", "a\u{1d}"),
+            ("a\u{1e}b", "a\u{1e}"),
+            ("a\u{85}b", "a\u{85}"),
+            ("a\u{2029}b", "a\u{2029}"),
+        ] {
+            let lines = SourceLines::from(text.to_owned());
+            assert_eq!(lines.count(), 2, "{text:?}");
+            assert_eq!(lines.lines().collect::<Vec<_>>(), [first, "b"], "{text:?}");
+        }
+    }
 }

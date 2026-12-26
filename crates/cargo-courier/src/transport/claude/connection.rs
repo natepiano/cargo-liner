@@ -2,18 +2,16 @@
 
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Read;
-use std::io::Result as IoResult;
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
-use super::constants::REPLY_BYTES;
+use super::constants::CLOSE_BYTES;
 use super::constants::WRITE_BYTES;
 use super::frame::Frame;
 use super::live_session::LiveSession;
 use crate::bounded;
-use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::process;
 use crate::process::ProcessError;
@@ -42,8 +40,15 @@ impl VerifiedConnection {
         Ok(Self { stream })
     }
 
-    /// Writes the request, ends the input of the process and reads its `Reply`.
-    pub(super) fn write_once(self, frame: &Frame, budget: &mut Budget) -> WriteResult {
+    /// Writes the request, ends the input of the process and waits for the close of its side. The
+    /// wait ends after `close_wait`, or at `Budget::deadline` when that is sooner. It never changes
+    /// the result.
+    pub(super) fn write_once(
+        self,
+        frame: &Frame,
+        close_wait: Duration,
+        budget: &mut Budget,
+    ) -> WriteResult {
         let mut stream = TimedStream::new(&self.stream, budget.deadline);
         let mut rest = frame.bytes();
         while !rest.is_empty() {
@@ -59,12 +64,17 @@ impl VerifiedConnection {
                 Err(error) => return WriteResult::Partial(error),
             }
         }
-        let reply = self
-            .stream
-            .shutdown(Shutdown::Write)
-            .map_err(ReadError::Io)
-            .and_then(|()| bounded::read_capped(Reply::new(stream), REPLY_BYTES, budget));
-        WriteResult::Complete { reply }
+        self.wait_for_close(close_wait, budget);
+        WriteResult::Complete
+    }
+
+    /// Ends the input of the process, and waits until the process closes its side or sends more
+    /// than `CLOSE_BYTES`. The bytes have no meaning.
+    fn wait_for_close(&self, limit: Duration, budget: &mut Budget) {
+        if self.stream.shutdown(Shutdown::Write).is_ok() {
+            let stream = TimedStream::new(&self.stream, budget.deadline.within(limit));
+            let _ = bounded::read_capped(stream, CLOSE_BYTES, budget);
+        }
     }
 }
 
@@ -83,48 +93,13 @@ pub(super) enum ConnectionError {
 /// What is known about the bytes of a `Frame` after `VerifiedConnection::write_once`.
 #[derive(Debug)]
 pub(super) enum WriteResult {
-    /// The socket took each byte. A reply that is absent or not readable does not change that.
-    Complete { reply: Result<Vec<u8>, ReadError> },
+    /// The socket took each byte. It also takes them for a process that does not read, so this does
+    /// not prove an arrival.
+    Complete,
     /// Proof that no byte left this process.
     NothingWritten(Error),
     /// The socket took some of the bytes, so the write is possible.
     Partial(Error),
-}
-
-/// Whether the last byte that arrived ends the reply.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReplyEnd {
-    Pending,
-    Arrived,
-}
-
-/// The reply of the Claude process. It ends with its line end or with the stream, because the
-/// process can keep its side open after the reply.
-struct Reply<'stream> {
-    stream: TimedStream<'stream>,
-    end:    ReplyEnd,
-}
-
-impl<'stream> Reply<'stream> {
-    const fn new(stream: TimedStream<'stream>) -> Self {
-        Self {
-            stream,
-            end: ReplyEnd::Pending,
-        }
-    }
-}
-
-impl Read for Reply<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
-        if self.end == ReplyEnd::Arrived {
-            return Ok(0);
-        }
-        let count = self.stream.read(buffer)?;
-        if buffer[..count].ends_with(b"\n") {
-            self.end = ReplyEnd::Arrived;
-        }
-        Ok(count)
-    }
 }
 
 fn require_same_process(session: &LiveSession, budget: &mut Budget) -> Result<(), ConnectionError> {
@@ -153,10 +128,9 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::CLOSE_BYTES;
     use super::ConnectionError;
     use super::LiveSession;
-    use super::REPLY_BYTES;
-    use super::ReadError;
     use super::VerifiedConnection;
     use super::WRITE_BYTES;
     use super::WriteResult;
@@ -170,8 +144,8 @@ mod tests {
     /// More than the buffer of a socket.
     const LARGE_BYTES: usize = 2 * 1_048_576;
     const LETTER: &str = "a";
-    const REPLY: &[u8] = b"accepted";
-    const REPLY_LINE: &[u8] = b"accepted\n";
+    /// Only a defect makes a test wait this long for the close of a connection.
+    const LONG_WAIT: Duration = Duration::from_secs(30);
     const SOCKET: &str = "a.sock";
     const TEXT: &str = "text";
 
@@ -226,32 +200,26 @@ mod tests {
             let claude = Peer::start(fixture.accept(), |mut peer| {
                 let mut bytes = Vec::new();
                 peer.read_to_end(&mut bytes).unwrap();
-                peer.write_all(REPLY).unwrap();
                 bytes
             });
-            let result = connection.write_once(&frame, &mut tests::ample());
-            assert!(
-                matches!(&result, WriteResult::Complete { reply: Ok(reply) } if reply == REPLY),
-                "{result:?}"
-            );
+            let result = connection.write_once(&frame, LONG_WAIT, &mut tests::ample());
+            assert!(matches!(result, WriteResult::Complete), "{result:?}");
             assert_eq!(claude.join(), frame.bytes());
         }
         fixture.assert_no_connection();
     }
 
     #[test]
-    fn a_reply_ends_with_its_line_also_on_an_open_connection() {
+    fn a_complete_write_does_not_wait_for_the_recipient() {
         let fixture = Fixture::new();
         let frame = fixture::frame(TEXT);
         let connection = fixture.connect().unwrap();
-        // This end stays open until the end of the test.
-        let mut claude = fixture.accept();
-        claude.write_all(REPLY_LINE).unwrap();
-        let result = connection.write_once(&frame, &mut tests::ample());
-        assert!(
-            matches!(&result, WriteResult::Complete { reply: Ok(reply) } if reply == REPLY_LINE),
-            "{result:?}"
-        );
+        // This end stays open until the end of the test and sends nothing.
+        let claude = fixture.accept();
+        let mut budget = tests::ample();
+        let result = connection.write_once(&frame, Duration::ZERO, &mut budget);
+        assert!(matches!(result, WriteResult::Complete), "{result:?}");
+        assert!(budget.deadline.remaining().is_ok());
         assert_eq!(received(claude), frame.bytes());
     }
 
@@ -290,7 +258,7 @@ mod tests {
         let connection = fixture.connect().unwrap();
         drop(fixture.accept());
         assert!(matches!(
-            connection.write_once(&fixture::frame(TEXT), &mut tests::ample()),
+            connection.write_once(&fixture::frame(TEXT), LONG_WAIT, &mut tests::ample()),
             WriteResult::NothingWritten(_)
         ));
 
@@ -298,7 +266,7 @@ mod tests {
         let mut late = tests::ample();
         late.deadline = Deadline::after(Duration::ZERO);
         assert!(matches!(
-            connection.write_once(&fixture::frame(TEXT), &mut late),
+            connection.write_once(&fixture::frame(TEXT), LONG_WAIT, &mut late),
             WriteResult::NothingWritten(error) if error.kind() == ErrorKind::TimedOut
         ));
         assert_eq!(received(fixture.accept()), [] as [u8; 0]);
@@ -318,13 +286,17 @@ mod tests {
                 let mut peer = peer;
                 peer.read_exact(&mut byte).unwrap();
             });
-            connection.write_once(&frame, &mut tests::ample())
+            connection.write_once(&frame, LONG_WAIT, &mut tests::ample())
         });
+        // macOS gives `NotConnected` when the close comes during a write.
         assert!(
             matches!(
                 &result,
                 WriteResult::Partial(error)
-                    if matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
+                    )
             ),
             "{result:?}"
         );
@@ -332,23 +304,21 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_that_is_too_large_does_not_change_the_write() {
+    fn a_recipient_that_sends_bytes_does_not_change_the_write() {
         let fixture = Fixture::new();
         let frame = fixture::frame(TEXT);
-        let connection = fixture.connect().unwrap();
-        let claude = Peer::start(fixture.accept(), |mut peer| {
-            let mut bytes = Vec::new();
-            peer.read_to_end(&mut bytes).unwrap();
-            // The reader can close the connection before the end of the reply.
-            drop(peer.write_all(&vec![b'a'; REPLY_BYTES + 1]));
-            bytes
-        });
-        assert!(matches!(
-            connection.write_once(&frame, &mut tests::ample()),
-            WriteResult::Complete {
-                reply: Err(ReadError::TooLarge),
-            }
-        ));
-        assert_eq!(claude.join(), frame.bytes());
+        for count in [1, CLOSE_BYTES + 1] {
+            let connection = fixture.connect().unwrap();
+            let claude = Peer::start(fixture.accept(), move |mut peer| {
+                let mut bytes = Vec::new();
+                peer.read_to_end(&mut bytes).unwrap();
+                // The other end can close the connection before the last byte.
+                drop(peer.write_all(&vec![b'a'; count]));
+                bytes
+            });
+            let result = connection.write_once(&frame, LONG_WAIT, &mut tests::ample());
+            assert!(matches!(result, WriteResult::Complete), "{result:?}");
+            assert_eq!(claude.join(), frame.bytes());
+        }
     }
 }

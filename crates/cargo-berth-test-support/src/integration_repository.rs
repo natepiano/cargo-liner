@@ -731,6 +731,19 @@ impl IntegrationRepository {
         berth_output(self.executable, checkout, arguments)
     }
 
+    /// Order reservation `before` ahead of reservation `after`, from the main worktree.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `cargo-berth` cannot be started.
+    #[must_use]
+    pub fn sequence(&self, before: &str, after: &str, why: &str) -> Output {
+        self.run(
+            self.root(),
+            &["sequence", before, after, "--why", why, "--json"],
+        )
+    }
+
     /// The `board --json` envelope, read from the main worktree.
     ///
     /// # Panics
@@ -971,6 +984,18 @@ pub fn pending_markers(root: &Path) -> Vec<PathBuf> {
                 .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
         })
         .collect()
+}
+
+/// Make Git refuse each write of `reference` until the test removes the returned lock.
+///
+/// # Panics
+///
+/// Panics when the lock cannot be written.
+#[must_use]
+pub fn lock_reference(root: &Path, reference: &str) -> PathBuf {
+    let lock = format!(".git/{reference}.lock");
+    write_file(root, &lock, "");
+    root.join(lock)
 }
 
 /// Parse `output`'s standard output as JSON.

@@ -133,6 +133,8 @@ pub(crate) enum LedgerError {
     Io(FileOperationError),
     /// A Git reference update failed in this repository.
     Reference(ReferenceError),
+    /// Git refused the ref of a commit, so a command cannot end this reservation.
+    CommitRefRefused(ReservationId),
     /// Git could not remove the reference after a journal failure.
     KeptWorkCleanup {
         append:  Box<Self>,
@@ -194,7 +196,10 @@ pub(crate) fn current_directory() -> Result<PathBuf, LedgerError> {
 impl LedgerError {
     pub(crate) const fn recovery(&self) -> Option<&'static str> {
         match self {
-            Self::NotInitialized(_) | Self::Projection(ProjectionError::CacheAhead(_)) => Some(""),
+            // The maintenance notice of the same answer names the lock and the next step.
+            Self::NotInitialized(_)
+            | Self::CommitRefRefused(_)
+            | Self::Projection(ProjectionError::CacheAhead(_)) => Some(""),
             Self::Io(error) if error.path.is_none() => {
                 Some("Enter an accessible worktree. Run `git status`.")
             },
@@ -338,6 +343,10 @@ impl Display for LedgerError {
             ),
             Self::Reference(error) => error.fmt(f),
             Self::KeptWorkCleanup { append, cleanup } => write!(f, "{append}. {cleanup}"),
+            Self::CommitRefRefused(reservation_id) => write!(
+                f,
+                "Git refused the ref of a commit of reservation {reservation_id}, so this command did not change the reservation."
+            ),
             Self::SessionPublication(diagnostic) => f.write_str(diagnostic),
             Self::Config(error @ ConfigError::InvalidTrunk(_)) => error.fmt(f),
             Self::Config(error) => write!(f, "ledger configuration failed: {error}"),

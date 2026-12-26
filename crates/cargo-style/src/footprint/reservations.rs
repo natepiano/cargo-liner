@@ -4,11 +4,9 @@ use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
-use serde_json::Error as JsonError;
 
 use super::paths;
 use super::paths::OpenTicketReservations;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
@@ -89,13 +87,6 @@ impl TicketReservation {
         serde_json::from_str(plan)
             .map_err(|error| ledger_read::invalid_row("ticket_reservations", id, "plan", &error))
     }
-
-    /// Encode the same JSON that Python stores in `ticket_reservations.plan`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "The ticket writer will use the encoder.")
-    )]
-    pub(crate) fn encode(&self) -> Result<String, JsonError> { facts::spaced_python_json(self) }
 
     pub(crate) fn crate_overlaps<'a>(
         &'a self,

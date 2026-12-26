@@ -11,7 +11,16 @@ mod admission_tests;
 pub(crate) mod arming;
 mod capacity;
 mod claim;
+pub(crate) mod cleanup;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod cleanup_tests;
 mod constants;
+mod damaged;
+pub(crate) mod delay;
 pub(crate) mod delivery;
 #[cfg(test)]
 #[allow(
@@ -35,7 +44,21 @@ pub(crate) mod index;
     reason = "tests should panic on unexpected values"
 )]
 mod layout_tests;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod link_tests;
 pub(crate) mod lock;
+pub(crate) mod log;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod log_tests;
+pub(crate) mod notices;
 mod pending;
 mod prompt;
 mod receipts;
@@ -61,10 +84,18 @@ mod repeat;
     reason = "tests should panic on unexpected values"
 )]
 mod repeat_tests;
+mod reserve;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod reserve_tests;
 mod result;
 pub(crate) mod review;
 pub(crate) mod schedule;
 pub(crate) mod settlement;
+mod support;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -73,18 +104,27 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use admission::admit_with;
+pub(crate) use admission::check_time;
+pub(crate) use constants::DELAY_MINUTES;
+pub(crate) use constants::DELIVERY_FOLDER;
+pub(crate) use constants::MAILBOX_MESSAGES;
+pub(crate) use constants::MAILBOXES_FOLDER;
+pub(crate) use constants::NOTICE_MESSAGES;
+pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
+pub(crate) use constants::REPEAT_TEXTS;
+pub(crate) use constants::SCHEDULE_FILE;
 pub(crate) use immediate::deliver_now;
 pub(crate) use immediate::wake_next;
 pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;
 pub(crate) use result::StoredResult;
+pub(crate) use support::text_with_causes;
 
 use self::capacity::CapacityError;
 use self::claim::ClaimError;
-use self::constants::DELIVERY_FOLDER;
 use self::constants::INDEX_FILE;
-use self::constants::MAILBOXES_FOLDER;
 use self::constants::PENDING_FOLDER;
 use self::constants::ROUTINE_RECEIPTS_FOLDER;
 use self::constants::TEMPORARY_FOLDER;
@@ -98,6 +138,7 @@ use self::receipts::ReceiptError;
 use self::record::RecordError;
 use self::schedule::Schedule;
 use self::schedule::ScheduleError;
+use self::schedule::StoredSchedule;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::DeadlineError;
@@ -151,6 +192,8 @@ pub(crate) enum MailboxError {
     Process(#[from] ProcessError),
     #[error("the reservation of message {0} does not exist")]
     ReservationLost(MessageId),
+    #[error("`{0}` is no part of a mailbox, so the empty mailbox keeps its files")]
+    UnknownEntry(PathBuf),
     #[error("no wake is confirmed")]
     Wake(#[from] TimerError),
     #[error("the index has no JSON form in its limits")]
@@ -175,11 +218,14 @@ pub(crate) fn admit(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Admitted, AdmitRefusal> {
-    // The timers come first, so a machine without them gets no folder.
+    // The timers come first, so a machine without them gets no mailbox.
     let timers =
-        Timers::from_path(settings.machines.timer_place()).map_err(AdmitRefusal::WakeFailed)?;
-    let mailbox = Mailbox::open(&request.message.mailbox(), settings, budget)?;
-    admission::admit(&mailbox, request, now, &timers, settings, budget)
+        Timers::from_path(settings.machines.timer_place()).map_err(AdmitRefusal::WakeFailed);
+    match state_root() {
+        Ok(state_root) => admission::admit_in(&state_root, request, now, timers, settings, budget),
+        // Without a state root the log has no place.
+        Err(error) => timers.and_then(|_| Err(error.into())),
+    }
 }
 
 /// Reads the stored result of one message on this machine. It creates nothing and takes no lock.
@@ -191,33 +237,32 @@ pub(crate) fn stored_result(
     result::lookup(&mailbox, query, budget)
 }
 
+/// Removes the file `name` of the locked folder. A file that is already gone is no error.
+pub(crate) fn remove_record(lock: &MailboxLock, name: &str) -> Result<(), DurableError> {
+    durable::remove(lock, &[name.to_owned()])?;
+    Ok(())
+}
+
 /// The folder of the mailboxes of this machine.
 pub(crate) fn root() -> Result<PathBuf, HomeError> { Ok(state_root()?.join(MAILBOXES_FOLDER)) }
 
 impl Mailbox {
-    /// Opens the mailbox `id` and creates its files when they are absent.
-    fn open(
-        id: &MailboxId,
-        settings: &Settings,
-        budget: &mut Budget,
-    ) -> Result<Self, MailboxError> {
-        Self::open_in(&root()?, id, settings, budget)
-    }
-
-    /// Opens the mailbox `id` in the folder `root`. A mailbox that never had a message is absent,
-    /// and this creates nothing.
+    /// Opens the mailbox `id` in the folder `root`. A mailbox with no mail and no schedule is
+    /// absent, because it had no message yet or the cleanup removed its files. This creates
+    /// nothing.
     pub(crate) fn existing(
         root: &Path,
         id: &MailboxId,
-        settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Option<Self>, MailboxError> {
-        if !root.join(id.to_string()).is_dir() {
-            return Ok(None);
-        }
-        Self::open_in(root, id, settings, budget).map(Some)
+        let mailbox = Self::at(root, id);
+        Ok(match mailbox.stored_schedule(budget)? {
+            StoredSchedule::Absent => None,
+            StoredSchedule::Present(_) => Some(mailbox),
+        })
     }
 
+    /// Opens the mailbox `id` in the folder `root`, and creates its files when they are absent.
     fn open_in(
         root: &Path,
         id: &MailboxId,
@@ -225,7 +270,7 @@ impl Mailbox {
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
         let mailbox = Self::at(root, id);
-        durable::create_folder(&mailbox.folder)?;
+        durable::create_folder_below(mailbox.state_root(), &mailbox.folder)?;
         let lock = mailbox.lock(budget)?;
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => {
@@ -239,15 +284,22 @@ impl Mailbox {
     }
 
     /// The mailbox `id` as it is. Its files can be absent.
-    fn at(root: &Path, id: &MailboxId) -> Self {
+    pub(crate) fn at(root: &Path, id: &MailboxId) -> Self {
         Self {
             id:     id.clone(),
             folder: root.join(id.to_string()),
         }
     }
 
-    /// Takes the lock inside the time of `budget`.
+    pub(crate) const fn id(&self) -> &MailboxId { &self.id }
+
+    /// The state root, which has the folder of the mailboxes.
+    fn state_root(&self) -> &Path { self.folder.ancestors().nth(2).unwrap_or(&self.folder) }
+
+    /// Takes the lock inside the time of `budget`. A link in the place of the folder is an error,
+    /// so no change of the mailbox leaves the state root.
     pub(crate) fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
+        durable::require_folders(self.state_root(), &self.folder)?;
         let wait = budget.deadline.remaining()?;
         Ok(MailboxLock::acquire(&self.folder, wait)?)
     }
@@ -263,6 +315,26 @@ impl Mailbox {
             });
         }
         Ok((schedule, index))
+    }
+
+    /// The stored schedule. A mailbox with mail and no schedule is an error. This takes no lock and
+    /// writes nothing.
+    pub(crate) fn stored_schedule(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<StoredSchedule, MailboxError> {
+        if let schedule @ StoredSchedule::Present(_) = StoredSchedule::read(self, budget)? {
+            return Ok(schedule);
+        }
+        match self.index_without_schedule(budget) {
+            // Another process can store the first schedule and then the first mail after the first
+            // read.
+            Err(MailboxError::ScheduleMissing) => match StoredSchedule::read(self, budget)? {
+                StoredSchedule::Absent => Err(MailboxError::ScheduleMissing),
+                schedule @ StoredSchedule::Present(_) => Ok(schedule),
+            },
+            index => index.map(|_| StoredSchedule::Absent),
+        }
     }
 
     /// The index of a mailbox with no schedule, or `None` when the index is absent too. Such an
@@ -291,7 +363,7 @@ impl Mailbox {
             TEMPORARY_FOLDER,
             URGENT_RECEIPTS_FOLDER,
         ] {
-            durable::create_folder(&self.folder.join(folder))?;
+            durable::create_folder_below(&self.folder, &self.folder.join(folder))?;
         }
         // An interrupted call can leave a folder whose name is not durable. One flush of each
         // parent is sufficient: the state root, the folder of all mailboxes, this folder and the

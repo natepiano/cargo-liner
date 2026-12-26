@@ -1,0 +1,2714 @@
+{
+  "outside": [
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_recursive",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/recursive/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 1,
+            "path": "crates/recursive/src/a.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/recursive/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000001",
+      "name": "recursive"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_gained",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/gained/src/b.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 1,
+            "path": "crates/gained/src/a.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/gained/src/b.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000002",
+      "name": "gained"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_exact_half",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/exact_half/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 1,
+            "path": "crates/exact_half/src/a.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/exact_half/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000003",
+      "name": "exact_half"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_below_half",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000004",
+      "name": "below_half"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_empty_body",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000005",
+      "name": "empty_body"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unreadable_body",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000006",
+      "name": "unreadable_body"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_old_in_crate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "status": "declaration_removed"
+        },
+        "site_evidence": {
+          "reason": "no source site after proved declaration removal",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000007",
+      "name": "old_in_crate"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_old_elsewhere",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/old_elsewhere/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 1,
+            "path": "crates/old_elsewhere/src/a.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/old_elsewhere/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000008",
+      "name": "old_elsewhere"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_ignored_path",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000009",
+      "name": "ignored_path"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_other_crate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000a",
+      "name": "other_crate"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unchanged_path",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000b",
+      "name": "unchanged_path"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_no_candidate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000c",
+      "name": "no_candidate"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_prior_target",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000d",
+      "name": "prior_target"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_several_paths",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000e",
+      "name": "several_paths"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_several_items",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000f",
+      "name": "several_items"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_same_name_conflict",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "paths": [
+            "crates/same_name_conflict/src/b.rs",
+            "crates/same_name_conflict/src/c.rs"
+          ],
+          "status": "declared_in_several_files"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000010",
+      "name": "same_name_conflict"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_cross_crate_conflict",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "path": "crates/other/src/cross_crate_conflict.rs",
+          "status": "declared_in_another_crate"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000011",
+      "name": "cross_crate_conflict"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "finding_site"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 1,
+            "path": "crates/in_place/src/a.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/in_place/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000012",
+      "name": "in_place"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "kept_for_open_build",
+          "ticket": "build-assigned"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000013",
+      "name": "open_build"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_shorter_hunk",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/shorter_hunk/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 3,
+            "path": "crates/shorter_hunk/src/a.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/shorter_hunk/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000014",
+      "name": "shorter_hunk"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_deleted_source",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000015",
+      "name": "deleted_source"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_no_hunks",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000016",
+      "name": "no_hunks"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_out_of_range",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000017",
+      "name": "out_of_range"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_shared_boundary",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000018",
+      "name": "shared_boundary"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_map_to_other_item",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000019",
+      "name": "map_to_other_item"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_repeated_lines",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/repeated_lines/src/b.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 2,
+            "path": "crates/repeated_lines/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/repeated_lines/src/b.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000001a",
+      "name": "repeated_lines"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_owner_path",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001b",
+      "name": "owner_path"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_owner_arguments",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001c",
+      "name": "owner_arguments"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_resolved_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 4,
+          "path": "crates/resolved_argument/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 5,
+            "path": "crates/resolved_argument/src/a.rs"
+          },
+          "site": {
+            "line": 4,
+            "path": "crates/resolved_argument/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000001d",
+      "name": "resolved_argument"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_old_root_extern",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001e",
+      "name": "old_root_extern"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_new_root_extern",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001f",
+      "name": "new_root_extern"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_conditional_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000020",
+      "name": "conditional_argument"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_raw_cfg_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 4,
+          "path": "crates/raw_cfg_argument/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 4,
+            "path": "crates/raw_cfg_argument/src/a.rs"
+          },
+          "site": {
+            "line": 4,
+            "path": "crates/raw_cfg_argument/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000021",
+      "name": "raw_cfg_argument"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_ambiguous_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000022",
+      "name": "ambiguous_argument"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unresolved_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000023",
+      "name": "unresolved_trait"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_combined_checks",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000024",
+      "name": "combined_checks"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_unique_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/unique_statement/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 2,
+            "path": "crates/unique_statement/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/unique_statement/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000025",
+      "name": "unique_statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_repeated_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000026",
+      "name": "repeated_statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "new_retained_field",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/retained_field/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 2,
+            "path": "crates/retained_field/src/a.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/retained_field/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000027",
+      "name": "retained_field"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "new_field_python_whitespace",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/field_python_whitespace/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 2,
+            "path": "crates/field_python_whitespace/src/a.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/field_python_whitespace/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000028",
+      "name": "field_python_whitespace"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "old_field_position",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000029",
+      "name": "field_position"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_retained_parameter",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/retained_parameter/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 2,
+            "path": "crates/retained_parameter/src/a.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/retained_parameter/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000002a",
+      "name": "retained_parameter"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_stable_block",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/stable_block/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 3,
+            "path": "crates/stable_block/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/stable_block/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000002b",
+      "name": "stable_block"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_changed_block",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000002c",
+      "name": "changed_block"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_stable_closure",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/stable_closure/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 3,
+            "path": "crates/stable_closure/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/stable_closure/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000002d",
+      "name": "stable_closure"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_changed_closure",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000002e",
+      "name": "changed_closure"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_kept_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewOwner"
+            }
+          },
+          "line": 5,
+          "path": "crates/kept_child/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 5,
+            "path": "crates/kept_child/src/a.rs"
+          },
+          "site": {
+            "line": 5,
+            "path": "crates/kept_child/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000002f",
+      "name": "kept_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "fresh",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewOwner"
+            }
+          },
+          "line": 5,
+          "path": "crates/renamed_child/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 5,
+            "path": "crates/renamed_child/src/a.rs"
+          },
+          "site": {
+            "line": 5,
+            "path": "crates/renamed_child/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000030",
+      "name": "renamed_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000031",
+      "name": "missing_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000032",
+      "name": "duplicate_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_renamed_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 5,
+          "path": "crates/renamed_trait/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "6fd7d0ce9a238c0792462569ae1561ab1a9a65aa",
+            "line": 5,
+            "path": "crates/renamed_trait/src/a.rs"
+          },
+          "site": {
+            "line": 5,
+            "path": "crates/renamed_trait/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000033",
+      "name": "renamed_trait"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_trait_home",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000034",
+      "name": "missing_trait_home"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_trait_home",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000035",
+      "name": "duplicate_trait_home"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_trait_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000036",
+      "name": "missing_trait_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_trait_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000037",
+      "name": "duplicate_trait_child"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_nested_trait_crate",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000038",
+      "name": "nested_trait_crate"
+    }
+  ],
+  "relocation": [
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_in_place"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000001",
+      "name": "unnamed_unchanged"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_unchanged.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "0000000000000002",
+      "name": "waived"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_unchanged.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "0000000000000003",
+      "name": "built"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_unchanged.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "0000000000000004",
+      "name": "withdrawn"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000005",
+      "name": "judging assigned"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000006",
+      "name": "judging checkpointed"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_in_place"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/unnamed_unchanged.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000007",
+      "name": "filed with an assigned judging ticket"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_unchanged.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "0000000000000008",
+      "name": "missing anchor"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_unchanged.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "0000000000000009",
+      "name": "non-ancestor anchor"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "docs/note.md",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "000000000000000a",
+      "name": "Markdown"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_not_read"
+        },
+        "site_evidence": {
+          "line": 1,
+          "path": "crates/alpha/src/unnamed_edited.rs",
+          "reason": "no judging ticket for source anchor",
+          "status": "filing_eligible_without_history"
+        }
+      },
+      "id": "000000000000000b",
+      "name": "unnamed_edited"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "finding_site"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/retained_item.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/alpha/src/retained_item.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000000c",
+      "name": "retained_item"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "header",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/alpha/src/header_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/header.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/alpha/src/header_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000000d",
+      "name": "header"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "replacement_source",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/alpha/src/replacement_source_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 2,
+            "path": "crates/alpha/src/replacement_source.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/replacement_source_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000000e",
+      "name": "replacement_source"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "Fields",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/alpha/src/field_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 2,
+            "path": "crates/alpha/src/field.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/alpha/src/field_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000000f",
+      "name": "field"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "gains",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/alpha/src/gained_only_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/gained_only.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/gained_only_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000010",
+      "name": "gained_only"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "cross",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/beta/src/cross.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/cross.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/beta/src/cross.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000011",
+      "name": "cross"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "cross",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "path": "crates/beta/src/cross.rs",
+          "status": "declared_in_another_crate"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000012",
+      "name": "filed cross-crate"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "ignored",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000013",
+      "name": "ignored_source"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "reversed_range_tail",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000014",
+      "name": "reversed_range_tail"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "negated_empty_range",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000015",
+      "name": "negated_empty_range"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "earlier",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "status": "declaration_removed"
+        },
+        "site_evidence": {
+          "reason": "no source site after proved declaration removal",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000016",
+      "name": "earlier_source"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "kept_for_open_build",
+          "ticket": "build-assigned"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000017",
+      "name": "build_move"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "work_for_build",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/alpha/src/build_move_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/build_move.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/build_move_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000018",
+      "name": "merged build"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "work_for_build",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/alpha/src/build_move_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 1,
+            "path": "crates/alpha/src/build_move.rs"
+          },
+          "site": {
+            "line": 1,
+            "path": "crates/alpha/src/build_move_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000019",
+      "name": "dropped build"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "kept_for_open_build",
+          "ticket": "build-checkpointed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001a",
+      "name": "no_gain_open_build"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "gone",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "outside_rename_unresolved"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001b",
+      "name": "no file names the declaration"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "split",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "paths": [
+            "crates/alpha/src/split_first.rs",
+            "crates/alpha/src/split_second.rs"
+          ],
+          "status": "declared_in_several_files"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001c",
+      "name": "split"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "twice",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "paths": [
+            "crates/alpha/src/twice_destination.rs"
+          ],
+          "status": "declared_in_several_files"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001d",
+      "name": "twice"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "relative_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "line": 2,
+          "path": "crates/alpha/src/relative_trait_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 2,
+            "path": "crates/alpha/src/relative_trait.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/alpha/src/relative_trait_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000001e",
+      "name": "relative_trait"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "status": "declaration_in_place"
+        },
+        "site_evidence": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000001f",
+      "name": "alias"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "unreadable_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "status": "trait_identity_uncertain"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000020",
+      "name": "unreadable_trait"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "glob",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "status": "trait_identity_uncertain"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000021",
+      "name": "glob"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "blocked_alias",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "status": "trait_identity_uncertain"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000022",
+      "name": "blocked_alias"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "attributed_import",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "status": "trait_identity_uncertain"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000023",
+      "name": "attributed_import"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "duplicate_homes",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "status": "trait_identity_uncertain"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000024",
+      "name": "duplicate_homes"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "qualified_paths",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "status": "declaration_removed"
+        },
+        "site_evidence": {
+          "reason": "no source site after proved declaration removal",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000025",
+      "name": "qualified_paths"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "different_arguments",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Type"
+            }
+          },
+          "evidence": "outside_rename_not_proven",
+          "status": "declaration_removed"
+        },
+        "site_evidence": {
+          "reason": "no source site after proved declaration removal",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000026",
+      "name": "different_arguments"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/alpha/src/statement_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 2,
+            "path": "crates/alpha/src/statement.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/alpha/src/statement_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000027",
+      "name": "statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "missing_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "path": "crates/alpha/src/missing_statement_destination.rs",
+          "reason": "text not on a statement line of the moved function",
+          "status": "statement_not_followed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000028",
+      "name": "missing_statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "repeated_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "path": "crates/alpha/src/repeated_statement_destination.rs",
+          "reason": "text on more than one line of the moved function's body",
+          "status": "statement_not_followed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000029",
+      "name": "repeated_statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "nested_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "path": "crates/alpha/src/nested_statement_destination.rs",
+          "reason": "text not on a statement line of the moved function",
+          "status": "statement_not_followed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000002a",
+      "name": "nested_statement"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "comment_or_string",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "path": "crates/alpha/src/comment_or_string_destination.rs",
+          "reason": "text not on a statement line of the moved function",
+          "status": "statement_not_followed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000002b",
+      "name": "comment_or_string"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "crlf_comment",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/alpha/src/crlf_comment_destination.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "7b3915d059c0b558da1f7ca65e30c0065e23a69e",
+            "line": 2,
+            "path": "crates/alpha/src/crlf_comment.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/alpha/src/crlf_comment_destination.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000002c",
+      "name": "crlf_comment"
+    }
+  ],
+  "renames": [
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_approved",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/approved/src/a.rs",
+          "renamed": {
+            "keyword": "fn",
+            "name": "new_approved",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "declaration_renamed"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000001",
+      "name": "approved"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "declined",
+            "path": "decisions/declined.md"
+          }
+        ],
+        "declaration": {
+          "status": "rename_awaiting_approval"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000002",
+      "name": "declined"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "unanswered",
+            "path": "decisions/unanswered.md"
+          }
+        ],
+        "declaration": {
+          "status": "rename_awaiting_approval"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000003",
+      "name": "unanswered"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "path": "decisions/missing.md",
+          "status": "approval_unobserved"
+        },
+        "site_evidence": {
+          "status": "approval_unobserved"
+        }
+      },
+      "id": "0000000000000004",
+      "name": "unobserved"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewType"
+            }
+          },
+          "line": 3,
+          "path": "crates/built_approved/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "038645e128f9d169cd86c0fb410bb340119679c2",
+            "line": 3,
+            "path": "crates/built_approved/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/built_approved/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000006",
+      "name": "built_approved"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "declined",
+            "path": "decisions/declined.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldType"
+            }
+          },
+          "evidence": "no_outside_evidence",
+          "status": "declaration_removed"
+        },
+        "site_evidence": {
+          "reason": "no source site after proved declaration removal",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000008",
+      "name": "built_declined"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "declined",
+            "path": "decisions/declined.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldType"
+            }
+          },
+          "evidence": "no_outside_evidence",
+          "status": "declaration_gone_from_file"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "000000000000000a",
+      "name": "built_declined_filed"
+    },
+    {
+      "answer": {
+        "approvals": [],
+        "declaration": {
+          "path": "decisions/missing.md",
+          "status": "approval_unobserved"
+        },
+        "site_evidence": {
+          "status": "approval_unobserved"
+        }
+      },
+      "id": "000000000000000c",
+      "name": "built_unobserved"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Thing"
+            }
+          },
+          "line": 6,
+          "path": "crates/built_trait/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "038645e128f9d169cd86c0fb410bb340119679c2",
+            "line": 6,
+            "path": "crates/built_trait/src/a.rs"
+          },
+          "site": {
+            "line": 6,
+            "path": "crates/built_trait/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "000000000000000e",
+      "name": "built_trait"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Thing"
+            }
+          },
+          "line": 6,
+          "path": "crates/built_trait_negative_follow/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "038645e128f9d169cd86c0fb410bb340119679c2",
+            "line": 6,
+            "path": "crates/built_trait_negative_follow/src/a.rs"
+          },
+          "site": {
+            "line": 6,
+            "path": "crates/built_trait_negative_follow/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000010",
+      "name": "built_trait_negative_follow"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "member",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewType"
+            }
+          },
+          "line": 3,
+          "path": "crates/built_module_owner/src/a.rs",
+          "status": "declaration_moved"
+        },
+        "site_evidence": {
+          "anchor": {
+            "commit": "038645e128f9d169cd86c0fb410bb340119679c2",
+            "line": 3,
+            "path": "crates/built_module_owner/src/a.rs"
+          },
+          "site": {
+            "line": 3,
+            "path": "crates/built_module_owner/src/a.rs"
+          },
+          "status": "unchanged"
+        }
+      },
+      "id": "0000000000000012",
+      "name": "built_module_owner"
+    },
+    {
+      "answer": {
+        "approvals": [
+          {
+            "answer": "approved",
+            "path": "decisions/approved.md"
+          }
+        ],
+        "declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_pair",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "evidence": "no_outside_evidence",
+          "status": "declaration_gone_from_file"
+        },
+        "site_evidence": {
+          "reason": "existing declaration proof refused this transition",
+          "status": "needs_judgment"
+        }
+      },
+      "id": "0000000000000014",
+      "name": "scoped_pair"
+    }
+  ]
+}

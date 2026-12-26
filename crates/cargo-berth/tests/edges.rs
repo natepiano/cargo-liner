@@ -52,11 +52,11 @@ use edges_fixtures::reservation_id;
 use edges_fixtures::reservation_ref;
 use edges_fixtures::run_berth;
 use edges_fixtures::run_berth_with_session;
-use edges_fixtures::sequence;
 use edges_fixtures::tempdir;
 use edges_fixtures::waiting_action_for;
 use edges_fixtures::write_file;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
+use edges_templates::sequence;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
@@ -563,27 +563,17 @@ fn assert_witness_loss_is_reported_then_recovered(
     let deriving = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &deriving,
-        &fixture.predecessor_id,
+        fixture,
         "trunk_rewritten",
         LostEvidenceAlert::Absent,
     );
     let lost = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &lost,
-        &fixture.predecessor_id,
-        "trunk_rewritten",
-        LostEvidenceAlert::Raised,
-    );
+    assert_witness_evidence(&lost, fixture, "trunk_rewritten", LostEvidenceAlert::Raised);
     assert_explicit_witness_evidence(root, &fixture.predecessor_id, "trunk_rewritten", witness);
 
     git(root, &["reset", "--hard", witness]);
     let recovered = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &recovered,
-        &fixture.predecessor_id,
-        "integrated",
-        LostEvidenceAlert::Absent,
-    );
+    assert_witness_evidence(&recovered, fixture, "integrated", LostEvidenceAlert::Absent);
     assert_successor_round_robin_progress(&recovered.output, 1, 1);
 }
 
@@ -785,9 +775,12 @@ enum LostEvidenceAlert {
 }
 
 /// Revalidation remains ancestry-only even when the original protected object is absent.
+///
+/// A successor that leaves `successor_head` starts the proof of that commit, which is not a
+/// revalidation.
 fn assert_witness_evidence(
     traced: &TracedBerth,
-    reservation_id: &str,
+    fixture: &RewrittenSuccessorFixture,
     status: &str,
     lost_evidence_alert: LostEvidenceAlert,
 ) {
@@ -797,11 +790,16 @@ fn assert_witness_evidence(
         String::from_utf8_lossy(&traced.output.stdout),
         String::from_utf8_lossy(&traced.output.stderr)
     );
+    let revalidations = scoped_patch_comparisons(traced)
+        .into_iter()
+        .filter(|line| line.split_whitespace().last() != Some(fixture.successor_head.as_str()))
+        .collect::<Vec<_>>();
     assert_eq!(
-        scoped_patch_comparison_count(traced),
-        0,
+        revalidations,
+        Vec::<String>::new(),
         "witness revalidation must never replay patches"
     );
+    let reservation_id = fixture.predecessor_id.as_str();
     let board = json_output(&traced.output);
     let snapshot = witness_reservation_snapshot(&board, reservation_id);
     assert_eq!(snapshot["lifecycle"]["stage"], "released");
@@ -1180,10 +1178,14 @@ fn git_trace(traced: &TracedBerth) -> Vec<String> {
 }
 
 fn scoped_patch_comparison_count(traced: &TracedBerth) -> usize {
+    scoped_patch_comparisons(traced).len()
+}
+
+fn scoped_patch_comparisons(traced: &TracedBerth) -> Vec<String> {
     git_trace(traced)
-        .iter()
+        .into_iter()
         .filter(|line| line.starts_with("merge-tree ") && !is_branch_path_query(line))
-        .count()
+        .collect()
 }
 
 /// The merge-tree and result-tree diff behind one holder's committed merge-extent paths.
@@ -2256,7 +2258,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let revalidated = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &revalidated,
-        &fixture.predecessor_id,
+        &fixture,
         "integrated",
         LostEvidenceAlert::Absent,
     );
@@ -2275,12 +2277,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let evaluated_trunk = git_stdout(root, &["rev-parse", "HEAD"]);
     assert_ne!(evaluated_trunk, witness);
     let advanced = run_berth_with_git_trace(root, &["board", "--json"], "");
-    assert_witness_evidence(
-        &advanced,
-        &fixture.predecessor_id,
-        "integrated",
-        LostEvidenceAlert::Absent,
-    );
+    assert_witness_evidence(&advanced, &fixture, "integrated", LostEvidenceAlert::Absent);
     let advanced_board = json_output(&advanced.output);
     let predecessor = witness_reservation_snapshot(&advanced_board, &fixture.predecessor_id);
     assert_eq!(
@@ -2315,7 +2312,7 @@ fn witness_survives_pruning_and_controls_successors() {
     let fulfilled = run_berth_with_git_trace(root, &["board", "--json"], "");
     assert_witness_evidence(
         &fulfilled,
-        &fixture.predecessor_id,
+        &fixture,
         "integrated",
         LostEvidenceAlert::Absent,
     );

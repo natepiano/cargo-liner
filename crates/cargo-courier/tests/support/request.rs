@@ -13,7 +13,6 @@ use sha2::Sha256;
 use uuid::Uuid;
 
 use super::machine::HERE;
-use super::machine::Machine;
 
 /// One request to `receive`: the header and the body after it.
 pub(crate) struct Request {
@@ -72,30 +71,10 @@ impl Request {
         }
     }
 
-    pub(crate) fn id(&self) -> String {
-        self.header
-            .pointer("/message/id")
-            .or_else(|| self.header.get("id"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    }
-
     pub(crate) fn header_line(&self) -> Vec<u8> { format!("{}\n", self.header).into_bytes() }
 
-    pub(crate) fn send(&self, machine: &Machine) -> io::Result<Value> {
-        reply(&machine.run(
-            &["receive"],
-            &[self.header_line(), self.body.clone()].concat(),
-        )?)
-    }
-
-    pub(crate) fn assert_reply(&self, machine: &Machine, result: &str) -> io::Result<()> {
-        let reply = self.send(machine)?;
-        assert_eq!(reply["result"], result, "{reply}");
-        assert_eq!(reply["id"], self.id(), "{reply}");
-        Ok(())
-    }
+    /// The complete standard input of `receive`.
+    pub(crate) fn input(&self) -> Vec<u8> { [self.header_line(), self.body.clone()].concat() }
 }
 
 /// The text of `time` in the form of a message.
@@ -117,7 +96,7 @@ pub(crate) fn checksum(bytes: &[u8]) -> String {
 }
 
 /// The last line of `receive`, which is the reply.
-fn reply(output: &Output) -> io::Result<Value> {
+pub(crate) fn reply(output: &Output) -> io::Result<Value> {
     let line = output.stdout.trim_ascii_end();
     let line = line
         .rsplit(|byte| *byte == b'\n')

@@ -4,6 +4,7 @@ use anyhow::Error;
 
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
+use crate::message::Timestamp;
 
 /// The complete text of one delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,8 +25,8 @@ pub(crate) enum PreWrite {
 pub(crate) enum SubmitResult {
     /// Proof exists that the recipient got no byte.
     Rejected(RejectionReason),
-    /// The peer accepted the request. This is not a receipt.
-    Submitted,
+    /// Nothing went out. The route takes the message from this time.
+    Later(Timestamp),
     /// A write is possible.
     Uncertain(UncertainReason),
 }
@@ -42,6 +43,10 @@ pub(crate) enum RejectionReason {
     /// A failure with proof that no byte left, with the text of `cause`.
     #[error("{0}")]
     NothingWritten(String),
+    /// The search for the process of the recipient stopped at this limit before the write. The same
+    /// limit in the proof of the route gives `RouteError::SessionRecordsTooLarge`.
+    #[error("the session records have more than {0} bytes")]
+    SessionRecordsTooLarge(u64),
     /// An explicit error reply of the peer.
     #[error("the recipient refused the message")]
     Refused,
@@ -50,22 +55,27 @@ pub(crate) enum RejectionReason {
     Stopped,
 }
 
-/// Why a submission has no reply that proves its result.
-#[expect(dead_code, reason = "first user: the Codex route")]
+/// Why the result of a submission is not known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum UncertainReason {
-    #[error("the deadline passed after the write could begin")]
+    #[error("the time limit passed during the write of the message")]
     Deadline,
-    #[error("the connection closed before a reply")]
+    #[error("the connection closed during the write of the message")]
     Disconnected,
-    #[error("the reply is not in a known form")]
-    UnknownReply,
+    /// The write is complete. Only a receipt check can show more.
+    #[error("the write of the message is complete, and no proof of its arrival was found")]
+    Unproven,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptCheck {
     /// The conversation recorded the complete input.
     Confirmed,
+    /// The input queue of the conversation got the complete input. No record shows that the
+    /// conversation read it.
+    Queued,
+    /// The input queue got the complete input, and then the check stopped before the last record.
+    QueuedThenStopped(StopReason),
     /// The records after the cursor do not hold the input. This never means failure.
     NotFound,
     Stopped(StopReason),

@@ -412,8 +412,7 @@ fn grouped_reexport_loses_only_the_flagged_name() {
     );
 }
 
-/// The `#[cfg]` on a moved re-export is copied onto the new one, which lands
-/// after the parent's last `use`.
+/// Keep the gate on the new re-export and place it in the parent's first import block.
 #[test]
 fn cfg_reexport_carries_its_cfg_to_the_new_reexport() {
     let temp = tempdir().expect("create temp fixture dir");
@@ -422,15 +421,31 @@ fn cfg_reexport_carries_its_cfg_to_the_new_reexport() {
     pub_use_outside_subtree::write(
         root,
         "src/lib.rs",
-        "mod tool;\n\n#[cfg(unix)]\npub fn touch() -> u32 {\n    \
+        "macro_rules! declare { ($($tokens:tt)*) => { $($tokens)* }; }\n\
+         declare! { mod tool; }\n\n#[cfg(unix)]\npub fn touch() -> u32 {\n    \
          tool::tool_staging::build_device_recipe() + tool::tool_staging::stage_all() + \
          tool::run()\n}\n",
     );
     pub_use_outside_subtree::write(
         root,
         "src/tool/mod.rs",
-        "mod reset_scene;\npub(crate) mod tool_staging;\n\nuse reset_scene::reset_all;\n\n\
-         pub(super) fn run() -> u32 {\n    reset_all()\n}\n",
+        r"mod reset_scene;
+pub(crate) mod tool_staging;
+
+macro_rules! pass { ($($tokens:tt)*) => { $($tokens)* }; }
+
+use reset_scene::reset_all;
+
+pass! {
+    use std::num::Wrapping;
+}
+
+pub(super) fn run() -> Count {
+    Wrapping(reset_all()).0
+}
+
+use std::primitive::u32 as Count;
+",
     );
     pub_use_outside_subtree::write(
         root,
@@ -452,14 +467,31 @@ fn cfg_reexport_carries_its_cfg_to_the_new_reexport() {
         &[
             (
                 "src/lib.rs",
-                "mod tool;\n\n#[cfg(unix)]\npub fn touch() -> u32 {\n    \
+                "macro_rules! declare { ($($tokens:tt)*) => { $($tokens)* }; }\n\
+                 declare! { mod tool; }\n\n#[cfg(unix)]\npub fn touch() -> u32 {\n    \
                  tool::build_device_recipe() + tool::tool_staging::stage_all() + tool::run()\n}\n",
             ),
             (
                 "src/tool/mod.rs",
-                "mod reset_scene;\npub(crate) mod tool_staging;\n\nuse reset_scene::reset_all;\n\
-                 #[cfg(unix)]\npub(crate) use reset_scene::build_device_recipe;\n\npub(super) fn \
-                 run() -> u32 {\n    reset_all()\n}\n",
+                r"mod reset_scene;
+pub(crate) mod tool_staging;
+
+macro_rules! pass { ($($tokens:tt)*) => { $($tokens)* }; }
+
+use reset_scene::reset_all;
+#[cfg(unix)]
+pub(crate) use reset_scene::build_device_recipe;
+
+pass! {
+    use std::num::Wrapping;
+}
+
+pub(super) fn run() -> Count {
+    Wrapping(reset_all()).0
+}
+
+use std::primitive::u32 as Count;
+",
             ),
             (
                 "src/tool/tool_staging/mod.rs",
@@ -1286,8 +1318,22 @@ fn test_module_caller_keeps_its_glob_used() {
     pub_use_outside_subtree::write(
         root,
         "src/tool/mod.rs",
-        "mod reset_scene;\npub(crate) mod tool_staging;\n\npub(crate) fn stage() -> u32 {\n    \
-         tool_staging::stage_all() + tool_staging::build_device_recipe()\n}\n",
+        r"mod reset_scene;
+pub(crate) mod tool_staging;
+
+use std::primitive::u32 as Count;
+
+#[test]
+fn stages_the_recipe() {
+    assert_eq!(stage(), 3);
+}
+
+use std::ops::Add;
+
+pub(crate) fn stage() -> Count {
+    tool_staging::stage_all().add(tool_staging::build_device_recipe())
+}
+",
     );
     pub_use_outside_subtree::write(
         root,
@@ -1318,9 +1364,23 @@ fn test_module_caller_keeps_its_glob_used() {
             ),
             (
                 "src/tool/mod.rs",
-                "pub(crate) use reset_scene::build_device_recipe;\nmod reset_scene;\nmod \
-                 tool_staging;\n\npub(crate) fn stage() -> u32 {\n    tool_staging::stage_all() \
-                 + reset_scene::build_device_recipe()\n}\n",
+                r"mod reset_scene;
+mod tool_staging;
+
+use std::primitive::u32 as Count;
+
+#[test]
+fn stages_the_recipe() {
+    assert_eq!(stage(), 3);
+}
+
+use std::ops::Add;
+pub(crate) use reset_scene::build_device_recipe;
+
+pub(crate) fn stage() -> Count {
+    tool_staging::stage_all().add(reset_scene::build_device_recipe())
+}
+",
             ),
             (
                 "src/tool/tool_staging/mod.rs",

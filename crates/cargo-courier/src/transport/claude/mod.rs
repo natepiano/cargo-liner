@@ -28,8 +28,12 @@ mod receipt;
 )]
 mod receipt_tests;
 mod request;
+mod send_limit;
 pub(crate) mod session_record;
 
 pub(super) use claude_transport::ClaudeRoute;
 pub(super) use claude_transport::ClaudeTransport;
+pub(crate) use constants::HOOK_INPUT_BYTES;
+pub(crate) use constants::SEND_LIMIT_FOLDER;
+pub(crate) use constants::SEND_PLACES;
 pub(crate) use receipt::smallest_check;

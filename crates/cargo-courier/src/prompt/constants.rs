@@ -6,16 +6,16 @@ use crate::cli::arguments::OptionForm;
 
 // options
 /// The time of the prompt.
-pub(super) const AT: &str = "--at";
+pub(crate) const AT: &str = "--at";
 /// The conversation that got the prompt.
-pub(super) const NATIVE: &str = "--native";
+pub(crate) const NATIVE: &str = "--native";
 pub(super) const RECORD_OPTIONS: [(&str, OptionForm); 2] =
     [(AT, OptionForm::Value), (NATIVE, OptionForm::Value)];
 
 // parts
 pub(super) const HOLD: &str = "hold";
 pub(super) const HOLD_COMMAND: &str = "prompt hold";
-pub(super) const RECORD: &str = "record";
+pub(crate) const RECORD: &str = "record";
 pub(super) const RECORD_COMMAND: &str = "prompt record";
 pub(super) const SETTLE: &str = "settle";
 pub(super) const SETTLE_COMMAND: &str = "prompt settle";

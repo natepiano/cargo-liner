@@ -26,6 +26,7 @@ use super::constants::GIT_EQUIVALENT_COMMIT_MARK;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ANCESTOR_INFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
+use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
 use super::constants::GIT_LEFT_RIGHT_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
@@ -47,6 +48,7 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_RIGHT_COMMIT_MARK;
 use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
+use super::constants::GIT_STRATEGY_OPTION_OURS_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error::GitError;
@@ -810,6 +812,7 @@ fn target_contains_protected_scoped_change(
         target,
         scopes,
         scoped_replay_rename_detection,
+        ScopedReplayConflicts::Reported,
     )?;
     Ok(match replay {
         ProtectedChangeReplay::Contained => ScopedPatchComparison::Equivalent,
@@ -832,6 +835,15 @@ pub(super) enum ProtectedChangeReplay {
     Unavailable,
 }
 
+/// What a replay does with lines that the protected change and the target both changed.
+#[derive(Clone, Copy)]
+pub(super) enum ScopedReplayConflicts {
+    /// The replay gives `ProtectedChangeReplay::Conflict`.
+    Reported,
+    /// The replay keeps the lines of the target. A file that one side removed is still a conflict.
+    KeepTargetLines,
+}
+
 pub(super) fn replay_protected_change(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
@@ -839,6 +851,7 @@ pub(super) fn replay_protected_change(
     target: &GitObjectId,
     scopes: &ReservationScopeSet,
     scoped_replay_rename_detection: ScopedReplayRenameDetection,
+    scoped_replay_conflicts: ScopedReplayConflicts,
 ) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
     let mut replay_arguments = vec![
         GIT_MERGE_TREE_COMMAND.to_owned(),
@@ -850,6 +863,12 @@ pub(super) fn replay_protected_change(
             replay_arguments.push(GIT_STRATEGY_OPTION_NO_RENAMES_ARG.to_owned());
         },
         ScopedReplayRenameDetection::RequiredForProtectedRename => {},
+    }
+    match scoped_replay_conflicts {
+        ScopedReplayConflicts::KeepTargetLines => {
+            replay_arguments.push(GIT_STRATEGY_OPTION_OURS_ARG.to_owned());
+        },
+        ScopedReplayConflicts::Reported => {},
     }
     replay_arguments.extend([
         format!("{GIT_MERGE_BASE_ARG_PREFIX}{phase_start_head}"),
@@ -912,6 +931,7 @@ pub(super) fn scoped_name_diff(
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         left.to_string(),
         right.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -1320,6 +1340,7 @@ fn protected_scoped_changes(
         GIT_DIFF_COMMAND.to_owned(),
         GIT_NAME_STATUS_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         phase_start_head.to_string(),
         protected_tip.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -2794,6 +2815,27 @@ mod tests {
                 &fixture::file_scopes(&[PRIMARY_PATH])?,
                 &protected_tip,
                 &target
+            )?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    /// The Git configuration hides the submodule change, and the target does not have it.
+    #[test]
+    fn a_hidden_submodule_change_is_not_equivalent() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let submodule = format!("160000,{},module", fixture.phase_start_head);
+        fixture.git(&["update-index", "--add", "--cacheinfo", &submodule])?;
+        fixture.git(&["commit", "--quiet", "-m", "submodule"])?;
+        fixture.git(&["config", "diff.ignoreSubmodules", "all"])?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&["module"])?,
+                &protected_tip,
+                &fixture.phase_start_head
             )?,
             ScopedPatchComparison::Different
         );

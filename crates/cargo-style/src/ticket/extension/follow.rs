@@ -15,9 +15,6 @@ mod follow_effects;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-follow-cache" => cache(db, request),
-        "decide-follow-reuse" => reuse(request),
-        "decide-follow-publication" => publication(db, request),
         "decide-follow-reservations" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
             let mut query = db.prepare("SELECT state FROM tickets WHERE id=?1")?;
@@ -138,95 +135,6 @@ fn matches_claim(claim: &Value, outcome: &Value) -> Result<bool, WriteError> {
             _ => false,
         },
     )
-}
-
-#[derive(serde::Deserialize)]
-struct CachedView {
-    id:          String,
-    key:         String,
-    fingerprint: String,
-    presence:    Vec<bool>,
-}
-
-fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
-    let (summary, views): (bool, Vec<CachedView>) = serde_json::from_str(request)?;
-    let mut query = db.prepare(
-        "SELECT CASE WHEN ?3 AND f.view='synced' THEN
-           CASE json_extract(r.result,'$.tuple[0].type')
-           WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
-           WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
-           ELSE json_extract(r.result,'$.tuple[0]') END
-           WHEN f.view='follow_outcome' THEN json_extract(r.result,'$')
-           ELSE r.result END, f.objects, f.approvals
-         FROM refill_findings f JOIN refill_finding_results r ON r.digest=f.result
-         WHERE f.consumer_key=?1 AND f.input_identity=?2 AND f.dirty_version=0",
-    )?;
-    let mut found = serde_json::Map::new();
-    for view in views {
-        if view.presence.contains(&false) {
-            continue;
-        }
-        let mut rows = query.query(rusqlite::params![view.key, view.fingerprint, summary])?;
-        if let Some(row) = rows.next()? {
-            let result: String = row.get(0)?;
-            let objects: Vec<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
-            let approvals: Vec<(String, bool)> = serde_json::from_str(&row.get::<_, String>(2)?)?;
-            found.insert(
-                view.id,
-                json!({"result":result,"objects":objects,"approvals":approvals}),
-            );
-        }
-    }
-    Ok(Value::Object(found))
-}
-
-#[derive(serde::Deserialize)]
-struct Reuse {
-    id:        String,
-    available: bool,
-    approvals: Vec<[bool; 2]>,
-    witness:   bool,
-    inputs:    [Value; 2],
-}
-
-fn reuse(request: &str) -> Result<Value, WriteError> {
-    let [checks]: [Vec<Reuse>; 1] = serde_json::from_str(request)?;
-    let accepted = checks
-        .into_iter()
-        .filter(|check| {
-            check.available
-                && check.witness
-                && check.inputs[0] == check.inputs[1]
-                && check.approvals.iter().all(|[old, new]| old == new)
-        })
-        .map(|check| check.id)
-        .collect::<Vec<_>>();
-    Ok(json!(accepted))
-}
-
-fn publication(db: &Connection, request: &str) -> Result<Value, WriteError> {
-    let [inputs]: [Vec<Value>; 1] = serde_json::from_str(request)?;
-    let mut rows = serde_json::Map::new();
-    for item in inputs {
-        if item["available"] != true {
-            continue;
-        }
-        let source = &item["source"];
-        let id = source["finding"]
-            .as_str()
-            .ok_or_else(|| Refused("missing finding id".into()))?;
-        let edges = if item["unchanged"] == true && item["save_synced"] == false {
-            Value::Null
-        } else {
-            super::super::footprints::read(
-                db,
-                "lookup-footprint-edges",
-                &json!([[source], item["searches"]]).to_string(),
-            )?
-        };
-        rows.insert(id.to_owned(), edges);
-    }
-    Ok(Value::Object(rows))
 }
 
 fn check_proof(request: &str) -> Result<Value, WriteError> {

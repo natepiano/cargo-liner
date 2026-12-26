@@ -5,6 +5,8 @@ use std::io;
 use std::io::Write;
 use std::process::ExitCode;
 
+use anyhow::Error;
+
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::FAILURE_STATUS;
@@ -18,6 +20,12 @@ pub(crate) fn print(report: &Report) -> ExitCode { print_to(report, &mut io::std
 /// Prints one text to stderr. A write that fails has no effect, because no other stream can show
 /// the text.
 pub(crate) fn print_error(text: impl Display) { let _ = writeln!(io::stderr().lock(), "{text}"); }
+
+/// Prints an error of `command` with all its causes to stderr.
+pub(crate) fn print_command_error(command: &str, error: impl Into<Error>) {
+    let error: Error = error.into();
+    print_error(format_args!("{PROGRAM} {command}: {error:#}"));
+}
 
 /// Loads the settings and prints each fault in them to stderr.
 pub(crate) fn load_settings() -> Result<Settings, HomeError> {

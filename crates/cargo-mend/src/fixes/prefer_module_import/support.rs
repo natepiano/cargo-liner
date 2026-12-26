@@ -19,9 +19,9 @@ use crate::rust_syntax::PathAnchor;
 
 /// A crate's source root, and the sources its module files are read through.
 #[derive(Clone, Copy)]
-pub(super) struct CrateSources<'a> {
-    pub(super) source_root: &'a Path,
-    pub(super) sources:     &'a ParsedSources,
+pub(in crate::fixes) struct CrateSources<'a> {
+    pub(in crate::fixes) source_root: &'a Path,
+    pub(in crate::fixes) sources:     &'a ParsedSources,
 }
 
 /// A flattened leaf import always names a leaf, including when it has no prefix.
@@ -146,7 +146,7 @@ pub(super) fn module_resolution(
 
 /// A crate-relative path to a declared module. The empty path names the crate root.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct CanonicalModulePath(Vec<String>);
+pub(super) struct CanonicalModulePath(pub(super) Vec<String>);
 
 /// One name in the module namespace of `parent`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,13 +155,13 @@ struct ModuleBinding {
     name:   String,
 }
 
-struct ModuleResolver<'a> {
+pub(super) struct ModuleResolver<'a> {
     crate_sources: CrateSources<'a>,
     candidates:    BTreeMap<ModuleBinding, BTreeSet<CanonicalModulePath>>,
 }
 
 impl<'a> ModuleResolver<'a> {
-    const fn new(crate_sources: CrateSources<'a>) -> Self {
+    pub(super) const fn new(crate_sources: CrateSources<'a>) -> Self {
         Self {
             crate_sources,
             candidates: BTreeMap::new(),
@@ -170,7 +170,10 @@ impl<'a> ModuleResolver<'a> {
 
     /// Resolve `absolute_segments` until the candidate sets reach a fixed point.
     /// A repeat adds a candidate to a finite set, so re-export cycles terminate.
-    fn resolve_path(&mut self, absolute_segments: &[String]) -> BTreeSet<CanonicalModulePath> {
+    pub(super) fn resolve_path(
+        &mut self,
+        absolute_segments: &[String],
+    ) -> BTreeSet<CanonicalModulePath> {
         loop {
             let mut pass = ModuleResolutionPass {
                 crate_sources:  self.crate_sources,
@@ -216,7 +219,7 @@ impl ModuleResolutionPass<'_, '_> {
                 .flat_map(|parent| {
                     self.resolve_binding(ModuleBinding {
                         parent,
-                        name: unraw_name(name).to_owned(),
+                        name: rust_syntax::unraw_name(name).to_owned(),
                     })
                 })
                 .collect();
@@ -312,7 +315,7 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
         .rename
         .as_ref()
         .unwrap_or(&flattened_import.leaf);
-    if unraw_name(bound) != unraw_name(name) {
+    if rust_syntax::unraw_name(bound) != rust_syntax::unraw_name(name) {
         return None;
     }
     match flattened_import.anchor() {
@@ -338,10 +341,8 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
     }
 }
 
-fn unraw_name(name: &str) -> &str { name.strip_prefix("r#").unwrap_or(name) }
-
 fn find_mod_item<'a>(items: &'a [Item], name: &str) -> Option<&'a ItemMod> {
-    let name = unraw_name(name);
+    let name = rust_syntax::unraw_name(name);
     items.iter().find_map(|item| match item {
         Item::Mod(item_mod) if item_mod.ident.unraw() == name => Some(item_mod),
         _ => None,

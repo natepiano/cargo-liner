@@ -1,11 +1,12 @@
-//! The accepted files of a released checkpoint, compared between two commits, and the comparison of
-//! scopes between two commits.
+//! The files of a released checkpoint, compared between two commits, and the comparison of scopes
+//! between two commits.
 
 use std::path::Path;
 
 use super::patch;
 use super::patch::ProtectedChangeReplay;
 use super::patch::ScopedPatchComparison;
+use super::patch::ScopedReplayConflicts;
 use super::patch::ScopedReplayRenameDetection;
 use super::paths;
 use crate::ids::GitObjectId;
@@ -13,17 +14,22 @@ use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 
-/// The accepted files whose released work a target does not have, or can lack.
-#[derive(Debug, Default)]
-pub(crate) struct UnlandedAcceptedFiles {
-    /// The target still has the content from before the released commits.
-    pub(crate) missing:  Vec<ReservationScopePath>,
-    /// The target has different content, or Git could not compare the file.
-    pub(crate) unproved: Vec<ReservationScopePath>,
+/// The files whose released work a target does not have, or can lack.
+#[derive(Debug)]
+pub(crate) enum UnlandedAcceptedFiles {
+    /// Git compared the files.
+    Compared {
+        /// The target still has the content from before the released commits.
+        missing:  Vec<ReservationScopePath>,
+        /// The target has different content.
+        unproved: Vec<ReservationScopePath>,
+    },
+    /// Git could not compare the files of these scopes, so no list of files exists.
+    NotCompared(Vec<ReservationScopePath>),
 }
 
 impl UnlandedAcceptedFiles {
-    /// Compare each file at `protected_tip` with the same file at `target`.
+    /// Compare each file of `scopes` at `protected_tip` with the same file at `target`.
     ///
     /// A file that the released commits did not change in the end has no work that can be lost, so
     /// it is not listed.
@@ -32,40 +38,50 @@ impl UnlandedAcceptedFiles {
         phase_start_head: &GitObjectId,
         protected_tip: &GitObjectId,
         target: &GitObjectId,
-        accepted_files: &ReservationScopeSet,
+        scopes: &ReservationScopeSet,
     ) -> Self {
-        let differing =
-            |left, right| DifferingFiles::read(repository_root, left, right, accepted_files);
+        let differing = |left, right| DifferingFiles::read(repository_root, left, right, scopes);
         let (Some(released), Some(unlanded), Some(changed)) = (
             differing(phase_start_head, protected_tip),
             differing(protected_tip, target),
             differing(phase_start_head, target),
         ) else {
-            return Self::unread(accepted_files);
+            return Self::unread(scopes);
         };
-        let mut files = Self::default();
-        for file in accepted_files.as_slice() {
-            if !released.contains(file) || !unlanded.contains(file) {
-                continue;
-            }
-            if changed.contains(file) {
-                files.unproved.push(file.path.clone());
+        let mut missing = Vec::new();
+        let mut unproved = Vec::new();
+        for name in released.names().filter(|name| unlanded.has(name)) {
+            let Some(file) = str::from_utf8(name).ok().and_then(|name| name.parse().ok()) else {
+                return Self::unread(scopes);
+            };
+            if changed.has(name) {
+                unproved.push(file);
             } else {
-                files.missing.push(file.path.clone());
+                missing.push(file);
             }
         }
-        files
+        Self::Compared { missing, unproved }
     }
 
     /// No comparison is possible, so no file has a proof.
-    pub(crate) fn unread(accepted_files: &ReservationScopeSet) -> Self {
-        Self {
-            missing:  Vec::new(),
-            unproved: accepted_files
+    pub(crate) fn unread(scopes: &ReservationScopeSet) -> Self {
+        Self::NotCompared(
+            scopes
                 .as_slice()
                 .iter()
-                .map(|file| file.path.clone())
+                .map(|scope| scope.path.clone())
                 .collect(),
+        )
+    }
+
+    /// The files that the target does not have or can lack, or `None` if Git could not compare
+    /// them.
+    pub(crate) fn pending_paths(&self) -> Option<Vec<ReservationScopePath>> {
+        match self {
+            Self::Compared { missing, unproved } => {
+                Some(missing.iter().chain(unproved).cloned().collect())
+            },
+            Self::NotCompared(_) => None,
         }
     }
 }
@@ -108,6 +124,7 @@ pub(crate) fn rewritten_accepted_files(
             new_tip,
             &ReservationScopeSet::from(file.clone()),
             ScopedReplayRenameDetection::DisabledWithoutProtectedRename,
+            ScopedReplayConflicts::Reported,
         ) {
             Ok(ProtectedChangeReplay::Contained) => {},
             Ok(ProtectedChangeReplay::Conflict) if rebased.contains(file) => {
@@ -130,6 +147,46 @@ pub(crate) fn rewritten_accepted_files(
         }
     }
     ScopedPatchComparison::Equivalent
+}
+
+/// Whether a target lacks a part of a change.
+pub(crate) enum ReplayedChange {
+    /// The target has each part, or changed the same lines too.
+    Contained,
+    /// The target never had at least one part, gave back its first content, or removed or moved its
+    /// file.
+    Missing,
+    /// Git could not replay the change.
+    Unavailable,
+}
+
+/// Replay the change from `start` to `tip` in `files` on `target`.
+///
+/// Where both sides changed the same lines, the lines of the target stay. Then only a part that the
+/// target does not have changes a file. `Contained` does not prove that the target ever had the
+/// change.
+pub(crate) fn replayed_change(
+    repository_root: &Path,
+    start: &GitObjectId,
+    tip: &GitObjectId,
+    target: &GitObjectId,
+    files: &ReservationScopeSet,
+) -> ReplayedChange {
+    match patch::replay_protected_change(
+        repository_root,
+        start,
+        tip,
+        target,
+        files,
+        ScopedReplayRenameDetection::DisabledWithoutProtectedRename,
+        ScopedReplayConflicts::KeepTargetLines,
+    ) {
+        Ok(ProtectedChangeReplay::Contained) => ReplayedChange::Contained,
+        Ok(ProtectedChangeReplay::Conflict | ProtectedChangeReplay::Missing) => {
+            ReplayedChange::Missing
+        },
+        Ok(ProtectedChangeReplay::Unavailable) | Err(_) => ReplayedChange::Unavailable,
+    }
 }
 
 /// Compare the number of commits that change `file` in two ranges. Each range is a start and a tip.
@@ -190,6 +247,32 @@ pub(crate) fn has_same_content(
         .is_some_and(|names| names.0.is_empty())
 }
 
+/// How the files of a list differ between two commits.
+pub(crate) enum PathDifferences {
+    /// Each file differs.
+    Complete,
+    /// At least one file has the same content in both commits.
+    Partial,
+    /// Git could not compare the commits.
+    Unavailable,
+}
+
+/// Compare each of `files` between `left` and `right`.
+pub(crate) fn path_differences(
+    repository_root: &Path,
+    left: &GitObjectId,
+    right: &GitObjectId,
+    files: &ReservationScopeSet,
+) -> PathDifferences {
+    match DifferingFiles::read(repository_root, left, right, files) {
+        Some(names) if files.as_slice().iter().all(|file| names.contains(file)) => {
+            PathDifferences::Complete
+        },
+        Some(_) => PathDifferences::Partial,
+        None => PathDifferences::Unavailable,
+    }
+}
+
 /// The `files` that differ between `left` and `right`. If Git cannot compare the commits, each file
 /// counts as different.
 pub(crate) fn differing_files(
@@ -227,9 +310,13 @@ impl DifferingFiles {
             .map(|output| Self(output.stdout))
     }
 
-    fn contains(&self, file: &ReservationScope) -> bool {
+    fn names(&self) -> impl Iterator<Item = &[u8]> {
         self.0
             .split(|byte| *byte == b'\0')
-            .any(|name| name == file.path.as_str().as_bytes())
+            .filter(|name| !name.is_empty())
     }
+
+    fn has(&self, name: &[u8]) -> bool { self.names().any(|differing| differing == name) }
+
+    fn contains(&self, file: &ReservationScope) -> bool { self.has(file.path.as_str().as_bytes()) }
 }

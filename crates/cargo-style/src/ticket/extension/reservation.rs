@@ -18,8 +18,8 @@ use super::ledger_plan::Refusal;
 use super::ledger_plan::ReservationRole;
 use super::ledger_plan::TicketReservation;
 use super::paths::OpenTicketReservations;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 #[derive(Deserialize, PartialEq)]
 struct SavedPlan {
@@ -437,7 +437,7 @@ fn widen_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
 
 fn finding_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let (id, acquired, computed): (String, bool, Vec<String>) = serde_json::from_str(request)?;
-    let mut files = super::paths::FootprintPaths::default();
+    let mut files = super::footprint_paths::FootprintPaths::default();
     for path in computed {
         files.add(&path);
     }

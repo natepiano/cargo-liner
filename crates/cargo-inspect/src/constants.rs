@@ -1,3 +1,18 @@
+#[cfg(test)]
+use std::time::Duration;
+
+// Wait between checks for the end of a child that closed its pipes.
+#[cfg(test)]
+pub(crate) const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+// Limit that always ends first: the child stops, or a descendant keeps its pipes open.
+#[cfg(test)]
+pub(crate) const EXPIRING_LIMIT: Duration = Duration::from_millis(20);
+
+// Limit that only stops a test that hangs. It never decides the result of a test.
+#[cfg(test)]
+pub(crate) const HANG_GUARD: Duration = Duration::from_secs(30);
+
 // Names of the programs that this crate starts.
 pub(crate) const BASH: &str = "bash";
 pub(crate) const CARGO: &str = "cargo";

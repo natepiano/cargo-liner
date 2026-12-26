@@ -3,6 +3,7 @@ use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use crate::constants::PREFIX;
+use crate::constants::SETTINGS;
 use crate::settings::Settings;
 
 #[derive(Debug, thiserror::Error)]
@@ -14,6 +15,8 @@ pub(crate) fn replace(settings: &Settings, words: &[String]) -> StartError {
         Command::new(crate::constants::BASH)
             .arg(&settings.verify_script)
             .args(words)
+            // A `CARGO_*` variable changes each saved-result key of the script.
+            .env_remove(SETTINGS)
             .exec(),
     )
 }

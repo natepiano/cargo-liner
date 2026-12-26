@@ -12,14 +12,19 @@ use serde_json::json;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::claim::Cause;
 use super::claim::ClaimError;
 use super::claim::NextAttempt;
 use super::claim::StoredClaim;
+use super::constants::DAMAGED_FOLDER;
+use super::constants::DAMAGED_ITEMS;
 use super::constants::DELIVERY_FOLDER;
+use super::constants::INDEX_FILE;
 use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::SCHEDULE_FILE;
+use super::damaged;
 use super::delivery::Delivered;
 use super::delivery_tests;
 use super::delivery_tests::QUIET;
@@ -33,7 +38,7 @@ use super::pending;
 use super::receipts::ReceiptResult;
 use super::recovery;
 use super::recovery::RecoveryStep;
-use super::schedule::NoticeCondition;
+use super::schedule::DeliveryCondition;
 use super::settlement::Terms;
 use crate::constants::PROGRAM;
 use crate::identity::MessageId;
@@ -62,25 +67,32 @@ pub(super) fn recover(
     recovery::recover(&scene.mailbox, terms, limit, &mut fixture::budget())
 }
 
-fn change_file(path: &Path, change: impl FnOnce(&mut Value)) {
+pub(super) fn change_file(path: &Path, change: impl FnOnce(&mut Value)) {
     let mut value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     change(&mut value);
     fs::write(path, value.to_string()).unwrap();
 }
 
 /// The file of the one claim.
-fn claim_file(scene: &Scene) -> PathBuf {
+pub(super) fn claim_file(scene: &Scene) -> PathBuf {
     let folder = scene.mailbox.folder.join(DELIVERY_FOLDER);
     folder.join(format!("{}{RECORD_SUFFIX}", scene.delivery()))
 }
 
 /// Gives a claim a state that has no submission.
-fn set_state(claim: &mut Value, state: &str) {
+pub(super) fn set_state(claim: &mut Value, state: &str) {
     claim["state"] = json!(state);
     claim["checks_done"] = json!(0);
-    for field in ["text_checksum", "route", "submitted_at", "remaining"] {
+    for field in [
+        "text_checksum",
+        "route",
+        "submitted_at",
+        "read_bytes_left",
+        "last_check",
+    ] {
         claim[field] = Value::Null;
     }
+    claim["cause"] = json!((state == "rejected").then_some("refused"));
 }
 
 /// Makes the last commit of `change` stop between the index and the schedule.
@@ -93,7 +105,7 @@ fn stop_before_schedule(scene: &Scene, change: impl FnOnce()) {
 
 /// Completes the one delivery and leaves its claim, as a process does that stops before the last
 /// step.
-fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
+pub(super) fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
     let path = claim_file(scene);
     let before = fs::read(&path).unwrap();
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
@@ -104,7 +116,7 @@ fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
 }
 
 /// Makes each reservation and each claim the work of a process that stopped.
-fn stop_writers(scene: &Scene) {
+pub(super) fn stop_writers(scene: &Scene) {
     let stopped = json!(delivery_tests::other_start());
     let folder = &scene.mailbox.folder;
     change_file(&folder.join(SCHEDULE_FILE), |schedule| {
@@ -246,7 +258,7 @@ fn a_stop_at_each_point_of_a_retry_gives_one_copy_at_most() {
 }
 
 /// A mailbox with one message and the claim of a stopped process in the state after `submits`.
-fn stopped(fixture: &Fixture, submits: &[SubmitResult]) -> (Scene, StoredMessage) {
+pub(super) fn stopped(fixture: &Fixture, submits: &[SubmitResult]) -> (Scene, StoredMessage) {
     let scene = Scene::open(fixture.root());
     let message = fixture::message("body");
     scene.add(&message, delivery_tests::arrival());
@@ -306,26 +318,37 @@ fn mail_of_a_stop_before_its_submission_keeps_its_due_time() {
 }
 
 #[test]
-fn a_retry_of_a_stopped_process_keeps_its_attempt_count() {
-    let fixture = Fixture::new();
-    let refused = SubmitResult::Rejected(RejectionReason::Refused);
-    let (scene, _) = stopped(&fixture, &[refused]);
-    change_file(&claim_file(&scene), |claim| {
-        claim["state"] = json!("prepared");
-        claim["attempt"] = json!(2);
-        claim["retry_at"] = Value::Null;
-    });
-    let now = delivery_tests::due().plus(Duration::from_mins(5));
-    assert_eq!(recover(&scene, now, 8).unwrap(), RecoveryStep::Clean);
-    let claims = scene.claims();
-    let [StoredClaim::Rejected(claim)] = &claims[..] else {
-        panic!("{claims:?}");
-    };
-    assert_eq!(
-        (claim.facts.attempt.get(), claim.next_attempt),
-        (1, NextAttempt::At(now))
-    );
-    assert_eq!(scene.state().0.deadlines.retry, Some(now));
+fn a_retry_of_a_stopped_process_keeps_its_attempt_count_and_its_cause() {
+    // A prepared retry without a cause gets the cause of a stop.
+    for (stored, cause) in [
+        (Value::Null, RejectionReason::Stopped),
+        (
+            json!("the recipient refused the message"),
+            RejectionReason::Refused,
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let refused = SubmitResult::Rejected(RejectionReason::Refused);
+        let (scene, _) = stopped(&fixture, &[refused]);
+        change_file(&claim_file(&scene), |claim| {
+            claim["state"] = json!("prepared");
+            claim["attempt"] = json!(2);
+            claim["retry_at"] = Value::Null;
+            claim["cause"] = stored;
+        });
+        let now = delivery_tests::due().plus(Duration::from_mins(5));
+        assert_eq!(recover(&scene, now, 8).unwrap(), RecoveryStep::Clean);
+        let claims = scene.claims();
+        let [StoredClaim::Rejected(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        assert_eq!(
+            (claim.facts.attempt.get(), claim.next_attempt),
+            (1, NextAttempt::At(now))
+        );
+        assert_eq!(claim.cause, Cause::new(cause));
+        assert_eq!(scene.state().0.deadlines.retry, Some(now));
+    }
 }
 
 #[test]
@@ -341,7 +364,7 @@ fn a_last_rejection_without_its_receipts_gets_them() {
     assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
     assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Failed));
     let (schedule, _) = scene.state();
-    assert!(schedule.has_notice(NoticeCondition::Failed { delivery }));
+    assert!(schedule.has_notice(DeliveryCondition::Failed { delivery }));
     assert_eq!(schedule.deadlines.retry, None);
     assert_eq!(schedule.counts.receipts.entries, 1);
     assert_eq!(scene.files(PENDING_FOLDER), 1);
@@ -476,6 +499,47 @@ fn stop_after_publication(scene: &Scene, content: &str) -> PathBuf {
     published
 }
 
+/// The message of the file `published`.
+fn message_of(published: &Path) -> MessageId {
+    MessageId::try_from(published.file_stem().unwrap().to_str().unwrap()).unwrap()
+}
+
+/// The place of the item of `published` in `damaged/`.
+fn kept_file(scene: &Scene, published: &Path) -> PathBuf {
+    damaged::path(&scene.mailbox.folder, message_of(published))
+}
+
+/// Checks that the one notice is open since the recovery at `due`, and tells that the item of
+/// `published` is at `place`.
+fn assert_damaged_notice(scene: &Scene, published: &Path, place: &str) {
+    let condition = json!({
+        "kind": "damaged",
+        "message": message_of(published),
+        "place": place,
+    });
+    assert_eq!(
+        scene.schedule()["notices"],
+        json!([{ "condition": condition, "since": delivery_tests::due(), "state": "open" }])
+    );
+}
+
+/// Marks each notice as sent.
+fn send_notices(scene: &Scene) {
+    scene.change(|schedule| {
+        for notice in &mut schedule.notices {
+            fixture::mark_sent(notice);
+        }
+    });
+}
+
+/// Delivers `message` and finds its receipt.
+fn assert_delivers(scene: &Scene, message: &StoredMessage, now: Timestamp) {
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let selection = delivery_tests::select(&[message]);
+    scene.deliver(&transport, &selection, now).unwrap();
+    assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
+}
+
 #[test]
 fn a_published_file_that_the_system_cannot_read_stays() {
     let fixture = Fixture::new();
@@ -492,7 +556,7 @@ fn a_published_file_that_the_system_cannot_read_stays() {
 }
 
 #[test]
-fn a_published_file_that_is_lost_ends_its_reservation() {
+fn a_published_file_that_is_damaged_is_kept_and_ends_its_reservation() {
     let other = json!(fixture::message("other")).to_string();
     for content in ["{}", other.as_str()] {
         let fixture = Fixture::new();
@@ -502,17 +566,151 @@ fn a_published_file_that_is_lost_ends_its_reservation() {
         let due = delivery_tests::due();
         assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
         assert!(!published.exists());
+        let kept = kept_file(&scene, &published);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), content);
+        assert_damaged_notice(&scene, &published, "damaged");
         let (schedule, index) = scene.state();
         assert_eq!(schedule.reservations, []);
         assert_eq!(schedule.counts.routine.messages, 1);
         assert_eq!(index.entries.len(), 1);
 
-        let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-        let selection = delivery_tests::select(&[&later]);
-        scene.deliver(&transport, &selection, due).unwrap();
-        assert_eq!(scene.receipt(later.id), Some(ReceiptResult::Confirmed));
+        assert_delivers(&scene, &later, due);
         assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        assert_eq!(fs::read_to_string(&kept).unwrap(), content);
+        assert_damaged_notice(&scene, &published, "damaged");
     }
+}
+
+#[test]
+fn a_stop_after_the_move_of_a_damaged_file_gives_one_notice() {
+    // The process stops before the index, and then between the index and the schedule.
+    for unchanged in [&[INDEX_FILE, SCHEDULE_FILE][..], &[SCHEDULE_FILE]] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let published = stop_after_publication(&scene, "{}");
+        let expires = scene.state().0.reservations[0].expires;
+        let due = delivery_tests::due();
+        let before: Vec<_> = unchanged
+            .iter()
+            .map(|file| scene.mailbox.folder.join(file))
+            .map(|path| (fs::read(&path).unwrap(), path))
+            .collect();
+        assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        for (content, path) in before {
+            fs::write(path, content).unwrap();
+        }
+
+        assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        assert_damaged_notice(&scene, &published, "damaged");
+        let after = scene.state();
+        assert_eq!(after.0.reservations, []);
+        assert_eq!(after.0.counts.routine.messages, 0);
+        // The writer can have left a temporary file too.
+        assert_eq!(after.0.deadlines.cleanup, Some(expires));
+        let kept = kept_file(&scene, &published);
+        assert_eq!(fs::read_to_string(kept).unwrap(), "{}");
+        assert_eq!(scene.files(DAMAGED_FOLDER), 1);
+        assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        assert_eq!(scene.state(), after);
+    }
+}
+
+/// Puts another item at the place `kept`.
+fn take_place(kept: &Path) { fs::write(kept, "first").unwrap(); }
+
+/// Puts the largest number of items in the folder of `kept`, with other names.
+fn fill_folder(kept: &Path) {
+    for item in 0..DAMAGED_ITEMS {
+        fs::write(kept.with_file_name(item.to_string()), "first").unwrap();
+    }
+}
+
+#[test]
+fn a_damaged_file_with_no_place_stays_with_its_reservation() {
+    let cases: [fn(&Path); 2] = [take_place, fill_folder];
+    for occupy in cases {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let published = stop_after_publication(&scene, "{}");
+        let later = scene.add_new("later", delivery_tests::arrival());
+        let folder = scene.mailbox.folder.join(DAMAGED_FOLDER);
+        fs::create_dir(&folder).unwrap();
+        occupy(&kept_file(&scene, &published));
+        let items = scene.files(DAMAGED_FOLDER);
+
+        let due = delivery_tests::due();
+        assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        assert_damaged_notice(&scene, &published, "pending");
+        let before = scene.state();
+        assert_eq!(before.0.reservations.len(), 1);
+        // With no repair left, another repair of the message gives `RecoveryStep::More`.
+        assert_eq!(recover(&scene, due, 0).unwrap(), RecoveryStep::Clean);
+        assert_eq!(scene.state(), before);
+
+        assert_delivers(&scene, &later, due);
+        assert_eq!(fs::read_to_string(&published).unwrap(), "{}");
+        assert_eq!(scene.files(DAMAGED_FOLDER), items);
+        for item in fs::read_dir(&folder).unwrap() {
+            assert_eq!(fs::read_to_string(item.unwrap().path()).unwrap(), "first");
+        }
+
+        // The reservation that stays is no part of the quiet period of new mail.
+        let now = delivery_tests::after(60);
+        scene.add_new("last", now);
+        let deadline = scene.state().0.deadlines.delivery;
+        assert_eq!(deadline, Some(now.plus(QUIET)));
+
+        // The owner removes each item after the notice.
+        send_notices(&scene);
+        fs::remove_file(&published).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        let (schedule, _) = scene.state();
+        assert_eq!(schedule.notices, []);
+        assert_eq!(schedule.reservations, []);
+    }
+}
+
+#[test]
+fn a_published_file_that_goes_away_gives_a_notice() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let published = stop_after_publication(&scene, "{}");
+    let removed = published.clone();
+    fixture::at_read_of(published.clone(), move || fs::remove_file(removed).unwrap());
+    let due = delivery_tests::due();
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert_damaged_notice(&scene, &published, "absent");
+    assert_eq!(scene.state().0.reservations, []);
+    assert!(!scene.mailbox.folder.join(DAMAGED_FOLDER).exists());
+
+    send_notices(&scene);
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state().0.notices, []);
+}
+
+#[test]
+fn only_a_sent_notice_ends_when_its_item_is_gone() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let due = delivery_tests::due();
+    let published = stop_after_publication(&scene, "{}");
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    let open = scene.state().0.notices;
+    send_notices(&scene);
+    let sent = scene.state();
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state(), sent);
+
+    fs::remove_file(kept_file(&scene, &published)).unwrap();
+    scene.change(|schedule| schedule.notices = open);
+    let before = scene.state();
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state(), before);
+
+    send_notices(&scene);
+    assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state().0.notices, []);
 }
 
 /// The process of `a_lost_message_has_one_line_in_the_error_output`. Without the variable of that
@@ -550,29 +748,30 @@ fn a_lost_message_has_one_line_in_the_error_output() {
 }
 
 #[test]
-fn a_folder_in_the_place_of_a_published_file_stays_and_stops_no_mail() {
+fn a_folder_in_the_place_of_a_published_file_moves_and_stops_no_mail() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
     let published = stop_after_publication(&scene, "{}");
     fs::remove_file(&published).unwrap();
     fs::create_dir(&published).unwrap();
-    let inner = published.join("inner");
-    fs::write(&inner, "").unwrap();
+    fs::write(published.join("inner"), "text").unwrap();
     let later = scene.add_new("later", delivery_tests::arrival());
     let due = delivery_tests::due();
     assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+    assert!(!published.exists());
+    let inner = kept_file(&scene, &published).join("inner");
+    assert_eq!(fs::read_to_string(&inner).unwrap(), "text");
+    assert_damaged_notice(&scene, &published, "damaged");
     let (schedule, _) = scene.state();
     assert_eq!(schedule.reservations, []);
     assert_eq!(schedule.counts.routine.messages, 1);
     let blocks = pending::allocated_bytes(&scene.mailbox.folder, later.id).unwrap();
     assert_eq!(schedule.counts.allocated_bytes, blocks);
 
-    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-    let selection = delivery_tests::select(&[&later]);
-    scene.deliver(&transport, &selection, due).unwrap();
-    assert_eq!(scene.receipt(later.id), Some(ReceiptResult::Confirmed));
+    assert_delivers(&scene, &later, due);
 
-    // Another repair counts the files again with the folder there.
+    // Another repair counts the files again with a folder there.
+    fs::create_dir(&published).unwrap();
     stop_after_publication(&scene, "{}");
     assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
     let (schedule, index) = scene.state();
@@ -580,6 +779,7 @@ fn a_folder_in_the_place_of_a_published_file_stays_and_stops_no_mail() {
     assert_eq!(index.entries, []);
     assert_eq!(schedule.counts.routine.messages, 0);
     assert_eq!(schedule.counts.allocated_bytes, 0);
+    assert!(published.exists());
     assert!(inner.exists());
 }
 
@@ -589,7 +789,8 @@ fn a_mailbox_at_its_fixed_limit_recovers_and_delivers_each_message() {
     let mut scene = Scene::open(fixture.root());
     scene.settings.mailbox.routine.messages = u64::MAX;
     scene.settings.mailbox.routine.bytes = u64::MAX;
-    scene.settings.batch.bytes = u64::MAX;
+    scene.settings.batch.messages = MAILBOX_MESSAGES as u64;
+    scene.settings.batch.bytes = MAILBOX_MESSAGES as u64 * scene.settings.body_bytes;
     scene.settings.receipts.pages = 8;
     let messages: Vec<_> = (0..MAILBOX_MESSAGES)
         .map(|_| fixture::message("body"))
@@ -664,7 +865,7 @@ fn a_damaged_claim_stops_no_repair_and_no_delivery() {
         assert_eq!(index.entries.len(), 1);
         assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
         assert_eq!(schedule.notices.len(), 1);
-        assert!(schedule.has_notice(NoticeCondition::Uncertain { delivery }));
+        assert!(schedule.has_notice(DeliveryCondition::Uncertain { delivery }));
         assert_eq!(scene.files(DELIVERY_FOLDER), 1);
         assert_eq!(fs::read_to_string(path).unwrap(), content);
     }

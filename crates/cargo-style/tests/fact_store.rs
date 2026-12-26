@@ -28,13 +28,12 @@ use state_directory::STATE_DIRECTORY;
 use tempfile::TempDir;
 
 const REPOSITORY_NAME: &str = "repository";
-const ALL_FACTS: [&str; 7] = [
+const ALL_FACTS: [&str; 6] = [
     "tokens",
     "lines",
     "names",
     "module_scan",
     "declarations",
-    "name_sites",
     "rust_code",
 ];
 const SAMPLE_SOURCE: &[u8] = b"fn sample() { sample(); }\n";

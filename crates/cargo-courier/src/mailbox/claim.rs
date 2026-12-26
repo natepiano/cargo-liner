@@ -1,5 +1,8 @@
 //! The claims of a mailbox. A claim is the durable record of one delivery, and it holds no body.
 
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::fs;
 use std::io::Error as IoError;
 use std::num::NonZeroU32;
@@ -9,6 +12,8 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::Mailbox;
+use super::capacity;
+use super::constants::CAUSE_BYTES;
 use super::constants::CLAIM_LIMITS;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::RECORD_SUFFIX;
@@ -20,15 +25,19 @@ use super::record::RecordError;
 use super::schedule::Writer;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
-use crate::budget::RemainingBudget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Timestamp;
+use crate::outcome;
 use crate::process::ProcessError;
 use crate::transport::Destination;
 use crate::transport::ProvenRoute;
+use crate::transport::RejectionReason;
 
 /// What each claim knows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,18 +56,29 @@ pub(super) struct ClaimFacts {
 /// The submission that can have reached the recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Sent {
-    pub(super) text_checksum: Checksum,
-    pub(super) route:         ProvenRoute,
-    pub(super) submitted_at:  Timestamp,
-    pub(super) checks_done:   usize,
-    /// What the later receipt checks can still use.
-    pub(super) remaining:     RemainingBudget,
+    pub(super) text_checksum:   Checksum,
+    pub(super) route:           ProvenRoute,
+    pub(super) submitted_at:    Timestamp,
+    pub(super) checks_done:     usize,
+    /// The bytes that the later receipt checks can still read. It is the smallest number that is
+    /// sure, so a process that stops never gives bytes back.
+    pub(super) read_bytes_left: u64,
+}
+
+/// What a prepared claim knows about the attempt before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum EarlierAttempt {
+    /// This attempt is the first one.
+    NoAttempt,
+    /// It failed for this cause.
+    Failed(Cause),
 }
 
 /// The transport has no permission to write yet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct PreparedClaim {
-    pub(super) facts: ClaimFacts,
+    pub(super) facts:   ClaimFacts,
+    pub(super) earlier: EarlierAttempt,
 }
 
 /// A write is possible, and more receipt checks come. It is never submitted again.
@@ -68,11 +88,31 @@ pub(super) struct SubmittingClaim {
     pub(super) sent:  Sent,
 }
 
+/// Why an attempt failed, why a receipt check gave no answer or why mail waits. It is one line of
+/// at most `CAUSE_BYTES` bytes, and it has no text of a message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Cause(String);
+
+/// How the last receipt check of an uncertain claim ended.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    content = "cause",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub(super) enum LastCheck {
+    /// Nothing stopped it. It found no proof, or it did not start.
+    NoStop,
+    Stopped(Cause),
+}
+
 /// The receipt checks ended with no proof. It is never submitted again.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct UncertainClaim {
-    pub(super) facts: ClaimFacts,
-    pub(super) sent:  Sent,
+    pub(super) facts:      ClaimFacts,
+    pub(super) sent:       Sent,
+    pub(super) last_check: LastCheck,
 }
 
 /// When the mail of a rejected attempt goes again.
@@ -88,6 +128,7 @@ pub(super) enum NextAttempt {
 pub(super) struct RejectedClaim {
     pub(super) facts:        ClaimFacts,
     pub(super) next_attempt: NextAttempt,
+    pub(super) cause:        Cause,
 }
 
 /// The recipient has the messages. Their receipts and the deletion of their files can be open.
@@ -145,20 +186,25 @@ pub(crate) enum ClaimError {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimRecord {
-    delivery:      DeliveryId,
-    state:         StateRecord,
-    messages:      Vec<MessageId>,
-    priority:      Priority,
-    destination:   Destination,
-    attempt:       NonZeroU32,
-    owner:         Writer,
-    text_checksum: Option<Checksum>,
-    route:         Option<ProvenRoute>,
-    submitted_at:  Option<Timestamp>,
-    checks_done:   usize,
-    remaining:     Option<RemainingBudget>,
+    delivery:        DeliveryId,
+    state:           StateRecord,
+    messages:        Vec<MessageId>,
+    priority:        Priority,
+    destination:     Destination,
+    attempt:         NonZeroU32,
+    owner:           Writer,
+    text_checksum:   Option<Checksum>,
+    route:           Option<ProvenRoute>,
+    submitted_at:    Option<Timestamp>,
+    checks_done:     usize,
+    read_bytes_left: Option<u64>,
     /// The time of the next attempt. It is absent when no attempt remains.
-    retry_at:      Option<Timestamp>,
+    retry_at:        Option<Timestamp>,
+    /// A rejected claim has the cause of its attempt, and a prepared retry the cause of the
+    /// attempt before it.
+    cause:           Option<Cause>,
+    /// Only an uncertain claim has it.
+    last_check:      Option<LastCheck>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -176,16 +222,37 @@ enum StateRecord {
 #[error("claim {0} has a state that does not agree with its fields")]
 struct ClaimFormError(DeliveryId);
 
+impl Cause {
+    /// Keeps the start of the text of `cause`. The caller gives no text that quotes a message.
+    pub(super) fn new(cause: impl Display) -> Self {
+        let mut text = outcome::one_line(&cause.to_string());
+        text.truncate(text.floor_char_boundary(CAUSE_BYTES));
+        Self(text)
+    }
+}
+
+impl Sent {
+    /// The agent family of the route.
+    pub(super) const fn family(&self) -> Family {
+        match self.route {
+            ProvenRoute::Claude(_) => Family::Claude,
+            ProvenRoute::Codex(_) => Family::Codex,
+        }
+    }
+}
+
+impl Display for Cause {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
+}
+
 impl PreparedClaim {
     /// Stores that a write is possible. The transport can write only after this call.
+    /// The caller compared the claim with its file under `lock`.
     pub(super) fn begin_submission(
         self,
-        mailbox: &Mailbox,
         lock: &MailboxLock,
         sent: Sent,
-        budget: &mut Budget,
     ) -> Result<SubmittingClaim, ClaimError> {
-        self.require_owner(mailbox, budget)?;
         let claim = SubmittingClaim {
             facts: self.facts,
             sent,
@@ -213,12 +280,13 @@ impl RejectedClaim {
     /// The next attempt of the same delivery, which this process makes.
     pub(super) fn retry(self, destination: Destination, owner: Writer) -> PreparedClaim {
         PreparedClaim {
-            facts: ClaimFacts {
+            facts:   ClaimFacts {
                 destination,
                 attempt: self.facts.attempt.saturating_add(1),
                 owner,
                 ..self.facts
             },
+            earlier: EarlierAttempt::Failed(self.cause),
         }
     }
 }
@@ -226,7 +294,7 @@ impl RejectedClaim {
 impl StoredClaim {
     pub(super) const fn facts(&self) -> &ClaimFacts {
         match self {
-            Self::Prepared(PreparedClaim { facts })
+            Self::Prepared(PreparedClaim { facts, .. })
             | Self::Submitting(SubmittingClaim { facts, .. })
             | Self::Uncertain(UncertainClaim { facts, .. })
             | Self::Rejected(RejectedClaim { facts, .. })
@@ -262,13 +330,19 @@ impl StoredClaim {
     }
 
     /// Reads a claim that other work must not wait for. Damaged content is no error. An error of
-    /// the system or of the budget stays an error.
+    /// the system stays an error. Each claim has an allowance of its own, so the number of claims
+    /// cannot stop the work of a pass.
     pub(super) fn read_content(
         mailbox: &Mailbox,
         delivery: DeliveryId,
-        budget: &mut Budget,
+        deadline: Deadline,
     ) -> Result<ClaimContent, ClaimError> {
-        match Self::read(mailbox, delivery, budget) {
+        let mut budget = Budget {
+            // The read needs one more byte to find the end of the file.
+            reads: ReadAllowance::new(CLAIM_LIMITS.bytes as u64 + 1),
+            deadline,
+        };
+        match Self::read(mailbox, delivery, &mut budget) {
             Ok(claim) => Ok(ClaimContent::Readable(Box::new(claim))),
             Err(ClaimError::OtherClaim { .. }) => Ok(ClaimContent::Damaged),
             Err(ClaimError::Record(_, error)) if error.is_damaged() => Ok(ClaimContent::Damaged),
@@ -312,21 +386,30 @@ impl From<ConfirmedClaim> for StoredClaim {
 
 impl From<StoredClaim> for ClaimRecord {
     fn from(claim: StoredClaim) -> Self {
-        let (state, facts, sent, retry_at) = match claim {
-            StoredClaim::Prepared(claim) => (StateRecord::Prepared, claim.facts, None, None),
+        let mut retry_at = None;
+        let mut cause = None;
+        let mut last_check = None;
+        let (state, facts, sent) = match claim {
+            StoredClaim::Prepared(claim) => {
+                cause = match claim.earlier {
+                    EarlierAttempt::NoAttempt => None,
+                    EarlierAttempt::Failed(cause) => Some(cause),
+                };
+                (StateRecord::Prepared, claim.facts, None)
+            },
             StoredClaim::Submitting(claim) => {
-                (StateRecord::Submitting, claim.facts, Some(claim.sent), None)
+                (StateRecord::Submitting, claim.facts, Some(claim.sent))
             },
             StoredClaim::Uncertain(claim) => {
-                (StateRecord::Uncertain, claim.facts, Some(claim.sent), None)
+                last_check = Some(claim.last_check);
+                (StateRecord::Uncertain, claim.facts, Some(claim.sent))
             },
-            StoredClaim::Rejected(claim) => (
-                StateRecord::Rejected,
-                claim.facts,
-                None,
-                claim.next_attempt.into(),
-            ),
-            StoredClaim::Confirmed(claim) => (StateRecord::Confirmed, claim.facts, None, None),
+            StoredClaim::Rejected(claim) => {
+                retry_at = claim.next_attempt.into();
+                cause = Some(claim.cause);
+                (StateRecord::Rejected, claim.facts, None)
+            },
+            StoredClaim::Confirmed(claim) => (StateRecord::Confirmed, claim.facts, None),
         };
         let mut record = Self {
             delivery: facts.delivery,
@@ -340,15 +423,17 @@ impl From<StoredClaim> for ClaimRecord {
             route: None,
             submitted_at: None,
             checks_done: 0,
-            remaining: None,
+            read_bytes_left: None,
             retry_at,
+            cause,
+            last_check,
         };
         if let Some(sent) = sent {
             record.text_checksum = Some(sent.text_checksum);
             record.route = Some(sent.route);
             record.submitted_at = Some(sent.submitted_at);
             record.checks_done = sent.checks_done;
-            record.remaining = Some(sent.remaining);
+            record.read_bytes_left = Some(sent.read_bytes_left);
         }
         record
     }
@@ -374,30 +459,52 @@ impl TryFrom<ClaimRecord> for StoredClaim {
             record.text_checksum,
             record.route,
             record.submitted_at,
-            record.remaining,
+            record.read_bytes_left,
         ) {
-            (Some(text_checksum), Some(route), Some(submitted_at), Some(remaining)) => Some(Sent {
-                text_checksum,
-                route,
-                submitted_at,
-                checks_done: record.checks_done,
-                remaining,
-            }),
+            (Some(text_checksum), Some(route), Some(submitted_at), Some(read_bytes_left)) => {
+                Some(Sent {
+                    text_checksum,
+                    route,
+                    submitted_at,
+                    checks_done: record.checks_done,
+                    read_bytes_left,
+                })
+            },
             (None, None, None, None) => None,
             _ => return Err(ClaimFormError(delivery)),
         };
-        match (record.state, sent, record.retry_at) {
-            (StateRecord::Prepared, None, None) => Ok(PreparedClaim { facts }.into()),
-            (StateRecord::Submitting, Some(sent), None) => {
+        let ending = (record.retry_at, record.cause, record.last_check);
+        match (record.state, sent, ending) {
+            (StateRecord::Prepared, None, (None, cause, None)) => {
+                let earlier = if facts.attempt == NonZeroU32::MIN {
+                    EarlierAttempt::NoAttempt
+                } else {
+                    // The file of a later attempt can have no cause.
+                    let cause = cause.unwrap_or_else(|| Cause::new(RejectionReason::Stopped));
+                    EarlierAttempt::Failed(cause)
+                };
+                Ok(PreparedClaim { facts, earlier }.into())
+            },
+            (StateRecord::Submitting, Some(sent), (None, None, None)) => {
                 Ok(SubmittingClaim { facts, sent }.into())
             },
-            (StateRecord::Uncertain, Some(sent), None) => Ok(UncertainClaim { facts, sent }.into()),
-            (StateRecord::Rejected, None, retry_at) => Ok(RejectedClaim {
+            (StateRecord::Uncertain, Some(sent), (None, None, Some(last_check))) => {
+                Ok(UncertainClaim {
+                    facts,
+                    sent,
+                    last_check,
+                }
+                .into())
+            },
+            (StateRecord::Rejected, None, (retry_at, Some(cause), None)) => Ok(RejectedClaim {
                 facts,
                 next_attempt: retry_at.into(),
+                cause,
             }
             .into()),
-            (StateRecord::Confirmed, None, None) => Ok(ConfirmedClaim { facts }.into()),
+            (StateRecord::Confirmed, None, (None, None, None)) => {
+                Ok(ConfirmedClaim { facts }.into())
+            },
             _ => Err(ClaimFormError(delivery)),
         }
     }
@@ -408,11 +515,7 @@ pub(super) fn list(folder: &Path) -> Result<Vec<DeliveryId>, ClaimError> {
     let mut deliveries = Vec::new();
     for file in fs::read_dir(folder.join(DELIVERY_FOLDER)).map_err(ClaimError::List)? {
         let name = file.map_err(ClaimError::List)?.file_name();
-        deliveries.extend(
-            name.to_str()
-                .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
-                .and_then(|id| DeliveryId::try_from(id).ok()),
-        );
+        deliveries.extend(name.to_str().and_then(capacity::record_id::<DeliveryId>));
     }
     deliveries.sort_unstable();
     Ok(deliveries)

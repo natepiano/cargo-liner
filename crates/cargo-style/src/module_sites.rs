@@ -1,4 +1,4 @@
-//! Module rename sites, ported from the Python module rename scan.
+//! Read the sites that a module rename changes.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -771,7 +771,7 @@ fn push_comment(line: &[char], lines: &mut Vec<String>) {
     }
 }
 
-/// Rename only the crate paths matched by the Python comment regular expression.
+/// Rename only the paths in a comment line that have `crate` and at least one more segment.
 fn renamed_comment(line: &str, scans: &[RenameScan<'_>]) -> String {
     let text: Vec<char> = line.chars().collect();
     let mut output = String::new();

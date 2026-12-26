@@ -1,0 +1,51 @@
+[
+  {
+    "exit_code": 0,
+    "name": "first-files-before-stale",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "145a533651e9d0de11677268dd9daa2d46b4cb42",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "145a533651e9d0de11677268dd9daa2d46b4cb42",
+        "unit_tip": "145a533651e9d0de11677268dd9daa2d46b4cb42"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

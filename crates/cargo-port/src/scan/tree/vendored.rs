@@ -235,7 +235,7 @@ pub(super) fn extract_vendored_new(items: &mut Vec<RootItem>) {
         let vendored = match &items[vi] {
             RootItem::Rust(RustProject::Package(p)) => VendoredPackage {
                 path:            p.path.clone(),
-                name:            p.name.clone(),
+                name:            p.name().map(String::from),
                 worktree_status: p.worktree_status.clone(),
                 project_info:    p.rust.project_info.clone(),
                 cargo:           p.rust.cargo.clone(),

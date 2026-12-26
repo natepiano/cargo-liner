@@ -35,8 +35,29 @@ use crate::compiler::SOURCE_DIR_SRC;
 use crate::fixes::facade_redirect::IdentifierUse;
 use crate::fixes::facade_redirect::NamingTokens;
 use crate::reporting::FixKind;
+use crate::rust_syntax;
 use crate::rust_syntax::FileModulePath;
+use crate::rust_syntax::IncludedText;
 use crate::rust_syntax::ParsedSources;
+use crate::rust_syntax::PathAnchor;
+
+/// Where the lookup of the first name of an import path starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathStart {
+    Scope,
+    /// The path starts with `::`, so its first name is a crate.
+    CrateList,
+}
+
+impl From<&ItemUse> for PathStart {
+    fn from(item_use: &ItemUse) -> Self {
+        if item_use.leading_colon.is_some() {
+            Self::CrateList
+        } else {
+            Self::Scope
+        }
+    }
+}
 
 /// A resolved target and the identifier it binds in one lexical scope.
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -46,11 +67,11 @@ struct ImportedName {
 }
 
 impl ImportedName {
-    fn resolve(binding: &UseBinding, absolute: bool, scope: &ScopeImports) -> Self {
+    fn resolve(binding: &UseBinding, path_start: PathStart, scope: &ScopeImports) -> Self {
         let module = &scope.module;
         let path = binding.path();
         let segments = path.split("::").collect::<Vec<_>>();
-        let target = if absolute {
+        let target = if path_start == PathStart::CrateList {
             format!("::{path}")
         } else {
             match segments.first().copied() {
@@ -99,18 +120,34 @@ enum ItemBinding {
 }
 
 struct ScopeImports {
-    range:  Range<usize>,
-    module: Vec<String>,
-    names:  BTreeMap<ImportedName, Vec<ImportClaim>>,
-    items:  BTreeMap<String, ItemBinding>,
+    range:        Range<usize>,
+    module:       Vec<String>,
+    names:        BTreeMap<ImportedName, Vec<ImportClaim>>,
+    items:        BTreeMap<String, ItemBinding>,
+    /// The `macro_rules!` macros of the module. A `use` can name one only below its definition.
+    local_macros: BTreeSet<String>,
+}
+
+impl ScopeImports {
+    /// Whether the import path `path` names a `macro_rules!` macro of the scope.
+    fn names_local_macro(&self, path: &str) -> bool {
+        self.local_macros.contains(path) && !self.items.contains_key(path)
+    }
 }
 
 /// One owner for retained imports, scan-time reservations and final proposals.
 /// Scanners ask this owner whether a rewrite is safe; they never maintain a
 /// second set of imports or decide whether two written paths are duplicates.
 pub(in crate::fixes) struct ModuleImports {
-    scopes:     Vec<ScopeImports>,
-    candidates: Vec<ImportCandidate>,
+    scopes:          Vec<ScopeImports>,
+    candidates:      Vec<ImportCandidate>,
+    /// The scope index and the name of each binding whose `ItemUse` a `TaggedFix` edits.
+    edited_names:    BTreeSet<(usize, String)>,
+    /// The `edited_names` that the edited `ItemUse` no longer binds.
+    removed_names:   BTreeSet<(usize, String)>,
+    included_text:   IncludedText,
+    /// The names of the dependencies and of the library of the package.
+    external_crates: BTreeSet<String>,
 }
 
 enum ImportOrigin {
@@ -215,6 +252,93 @@ impl ModuleImports {
         Self::collect(syntax, source, module, &[])
     }
 
+    /// Let `collides`, `move_import` and `plan_module_imports` see the names that
+    /// `include!` adds to this file.
+    pub(in crate::fixes) fn with_included_text(self, included_text: IncludedText) -> Self {
+        Self {
+            included_text,
+            ..self
+        }
+    }
+
+    /// Let `collides` and `has_external_crate` see the external crates that a path can name without
+    /// an import.
+    pub(in crate::fixes) fn with_external_crates(self, external_crates: BTreeSet<String>) -> Self {
+        Self {
+            external_crates,
+            ..self
+        }
+    }
+
+    pub(in crate::fixes) fn has_external_crate(&self, name: &str) -> bool {
+        names_external_crate(name, &self.external_crates)
+    }
+
+    /// Whether the text that `include!` adds to the module at `offset` can use `name`. A fix
+    /// must keep the import of such a name, because it cannot change that text.
+    pub(in crate::fixes) fn included_text_can_use(&self, offset: usize, name: &str) -> bool {
+        self.included_text_can_have(self.scope_at(offset), name)
+    }
+
+    fn included_text_can_have(&self, scope: usize, name: &str) -> bool {
+        let inline_module = &self.scopes[scope].module[self.scopes[0].module.len()..];
+        self.included_text.can_have_name(inline_module, name)
+    }
+
+    /// Whether `fixes` add a name that the included text also has, or remove the import of a
+    /// name that the included text can use.
+    fn conflicts_with_included_text(
+        &self,
+        fixes: &[TaggedFix],
+        proposals: &[SelectedImport],
+    ) -> bool {
+        let added = proposals
+            .iter()
+            .map(|proposal| {
+                (
+                    self.scope_at(fixes[proposal.edit].fix.start),
+                    &proposal.item,
+                )
+            })
+            .collect::<Vec<_>>();
+        added
+            .iter()
+            .any(|(scope, item)| self.repeats_included_name(*scope, item))
+            || self.removed_names.iter().any(|(scope, name)| {
+                self.included_text_can_have(*scope, name)
+                    && !self.binds_again(&added, &self.scopes[*scope].module, name)
+            })
+    }
+
+    /// Whether `item` adds a name to `scope` that the included text also has. A name that a
+    /// retained import covers, or that an edited import bound, is not new.
+    fn repeats_included_name(&self, scope: usize, item: &ItemUse) -> bool {
+        let condition = ImportCondition::from_attributes(&item.attrs);
+        collect_use_bindings(&item.tree).iter().any(|binding| {
+            binding.name().is_some_and(|name| {
+                !self.edited_names.contains(&(scope, name.to_string()))
+                    && !self.covered(scope, binding, PathStart::from(item), &condition)
+                    && self.included_text_can_have(scope, name)
+            })
+        })
+    }
+
+    /// Whether a retained import or an `added` import binds `name` in `module`.
+    fn binds_again(&self, added: &[(usize, &ItemUse)], module: &[String], name: &str) -> bool {
+        self.scopes
+            .iter()
+            .filter(|scope| scope.module == module)
+            .any(|scope| scope.names.keys().any(|binding| binding.name == name))
+            || added
+                .iter()
+                .filter(|(scope, _)| self.scopes[*scope].module == module)
+                .any(|(_, item)| {
+                    collect_use_bindings(&item.tree)
+                        .iter()
+                        .any(|binding| binding.name() == Some(name))
+                })
+    }
+
     /// Include Cargo-declared files even when a target root or `#[path]`
     /// declaration lies outside the conventional source directory.
     pub(in crate::fixes) fn source_files(
@@ -274,13 +398,18 @@ impl ModuleImports {
         edits: &[&TaggedFix],
     ) -> Result<Self> {
         let mut imports = Self {
-            scopes:     vec![ScopeImports {
-                range:  0..usize::MAX,
-                module: module.to_vec(),
-                names:  BTreeMap::new(),
-                items:  BTreeMap::new(),
+            scopes:          vec![ScopeImports {
+                range:        0..usize::MAX,
+                module:       module.to_vec(),
+                names:        BTreeMap::new(),
+                items:        BTreeMap::new(),
+                local_macros: BTreeSet::new(),
             }],
-            candidates: Vec::new(),
+            candidates:      Vec::new(),
+            edited_names:    BTreeSet::new(),
+            removed_names:   BTreeSet::new(),
+            included_text:   IncludedText::default(),
+            external_crates: BTreeSet::new(),
         };
         let mut collector = RetainedImports {
             source,
@@ -303,10 +432,11 @@ impl ModuleImports {
     }
 
     /// A new binding of `name` collides with a binding of another target in its scope. In a
-    /// scope with a glob, it also collides when the file uses `name` outside
-    /// `rewritten_paths`: the new binding would hide a `name` the glob may bring in. An
-    /// ungated binding of the same target already hides the glob's `name`, so the new binding
-    /// changes nothing.
+    /// scope with a glob, it also collides when the file uses `name` outside `rewritten_paths`.
+    /// The same is true when `name` is an external crate. The new binding would hide the crate or
+    /// a `name` that the glob may bring in. An ungated binding of the same target already hides
+    /// that `name`, so the new binding changes nothing. Without such a binding, a `name` in the
+    /// included text also collides.
     pub(in crate::fixes) fn collides(
         &self,
         offset: usize,
@@ -333,25 +463,42 @@ impl ModuleImports {
         if other_target {
             return true;
         }
+        let repeats_included_name = self.included_text_can_have(scope_index, name);
         match self.scope_globs(scope_index, &ImportCondition::Always) {
-            ScopeGlobs::Absent => return false,
-            ScopeGlobs::Unlisted => {},
+            ScopeGlobs::Absent if !repeats_included_name && !self.has_external_crate(name) => {
+                return false;
+            },
+            ScopeGlobs::Absent | ScopeGlobs::Unlisted => {},
         }
-        let same_target_coverage = scope
+        if self.imports_module(offset, name, absolute_module) {
+            return false;
+        }
+        if repeats_included_name {
+            return true;
+        }
+        match rewritten_paths.name_use(name) {
+            IdentifierUse::Absent => false,
+            IdentifierUse::Present | IdentifierUse::Unparseable => true,
+        }
+    }
+
+    /// Whether the scope at `offset` imports `absolute_module` as `name` in each build.
+    pub(in crate::fixes) fn imports_module(
+        &self,
+        offset: usize,
+        name: &str,
+        absolute_module: &[String],
+    ) -> bool {
+        let target = format!("crate::{}", absolute_module.join("::"));
+        self.scopes[self.scope_at(offset)]
             .names
             .iter()
             .filter(|(binding, _)| binding.name == name && binding.target == target)
             .flat_map(|(_, claims)| claims)
             .fold(ImportCondition::Never, |coverage, claim| {
                 coverage.union(&claim.condition)
-            });
-        if same_target_coverage.is_always() {
-            return false;
-        }
-        match rewritten_paths.name_use(name) {
-            IdentifierUse::Absent => false,
-            IdentifierUse::Present | IdentifierUse::Unparseable => true,
-        }
+            })
+            .is_always()
     }
 
     /// The globs of `scope` that exist under `condition`.
@@ -385,14 +532,11 @@ impl ModuleImports {
         let bindings = collect_use_bindings(&item.tree);
         if bindings
             .iter()
-            .all(|binding| self.covered(scope, binding, item.leading_colon.is_some(), &condition))
+            .all(|binding| self.covered(scope, binding, PathStart::from(&item), &condition))
         {
             let existing = bindings.iter().any(|binding| {
-                let key = ImportedName::resolve(
-                    binding,
-                    item.leading_colon.is_some(),
-                    &self.scopes[scope],
-                );
+                let key =
+                    ImportedName::resolve(binding, PathStart::from(&item), &self.scopes[scope]);
                 self.scopes[scope].names.get(&key).is_some_and(|claims| {
                     claims.iter().any(|claim| {
                         matches!(
@@ -433,11 +577,11 @@ impl ModuleImports {
         &self,
         scope: usize,
         binding: &UseBinding,
-        absolute: bool,
+        path_start: PathStart,
         condition: &ImportCondition,
     ) -> bool {
         let scope = &self.scopes[scope];
-        let key = ImportedName::resolve(binding, absolute, scope);
+        let key = ImportedName::resolve(binding, path_start, scope);
         scope.names.get(&key).is_some_and(|claims| {
             let coverage = claims
                 .iter()
@@ -448,10 +592,38 @@ impl ModuleImports {
         })
     }
 
+    /// The path of the module at `offset`.
+    pub(in crate::fixes) fn module_at(&self, offset: usize) -> &[String] {
+        &self.scopes[self.scope_at(offset)].module
+    }
+
+    /// Whether an import or an item of the module at `offset` binds `name` in some build.
+    pub(in crate::fixes) fn binds_name(&self, offset: usize, name: &str) -> bool {
+        let scope = &self.scopes[self.scope_at(offset)];
+        scope.items.contains_key(name) || scope.names.keys().any(|binding| binding.name == name)
+    }
+
+    /// Whether the module at `offset` has the import `binding` of `item` in each build.
+    pub(in crate::fixes) fn has_import(
+        &self,
+        offset: usize,
+        binding: &UseBinding,
+        item: &ItemUse,
+    ) -> bool {
+        self.covered(
+            self.scope_at(offset),
+            binding,
+            PathStart::from(item),
+            &ImportCondition::Always,
+        )
+    }
+
+    /// Plans the move of `item`, which starts at `item_offset`, to the scope at `offset`.
     pub(in crate::fixes) fn move_import(
         &mut self,
         offset: usize,
         item: &ItemUse,
+        item_offset: usize,
         gates: &ConditionalAttributes,
     ) -> ImportMove {
         let scope_index = self.scope_at(offset);
@@ -467,13 +639,18 @@ impl ModuleImports {
             ScopeGlobs::Unlisted => return ImportMove::Blocked,
             ScopeGlobs::Absent => {},
         }
+        if self.enclosing_blocks_conflict(scope_index, item, item_offset, &condition) {
+            return ImportMove::Blocked;
+        }
         let scope = &self.scopes[scope_index];
         let conditional = !gates.is_empty();
         let bindings = collect_use_bindings(&item.tree);
         let mut duplicate = true;
         for binding in &bindings {
-            let key = ImportedName::resolve(binding, item.leading_colon.is_some(), scope);
-            if scope.items.contains_key(&key.name) {
+            let key = ImportedName::resolve(binding, PathStart::from(item), scope);
+            let names_local_macro =
+                item.leading_colon.is_none() && scope.names_local_macro(binding.path());
+            if names_local_macro || scope.items.contains_key(&key.name) {
                 return ImportMove::Blocked;
             }
             let mut same = false;
@@ -489,6 +666,9 @@ impl ModuleImports {
                 }
                 same = true;
             }
+            if !same && self.included_text_can_have(scope_index, &key.name) {
+                return ImportMove::Blocked;
+            }
             duplicate &= same;
         }
         if duplicate {
@@ -499,6 +679,81 @@ impl ModuleImports {
         self.add_candidate(scope_index, moved, ImportOrigin::Reservation);
         self.reserve_candidates();
         ImportMove::Insert
+    }
+
+    /// Whether a block between `item` and `target_scope` conflicts with the move of `item`.
+    /// After the move, a nearer binding of the same name would hide the import. A path that
+    /// starts with a name of such a block would not resolve in `target_scope`.
+    fn enclosing_blocks_conflict(
+        &self,
+        target_scope: usize,
+        item: &ItemUse,
+        item_offset: usize,
+        condition: &ImportCondition,
+    ) -> bool {
+        let path_start = PathStart::from(item);
+        let bindings = collect_use_bindings(&item.tree);
+        self.scopes
+            .iter()
+            .enumerate()
+            .skip(target_scope + 1)
+            .filter(|(_, scope)| scope.range.contains(&item_offset))
+            .any(|(index, scope)| {
+                matches!(self.scope_globs(index, condition), ScopeGlobs::Unlisted)
+                    || bindings.iter().any(|binding| {
+                        let key = ImportedName::resolve(binding, path_start, scope);
+                        scope.items.contains_key(&key.name)
+                            || scope.names.iter().any(|(existing, claims)| {
+                                existing.name == key.name
+                                    && existing.target != key.target
+                                    && claims
+                                        .iter()
+                                        .any(|claim| claim.condition.overlaps(condition))
+                            })
+                            || (path_start == PathStart::Scope
+                                && self.supplies_first_name(index, binding, item_offset, condition))
+                    })
+            })
+    }
+
+    /// Whether `scope` binds the first name of the path of `binding`.
+    ///
+    /// The import at `item_offset`, which holds `binding`, does not count. Imports such as
+    /// `use anyhow` and `use anyhow::anyhow` also do not count. Their own path starts with the
+    /// name that they bind, so that name comes from outside `scope`. This is wrong when the inner
+    /// `anyhow` is a module, but `ModuleImports` cannot see what an external path names.
+    fn supplies_first_name(
+        &self,
+        scope: usize,
+        binding: &UseBinding,
+        item_offset: usize,
+        condition: &ImportCondition,
+    ) -> bool {
+        let path = binding.path();
+        let first_name = path.split_once("::").map_or(path, |(first, _)| first);
+        if PathAnchor::from(first_name) != PathAnchor::Name {
+            return false;
+        }
+        self.scopes[scope].items.contains_key(first_name)
+            || self.scopes[scope].names_local_macro(path)
+            || self.candidates.iter().any(|candidate| {
+                let is_moving_import = matches!(
+                    &candidate.origin,
+                    ImportOrigin::Retained(range) if range.start == item_offset
+                );
+                candidate.scope == scope
+                    && !is_moving_import
+                    && candidate.gates.overlaps(condition)
+                    && collect_use_bindings(&candidate.item.tree)
+                        .iter()
+                        .any(|supplier| {
+                            let path = supplier.path();
+                            let names_itself = path == first_name
+                                || path.split_once("::") == Some((first_name, first_name));
+                            supplier.name() == Some(first_name)
+                                && (candidate.item.leading_colon.is_some() || !names_itself)
+                        })
+            })
     }
 
     fn add_candidate(&mut self, scope: usize, item: ItemUse, origin: ImportOrigin) {
@@ -538,14 +793,14 @@ impl ModuleImports {
         for index in order {
             let candidate = &self.candidates[index];
             let scope_index = candidate.scope;
-            let absolute = candidate.item.leading_colon.is_some();
+            let path_start = PathStart::from(&candidate.item);
             let bindings = collect_use_bindings(&candidate.item.tree);
             for (leaf, binding) in bindings.into_iter().enumerate() {
                 if matches!(binding.name(), None | Some("_")) {
                     continue;
                 }
                 let scope = &mut self.scopes[scope_index];
-                let key = ImportedName::resolve(&binding, absolute, scope);
+                let key = ImportedName::resolve(&binding, path_start, scope);
                 let claims = scope.names.entry(key).or_default();
                 Self::reserve_binding(&mut self.candidates, claims, index, leaf);
             }
@@ -750,6 +1005,16 @@ fn render_candidate(candidate: &ImportCandidate) -> String {
     rendered
 }
 
+/// Whether `name` is `core`, `std` or one of `external_crates`, which a path can name without an
+/// import.
+pub(in crate::fixes) fn names_external_crate(
+    name: &str,
+    external_crates: &BTreeSet<String>,
+) -> bool {
+    let name = rust_syntax::unraw_name(name);
+    matches!(name, "core" | "std") || external_crates.contains(name)
+}
+
 /// Import-safe proposals and the files whose proposals require their owners
 /// to rebuild dependent rewrites before any edits can be committed.
 pub(in crate::fixes) struct ImportPlan {
@@ -775,10 +1040,22 @@ pub(in crate::fixes) fn plan_module_imports(
     let mut deferred_files = BTreeSet::new();
     for (path, indices) in by_file {
         let proposals = selected_imports(&fixes, &indices)?;
-        if proposals.is_empty() {
+        let included_text = sources.included_text(&path);
+        if proposals.is_empty() && included_text.is_empty() {
             // Reference-only edits introduce no bindings. In particular,
             // include! sources need no module context to keep caller edits
             // selected together with a re-export's relocation.
+            continue;
+        }
+        if sources.is_included(&path)
+            && proposals.iter().any(|proposal| {
+                let fix = &fixes[proposal.edit].fix;
+                fix.start == fix.end
+            })
+        {
+            // An inserted import can repeat a name of the file that includes this one.
+            // A replaced import binds in the place of the old one, so it stays allowed.
+            deferred_files.insert(path);
             continue;
         }
         let parsed = match sources.source(&path) {
@@ -796,14 +1073,24 @@ pub(in crate::fixes) fn plan_module_imports(
         else {
             // Keep reference edits with their imports when no common module
             // context is valid for every mount of this source file.
-            deferred_files.insert(path);
+            if !proposals.is_empty() {
+                deferred_files.insert(path);
+            }
             continue;
         };
         let edits = indices
             .iter()
             .map(|index| &fixes[*index])
             .collect::<Vec<_>>();
-        let mut imports = ModuleImports::collect(syntax, &source, &module, &edits)?;
+        let mut imports = ModuleImports::collect(syntax, &source, &module, &edits)?
+            .with_included_text(included_text);
+        if imports.conflicts_with_included_text(&fixes, &proposals) {
+            deferred_files.insert(path);
+            continue;
+        }
+        if proposals.is_empty() {
+            continue;
+        }
         for proposal in proposals {
             let scope = imports.scope_at(fixes[proposal.edit].fix.start);
             imports.add_candidate(
@@ -873,12 +1160,45 @@ impl RetainedImports<'_, '_> {
                     module,
                     names: BTreeMap::new(),
                     items: BTreeMap::new(),
+                    local_macros: BTreeSet::new(),
                 });
                 visit(self);
                 self.scope = parent;
             },
             Err(error) => self.result = Err(error),
         }
+    }
+
+    /// The bindings of `item` after the edits inside it. An edit that reaches outside
+    /// `item`, or that leaves no single `ItemUse`, keeps no binding here. `selected_imports`
+    /// gives the imports that such an edit writes.
+    fn edited_bindings(&self, item: &ItemUse) -> Result<Vec<UseBinding>> {
+        let location = self
+            .source
+            .locate(item.span().start(), item.span().end())
+            .context("import span outside source")?;
+        let range = location.start()..location.end();
+        let mut edited = location.text().to_string();
+        let mut unedited_end = range.end;
+        let mut edits = self
+            .edits
+            .iter()
+            .map(|edit| &edit.fix)
+            .filter(|fix| fix.start < range.end && range.start < fix.end)
+            .collect::<Vec<_>>();
+        edits.sort_by_key(|fix| Reverse(fix.start));
+        for fix in edits {
+            if fix.start < range.start || unedited_end < fix.end {
+                return Ok(Vec::new());
+            }
+            edited.replace_range(
+                fix.start - range.start..fix.end - range.start,
+                &fix.replacement,
+            );
+            unedited_end = fix.start;
+        }
+        Ok(syn::parse_str::<ItemUse>(&edited)
+            .map_or_else(|_| Vec::new(), |item| collect_use_bindings(&item.tree)))
     }
 }
 
@@ -902,6 +1222,13 @@ impl<'ast> Visit<'ast> for RetainedImports<'_, '_> {
             ),
             _ => None,
         };
+        if let Item::Macro(item_macro) = item
+            && let Some(macro_name) = &item_macro.ident
+        {
+            self.imports.scopes[self.scope]
+                .local_macros
+                .insert(macro_name.to_string());
+        }
         if let Some(name) = name {
             self.imports.scopes[self.scope].items.insert(
                 name,
@@ -928,6 +1255,21 @@ impl<'ast> Visit<'ast> for RetainedImports<'_, '_> {
             .iter()
             .any(|edit| edit.fix.start < tree.end && tree.start < edit.fix.end)
         {
+            match self.edited_bindings(item) {
+                Ok(kept) => {
+                    for binding in collect_use_bindings(&item.tree) {
+                        let Some(name) = binding.name() else {
+                            continue;
+                        };
+                        let edited_name = (self.scope, name.to_string());
+                        if !kept.iter().any(|kept| kept.name() == Some(name)) {
+                            self.imports.removed_names.insert(edited_name.clone());
+                        }
+                        self.imports.edited_names.insert(edited_name);
+                    }
+                },
+                Err(error) => self.result = Err(error),
+            }
             return;
         }
         match span_range(self.source, item.span()) {
@@ -991,6 +1333,7 @@ fn prune_tree(tree: &mut UseTree, retained: &mut impl Iterator<Item = bool>) -> 
 mod tests {
     use std::fs;
     use std::ops::Range;
+    use std::path::Path;
 
     use anyhow::Result;
     use syn::Item;
@@ -1005,6 +1348,20 @@ mod tests {
     use crate::fixes::imports::ValidatedFixSet;
     use crate::rust_syntax::ParsedSources;
 
+    fn tagged_fix(path: &Path, range: &Range<usize>, replacement: &str) -> TaggedFix {
+        TaggedFix {
+            fix_kind: None,
+            fix:      UseFix {
+                path:         path.to_path_buf(),
+                start:        range.start,
+                end:          range.end,
+                replacement:  replacement.to_string(),
+                import_group: None,
+                finding:      None,
+            },
+        }
+    }
+
     fn apply(source: &str, edits: &[(Range<usize>, &str)]) -> Result<String> {
         let temp = tempdir()?;
         // Match Cargo's canonical package paths, including macOS temp symlinks.
@@ -1015,17 +1372,7 @@ mod tests {
         fs::write(&path, source)?;
         let fixes = edits
             .iter()
-            .map(|(range, replacement)| TaggedFix {
-                fix_kind: None,
-                fix:      UseFix {
-                    path:         path.clone(),
-                    start:        range.start,
-                    end:          range.end,
-                    replacement:  (*replacement).to_string(),
-                    import_group: None,
-                    finding:      None,
-                },
-            })
+            .map(|(range, replacement)| tagged_fix(&path, range, replacement))
             .collect();
         let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
         let sources = ParsedSources::for_selection(&selection);
@@ -1045,26 +1392,14 @@ mod tests {
         fs::write(&imported, "use crate::old::Item;\n")?;
         fs::write(&referenced, "fn run() { old::run(); }\n")?;
         let fixes = [
-            (
-                imported.clone(),
-                0.."use crate::old::Item;".len(),
+            tagged_fix(
+                &imported,
+                &(0.."use crate::old::Item;".len()),
                 "use crate::new::Item;",
             ),
-            (referenced.clone(), 11..19, "new::run"),
+            tagged_fix(&referenced, &(11..19), "new::run"),
         ]
-        .into_iter()
-        .map(|(path, range, replacement)| TaggedFix {
-            fix_kind: None,
-            fix:      UseFix {
-                path,
-                start: range.start,
-                end: range.end,
-                replacement: replacement.to_string(),
-                import_group: None,
-                finding: None,
-            },
-        })
-        .collect();
+        .into();
         // Both files lie outside a declared target: only the import requires
         // a module context. A reference-only edit must remain usable.
         let plan = plan_module_imports(fixes, &ParsedSources::default(), &[root])?;
@@ -1073,6 +1408,82 @@ mod tests {
         assert_eq!(plan.fixes[0].fix.path, referenced);
         assert_eq!(plan.fixes[0].fix.replacement, "new::run");
         Ok(())
+    }
+
+    /// Plan each edit of `edited` alone. An edit that keeps no fix must decline `edited`.
+    fn assert_kept_fixes(
+        root: &Path,
+        edited: &Path,
+        cases: &[(Range<usize>, &str, usize)],
+    ) -> Result<()> {
+        let selection = fixture_analysis::fixture_selection(root, &["src/lib.rs"]);
+        let sources = ParsedSources::for_selection(&selection);
+        for (range, replacement, kept_fixes) in cases {
+            let fixes = vec![tagged_fix(edited, range, replacement)];
+            let plan = plan_module_imports(fixes, &sources, &selection.package_roots)?;
+            assert_eq!(plan.fixes.len(), *kept_fixes, "{range:?} {replacement}");
+            assert_eq!(
+                plan.declined_files.contains(edited),
+                *kept_fixes == 0,
+                "{range:?} {replacement}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The included text cannot follow a repeated (E0255), renamed or removed (E0425) name.
+    #[test]
+    fn module_imports_decline_a_name_of_an_included_text() -> Result<()> {
+        let temp = tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let including = root.join("src/lib.rs");
+        let import = "use crate::old::Item;";
+        let unused_import = "use crate::old::Unused;";
+        let import_with_newline = 0..import.len() + "\n".len();
+        let unused_range = import_with_newline.end..import_with_newline.end + unused_import.len();
+        let import_path = "use ".len().."use crate::old".len();
+        fs::create_dir(root.join("src"))?;
+        fs::write(
+            &including,
+            format!("{import}\n{unused_import}\ninclude!(\"shared.rs\");\n"),
+        )?;
+        fs::write(
+            root.join("src/shared.rs"),
+            "struct Repeated;\nstruct r#type;\nfn shared(_: Item) {}\n",
+        )?;
+        assert_kept_fixes(
+            &root,
+            &including,
+            &[
+                (0..0, "pub(crate) use crate::new::Repeated;\n", 0),
+                (0..0, "pub(crate) use crate::new::r#type;\n", 0),
+                (0..0, "pub(crate) use crate::new::Other;\n", 1),
+                (0..import.len(), "use crate::new::Item;", 1),
+                (import_path, "crate::new", 1),
+                (0..import.len(), "use crate::new::Renamed;", 0),
+                (import_with_newline, "", 0),
+                (unused_range, "", 1),
+            ],
+        )
+    }
+
+    #[test]
+    fn module_imports_decline_an_insertion_in_an_included_file() -> Result<()> {
+        let temp = tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let included = root.join("src/shared.rs");
+        let import = "use crate::old::Item;";
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "include!(\"shared.rs\");\n")?;
+        fs::write(&included, format!("{import}\n"))?;
+        assert_kept_fixes(
+            &root,
+            &included,
+            &[
+                (0..0, "use crate::new::Other;\n", 0),
+                (0..import.len(), "use crate::new::Item;", 1),
+            ],
+        )
     }
 
     #[test]
@@ -1243,7 +1654,12 @@ mod tests {
         ));
         let module: ItemUse = syn::parse_str("use crate::m;")?;
         let bindings = super::collect_use_bindings(&module.tree);
-        assert!(owner.covered(0, &bindings[0], false, &super::ImportCondition::Always));
+        assert!(owner.covered(
+            0,
+            &bindings[0],
+            super::PathStart::Scope,
+            &super::ImportCondition::Always
+        ));
         let offset = text
             .find("use crate::m::one")
             .ok_or_else(|| anyhow::anyhow!("function import"))?;

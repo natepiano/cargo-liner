@@ -189,6 +189,8 @@ pub(super) const GIT_WORKTREE_COMMAND: &str = "worktree";
 /// Ask `cat-file` for the resolved object id and object type of each input expression.
 pub(super) const GIT_BATCH_CHECK_OBJECT_FORMAT_ARG: &str =
     "--batch-check=%(objectname) %(objecttype)";
+/// Select the commits of all local branches.
+pub(super) const GIT_BRANCHES_ARG: &str = "--branches";
 /// Print each local branch with its upstream.
 pub(super) const GIT_BRANCH_UPSTREAM_FORMAT_ARG: &str = "--format=%(refname)%00%(upstream)";
 /// Compare the index with the selected commit.
@@ -214,8 +216,9 @@ pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
 /// Print the complete reference name from `for-each-ref`.
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Continue a revision walk when one supplied object cannot be resolved.
-pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
-/// Delimit incursion-log commit fields with NUL and start each record with NUL.
+pub(crate) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
+/// Show each submodule change, also when the configuration hides it.
+pub(super) const GIT_IGNORE_NO_SUBMODULES_ARG: &str = "--ignore-submodules=none";
 /// Ask `merge-base` to test commit ancestry.
 pub(super) const GIT_IS_ANCESTOR_ARG: &str = "--is-ancestor";
 /// Prefix symmetric-difference commits by their left or right side.
@@ -264,6 +267,8 @@ pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
 pub(super) const GIT_NO_TEXT_CONVERSION_ARG: &str = "--no-textconv";
 /// Leave `FETCH_HEAD` unchanged.
 pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
+/// Exclude the commits of each later revision from a revision walk.
+pub(super) const GIT_NOT_ARG: &str = "--not";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.
 pub(super) const GIT_NUL_TERMINATED_ARG: &str = "-z";
 /// Find one common ancestor across every supplied commit.
@@ -300,11 +305,12 @@ pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Print a submodule change as its two commits.
 pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
-/// Ask `rev-parse` for the repository worktree root.
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
 pub(super) const GIT_STRATEGY_OPTION_NO_RENAMES_ARG: &str = "-Xno-renames";
+/// Take the lines of the first merged commit where the two commits conflict.
+pub(super) const GIT_STRATEGY_OPTION_OURS_ARG: &str = "-Xours";
 /// Print three context lines, also when `diff.context` has another number.
 pub(super) const GIT_THREE_CONTEXT_LINES_ARG: &str = "--unified=3";
 /// List registered worktrees.
@@ -361,7 +367,7 @@ pub(super) const GIT_HOOKS_PATH: &str = "hooks";
 /// Git's per-worktree lock while the index and checked-out paths are being replaced.
 pub(super) const GIT_INDEX_LOCK_PATH: &str = "index.lock";
 /// The prefix for local branch refs.
-pub(super) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
+pub(crate) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
 /// Git's per-worktree marker for a merge awaiting completion.
 pub(super) const GIT_MERGE_STATE_PATH: &str = "MERGE_HEAD";
 /// Git's per-worktree state directory for a rebase or `am` running on the apply backend.
@@ -374,9 +380,9 @@ pub(super) const GIT_REVERT_STATE_PATH: &str = "REVERT_HEAD";
 pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
 /// Names of the local copies of remote branches.
 pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
-/// Suffix selecting a local branch's configured upstream.
-/// The private namespace used to retain reservation commits.
+/// The private namespace of commits that have no proof on their target after a reservation ended.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
+/// The private namespace of the protected tips of reservations.
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
 
 // refusal diagnostics and process inspection

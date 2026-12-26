@@ -1,6 +1,7 @@
 use proc_macro2::LineColumn;
 use syn::UseTree;
 
+use super::ScopeKind;
 use crate::config::DiagnosticCode;
 use crate::rust_syntax;
 use crate::rust_syntax::PathAnchor;
@@ -18,9 +19,14 @@ struct FlattenedImport {
     rename:   Option<String>,
 }
 
+/// The shorter local path of a `crate::` import.
+///
+/// An import of a child module in a `ScopeKind::Block` has none. A different binding of the block
+/// can hide the first name of the child path.
 pub(super) fn analyze_use_tree(
     current_module_path: &[String],
     tree: &UseTree,
+    scope_kind: ScopeKind,
 ) -> Option<ImportCandidate> {
     let import = flatten_use_tree(tree)?;
     match PathAnchor::first(&import.segments)? {
@@ -36,6 +42,12 @@ pub(super) fn analyze_use_tree(
     }
 
     let relation = LocalImportRelation::for_paths(current_module_path, target_segments);
+    if matches!(
+        (scope_kind, &relation),
+        (ScopeKind::Block, LocalImportRelation::Descendant { .. })
+    ) {
+        return None;
+    }
     let relative = relation.render(import.rename.as_deref())?;
     if relative == import.original {
         return None;
@@ -257,6 +269,7 @@ mod tests {
     use proc_macro2::LineColumn;
     use syn::ItemUse;
 
+    use super::ScopeKind;
     use super::analyze_use_tree;
 
     fn module(path: &str) -> Vec<String> {
@@ -307,6 +320,20 @@ mod tests {
     }
 
     #[test]
+    fn a_block_import_shortens_only_to_a_super_path() {
+        for (current, expected) in [("a", None), ("a::c", Some("super::b::Item"))] {
+            let item: ItemUse = syn::parse_str("use crate::a::b::Item;").expect("parse use");
+            assert_eq!(
+                analyze_use_tree(&module(current), &item.tree, ScopeKind::Block)
+                    .map(|candidate| candidate.replacement)
+                    .as_deref(),
+                expected,
+                "{current}"
+            );
+        }
+    }
+
+    #[test]
     fn local_imports_shorten_only_within_the_local_boundary() {
         for (current, source, expected) in [
             ("a", "use crate::a::b::Item;", Some("b::Item")),
@@ -327,7 +354,7 @@ mod tests {
         ] {
             let item: ItemUse = syn::parse_str(source).expect("parse use");
             assert_eq!(
-                analyze_use_tree(&module(current), &item.tree)
+                analyze_use_tree(&module(current), &item.tree, ScopeKind::Module)
                     .map(|candidate| candidate.replacement)
                     .as_deref(),
                 expected,

@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Add new imports to the first import block. `--fix` could put them after a test import near the end of the file.
 - Keep modules visible when a re-export needs them, including glob imports and feature-gated paths.
 - Ignore the files of modules that no build compiles, such as `#[cfg(false)] mod old;`. Such a declaration no longer causes a false `prefer_module_import` warning in another file.
 - Keep a re-export that only feature-gated code uses when the crate also has a constant predicate, such as `#[cfg(false)]`. `--fix-compiler` stopped using `--all-features` for such a crate and deleted the re-export.
@@ -17,6 +18,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Treat `#[cfg(test,)]` and `#[cfg(all(true, test))]` as test-only gates.
 - Find the file of a module whose path has a predicate that is always true, such as `#[cfg_attr(true, path = "x.rs")] mod child;`.
 - Keep a re-export that only code behind `#[cfg_attr(feature = "x", cfg(windows))]` uses. `--fix-compiler` used `--all-features` for such a crate and deleted the re-export.
+- Skip the import checks for a file that a literal `include!("child.rs")` names, and keep a re-export whose fix must add an import there. `--fix` added an import that the including file already had, so the build failed with E0252 and all fixes were rolled back.
+- Add, remove or rename no import in a file when the text that it includes with `include!` has the same name. The import checks give no finding for such a fix, and `--fix` and `--fix-pub-use` keep a re-export whose removal needs one. The fix changed the import, so the build failed with E0252 or E0425 and all fixes were rolled back.
+- Resolve `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/child.rs"))` as a literal `include!` in the import checks and in `--fix`. `--fix` could add an import to the included file, so the build failed and all fixes were rolled back. The import checks also gave no finding that adds an import next to such an `include!`.
+- Change a call only in the scope that owns the function import. `--fix` changed calls with the same name in other scopes, so the build failed with E0433 and all fixes were rolled back.
+- Write the correct number of `super` segments for a function import in an inline module. `--fix` counted from the file and wrote `super::super::super::run()` for `super::run()`, so the build failed with E0433 and all fixes were rolled back.
+- Keep a function import and its calls when a call can use a different binding of the name. Examples are two imports with different `cfg` gates and a glob import in a block. Also keep them when a nearer import gives the module name to a different module. `--fix` gave the call one module, so a build failed or the call used a different function.
+- Keep a function import, or the full path of a call, when the module name that `--fix` writes can name a different module there. Examples are a `tools` import in the same block or in an outer block, and a glob import. The call could use a different function, or the build failed with E0252 and all fixes were rolled back.
+- Keep a function import, or the full path of a call, when the new module import can hide a name or conflict with one. Examples:
+  - A function or other value in scope has the name of the module, and the parent module can also supply such a value.
+  - A child file uses a function or a different module of that name through a glob of the file.
+  - Two globs of a child module can supply the name.
+  - An external crate has the name of the module. The library of the same package counts.
+  - The block of a call with a full path imports the module, and the file has a different module of that name.
+
+  `--fix` wrote the import, so the code used a different item, or the build failed and all fixes were rolled back.
+- Keep a call in a match arm when an `if let` guard makes a variable with the name of the function. `--fix` changed the call to the imported function.
+- Use the `[lib] name` of a workspace dependency when its library name differs from its package name. The checks of the names of external crates did not find such a dependency, so `--fix` could write an import that hides it.
+- Change the calls of a function import in signatures, types, patterns and generic arguments. `--fix` changed the import but not these calls, so the build failed with E0425 or the call used a different function.
+- Keep a path that starts with `crate::` in a block when the shorter path can find a different module. `--fix` and `--fix-pub-use` wrote `tools::Item` next to a different `tools` import. The code then used a different item, or the build failed and all fixes were rolled back.
+- Keep an import in its block when a nearer import, item or glob of an outer block can take its name after the move. Also keep it when its path starts with a name of a block, such as `use Choice::First` with a local enum `Choice`. `--fix` moved the import, so the code used a different item, or the build failed and all fixes were rolled back.
+- Keep an import in its block when the move can change what a name means. Examples:
+  - A parameter, a variable or a generic parameter outside the block has the name of the import.
+  - Other code of the module uses the name without an import, such as `Result` or `drop`. The code of a child module with `use super::*` counts.
+  - A macro of a block can make the name.
+  - The import is of a `macro_rules!` macro of the same file.
+
+  `--fix` moved the import, so the code used a different item, or the build failed and all fixes were rolled back.
+- Keep a re-export when a caller in a block writes its path through a name that the block can bind to a different module. `--fix` and `--fix-pub-use` changed the path of that caller.
+- Change a caller that writes the path of a re-export through a raw module name such as `r#async`. `--fix` did not find that caller.
 
 ## [0.23.0] - 2026-12-01
 

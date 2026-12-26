@@ -23,8 +23,6 @@ pub(crate) enum FactKind {
     ModuleScan,
     /// Declared items and their word spans.
     Declarations,
-    /// Name offsets within each declared item body.
-    NameSites,
     /// The words of the blob in the requested character class, including comments and literals.
     Names,
     /// The code tokens of the Python token reader.

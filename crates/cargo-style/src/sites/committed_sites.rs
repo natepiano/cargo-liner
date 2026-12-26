@@ -41,10 +41,10 @@ use super::site_scope::SiteScope;
 use super::source_tree::SourceTree;
 use super::trait_sites;
 use super::type_sites;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::support::digest_encoding;
 use crate::tip_view::RepositoryTip;
 
 pub(super) struct CommittedSites<'a, 'repo> {
@@ -134,7 +134,7 @@ impl<'a> CommittedSites<'a, '_> {
         }
         let membership =
             stage_times::during!(Stage::Facts, || self.enumerate_membership(tip, &regex_tool))?;
-        // Python inserts `listed_rules` after it enumerates all sites.
+        // An enumeration failure comes before the refusal of a duplicate listing key.
         ledger::validate_listing_keys(self.catalog)?;
         if let SummaryKey::Keyed(stored_key) = &key
             && let Ok(encoded) = membership.encode()
@@ -180,8 +180,7 @@ impl<'a> CommittedSites<'a, '_> {
         Ok(membership)
     }
 
-    /// The sites of every listing rule at `commit`, by rule, with the full-refresh refusal of
-    /// Python `_refresh_candidate_sites`.
+    /// The sites of every listing rule at `commit`, by rule.
     pub(super) fn listed_rules(
         self,
         connection: &Connection,
@@ -558,7 +557,7 @@ pub(super) enum UnavailableReason {
 pub(super) struct Site {
     file: String,
     line: usize,
-    /// The stored display text, as Python keeps it in `listed_sites.text`.
+    /// The display text that `listed_sites.text` stores.
     text: String,
     #[serde(rename = "site_id")]
     id:   String,
@@ -585,6 +584,6 @@ fn site(
         file: coordinate.path,
         line: coordinate.line,
         text: coordinate.text,
-        id:   facts::hexadecimal(&Sha256::digest(identity)),
+        id:   digest_encoding::hexadecimal(&Sha256::digest(identity)),
     })
 }

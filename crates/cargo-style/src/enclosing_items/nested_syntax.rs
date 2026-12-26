@@ -3,6 +3,7 @@
 use super::item_reader::ItemReader;
 use crate::constants::ITEMS;
 use crate::tokenizer::TokenKind;
+use crate::word_syntax;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NestedSyntax {
@@ -92,37 +93,6 @@ impl ItemReader<'_> {
         }
         (field < end && self.is_identifier(field) && !ITEMS.contains(&self.word(field)))
             .then(|| field + 1 + usize::from(self.word(field + 1) == ":"))
-    }
-
-    fn closes_named_generics(&self, mut cursor: usize) -> bool {
-        let mut depth = 0;
-        loop {
-            match self.word(cursor) {
-                ")" | "]" | "}" => {
-                    let Some(previous) = self
-                        .openers
-                        .get(&cursor)
-                        .and_then(|open| open.checked_sub(1))
-                    else {
-                        return false;
-                    };
-                    cursor = previous;
-                    continue;
-                },
-                "(" | "[" | "{" | ";" => return false,
-                ">" => depth += 1,
-                "<" => depth -= 1,
-                _ => {},
-            }
-            if depth == 0 {
-                return cursor >= 1 && self.word(cursor - 1) == "::"
-                    || cursor >= 2 && matches!(self.word(cursor - 2), "fn" | "struct");
-            }
-            let Some(previous) = cursor.checked_sub(1) else {
-                return false;
-            };
-            cursor = previous;
-        }
     }
 
     pub(super) fn nested(
@@ -246,7 +216,12 @@ impl ItemReader<'_> {
                     state.boundary = Boundary::Continuation;
                 },
                 "?" | "." => state.boundary = Boundary::Continuation,
-                ">" if self.closes_named_generics(state.cursor) => {
+                ">" if word_syntax::closes_named_generics(
+                    &self.words,
+                    &self.openers,
+                    state.cursor,
+                ) =>
+                {
                     state.boundary = Boundary::Continuation;
                 },
                 "else" => state.boundary = Boundary::Item,

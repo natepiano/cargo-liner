@@ -13,6 +13,7 @@ use crate::config::CratesIoReleaseGroupConfig;
 use crate::config::WorkspaceMemberInclusion;
 use crate::project;
 use crate::project::AbsolutePath;
+use crate::project::CratesIoVersion;
 use crate::project::GitRepositoryRoot;
 use crate::project::Package;
 use crate::project::ProjectFields;
@@ -150,14 +151,16 @@ impl App {
                 || {
                     self.project_list
                         .vendored_at_path(path.as_path())
-                        .and_then(|vendored| vendored.crates_io.version())
+                        .map_or(CratesIoVersion::AwaitingRelease, |vendored| {
+                            vendored.crates_io.version()
+                        })
                 },
                 |rust| rust.crates_io.version(),
             );
-        version.map_or(
-            DisplayedCratesIoVersion::NotDisplayed,
-            DisplayedCratesIoVersion::Displayed,
-        )
+        match version {
+            CratesIoVersion::AwaitingRelease => DisplayedCratesIoVersion::NotDisplayed,
+            CratesIoVersion::Available(version) => DisplayedCratesIoVersion::Displayed(version),
+        }
     }
     /// Fan the plan out to [`CRATES_IO_FETCH_WORKERS`] rayon workers, each
     /// driving its share through the crates.io fetch lifecycle — queued
@@ -583,6 +586,7 @@ mod tests {
     use super::*;
     use crate::config::WorkspaceMemberInclusion;
     use crate::project::MemberGroup;
+    use crate::project::PackageDeclaredName;
     use crate::project::RustInfo;
     use crate::project::VendoredPackage;
     use crate::tui::app::async_tasks::constants::CRATES_IO_REFRESH_MIN_AGE_SECS;
@@ -751,12 +755,12 @@ mod tests {
                 members: vec![
                     Package {
                         path: abs("/rust/bevy/crates/bevy_ecs"),
-                        name: Some("bevy_ecs".to_string()),
+                        name: PackageDeclaredName::Named("bevy_ecs".to_string()),
                         ..Package::default()
                     },
                     Package {
                         path: abs("/rust/bevy/crates/bevy_settings"),
-                        name: Some("bevy-settings".to_string()),
+                        name: PackageDeclaredName::Named("bevy-settings".to_string()),
                         ..Package::default()
                     },
                 ],
@@ -799,12 +803,12 @@ mod tests {
         };
         let representative = RootItem::Rust(RustProject::Package(Package {
             path: abs("/rust/suite"),
-            name: Some("suite".to_string()),
+            name: PackageDeclaredName::Named("suite".to_string()),
             ..Package::default()
         }));
         let member = RootItem::Rust(RustProject::Package(Package {
             path: abs("/rust/suite-core"),
-            name: Some("suite-core".to_string()),
+            name: PackageDeclaredName::Named("suite-core".to_string()),
             ..Package::default()
         }));
         let mut plan = CratesIoFetchPlan::default();

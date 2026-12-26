@@ -16,7 +16,8 @@ workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-jiff = { workspace = true }
+jiff = { workspace = true, features = ["std"] }
+nix = { workspace = true, features = ["resource"] }
 rustix = { workspace = true, features = [
   "event",
   "fs",

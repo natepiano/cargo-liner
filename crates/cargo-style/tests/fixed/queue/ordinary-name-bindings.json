@@ -1,0 +1,81 @@
+[
+  {
+    "exit_code": 0,
+    "name": "ordinary-name-bindings",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "b426b25c5ac0a89899a1310a453f83f3c26091a7",
+        "rule_pins": {
+          "local:docs/style/name-bindings-to-match-parameters.md": "aad8819914cbcc564ef552ab7b60238f0e89e955",
+          "local:docs/style/other-names.md": "b1a2124931e5ca1664db021ce4a6dca560c9eb66"
+        },
+        "synced_tip": "b426b25c5ac0a89899a1310a453f83f3c26091a7",
+        "unit_tip": "b426b25c5ac0a89899a1310a453f83f3c26091a7"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/name-bindings-to-match-parameters.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/other.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/other-names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/other.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/name-bindings-to-match-parameters.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/beta",
+          "family": "names",
+          "files": [
+            "crates/beta/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/other-names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

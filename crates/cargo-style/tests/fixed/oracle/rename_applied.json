@@ -1,0 +1,1261 @@
+{
+  "companion_admissions": {
+    "000000000000002e": {
+      "anchor": {
+        "commit": "60d386b46f6671cd9c827dff09465e555a8ae52c",
+        "line": 1,
+        "path": "src/companions.rs"
+      },
+      "current_path": "src/companions.rs",
+      "declaration_position": 5,
+      "edit_mapping": [
+        [
+          0,
+          1
+        ],
+        [
+          3,
+          4
+        ],
+        [
+          4,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          8,
+          11
+        ],
+        [
+          10,
+          13
+        ],
+        [
+          11,
+          14
+        ],
+        [
+          13,
+          16
+        ],
+        [
+          18,
+          22
+        ],
+        [
+          20,
+          24
+        ],
+        [
+          21,
+          25
+        ],
+        [
+          23,
+          27
+        ],
+        [
+          25,
+          29
+        ],
+        [
+          32,
+          36
+        ],
+        [
+          33,
+          37
+        ],
+        [
+          36,
+          42
+        ],
+        [
+          37,
+          43
+        ],
+        [
+          39,
+          45
+        ],
+        [
+          46,
+          52
+        ],
+        [
+          47,
+          53
+        ],
+        [
+          52,
+          59
+        ],
+        [
+          53,
+          60
+        ],
+        [
+          55,
+          62
+        ]
+      ],
+      "finding_version": "000000000000002e:d41e6e8127f5759238a9733e525990810a0d1a9331d589daa12e1b1efbae32eb",
+      "item_identity": [
+        "fn f"
+      ],
+      "rename": {
+        "line": 1,
+        "new": "fresh",
+        "old": "old",
+        "text": "fn f(old: T, other: T) { consume(old); consume(other); }"
+      },
+      "source_fingerprint": "f68007e9479d64e1b541594f24e12b5b2a20a5b4b3384977a705400b2c8960ed",
+      "status": "admitted"
+    },
+    "000000000000002f": {
+      "anchor": {
+        "commit": "60d386b46f6671cd9c827dff09465e555a8ae52c",
+        "line": 1,
+        "path": "src/companions.rs"
+      },
+      "current_path": "src/companions.rs",
+      "declaration_position": 13,
+      "edit_mapping": [
+        [
+          0,
+          1
+        ],
+        [
+          3,
+          4
+        ],
+        [
+          4,
+          5
+        ],
+        [
+          5,
+          6
+        ],
+        [
+          8,
+          11
+        ],
+        [
+          10,
+          13
+        ],
+        [
+          11,
+          14
+        ],
+        [
+          13,
+          16
+        ],
+        [
+          18,
+          22
+        ],
+        [
+          20,
+          24
+        ],
+        [
+          21,
+          25
+        ],
+        [
+          23,
+          27
+        ],
+        [
+          25,
+          29
+        ],
+        [
+          32,
+          36
+        ],
+        [
+          33,
+          37
+        ],
+        [
+          36,
+          42
+        ],
+        [
+          37,
+          43
+        ],
+        [
+          39,
+          45
+        ],
+        [
+          46,
+          52
+        ],
+        [
+          47,
+          53
+        ],
+        [
+          52,
+          59
+        ],
+        [
+          53,
+          60
+        ],
+        [
+          55,
+          62
+        ]
+      ],
+      "finding_version": "000000000000002f:bac1fb909df85ecf91d1679c2be2968e176b998f36fe43cc8a778770a68c2d7c",
+      "item_identity": [
+        "fn f"
+      ],
+      "rename": {
+        "line": 1,
+        "new": "second",
+        "old": "other",
+        "text": "fn f(old: T, other: T) { consume(old); consume(other); }"
+      },
+      "source_fingerprint": "f68007e9479d64e1b541594f24e12b5b2a20a5b4b3384977a705400b2c8960ed",
+      "status": "admitted"
+    }
+  },
+  "failures": [
+    {
+      "diagnostics": [
+        "unknown ticket missing-ticket"
+      ],
+      "id": "0000000000000070",
+      "name": "missing direct ticket"
+    },
+    {
+      "diagnostics": [
+        "rename applied",
+        "src/failed-read.rs",
+        "60d386b46f6671cd9c827dff09465e555a8ae52c",
+        "2b6e67cfd7709efa2e6a6c335d0ca1197970711c"
+      ],
+      "id": "0000000000000071",
+      "name": "failed base source read"
+    }
+  ],
+  "missing_synced_commit": {
+    "applied": {
+      "status": "applied_in_code"
+    },
+    "checkpoint": "c7a92b364552391b23daed38f622202b416cb9c8",
+    "id": "0000000000000074",
+    "synced_tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "proof_target": {
+    "commit": "3cf45d1afec817c24c6623fe2d2c3459019bb0ae",
+    "reverted": [
+      {
+        "id": "0000000000000072",
+        "name": "reverted direct rename",
+        "result": {
+          "path": "src/reverted.rs",
+          "status": "not_applied"
+        }
+      },
+      {
+        "id": "0000000000000073",
+        "name": "reverted linked rename",
+        "result": {
+          "kind": "rename",
+          "status": "no_applied_check"
+        }
+      }
+    ],
+    "target_fingerprint": "c4edfbd696b48514ec41eadf698ac9865be4f82986b4d307224ee735f5ba077c",
+    "targeted": [
+      {
+        "status": "applied_in_code"
+      },
+      {
+        "status": "applied_in_code"
+      }
+    ],
+    "tip_fingerprint": "4f79ce9fd9871358a68c85b2b7efd4235d1f21e94728ecc5a56d798163b75d56"
+  },
+  "requests": [
+    {
+      "cases": [
+        {
+          "id": "0000000000000001",
+          "name": "applied snippet",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "ffffffffffffffff",
+          "name": "unknown finding",
+          "result": {
+            "status": "unknown_finding"
+          }
+        },
+        {
+          "id": "0000000000000076",
+          "name": "explicit field",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000075",
+          "name": "dispatched trigger",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000046",
+          "name": "keyword as item target",
+          "result": {
+            "path": "src/keyword-as-item-target/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000045",
+          "name": "same binding name",
+          "result": {
+            "path": "src/same-binding-name/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000044",
+          "name": "snippet changes two names",
+          "result": {
+            "path": "src/snippet-changes-two-names/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000043",
+          "name": "prose changes one name",
+          "result": {
+            "path": "src/prose-changes-one-name/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000042",
+          "name": "item target after a name with a comment",
+          "result": {
+            "path": "src/item-target-after-a-name-with-a-comment/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000041",
+          "name": "item target without a source name",
+          "result": {
+            "path": "src/item-target-without-a-source-name/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000040",
+          "name": "file instruction without a verb",
+          "result": {
+            "path": "src/file-instruction-without-a-verb/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000003f",
+          "name": "batch root compares a descendant",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000003e",
+          "name": "batch member with different serialized rules",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000003d",
+          "name": "batch member with wrong rules",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000003c",
+          "name": "batch member with wrong checkpoint",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000003b",
+          "name": "batch member with wrong branch",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000003a",
+          "name": "batch member with wrong base",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000039",
+          "name": "batch member with wrong state",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000038",
+          "name": "batch member with other batch",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000037",
+          "name": "matching merged batch member",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000036",
+          "name": "matching checkpointed batch member",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000035",
+          "name": "member on different path companion",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000034",
+          "name": "member on different path",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000033",
+          "name": "member with different text companion",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "let old = missing;"
+          }
+        },
+        {
+          "id": "0000000000000032",
+          "name": "member with different text",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000031",
+          "name": "member with different line companion",
+          "result": {
+            "line": 3,
+            "reason": "finding line has no unique declaration of 'old'",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000030",
+          "name": "member with different line",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000002f",
+          "name": "second approved companion",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000002e",
+          "name": "companion changes and moves the same line",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000002d",
+          "name": "direct missing member ignores linked ticket",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000002c",
+          "name": "direct empty base ignores linked ticket",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000002b",
+          "name": "direct ticket beats earlier linked ticket",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000002a",
+          "name": "skip linked empty base",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000029",
+          "name": "first eligible linked ticket wins",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000028",
+          "name": "released but assigned",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000027",
+          "name": "released but checkpointed",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000026",
+          "name": "released at descendant",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000025",
+          "name": "released at exact checkpoint",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000024",
+          "name": "direct merged and finding built",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000023",
+          "name": "direct checkpointed at ancestor",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000022",
+          "name": "direct assigned",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000021",
+          "name": "replacement decoding",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000020",
+          "name": "target path missing",
+          "result": {
+            "line": 2,
+            "reason": "recorded item path is not unique in current source",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "000000000000001f",
+          "name": "base path missing",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "000000000000001e",
+          "name": "unproved override after edit proof",
+          "result": {
+            "line": 1,
+            "reason": "unresolved attribute macro 'inject' at line 1",
+            "status": "unproved",
+            "text": "#[inject]"
+          }
+        },
+        {
+          "id": "000000000000001d",
+          "name": "blocked override",
+          "result": {
+            "line": 1,
+            "name": "fresh",
+            "reason": "rename blocked by outer binding 'fresh' at line 1",
+            "status": "blocked",
+            "text": "fn f(fresh: T) {"
+          }
+        },
+        {
+          "id": "000000000000001c",
+          "name": "uncertain macro origin",
+          "result": {
+            "line": 4,
+            "reason": "unresolved bang macro 'println' at line 4",
+            "status": "unproved",
+            "text": "    println!(\"{old}\");"
+          }
+        },
+        {
+          "id": "000000000000001b",
+          "name": "capture collision",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000001a",
+          "name": "wrapped function parameter changed type",
+          "result": {
+            "line": 1,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "fn normalize(old: &[Config]) -> usize {"
+          }
+        },
+        {
+          "id": "0000000000000019",
+          "name": "wrapped function parameter",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000018",
+          "name": "parameter collision",
+          "result": {
+            "line": 1,
+            "reason": "wanted name already used in this item: 'fresh' at line 1",
+            "status": "unproved",
+            "text": "fn f(old: T, fresh: T) { consume(old); }"
+          }
+        },
+        {
+          "id": "0000000000000017",
+          "name": "raw pair",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000016",
+          "name": "old name is a type",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000015",
+          "name": "reused new name",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000014",
+          "name": "glob import",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000013",
+          "name": "nonbinding source line",
+          "result": {
+            "line": 3,
+            "reason": "finding line has no unique declaration of 'old'",
+            "status": "unproved",
+            "text": "    consume(old);"
+          }
+        },
+        {
+          "id": "0000000000000012",
+          "name": "tied finding text",
+          "result": {
+            "line": 3,
+            "reason": "finding line has no unique declaration of 'old'",
+            "status": "unproved",
+            "text": "let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000011",
+          "name": "absent finding text",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "let old = absent;"
+          }
+        },
+        {
+          "id": "0000000000000010",
+          "name": "applied with unexplained file edit",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000000f",
+          "name": "unexplained binding comment",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000000e",
+          "name": "missing comment edit",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000000d",
+          "name": "comment edit",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000000c",
+          "name": "encoded capture",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "000000000000000b",
+          "name": "format capture",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000000a",
+          "name": "shorthand collapse",
+          "result": {
+            "line": 2,
+            "reason": "current rename's own edits cannot be identified exactly",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000009",
+          "name": "shorthand expansion",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000008",
+          "name": "shadowed binding",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000007",
+          "name": "unrelated token edit",
+          "result": {
+            "line": 2,
+            "reason": "finding text is absent",
+            "status": "unproved",
+            "text": "    let old = input;"
+          }
+        },
+        {
+          "id": "0000000000000006",
+          "name": "partial and missed use",
+          "result": {
+            "path": "src/partial-and-missed-use.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000005",
+          "name": "inline module rename with an old declaration",
+          "result": {
+            "path": "src/inline-module-rename-with-an-old-declaration.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000004",
+          "name": "inline module rename with an old path",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000003",
+          "name": "inline module rename",
+          "result": {
+            "inline_module": {
+              "pair": {
+                "new": "tests",
+                "old": "crates_io_tests",
+                "parent": "inline-module-rename",
+                "qualifier": []
+              },
+              "parent_modules": []
+            },
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000002",
+          "name": "unchanged",
+          "result": {
+            "path": "src/unchanged.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000001",
+          "name": "applied snippet",
+          "result": {
+            "status": "applied_in_code"
+          }
+        }
+      ],
+      "ledger": "main",
+      "policy": "supplied"
+    },
+    {
+      "cases": [
+        {
+          "id": "000000000000006f",
+          "name": "other finding kind",
+          "result": {
+            "kind": "type",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000006e",
+          "name": "qualified source missing",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000006d",
+          "name": "token paste",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000006c",
+          "name": "name macro",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000006b",
+          "name": "unsafe derive",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000006a",
+          "name": "ambiguous impl",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000069",
+          "name": "ambiguous parents",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000068",
+          "name": "reference without declaration",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000067",
+          "name": "neither name present",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000066",
+          "name": "method with old name outside the parent",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000065",
+          "name": "variant with old name outside the parent",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000064",
+          "name": "both names present",
+          "result": {
+            "path": "src/both-names-present.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000063",
+          "name": "old method remains",
+          "result": {
+            "path": "src/old-method-remains.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000062",
+          "name": "module item",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000061",
+          "name": "enum variant",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000060",
+          "name": "field",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000005f",
+          "name": "trait method",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000005e",
+          "name": "inherent method",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000005d",
+          "name": "parent prefix with an extra move",
+          "result": {
+            "path": "crates/cargo-port/src/http/auth.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000005c",
+          "name": "parent prefix",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "000000000000005b",
+          "name": "reused path",
+          "result": {
+            "path": "src/reused-path/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000005a",
+          "name": "rename description",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000059",
+          "name": "reference update",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000058",
+          "name": "explicit source folder",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000057",
+          "name": "companion is the anchor",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000056",
+          "name": "companion remains",
+          "result": {
+            "path": "src/companion-remains/other.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000055",
+          "name": "companion applied",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000054",
+          "name": "quoted files",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000053",
+          "name": "move verb",
+          "result": {
+            "path": "src/move-verb/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000052",
+          "name": "trailing sentence",
+          "result": {
+            "path": "src/trailing-sentence/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "0000000000000051",
+          "name": "empty tree at old stem",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000050",
+          "name": "instructions use a decomposed accent",
+          "result": {
+            "path": "src/instructions-use-a-decomposed-accent/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000004f",
+          "name": "instructions separate a second file pair with U+001F",
+          "result": {
+            "path": "src/instructions-separate-a-second-file-pair-with-U+001F/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000004e",
+          "name": "instructions use dotted capital I",
+          "result": {
+            "path": "src/instructions-use-dotted-capital-I/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000004d",
+          "name": "instructions name another change",
+          "result": {
+            "path": "src/instructions-name-another-change/old.rs",
+            "status": "not_applied"
+          }
+        },
+        {
+          "id": "000000000000004c",
+          "name": "new stem child module",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000004b",
+          "name": "old stem child module",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "000000000000004a",
+          "name": "neither file",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000049",
+          "name": "both files",
+          "result": {
+            "kind": "rename",
+            "status": "no_applied_check"
+          }
+        },
+        {
+          "id": "0000000000000048",
+          "name": "only new file",
+          "result": {
+            "status": "applied_in_code"
+          }
+        },
+        {
+          "id": "0000000000000047",
+          "name": "only old file",
+          "result": {
+            "path": "src/only-old-file/old.rs",
+            "status": "not_applied"
+          }
+        }
+      ],
+      "ledger": "main",
+      "policy": "omitted"
+    },
+    {
+      "cases": [
+        {
+          "id": "0000000000000001",
+          "name": "file rename with malformed ticket rules",
+          "result": {
+            "status": "applied_in_code"
+          }
+        }
+      ],
+      "ledger": "malformed_rules",
+      "policy": "omitted"
+    },
+    {
+      "cases": [
+        {
+          "id": "0000000000000001",
+          "name": "qualified rename with malformed ticket finding_ids",
+          "result": {
+            "status": "applied_in_code"
+          }
+        }
+      ],
+      "ledger": "malformed_finding_ids",
+      "policy": "omitted"
+    }
+  ],
+  "synced_tip": "c7a92b364552391b23daed38f622202b416cb9c8"
+}

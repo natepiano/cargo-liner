@@ -11,7 +11,6 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::Value;
 
 use super::constants::FINDING_LEDGER_FLAG;
 use super::constants::FINDING_REPO_FLAG;
@@ -34,7 +33,6 @@ use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationInput;
 use crate::declaration_reading::DeclarationReader;
 use crate::declaration_reading::FilingEligibility;
-use crate::declaration_reading::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
 use crate::finding_source::CommitResolution;
@@ -315,10 +313,9 @@ impl FindingRequest {
         source: &mut FindingSource<'_>,
         db: &Connection,
         ids: Vec<String>,
-        policy: Option<PathBuf>,
+        policy: &PolicyInput,
         commit: Option<String>,
     ) -> Result<impl Serialize + use<>, FindingFailure> {
-        let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
         let target = match commit {
             Some(revision) => {
                 RequestedRenameTarget::Revision(revision_argument(Some(revision.into()))?)
@@ -329,7 +326,7 @@ impl FindingRequest {
         let snapshot = stage_times::proof("snapshot", || {
             LedgerSnapshot::read_renames_in(db, &ids, &target)
         })?;
-        rename_reply(source, ids, snapshot, &target, &policy)
+        rename_reply(source, ids, snapshot, &target, policy)
     }
 
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
@@ -556,15 +553,6 @@ pub(crate) fn eligible_filing_sites(
 }
 
 impl RuleFindingReader {
-    pub(crate) fn prepare_endpoints(
-        &mut self,
-        source: &mut FindingSource<'_>,
-        tip: &str,
-    ) -> Result<Value, DeclarationFailure> {
-        self.declarations
-            .prepare_endpoints(source, &mut self.relocation, tip)
-    }
-
     pub(crate) fn new(
         rules: RuleSnapshot,
         approvals: ApprovalSnapshot,
@@ -636,11 +624,9 @@ impl RuleFindingReader {
         let synced = SiteReader::read_synced_tip(source, tip)?;
         let finding = &held.finding.anchor;
         let anchor = Self::prove_anchor(finding, source)?;
-        let (site, site_reads) = refill::site(|| {
-            self.site
-                .prove(source, &synced, finding, &anchor, &held.site)
-        });
-        let original_site = site?;
+        let original_site = self
+            .site
+            .prove(source, &synced, finding, &anchor, &held.site)?;
         let read = match &anchor {
             FindingAnchor::Anchored(anchor) => anchor.commit.as_str(),
             FindingAnchor::NeedsJudgment { .. } => tip,
@@ -695,14 +681,6 @@ impl RuleFindingReader {
                     }
                 },
             })?;
-        if matches!(
-            declaration.declaration,
-            crate::declaration_reading::DeclarationOutcome::FindingSite
-                | crate::declaration_reading::DeclarationOutcome::InPlace
-                | crate::declaration_reading::DeclarationOutcome::NotRead
-        ) {
-            refill::include_site(site_reads);
-        }
         let answers = RuleFindingAnswers {
             original_site,
             same_declaration: Box::new(same_declaration),

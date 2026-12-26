@@ -9,7 +9,9 @@ mod prepared_lock_tests;
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
 use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::reservation_row;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
@@ -65,6 +67,7 @@ use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::capture_git_trace;
 use cargo_berth_test_support::git_command;
+use cargo_berth_test_support::lock_reference;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
@@ -4802,6 +4805,39 @@ fn a_new_incident_ends_the_quiet_note() -> TestResult {
     assert_foreign_files(&stated, &["path-0.rs", "second.rs"])
 }
 
+/// Git refuses the ref of a commit that no record names. The first Bash call gives the notice. The
+/// next call also makes a complete check, but the same lock gives no second notice.
+#[test]
+fn a_refused_ref_is_stated_one_time_for_its_lock() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let root = incursion.repository.path();
+    let holder = root.join(FIRST_HOLDER_WORKTREE);
+    let id = &incursion.incidents[0].foreign_reservation_id;
+    let file = r"bad\name.rs";
+    fs::write(holder.join(file), "// later work\n")?;
+    GIT.run_without_hooks(&holder, ["--literal-pathspecs", "add", file]);
+    GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "later work"]);
+    let later = GIT.stdout(&holder, ["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{later}");
+    let lock = lock_reference(root, &reference);
+    let entered = incursion.straying_root.join("path-0.rs");
+
+    fs::write(&entered, "// first change\n")?;
+    let first = incursion.report_another_bash_call()?;
+    let notice = String::from_utf8_lossy(&first.stdout);
+    for fact in [
+        &format!("{reference}.lock"),
+        &format!("Reservation {id} stays open"),
+    ] {
+        assert!(notice.contains(fact), "{fact} is not in: {notice}");
+    }
+
+    fs::write(&entered, "// second change\n")?;
+    let second = incursion.report_another_bash_call()?;
+    assert!(lock.exists(), "the same lock should still refuse the ref");
+    assert_quiet_post_tool_use(&second)
+}
+
 #[test]
 fn post_tool_use_states_the_auto_widen_notice() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
@@ -5307,6 +5343,127 @@ fn a_plan_shrink_hold_releases_after_squash_integration() -> TestResult {
             && event["disposition"]["kind"] == "rewritten_integration"
             && event["source"] == "reconciliation"
     }));
+    Ok(())
+}
+
+/// Only the plan file lands. No claim holds `notes.md`, so the hold ends, and its ref is the last
+/// one that keeps the commit of `notes.md`.
+#[test]
+fn a_plan_shrink_hold_keeps_a_commit_with_a_file_that_did_not_land() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let trunk = repository.path();
+    let plan = "README.md";
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "partial-shrink")?;
+    checkpoint_phase(
+        &holder,
+        &[
+            "claim",
+            "file:finished.rs",
+            "--plan",
+            plan,
+            "--phase",
+            "1",
+            "--json",
+        ],
+    )?;
+    let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
+    require_success(&edit, "the plan shrink edit")?;
+    let events = journal_events(trunk)?;
+    let hold = events
+        .iter()
+        .find(|event| event["source"]["kind"] == "plan_shrink")
+        .ok_or_else(|| failure("the edit should create a plan shrink hold"))?;
+    let id = required_string(hold, "/reservation_id", "the plan shrink hold")?;
+    fs::write(holder.join(plan), "# Phase one as built\n")?;
+    fs::write(holder.join("notes.md"), "# Notes\n")?;
+    GIT.run_without_hooks(&holder, ["add", plan, "notes.md"]);
+    GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "shrink phase one"]);
+    let shrink = git_revision(&holder, "HEAD")?;
+    let recorded = run_berth(trunk, &["board", "--json"])?;
+    require_success(&recorded, "the board before the landing")?;
+    assert_eq!(
+        git_revision(trunk, &format!("refs/cargo-berth/heads/{id}/{shrink}"))?,
+        shrink
+    );
+
+    GIT.run_without_hooks(
+        trunk,
+        ["checkout", "partial-shrink", "--", plan, "finished.rs"],
+    );
+    GIT.run_without_hooks(trunk, ["commit", "--quiet", "-m", "integrate the plan"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "--detach", TRUNK_BRANCH]);
+    GIT.run_without_hooks(&holder, ["branch", "--quiet", "-D", "partial-shrink"]);
+    let settled = run_berth(trunk, &["board", "--json"])?;
+    require_success(&settled, "the board after the landing")?;
+    assert!(
+        journal_events(trunk)?
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == id)
+    );
+    assert_eq!(
+        git_revision(trunk, &format!("refs/cargo-berth/kept-work/{id}/{shrink}"))?,
+        shrink
+    );
+    Ok(())
+}
+
+/// The command that ends the reservation runs in another session. The owner session gets the
+/// message at its next hook, and no later hook repeats it.
+#[test]
+fn the_owner_session_learns_of_a_kept_commit_one_time() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let trunk = repository.path();
+    let path = "kept.rs";
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "kept")?;
+    let id = claim_path(&holder, path, HOLDER_SESSION)?;
+    commit_fixture_file(&holder, path)?;
+    let replaced = git_revision(&holder, "HEAD")?;
+    require_success(
+        &run_berth(trunk, &["board", "--json"])?,
+        "the board that records the first commit",
+    )?;
+    fs::write(holder.join(path), "amended file\n")?;
+    GIT.run_without_hooks(
+        &holder,
+        ["commit", "--quiet", "--all", "--amend", "--no-edit"],
+    );
+    require_success(
+        &run_berth(trunk, &["board", "--json"])?,
+        "the board that records the amended commit",
+    )?;
+    GIT.run_without_hooks(trunk, ["merge", "--quiet", "--squash", "kept"]);
+    GIT.run_without_hooks(trunk, ["commit", "--quiet", "-m", "integrate the file"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "--detach", TRUNK_BRANCH]);
+    GIT.run_without_hooks(&holder, ["branch", "--quiet", "-D", "kept"]);
+    let ended = run_berth_with_session(trunk, &["board", "--json"], BOARD_SESSION)?;
+    require_success(&ended, "the board that ends the reservation")?;
+    assert_eq!(
+        git_revision(
+            trunk,
+            &format!("refs/cargo-berth/kept-work/{id}/{replaced}")
+        )?,
+        replaced
+    );
+
+    let told =
+        format!("Reservation {id} ended, but {TRUNK_BRANCH} has no proof of commit {replaced}.");
+    let output = run_post_tool_use(&holder, &bash_payload(&holder, HOLDER_SESSION))?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "the kept commit")?;
+    assert_eq!(
+        feedback.additional_context.matches(&told).count(),
+        1,
+        "{feedback:?}"
+    );
+    let repeated = run_session_start(
+        &holder,
+        &session_start_payload(&holder, Some(HOLDER_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_success(&repeated, "the next session start")?;
+    assert!(
+        !String::from_utf8_lossy(&repeated.stdout).contains(&told),
+        "{repeated:?}"
+    );
     Ok(())
 }
 
@@ -6085,17 +6242,36 @@ fn post_tool_use_states_its_coordination_identity_recovery() -> TestResult {
     assert_post_tool_use_foreign_session_recovery(&repository)
 }
 
-/// The refusal stops the comparison, so the hook reads the status of the current folder itself.
-#[test]
-fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestResult {
-    let repository = CONFIGURED_REPOSITORY.instantiate();
-    let session = "mismatch-files-session";
+/// A worktree without the claims of its session, which holds `held.rs` in the main worktree.
+struct IssuingWorktree {
+    root:    PathBuf,
+    /// The folder as a refusal names it.
+    folder:  PathBuf,
+    /// A Bash call of the session in `root`.
+    payload: Value,
+}
+
+fn issuing_worktree(repository: &TempDir, session: &str) -> TestResult<(TempDir, IssuingWorktree)> {
     let holder = run_berth_with_session(
         repository.path(),
         &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
         session,
     )?;
     require_success(&holder, "claim in the other folder")?;
+    let (directory, root) = add_worktree(repository, "issuing")?;
+    let issuing_worktree = IssuingWorktree {
+        folder: fs::canonicalize(&root)?,
+        payload: bash_payload(&root, session),
+        root,
+    };
+    Ok((directory, issuing_worktree))
+}
+
+/// The refusal stops the comparison, so the hook reads the status of the current folder itself.
+#[test]
+fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_issuing_directory, issuing) = issuing_worktree(&repository, "mismatch-files-session")?;
     let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
     let foreign = run_berth_with_session(
         &foreign_root,
@@ -6103,68 +6279,86 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
         "foreign-holder-session",
     )?;
     require_success(&foreign, "claim of a different unit")?;
-    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
     let local = run_berth_with_session(
-        &issuing_root,
+        &issuing.root,
         &["claim", "file:local.rs", "--run", SECOND_RUN, "--json"],
         "local-holder-session",
     )?;
     require_success(&local, "claim of a different session in this folder")?;
-    let payload = bash_payload(&issuing_root, session);
-    let folder = fs::canonicalize(&issuing_root)?;
     let notice = |output: &Output| -> TestResult<String> {
         let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "changed files")?;
         Ok(feedback.additional_context)
     };
 
-    let clean = run_post_tool_use(&issuing_root, &payload)?;
+    let clean = run_post_tool_use(&issuing.root, &issuing.payload)?;
     assert_quiet_post_tool_use(&clean)?;
     assert_foreign_files(&clean, &[])?;
 
     fs::write(foreign_root.join("foreign.rs"), "")?;
     for path in ["local.rs", "new.rs", "foreign.rs", "held.rs"] {
-        fs::write(issuing_root.join(path), "")?;
+        fs::write(issuing.root.join(path), "")?;
     }
-    let changed = run_post_tool_use(&issuing_root, &payload)?;
+    let changed = run_post_tool_use(&issuing.root, &issuing.payload)?;
     let refusal = notice(&changed)?;
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     assert!(
         refusal.ends_with(&format!(
             "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
-            folder.display()
+            issuing.folder.display()
         )),
         "{refusal}"
     );
     assert_foreign_files(&changed, &["foreign.rs", "local.rs"])?;
 
-    let repeated = run_post_tool_use(&issuing_root, &payload)?;
+    let repeated = run_post_tool_use(&issuing.root, &issuing.payload)?;
     assert_quiet_post_tool_use(&repeated)?;
     assert_foreign_files(&repeated, &["foreign.rs", "local.rs"])?;
 
     for path in ["foreign.rs", "held.rs"] {
-        fs::remove_file(issuing_root.join(path))?;
+        fs::remove_file(issuing.root.join(path))?;
     }
     assert_eq!(
-        notice(&run_post_tool_use(&issuing_root, &payload)?)?,
+        notice(&run_post_tool_use(&issuing.root, &issuing.payload)?)?,
         format!(
             "No active claim in {} covers this changed file: \"new.rs\".",
-            folder.display()
+            issuing.folder.display()
         )
     );
     Ok(())
+}
+
+/// Without this line, the refusal looks the same as one for a folder whose claims cover all files.
+#[test]
+fn a_refused_bash_call_states_that_it_could_not_check_the_changed_files() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_issuing_directory, issuing) =
+        issuing_worktree(&repository, "mismatch-unreadable-session")?;
+    fs::write(issuing.root.join("new.rs"), "")?;
+    fs::write(
+        repository.path().join(".git/worktrees/issuing/index"),
+        "broken index",
+    )?;
+
+    let refused = run_post_tool_use(&issuing.root, &issuing.payload)?;
+
+    let feedback = hook_feedback(&refused, HookResponseEvent::PostToolUse, "unreadable files")?;
+    assert!(
+        feedback.additional_context.ends_with(&format!(
+            "Berth could not check the changed files in {}. They can be files that no active claim covers.",
+            issuing.folder.display()
+        )),
+        "{}",
+        feedback.additional_context
+    );
+    assert_foreign_files_unavailable(&refused)
 }
 
 /// A unit test in `coordination_identity.rs` covers the number of the files that the line names.
 #[test]
 fn a_refused_bash_call_counts_the_changed_files_that_it_does_not_name() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
-    let session = "mismatch-many-files-session";
-    let holder = run_berth_with_session(
-        repository.path(),
-        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
-        session,
-    )?;
-    require_success(&holder, "claim in the other folder")?;
+    let (_issuing_directory, issuing) =
+        issuing_worktree(&repository, "mismatch-many-files-session")?;
     let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
     let foreign = run_berth_with_session(
         &foreign_root,
@@ -6172,26 +6366,23 @@ fn a_refused_bash_call_counts_the_changed_files_that_it_does_not_name() -> TestR
         "foreign-holder-session",
     )?;
     require_success(&foreign, "claim of a different unit")?;
-    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
-    let payload = bash_payload(&issuing_root, session);
-    let folder = fs::canonicalize(&issuing_root)?;
     let paths = (0..100)
         .map(|index| format!("many/{index:02}.rs"))
         .collect::<Vec<_>>();
-    for root in [&foreign_root, &issuing_root] {
+    for root in [&foreign_root, &issuing.root] {
         fs::create_dir(root.join("many"))?;
         for path in &paths {
             fs::write(root.join(path), "")?;
         }
     }
 
-    let output = run_post_tool_use(&issuing_root, &payload)?;
+    let output = run_post_tool_use(&issuing.root, &issuing.payload)?;
 
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "changed files")?;
     let context = &feedback.additional_context;
     let line = format!(
         "No active claim in {} covers these changed files: \"many/00.rs\", ",
-        folder.display()
+        issuing.folder.display()
     );
     assert!(context.contains(&line), "{context}");
     assert!(context.ends_with(" more."), "{context}");
@@ -6529,36 +6720,49 @@ fn session_start_stops_only_the_worktree_that_entered_the_held_path() -> TestRes
 }
 
 #[test]
-fn session_start_states_an_incursion_without_a_readable_owner_as_a_notice() -> TestResult {
+fn session_start_states_an_incursion_without_a_live_owner_as_a_notice() -> TestResult {
     enum Owner {
+        Locked,
         Moved,
         Removed,
     }
-    for owner in [Owner::Moved, Owner::Removed] {
+    for owner in [Owner::Locked, Owner::Moved, Owner::Removed] {
         let incursion = incursion_after_bash(1)?;
         let root = incursion.repository.path();
+        let reservation_id = &incursion.straying_reservation_id;
         match owner {
-            Owner::Moved => fs::rename(
-                &incursion.straying_root,
-                root.join(".git/fixture-worktrees/moved"),
-            )?,
+            Owner::Locked => {
+                run_git(&incursion.straying_root, &["worktree", "lock", "."])?;
+            },
+            Owner::Moved => {
+                fs::rename(
+                    &incursion.straying_root,
+                    root.join(".git/fixture-worktrees/moved"),
+                )?;
+            },
             Owner::Removed => {
                 fs::remove_dir_all(&incursion.straying_root)?;
                 run_git(root, &["worktree", "prune", "--expire", "now"])?;
             },
         }
+        let owner_state = match owner {
+            Owner::Locked => {
+                format!("The worktree that holds reservation {reservation_id} is locked.")
+            },
+            Owner::Moved | Owner::Removed => {
+                format!("No live worktree holds reservation {reservation_id}")
+            },
+        };
 
         let text = session_start_text(root)?;
 
-        let reservation_id = &incursion.straying_reservation_id;
         let incident_id = &incursion.incidents[0].incident_id;
         assert!(
-            text.contains(&format!(
-                "incident {incident_id}. No readable worktree holds reservation {reservation_id}"
-            )) && text.contains(&format!(
-                "`cargo-berth resolve {reservation_id} --incursion {incident_id}`"
-            )),
-            "an incident without a readable owner should reach this session: {text}"
+            text.contains(&format!("incident {incident_id}. {owner_state}"))
+                && text.contains(&format!(
+                    "`cargo-berth resolve {reservation_id} --incursion {incident_id}`"
+                )),
+            "an incident without a live owner should reach this session: {text}"
         );
         assert!(!text.contains(STOP_MARKER), "{text}");
     }
@@ -10682,6 +10886,162 @@ fn a_bash_call_states_an_incursion_when_only_the_board_has_a_fault() -> TestResu
             ))),
         "{board:?}"
     );
+    Ok(())
+}
+
+fn claim_peer_file(repository: &TempDir, holder: &Path) -> TestResult<String> {
+    add_named_worktree(repository, "peer", holder)?;
+    dirty_source(holder, "incoming.rs")?;
+    claim_path(holder, "incoming.rs", HOLDER_SESSION)
+}
+
+#[test]
+fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let own = claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    fs::write(root.join(".git/worktrees/peer/HEAD"), [])?;
+    dirty_source(root, "seed.rs")?;
+
+    let hook = run_post_tool_use(root, &payload)?;
+    require_success(&hook, "check the reader after the edit")?;
+    assert_stop_causes(&hook, &[])?;
+    let drift =
+        run_berth_with_session(root, &["drift", "--reservation", &own, "--json"], "reader")?;
+    require_success(&drift, "read drift with an empty peer HEAD")?;
+    let notice = retained_merge_protection_line(&json_output(&drift)?, &id)?;
+    let path = holder.canonicalize()?;
+    assert!(
+        notice.contains(&format!(
+            "holder worktree {} is unavailable",
+            path.display()
+        )),
+        "{notice}"
+    );
+
+    let board = run_berth(root, &["board", "--json"])?;
+    require_success(&board, "read the holder state")?;
+    let board = json_output(&board)?;
+    let peer = reservation_row(&board, &id);
+    assert_eq!(peer["holder"]["liveness"], "live", "{peer}");
+    assert_eq!(peer["lifecycle"]["stage"], "active", "{peer}");
+
+    let claim = run_berth_with_session(root, &["claim", "file:incoming.rs", "--json"], "reader")?;
+    let refusal = json_output(&claim)?;
+    assert_eq!(claim.status.code(), Some(1), "{refusal}");
+    assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+    assert_eq!(refusal["blocked_by"], serde_json::json!([id]), "{refusal}");
+    Ok(())
+}
+
+fn peer_reservation(root: &Path, id: &str) -> TestResult<Value> {
+    let board = run_berth(root, &["board", "--reservation", id, "--json"])?;
+    require_success(&board, "read the peer reservation")?;
+    let board = json_output(&board)?;
+    let reservation = &board["payload"]["data"];
+    assert_eq!(reservation["lifecycle"]["status"], "active", "{board}");
+    Ok(reservation.clone())
+}
+
+#[test]
+fn first_release_checks_reserved_paths_when_the_peer_head_is_empty() -> TestResult {
+    for paths in [&["own.rs"][..], &["own.rs", "incoming.rs"]] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let directory = TempDir::new()?;
+        let holder = directory.path().join("peer");
+        let foreign = claim_peer_file(&repository, &holder)?;
+        let other = directory.path().join("other");
+        add_named_worktree(&repository, "other", &other)?;
+        let id = claim_path(&other, "own.rs", "reader")?;
+        for path in paths {
+            dirty_source(&other, path)?;
+        }
+        GIT.run_without_hooks(&other, ["add", "-A"]);
+        GIT.run_without_hooks(&other, ["commit", "--quiet", "-m", "record the work"]);
+        fs::write(root.join(".git/worktrees/peer/HEAD"), [])?;
+        // Record the live holder's unavailable HEAD before we measure the effect of release.
+        peer_reservation(root, &foreign)?;
+        let journal = root.join(JOURNAL_PATH);
+        let before = fs::read(&journal)?;
+        let release = run_berth_with_session(&other, &["release", &id, "--json"], "reader")?;
+        let response = json_output(&release)?;
+        if paths.contains(&"incoming.rs") {
+            assert_eq!(
+                release.status.code(),
+                Some(USAGE_ERROR_EXIT_CODE),
+                "{response}"
+            );
+            assert_eq!(response["status"], "invalid_input", "{response}");
+            let message = required_string(&response, "/message", "checkpoint refusal")?;
+            assert!(
+                message.contains(&format!(
+                    "(holder of reservation {foreign}) for reservation {id}: the worktree registry has no resolved HEAD"
+                )),
+                "{message}"
+            );
+            assert!(message.contains(r#"changes "incoming.rs"."#), "{message}");
+            assert_eq!(fs::read(journal)?, before);
+        } else {
+            assert_reservation_open(&release);
+            assert_eq!(response["payload"]["data"]["status"], "checkpointed");
+            peer_reservation(root, &foreign)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn release_with_an_empty_head_refuses_and_preserves_the_reservation() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let before = peer_reservation(root, &id)?;
+    let head = root.join(".git/worktrees/peer/HEAD");
+    let saved = fs::read(&head)?;
+    fs::write(&head, [])?;
+    let release = run_berth_with_session(&holder, &["release", &id, "--json"], HOLDER_SESSION)?;
+    fs::write(head, saved)?;
+
+    let refusal = json_output(&release)?;
+    assert_eq!(release.status.code(), Some(4), "{refusal}");
+    assert_eq!(refusal["status"], "ledger_unreadable", "{refusal}");
+    assert!(
+        required_string(&refusal, "/message", "release refusal")?.contains("HEAD"),
+        "{refusal}"
+    );
+    assert_eq!(peer_reservation(root, &id)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_check_during_a_registration_rename_preserves_the_peer_reservation() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let directory = TempDir::new()?;
+    let holder = directory.path().join("peer");
+    let id = claim_peer_file(&repository, &holder)?;
+    let before = peer_reservation(root, &id)?;
+    let registrations = root.join(".git/worktrees");
+    let peer = registrations.join("peer");
+    let removing = registrations.join(".removing-123-0123456789abcdef");
+    fs::rename(&peer, &removing)?;
+    let check = run_berth_with_session(root, &["check", "file:seed.rs", "--json"], "reader")?;
+    let overlap = run_berth_with_session(root, &["check", "file:incoming.rs", "--json"], "reader")?;
+    fs::rename(removing, peer)?;
+
+    require_success(&check, "check an unrelated path during the rename")?;
+    let refusal = json_output(&overlap)?;
+    assert_eq!(overlap.status.code(), Some(1), "{refusal}");
+    assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+    assert_eq!(refusal["blocked_by"], serde_json::json!([id]), "{refusal}");
+    assert_eq!(peer_reservation(root, &id)?, before);
     Ok(())
 }
 

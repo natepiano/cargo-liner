@@ -25,6 +25,7 @@ pub(crate) use timestamp::TimestampError;
 pub(crate) use urgency::UrgentFlag;
 pub(crate) use urgency::priority;
 
+use self::constants::SERVICE_NAME;
 use crate::address::Address;
 use crate::identity::Family;
 use crate::identity::MachineName;
@@ -76,6 +77,26 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
+    /// The sender of each notice of this program.
+    pub(crate) fn delivery_service() -> Self {
+        Self {
+            name:     SERVICE_NAME.to_owned(),
+            identity: SenderIdentity::Unavailable {
+                reason: UnavailableReason::ServiceNotice,
+            },
+        }
+    }
+
+    /// Whether this program wrote the message as a notice.
+    pub(crate) const fn is_delivery_service(&self) -> bool {
+        matches!(
+            self.identity,
+            SenderIdentity::Unavailable {
+                reason: UnavailableReason::ServiceNotice,
+            }
+        )
+    }
+
     /// The agent family of the sender, or `None` when its conversation is not known.
     pub(crate) const fn family(&self) -> Option<Family> {
         match &self.identity {
@@ -111,6 +132,8 @@ pub(crate) enum UnavailableReason {
     InvalidSession,
     /// The record that names the sender cannot be read.
     RecordUnreadable,
+    /// This program wrote the message as a notice.
+    ServiceNotice,
 }
 
 /// The form of the address that the sender wrote.
@@ -201,7 +224,8 @@ pub(crate) enum Hold {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Protection {
     Normal,
-    /// A person wrote the message. The repeat rule never holds it.
+    /// A person wrote the message, or it is a notice of this program. The repeat rule never holds
+    /// it.
     Protected,
 }
 

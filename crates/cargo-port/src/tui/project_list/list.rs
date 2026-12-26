@@ -45,7 +45,6 @@ use crate::project::AbsolutePath;
 use crate::project::Cargo;
 use crate::project::CheckoutInfo;
 use crate::project::CratesIoRelease;
-use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
 use crate::project::DisplayPath;
 use crate::project::EntryRepository;
@@ -54,6 +53,7 @@ use crate::project::GitStatus;
 use crate::project::HeadBranch;
 use crate::project::LanguageStats;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
 use crate::project::PrimaryRemoteUrl;
 use crate::project::ProjectCiData;
@@ -2892,9 +2892,9 @@ impl ProjectList {
         release: CratesIoRelease,
     ) {
         if let Some(rust_info) = self.rust_info_at_path_mut(path) {
-            rust_info.crates_io = CratesIoReleaseState::Released(release);
+            rust_info.crates_io.accept(release);
         } else if let Some(vendored) = self.vendored_at_path_mut(path) {
-            vendored.crates_io = CratesIoReleaseState::Released(release);
+            vendored.crates_io.accept(release);
         }
     }
 
@@ -3071,10 +3071,10 @@ fn metadata_member_package(
     let path = AbsolutePath::from(manifest_dir.to_path_buf());
     let mut member = existing.remove(&path).unwrap_or_else(|| Package {
         path: path.clone(),
-        name: Some(record.name.clone()),
+        name: PackageDeclaredName::Named(record.name.clone()),
         ..Package::default()
     });
-    member.name = Some(record.name.clone());
+    member.name = PackageDeclaredName::Named(record.name.clone());
     member.rust.cargo = Cargo::from(record);
     Some(member)
 }
@@ -3087,7 +3087,7 @@ fn workspace_member_signature(ws: &Workspace) -> Vec<(AbsolutePath, Option<Strin
             group
                 .members()
                 .iter()
-                .map(|member| (member.path().clone(), member.name.clone()))
+                .map(|member| (member.path().clone(), member.name().map(String::from)))
         })
         .collect::<Vec<_>>();
     sort_package_signature(&mut signature);
@@ -3097,7 +3097,7 @@ fn workspace_member_signature(ws: &Workspace) -> Vec<(AbsolutePath, Option<Strin
 fn package_signature(members: &[Package]) -> Vec<(AbsolutePath, Option<String>)> {
     let mut signature = members
         .iter()
-        .map(|member| (member.path().clone(), member.name.clone()))
+        .map(|member| (member.path().clone(), member.name().map(String::from)))
         .collect::<Vec<_>>();
     sort_package_signature(&mut signature);
     signature

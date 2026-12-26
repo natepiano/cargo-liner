@@ -38,8 +38,13 @@ use super::source_text::SourceLines;
 use super::use_tree;
 use crate::fixes::imports;
 use crate::fixes::imports::OwnedFix;
+use crate::fixes::imports::ScopeKind;
 use crate::fixes::imports::UseBinding;
 use crate::fixes::imports::UseFix;
+use crate::fixes::inline_path_qualified_type::BlockBinding;
+use crate::fixes::inline_path_qualified_type::BlockBindings;
+use crate::fixes::inline_path_qualified_type::MacroBindings;
+use crate::fixes::inline_path_qualified_type::MacroImports;
 use crate::rust_syntax;
 use crate::rust_syntax::AttributeTestGate;
 use crate::rust_syntax::ParsedSources;
@@ -65,6 +70,9 @@ pub(in crate::fixes) struct FileRedirects {
     /// Redirects' `unchanged_module` paths a `use` in the file still names
     /// after the rewrite, so the module must stay.
     pub(in crate::fixes) named_owner_modules: BTreeSet<Vec<String>>,
+    /// Indexes of the redirects that a caller path in a block can name. A binding of the block can
+    /// hide the first name of the path, so the caller stays and the facade path must stay.
+    pub(in crate::fixes) declined:            BTreeSet<usize>,
 }
 
 /// Rewrites every caller in `file` that reaches an item through a redirect's
@@ -109,6 +117,7 @@ fn redirect_callers_in_syntax(
         redirects,
         module_aliases,
         &lines,
+        &[],
     );
     let mut rewriter = CallerRewriter {
         file,
@@ -117,12 +126,16 @@ fn redirect_callers_in_syntax(
         module_path,
         scope,
         outer_scopes: Vec::new(),
+        block_scopes: Vec::new(),
+        macro_bindings: MacroBindings::collect(syntax),
+        macro_imports: MacroImports::collect(&syntax.items),
         redirects,
         module_aliases,
         fixes: Vec::new(),
         edit_facts: BTreeSet::new(),
         outside_used: BTreeMap::new(),
         named_owner_modules: BTreeSet::new(),
+        declined: BTreeSet::new(),
         cfg_test_depth: 0,
     };
     rewriter.visit_file(syntax);
@@ -130,14 +143,26 @@ fn redirect_callers_in_syntax(
         fixes:               rewriter.fixes,
         outside_used:        rewriter.outside_used,
         named_owner_modules: rewriter.named_owner_modules,
+        declined:            rewriter.declined,
     }
 }
 
-/// Whether a binding scope is a module, where name lookup stops, or a block,
-/// which sees the names of the module around it.
-enum ScopeKind {
-    Module,
-    Block,
+/// The crate-relative path that a caller writes.
+enum CallerPath {
+    /// A `super` climbs above the crate root.
+    OutsideCrate,
+    /// A block can bind the first segment to a different item.
+    Unproven(Vec<String>),
+    Known(Vec<String>),
+}
+
+impl CallerPath {
+    fn known(self) -> Option<Vec<String>> {
+        match self {
+            Self::Known(path) => Some(path),
+            Self::OutsideCrate | Self::Unproven(_) => None,
+        }
+    }
 }
 
 /// The names the `use` items of one scope bind, each mapped to the
@@ -148,6 +173,9 @@ enum ScopeKind {
 struct ActiveBindingScope {
     kind:          ScopeKind,
     bindings:      FxHashMap<String, Vec<String>>,
+    /// The names in `bindings` whose `use` path starts with a name that a block can bind. The
+    /// mapped path is then not certain.
+    unproven:      BTreeSet<String>,
     /// The bindings of a redirect's `unchanged_module`, by bound name.
     owner_imports: FxHashMap<String, OwnerImport>,
     /// `use` items holding an owner import, rewritten when the scope closes
@@ -332,6 +360,11 @@ struct CallerRewriter<'a> {
     module_path:         Vec<String>,
     scope:               ActiveBindingScope,
     outer_scopes:        Vec<ActiveBindingScope>,
+    /// The names that each enclosing block of the current module binds, outermost first.
+    block_scopes:        Vec<BlockBindings>,
+    macro_bindings:      MacroBindings,
+    /// The macro imports of the current module.
+    macro_imports:       MacroImports,
     redirects:           &'a [FacadeRedirect],
     module_aliases:      &'a ModuleAliases,
     fixes:               Vec<OwnedFix>,
@@ -339,6 +372,7 @@ struct CallerRewriter<'a> {
     edit_facts:          BTreeSet<usize>,
     outside_used:        BTreeMap<usize, CallerBuilds>,
     named_owner_modules: BTreeSet<Vec<String>>,
+    declined:            BTreeSet<usize>,
     /// How many enclosing inline modules carry `#[cfg(test)]`.
     cfg_test_depth:      usize,
 }
@@ -357,6 +391,9 @@ impl Visit<'_> for CallerRewriter<'_> {
                 AttributeTestGate::NotDirectCfgTest => {},
             }
             self.module_path.push(item_mod.ident.unraw().to_string());
+            let outer_block_scopes = mem::take(&mut self.block_scopes);
+            let outer_macro_imports =
+                mem::replace(&mut self.macro_imports, MacroImports::collect(items));
             let scope = Self::binding_scope(
                 items.iter(),
                 ScopeKind::Module,
@@ -364,12 +401,15 @@ impl Visit<'_> for CallerRewriter<'_> {
                 self.redirects,
                 self.module_aliases,
                 &self.lines,
+                &self.block_scopes,
             );
             self.in_scope(scope, |rewriter| {
                 for item in items {
                     rewriter.visit_item(item);
                 }
             });
+            self.macro_imports = outer_macro_imports;
+            self.block_scopes = outer_block_scopes;
             self.module_path.pop();
             match cfg_test {
                 AttributeTestGate::DirectCfgTest => self.cfg_test_depth -= 1,
@@ -383,6 +423,10 @@ impl Visit<'_> for CallerRewriter<'_> {
             Stmt::Item(item) => Some(item),
             _ => None,
         });
+        self.block_scopes
+            .push(BlockBindings::collect(block, |path| {
+                self.macro_bindings.binds_no_name(path, &self.macro_imports)
+            }));
         let scope = Self::binding_scope(
             items,
             ScopeKind::Block,
@@ -390,8 +434,10 @@ impl Visit<'_> for CallerRewriter<'_> {
             self.redirects,
             self.module_aliases,
             &self.lines,
+            &self.block_scopes,
         );
         self.in_scope(scope, |rewriter| visit::visit_block(rewriter, block));
+        self.block_scopes.pop();
     }
 
     fn visit_item_use(&mut self, node: &ItemUse) {
@@ -452,8 +498,10 @@ impl<'a> CallerRewriter<'a> {
         redirects: &[FacadeRedirect],
         module_aliases: &ModuleAliases,
         lines: &SourceLines<'_>,
+        block_scopes: &[BlockBindings],
     ) -> ActiveBindingScope {
         let mut bindings = FxHashMap::default();
+        let mut unproven = BTreeSet::new();
         let mut owner_imports = FxHashMap::default();
         for item in items {
             if let SelfCrateAlias::Named(name) = SelfCrateAlias::classify(item) {
@@ -474,14 +522,22 @@ impl<'a> CallerRewriter<'a> {
                 let UseBinding::Named { name, path } = binding else {
                     continue;
                 };
-                let segments = split_path(&path);
+                let bound_name = rust_syntax::unraw_name(&name).to_owned();
+                let segments = imports::path_segments(&path);
                 let Some(absolute) = module_path::absolute_use_path(module_path, &segments) else {
                     continue;
                 };
-                let module = module_aliases.resolve(absolute.clone());
+                let absolute = rust_syntax::unraw_segments(&absolute);
+                if segments
+                    .first()
+                    .is_some_and(|first| blocks_can_bind(block_scopes, first))
+                {
+                    unproven.insert(bound_name.clone());
+                }
+                let module = rust_syntax::unraw_segments(&module_aliases.resolve(absolute.clone()));
                 if redirects
                     .iter()
-                    .any(|redirect| redirect.unchanged_module.as_ref() == Some(&module))
+                    .any(|redirect| names_unchanged_module(redirect, &module))
                 {
                     let Some(leaf) = bound_leaf(segments, Some(&name)) else {
                         continue;
@@ -494,14 +550,15 @@ impl<'a> CallerRewriter<'a> {
                         redirected: RedirectedPathPresence::Absent,
                         kept: RetainedPathPresence::Absent,
                     };
-                    owner_imports.insert(name.clone(), import);
+                    owner_imports.insert(bound_name.clone(), import);
                 }
-                bindings.insert(name, absolute);
+                bindings.insert(bound_name, absolute);
             }
         }
         ActiveBindingScope {
             kind,
             bindings,
+            unproven,
             owner_imports,
             deferred: Vec::new(),
         }
@@ -511,7 +568,7 @@ impl<'a> CallerRewriter<'a> {
         if self
             .redirects
             .iter()
-            .any(|redirect| redirect.unchanged_module.as_deref() == Some(path))
+            .any(|redirect| names_unchanged_module(redirect, path))
         {
             OwnerModuleMembership::UnchangedOwner
         } else {
@@ -607,10 +664,13 @@ impl<'a> CallerRewriter<'a> {
                 UseBinding::Named { path, .. } => (path, ImportLeafKind::Named),
                 UseBinding::Glob { path } => (path, ImportLeafKind::Glob),
             };
-            let segments = split_path(&path);
+            let segments = imports::path_segments(&path);
             let disposition = match kind {
                 ImportLeafKind::Glob => {
-                    if let Some(module) = self.resolved(&segments)
+                    // The glob keeps the module also when a block can hide the first name.
+                    if let Some(module) = self
+                        .assumed_path(&segments)
+                        .map(|assumed| self.resolve_aliases(assumed))
                         && self.owner_module_membership(&module)
                             == OwnerModuleMembership::UnchangedOwner
                     {
@@ -622,6 +682,7 @@ impl<'a> CallerRewriter<'a> {
                     if self.redirect_lookup(&segments).is_some() {
                         CallerPathDisposition::Redirected
                     } else {
+                        self.decline_unproven(&segments);
                         CallerPathDisposition::Retained
                     }
                 },
@@ -633,7 +694,7 @@ impl<'a> CallerRewriter<'a> {
     /// Marks the owner import `written` starts with, if any, as having a
     /// redirected path or a kept one.
     fn record_owner_import_path(&mut self, written: &[String], disposition: CallerPathDisposition) {
-        let Some(first) = written.first() else {
+        let Some(first) = written.first().map(|first| rust_syntax::unraw_name(first)) else {
             return;
         };
         let Some(index) = self.binding_scope_index(first) else {
@@ -646,16 +707,64 @@ impl<'a> CallerRewriter<'a> {
 
     /// The crate-relative path `written` names here: through a `use` binding
     /// when its first segment is one, else relative to the current module.
-    fn absolute(&self, written: &[String]) -> Option<Vec<String>> {
+    fn absolute(&self, written: &[String]) -> CallerPath {
+        match self.assumed_path(written) {
+            None => CallerPath::OutsideCrate,
+            Some(assumed) if self.is_unproven(written) => CallerPath::Unproven(assumed),
+            Some(path) => CallerPath::Known(path),
+        }
+    }
+
+    /// The path of `absolute` when no block hides the first segment of `written`.
+    fn assumed_path(&self, written: &[String]) -> Option<Vec<String>> {
         let Some(first) = written.first() else {
             return Some(self.module_path.clone());
         };
         if PathAnchor::from(first.as_str()) == PathAnchor::Name
             && let Some(bound) = self.binding(first)
         {
-            return Some(bound.iter().chain(&written[1..]).cloned().collect());
+            return Some(rust_syntax::unraw_segments(
+                &bound
+                    .iter()
+                    .chain(&written[1..])
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            ));
         }
         module_path::absolute_use_path(&self.module_path, written)
+            .map(|path| rust_syntax::unraw_segments(&path))
+    }
+
+    /// Whether a block can bind the first segment of `written` nearer than the `use` binding or
+    /// the module item that `assumed_path` finds.
+    fn is_unproven(&self, written: &[String]) -> bool {
+        let Some(first) = written.first() else {
+            return false;
+        };
+        let Some(index) = self.binding_scope_index(first) else {
+            return blocks_can_bind(&self.block_scopes, first);
+        };
+        // Each block has one scope, and the scope of the module is before them.
+        let module_index = self.outer_scopes.len() - self.block_scopes.len();
+        blocks_can_bind(&self.block_scopes[index - module_index..], first)
+            || self
+                .scope_at(index)
+                .unproven
+                .contains(rust_syntax::unraw_name(first))
+    }
+
+    /// Declines the redirect of `written` when `absolute` is `CallerPath::Unproven`.
+    fn decline_unproven(&mut self, written: &[String]) {
+        if let CallerPath::Unproven(assumed) = self.absolute(written)
+            && let Some((index, ..)) = self.redirect_at(&self.resolve_aliases(assumed))
+        {
+            self.declined.insert(index);
+        }
+    }
+
+    /// `path` with every module binding it goes through replaced by the module bound.
+    fn resolve_aliases(&self, path: Vec<String>) -> Vec<String> {
+        rust_syntax::unraw_segments(&self.module_aliases.resolve(path))
     }
 
     /// The crate-relative path `written` names here, with every module binding
@@ -663,17 +772,21 @@ impl<'a> CallerRewriter<'a> {
     /// facade path however the caller reached that module.
     fn resolved(&self, written: &[String]) -> Option<Vec<String>> {
         self.absolute(written)
-            .map(|absolute| self.module_aliases.resolve(absolute))
+            .known()
+            .map(|absolute| self.resolve_aliases(absolute))
     }
 
     fn binding(&self, name: &str) -> Option<&Vec<String>> {
         let index = self.binding_scope_index(name)?;
-        self.scope_at(index).bindings.get(name)
+        self.scope_at(index)
+            .bindings
+            .get(rust_syntax::unraw_name(name))
     }
 
     /// The innermost scope binding `name`; lookup stops at the enclosing
     /// module scope.
     fn binding_scope_index(&self, name: &str) -> Option<usize> {
+        let name = rust_syntax::unraw_name(name);
         for (index, scope) in iter::once((self.outer_scopes.len(), &self.scope))
             .chain(self.outer_scopes.iter().enumerate().rev())
         {
@@ -706,12 +819,16 @@ impl<'a> CallerRewriter<'a> {
     /// The redirect `written` names here, the path a caller here writes
     /// instead, and the side of the redirect that path came from.
     fn redirect_lookup(&self, written: &[String]) -> Option<(usize, &'a [String], TargetSide)> {
-        let resolved = self.resolved(written)?;
+        self.redirect_at(&self.resolved(written)?)
+    }
+
+    /// The redirect of the facade path `resolved`, as `redirect_lookup` returns it.
+    fn redirect_at(&self, resolved: &[String]) -> Option<(usize, &'a [String], TargetSide)> {
         let redirects: &'a [FacadeRedirect] = self.redirects;
         let (index, redirect) = redirects
             .iter()
             .enumerate()
-            .find(|(_, redirect)| redirect.facade_path == resolved)?;
+            .find(|(_, redirect)| same_path(&redirect.facade_path, resolved))?;
         let CallerRedirect::Redirect { path: target, side } =
             redirect.target_for(&self.module_path)
         else {
@@ -724,7 +841,10 @@ impl<'a> CallerRewriter<'a> {
     /// names a redirected facade path. Records the redirect when the caller
     /// receives its `outside` path.
     fn redirect_target(&mut self, written: &[String]) -> Option<&'a [String]> {
-        let (index, target, side) = self.redirect_lookup(written)?;
+        let Some((index, target, side)) = self.redirect_lookup(written) else {
+            self.decline_unproven(written);
+            return None;
+        };
         self.edit_facts.insert(index);
         if side == TargetSide::Outside {
             let builds = if self.cfg_test_depth > 0 {
@@ -787,12 +907,12 @@ impl<'a> CallerRewriter<'a> {
                     .redirected
                     .entry(target[..target.len().saturating_sub(1)].to_vec())
                     .or_default()
-                    .push(module_path::import_path(&self.module_path, target, alias));
+                    .push(self.import_path(target, alias));
             },
             UseLeafDisposition::Kept { path } => {
-                let rendered = self.absolute(&path).map_or_else(
+                let rendered = self.absolute(&path).known().map_or_else(
                     || render_written(&path, alias),
-                    |absolute| module_path::import_path(&self.module_path, &absolute, alias),
+                    |absolute| self.import_path(&absolute, alias),
                 );
                 lines.kept.push(rendered);
             },
@@ -813,8 +933,7 @@ impl<'a> CallerRewriter<'a> {
                             .iter()
                             .enumerate()
                             .filter_map(|(index, redirect)| {
-                                (redirect.unchanged_module.as_ref() == Some(&module))
-                                    .then_some(index)
+                                names_unchanged_module(redirect, &module).then_some(index)
                             }),
                     );
             }
@@ -869,9 +988,9 @@ impl<'a> CallerRewriter<'a> {
     /// A subtree no redirect touches, written on its own line under the
     /// current spelling of its prefix.
     fn render_kept_subtree(&self, written: &[String], tree: &UseTree) -> String {
-        let prefix = self.absolute(written).map_or_else(
+        let prefix = self.absolute(written).known().map_or_else(
             || render_written(written, None),
-            |absolute| module_path::import_path(&self.module_path, &absolute, None),
+            |absolute| self.import_path(&absolute, None),
         );
         format!("{prefix}::{}", use_tree::render_use_tree(tree))
     }
@@ -912,9 +1031,23 @@ impl<'a> CallerRewriter<'a> {
         else {
             return;
         };
-        let replacement =
-            anchored.unwrap_or_else(|| module_path::import_path(&self.module_path, target, None));
+        let replacement = anchored.unwrap_or_else(|| self.import_path(target, None));
         self.push_fix(start, end, replacement);
+    }
+
+    /// How the current scope spells the crate-relative `target`.
+    ///
+    /// The path starts with `crate` when an enclosing block can bind the first name of the
+    /// shorter child path. The shorter path would then name a different module.
+    fn import_path(&self, target: &[String], rename: Option<&str>) -> String {
+        let child_binding = module_path::child_name(&self.module_path, target)
+            .map(|name| BlockBindings::lookup_name(&self.block_scopes, name));
+        match child_binding {
+            Some(BlockBinding::MayBind) => module_path::crate_path(target, rename),
+            Some(BlockBinding::Absent) | None => {
+                module_path::import_path(&self.module_path, target, rename)
+            },
+        }
     }
 
     /// `target` written through `anchor`, the caller's first segment, when
@@ -928,14 +1061,14 @@ impl<'a> CallerRewriter<'a> {
         }
         let module = self
             .absolute(&[anchor.to_string()])
-            .map(|absolute| self.module_aliases.resolve_module(absolute))?;
+            .known()
+            .map(|absolute| {
+                rust_syntax::unraw_segments(&self.module_aliases.resolve_module(absolute))
+            })?;
         let rest = target.strip_prefix(module.as_slice())?;
-        Some(
-            iter::once(anchor)
-                .chain(rest.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-                .join("::"),
-        )
+        Some(module_path::source_path(
+            iter::once(anchor).chain(rest.iter().map(String::as_str)),
+        ))
     }
 
     /// Finds `ident (:: ident)+` runs in a macro invocation's tokens, nested
@@ -982,7 +1115,25 @@ impl<'a> CallerRewriter<'a> {
     }
 }
 
-fn split_path(path: &str) -> Vec<String> { path.split("::").map(str::to_string).collect() }
+/// Whether a binding of `block_scopes` can bind `first`, the first segment of a path.
+fn blocks_can_bind(block_scopes: &[BlockBindings], first: &str) -> bool {
+    PathAnchor::from(first) == PathAnchor::Name
+        && BlockBindings::lookup_name(block_scopes, first) == BlockBinding::MayBind
+}
+
+/// Whether the two paths are equal without `r#`.
+fn same_path(left: &[String], right: &[String]) -> bool {
+    left.iter()
+        .map(|segment| rust_syntax::unraw_name(segment))
+        .eq(right.iter().map(|segment| rust_syntax::unraw_name(segment)))
+}
+
+fn names_unchanged_module(redirect: &FacadeRedirect, module: &[String]) -> bool {
+    redirect
+        .unchanged_module
+        .as_ref()
+        .is_some_and(|unchanged_module| same_path(unchanged_module, module))
+}
 
 /// The written path and bound name of a `use` leaf, given its written path
 /// and alias.
@@ -1461,11 +1612,16 @@ mod tests {
                 bindings:      super::FxHashMap::default(),
                 owner_imports: super::FxHashMap::default(),
                 deferred:      Vec::new(),
+                unproven:      BTreeSet::new(),
             },
             outer_scopes: Vec::new(),
+            block_scopes: Vec::new(),
+            macro_bindings: super::MacroBindings::default(),
+            macro_imports: super::MacroImports::default(),
             redirects,
             module_aliases: aliases,
             fixes: Vec::new(),
+            declined: BTreeSet::new(),
             edit_facts: BTreeSet::new(),
             outside_used: BTreeMap::default(),
             named_owner_modules: BTreeSet::default(),
@@ -1529,6 +1685,179 @@ mod tests {
             ),
             expected
         );
+    }
+
+    /// The short path `staging::X` found the `staging` of a block.
+    #[test]
+    fn a_target_whose_first_name_a_block_can_bind_gets_the_crate_path() {
+        for (source, expected) in [
+            (
+                "fn f() { use crate::other::staging; crate::tool::X(); }\n",
+                "fn f() { use crate::other::staging; crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; { crate::tool::X(); } }\n",
+                "fn f() { use crate::other::staging; { crate::tool::staging::X(); } }\n",
+            ),
+            (
+                "fn f() { mod staging {} crate::tool::X(); }\n",
+                "fn f() { mod staging {} crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::*; crate::tool::X(); }\n",
+                "fn f() { use crate::other::*; crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; use crate::tool::X; X(); }\n",
+                "fn f() { use crate::other::staging; use crate::tool::staging::X; X(); }\n",
+            ),
+        ] {
+            assert_eq!(
+                rewritten(source, "tool", &[redirect("tool::X", "tool::staging::X")]),
+                expected
+            );
+        }
+    }
+
+    /// Only `X` moves. The new lines of `Y` and `Other` must still name `tool::staging`.
+    #[test]
+    fn a_kept_leaf_whose_first_name_a_block_binds_keeps_the_crate_path() {
+        assert_eq!(
+            rewritten(
+                concat!(
+                    "fn f() {\nuse crate::other::staging;\n",
+                    "use crate::tool::staging::{deep::Y, Other, X};\n}\n",
+                ),
+                "tool",
+                &[redirect("tool::staging::X", "tool::parts::X")],
+            ),
+            concat!(
+                "fn f() {\nuse crate::other::staging;\n",
+                "use crate::tool::staging::deep::Y;\n",
+                "use crate::tool::staging::Other;\n",
+                "use parts::X;\n}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_target_whose_first_name_no_block_binds_stays_short() {
+        for (source, expected) in [
+            (
+                "fn f() { crate::tool::X(); }\n",
+                "fn f() { staging::X(); }\n",
+            ),
+            (
+                "fn f() { { use crate::other::staging; } crate::tool::X(); }\n",
+                "fn f() { { use crate::other::staging; } staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; mod m { fn g() { crate::tool::X(); } } }\n",
+                "fn f() { use crate::other::staging; mod m { fn g() { super::staging::X(); } } }\n",
+            ),
+            ("use crate::tool::X;\n", "use staging::X;\n"),
+        ] {
+            assert_eq!(
+                rewritten(source, "tool", &[redirect("tool::X", "tool::staging::X")]),
+                expected
+            );
+        }
+    }
+
+    /// The path used an item of the block, but it became the path of the module item.
+    #[test]
+    fn a_path_whose_first_name_a_nearer_block_can_bind_stays() {
+        let redirects = [redirect("tool::staging::run", "tool::run")];
+        for (source, module) in [
+            (
+                "fn f() { mod tool { pub mod staging { pub fn run() {} } } tool::staging::run(); }\n",
+                "",
+            ),
+            (
+                "fn f() { mod tool { pub mod staging { pub fn run() {} } } { tool::staging::run(); } }\n",
+                "",
+            ),
+            (
+                "fn f() { mod tool { pub mod staging { pub fn run() {} } } use tool::staging::run; run(); }\n",
+                "",
+            ),
+            (
+                "fn f() { use crate::other::*; tool::staging::run(); }\n",
+                "",
+            ),
+            ("fn f() { make_tool!(); tool::staging::run(); }\n", ""),
+            (
+                "fn f() { make_tool!(); assert!(tool::staging::run()); }\n",
+                "",
+            ),
+            (
+                "use crate::tool;\nfn f() { mod tool { pub mod staging { pub fn run() {} } } tool::staging::run(); }\n",
+                "app",
+            ),
+            (
+                "fn f() { use crate::tool; { use crate::other::*; tool::staging::run(); } }\n",
+                "app",
+            ),
+        ] {
+            assert_eq!(rewritten(source, module, &redirects), source);
+        }
+    }
+
+    /// The rows have these bindings:
+    ///
+    /// - a statement macro of the standard library
+    /// - an import of the same block
+    /// - an item in a block next to the path
+    /// - a path that no block can hide
+    #[test]
+    fn a_path_whose_first_name_no_nearer_block_binds_is_redirected() {
+        let redirects = [redirect("tool::staging::run", "tool::run")];
+        for (source, module, expected) in [
+            (
+                "fn f() { println!(); tool::staging::run(); }\n",
+                "",
+                "fn f() { println!(); tool::run(); }\n",
+            ),
+            (
+                "fn f() { use crate::tool; tool::staging::run(); }\n",
+                "app",
+                "fn f() { use crate::tool; tool::run(); }\n",
+            ),
+            (
+                "fn f() { { mod tool {} } tool::staging::run(); }\n",
+                "",
+                "fn f() { { mod tool {} } tool::run(); }\n",
+            ),
+            (
+                "fn f() { make_tool!(); crate::tool::staging::run(); }\n",
+                "",
+                "fn f() { make_tool!(); crate::tool::run(); }\n",
+            ),
+        ] {
+            assert_eq!(rewritten(source, module, &redirects), expected);
+        }
+    }
+
+    /// The module path has no `r#`, but the caller must write `r#` before a keyword.
+    #[test]
+    fn a_path_through_a_raw_module_name_is_redirected() {
+        let redirects = [redirect("async::staging::run", "async::run")];
+        for (source, expected) in [
+            (
+                "use crate::r#async::staging::run;\n",
+                "use crate::r#async::run;\n",
+            ),
+            (
+                "fn f() { crate::r#async::staging::run(); }\n",
+                "fn f() { crate::r#async::run(); }\n",
+            ),
+            (
+                "use crate::r#async;\nfn f() { r#async::staging::run(); }\n",
+                "use crate::r#async;\nfn f() { r#async::run(); }\n",
+            ),
+        ] {
+            assert_eq!(rewritten(source, "app::view", &redirects), expected);
+        }
     }
 
     #[test]

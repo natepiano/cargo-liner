@@ -16,7 +16,7 @@ use super::findings;
 use super::findings::HeldSelection;
 use super::store;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]

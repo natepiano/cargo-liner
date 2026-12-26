@@ -15,7 +15,7 @@ use super::proof_rows;
 use super::proof_rows::Evidence;
 use super::proof_rows::ProofRows;
 use super::reservation;
-use super::store::WriteError;
+use super::write_error::WriteError;
 use super::yield_path;
 use super::yield_path::PathYield;
 
@@ -35,10 +35,6 @@ enum Proof {
         id:       String,
         findings: Vec<String>,
     },
-    BulkRelease {
-        id:      String,
-        entries: Vec<ReleaseEntry>,
-    },
     RenameProofs {
         ids: Vec<String>,
     },
@@ -46,11 +42,6 @@ enum Proof {
     Build {
         decision: Build,
     },
-}
-
-#[derive(Deserialize)]
-struct ReleaseEntry {
-    identity: String,
 }
 
 #[derive(Deserialize)]
@@ -221,12 +212,6 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     match proof {
         Proof::BindingRenames { id, paths } => selection.renames(&[], &id, &paths, false)?,
         Proof::TicketRefuse { id, findings } => selection.release(&id, &findings)?,
-        Proof::BulkRelease { id, entries } => {
-            selection.release(
-                &id,
-                &entries.into_iter().map(|e| e.identity).collect::<Vec<_>>(),
-            )?;
-        },
         Proof::Build {
             decision: Build::Superseding { candidates },
         } => selection.withdrawal(&candidates)?,

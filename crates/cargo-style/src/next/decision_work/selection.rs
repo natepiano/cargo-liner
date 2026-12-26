@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::btree_map::Entry;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -62,8 +63,8 @@ use crate::next::sync::MainChanges;
 use crate::next::sync::TicketSyncWait;
 use crate::queue::busy::BusyFiles;
 use crate::queue::busy::FileAvailability;
-use crate::queue::ranking;
 use crate::queue::ranking::RankAdmission;
+use crate::queue::ranking::RankNotes;
 use crate::queue::reply::TicketKind;
 use crate::queue::request::QueueError;
 use crate::queue::selection::SelectionWork;
@@ -112,12 +113,19 @@ pub(in crate::next) struct DecisionWork {
     pub(in crate::next) structure: HashSet<String>,
     follow:                        FollowRun,
     members:                       Vec<DecisionMembers>,
-    rank_paths:                    BTreeSet<String>,
+    rank_members:                  Vec<RankMember>,
 }
 
 struct DecisionMembers {
     decision: ApprovedDecision,
     ids:      Vec<String>,
+}
+
+/// A decision finding at the path that the rank check reads.
+struct RankMember {
+    family: Family,
+    id:     String,
+    path:   String,
 }
 
 pub(in crate::next) struct DecisionLoop {
@@ -172,7 +180,7 @@ pub(in crate::next) struct DecisionCandidate {
     pub(in crate::next) kind:   TicketKind,
     pub(in crate::next) family: Family,
     pub(in crate::next) member: String,
-    /// The decision and its catalog rule, as Python `BuildableDecision.issue` and `definition`.
+    /// The decision and its catalog rule.
     pub(super) issue:           PathBuf,
     pub(super) rule:            String,
     /// The buildable finding ids of `member`, in path order.
@@ -316,7 +324,24 @@ impl DecisionProjection {
         Ok(false)
     }
 
-    fn member_paths<Paths: FromIterator<String>>(&self, members: &[DecisionMembers]) -> Paths {
+    fn rank_members(&self, members: &[DecisionMembers]) -> Vec<RankMember> {
+        let positions = self.rows.positions();
+        let mut ranked = Vec::new();
+        for DecisionMembers { decision, ids } in members {
+            for id in ids {
+                if let Some(&position) = positions.get(id.as_str()) {
+                    ranked.push(RankMember {
+                        family: decision.family,
+                        id:     id.clone(),
+                        path:   self.rows.findings[position].path.clone(),
+                    });
+                }
+            }
+        }
+        ranked
+    }
+
+    fn member_paths(&self, members: &[DecisionMembers]) -> HashSet<String> {
         let ids: HashSet<&str> = members
             .iter()
             .flat_map(|members| &members.ids)
@@ -347,7 +372,7 @@ impl DecisionSelection<'_, '_> {
         queued: &[&StoredTicket],
     ) -> Result<DecisionWork, QueueError> {
         let members = self.decisions.members(self.catalog);
-        let rank_paths = self.decisions.member_paths(&members);
+        let rank_members = self.decisions.rank_members(&members);
         let mut ids = Vec::new();
         let mut seen = HashSet::new();
         for id in members.iter().flat_map(|members| &members.ids) {
@@ -381,7 +406,7 @@ impl DecisionSelection<'_, '_> {
         } else {
             FollowRun::default()
         };
-        let pending: HashSet<String> = self
+        let pending = self
             .decisions
             .member_paths(&self.decisions.members(self.catalog));
         let mut structure = HashSet::new();
@@ -407,7 +432,7 @@ impl DecisionSelection<'_, '_> {
             structure,
             follow,
             members,
-            rank_paths,
+            rank_members,
         })
     }
 
@@ -652,9 +677,7 @@ impl DecisionSelection<'_, '_> {
             .family_pilot_scopes
             .iter()
             .any(|(&higher, scope)| {
-                family != Family::Modules
-                    && ranking::family_rank(higher) < ranking::family_rank(family)
-                    && scope.includes(member)
+                family != Family::Modules && higher < family && scope.includes(member)
             })
     }
 
@@ -831,30 +854,26 @@ impl DecisionSelection<'_, '_> {
     }
 
     pub(in crate::next) fn decision_rank_notes(
-        &self,
+        &mut self,
         work: &DecisionWork,
-        notes: &mut BTreeMap<String, (Family, Family)>,
-    ) {
-        let Some(family) = self
-            .state
-            .queue
-            .families
-            .iter()
-            .copied()
-            .min_by_key(|&family| ranking::family_rank(family))
-        else {
-            return;
-        };
-        for path in &work.rank_paths {
-            if let RankAdmission::WaitFor(higher) = self.work.ranked.admits(family, path) {
-                let _ = notes.insert(path.clone(), (family, higher));
+        notes: &mut RankNotes,
+    ) -> Result<(), QueueError> {
+        for RankMember { family, id, path } in &work.rank_members {
+            if let RankAdmission::WaitFor(higher) = self.work.note_ranks.admits(*family, path)
+                && let RankAdmission::WaitFor(_) = self.work.ranked.admits(*family, path)
+                && let Entry::Vacant(note) = notes.entry((path.clone(), *family))
+                && self.decisions.finding(id)?.state == DecisionFindingState::Filed
+                && !self.finding_exempts(*family, id)?
+            {
+                let _ = note.insert(higher);
             }
         }
+        Ok(())
     }
 
     pub(in crate::next) fn reload_members(&self, work: &mut DecisionWork) {
         work.members = self.decisions.members(self.catalog);
-        work.rank_paths = self.decisions.member_paths(&work.members);
+        work.rank_members = self.decisions.rank_members(&work.members);
     }
 }
 

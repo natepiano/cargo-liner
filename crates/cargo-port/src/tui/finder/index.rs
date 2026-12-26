@@ -527,6 +527,7 @@ mod tests {
     use crate::project::Cargo;
     use crate::project::ExampleGroup;
     use crate::project::Package;
+    use crate::project::PackageDeclaredName;
     use crate::project::RootItem;
     use crate::project::RustInfo;
     use crate::project::RustProject;
@@ -577,7 +578,7 @@ mod tests {
     fn tokenizes_display_name_and_dir_segments() {
         let package = Package {
             path: test_path("~/rust/bevy/tools/build-easefunction-graphs"),
-            name: Some("build-easefunction-graphs".to_string()),
+            name: PackageDeclaredName::Named("build-easefunction-graphs".to_string()),
             rust: RustInfo {
                 cargo: Cargo {
                     binaries: vec!["build-easefunction-graphs".to_string()],
@@ -606,12 +607,12 @@ mod tests {
     fn excludes_non_visible_roots() {
         let visible_package = Package {
             path: test_path("~/rust/here"),
-            name: Some("here".to_string()),
+            name: PackageDeclaredName::Named("here".to_string()),
             ..Package::default()
         };
         let mut deleted_package = Package {
             path: test_path("~/rust/gone"),
-            name: Some("gone".to_string()),
+            name: PackageDeclaredName::Named("gone".to_string()),
             ..Package::default()
         };
         deleted_package.rust.project_info.visibility = Visibility::Deleted;

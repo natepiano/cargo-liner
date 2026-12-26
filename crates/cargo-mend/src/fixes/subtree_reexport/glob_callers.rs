@@ -451,7 +451,7 @@ pub(super) fn plan_file_callers(
     redirects: &[FacadeRedirect],
     aliases: &ModuleAliases,
 ) -> Result<FileCallerPlan> {
-    let globs = redirect_glob_callers(file, sources, module, redirects, aliases)?;
+    let mut globs = redirect_glob_callers(file, sources, module, redirects, aliases)?;
     let mut callers = facade_redirect::redirect_callers_in_file(
         file,
         sources,
@@ -464,6 +464,7 @@ pub(super) fn plan_file_callers(
         let widest = callers.outside_used.entry(index).or_insert(builds);
         *widest = (*widest).max(builds);
     }
+    globs.declined.extend(callers.declined.iter().copied());
     Ok(FileCallerPlan {
         callers,
         declined: globs.declined,
@@ -936,9 +937,11 @@ mod tests {
         let block_glob_fixed = "pub(super) fn radius() -> f32 { extern crate self as this; use this::rig_plugin::constants::*;\nuse crate::rig::BOOT_BASE_RADIUS_SCALE; LOCAL_SCALE * BOOT_BASE_RADIUS_SCALE }\n";
         let block_explicit = "pub(super) fn radius() -> f32 { extern crate self as this; use super::constants::LOCAL_SCALE; use this::rig_plugin::constants::BOOT_BASE_RADIUS_SCALE; LOCAL_SCALE * BOOT_BASE_RADIUS_SCALE }\n";
         let block_explicit_fixed = "pub(super) fn radius() -> f32 { extern crate self as this; use super::constants::LOCAL_SCALE; use crate::rig::BOOT_BASE_RADIUS_SCALE; LOCAL_SCALE * BOOT_BASE_RADIUS_SCALE }\n";
+        let block_module = "use super::constants;\npub(super) fn radius() -> f32 { hidden() * constants::LOCAL_SCALE * constants::BOOT_BASE_RADIUS_SCALE }\nfn hidden() -> f32 { mod constants { pub(super) const BOOT_BASE_RADIUS_SCALE: f32 = 3.0; } constants::BOOT_BASE_RADIUS_SCALE }\n";
         let none: &[(&str, &str)] = &[];
         let cases = [
             (direct.as_str(), direct_fixed.as_str(), Removed, none),
+            (block_module, block_module, Retained, none),
             (gated, gated_fixed, Removed, none),
             (competing, competing, Retained, none),
             (opaque, opaque, Retained, none),

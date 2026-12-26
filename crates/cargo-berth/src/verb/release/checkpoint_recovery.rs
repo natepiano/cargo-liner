@@ -4,9 +4,9 @@ use std::fmt::Write as _;
 
 use super::ReleaseRepositoryContext;
 use super::older_claim::OlderClaimWork;
+use crate::constants::KEEP_WORK_REASON;
 use crate::coordination_identity;
 use crate::git;
-use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::CommitPathCheck;
 use crate::git::ReservationCheckpointCommits;
@@ -72,7 +72,8 @@ impl CheckpointRecovery {
                 " Only the holder of reservation {owner} can approve and run step 1. Do not run it for another holder. Wait until step 1 succeeds before you start step 2."
             );
             steps.push(format!(
-                "Only if the holder of {owner} agrees, that holder runs `cargo-berth release {owner} --keep-work --why 'Keep the original commit'`."
+                "Only if the holder of {owner} agrees, that holder runs `cargo-berth release {owner} --keep-work --why {}`.",
+                coordination_identity::shell_quote(KEEP_WORK_REASON)
             ));
         }
         steps.push(format!("`git switch -c <new-branch> {base}`"));
@@ -138,42 +139,7 @@ fn shared_commit_recovery(
     else {
         return CheckpointRecovery::Standard;
     };
-    let plan = if foreign_work.is_empty() {
-        let mut owners = unowned_paths.iter().filter_map(|path| match path.check() {
-            CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } => {
-                Some(reservation_id)
-            },
-            _ => None,
-        });
-        let Some(id) = owners.next() else {
-            return CheckpointRecovery::Standard;
-        };
-        if owners.any(|other| other != id) {
-            return CheckpointRecovery::Review;
-        }
-        let Ok(claim) = context.reservations.reservation(id) else {
-            return CheckpointRecovery::Review;
-        };
-        if reservation.shares_checkpoint_group(
-            claim,
-            context.reservations,
-            context.coordination_events,
-        ) {
-            return CheckpointRecovery::Standard;
-        }
-        if !matches!(claim.lifecycle(), ReservationLifecycle::Active)
-            || unowned_paths.iter().any(|path| {
-                path.commit != commits.protected_tip
-                    || !matches!(
-                        path.check(),
-                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
-                    )
-            })
-        {
-            return CheckpointRecovery::Review;
-        }
-        ReplayPlan::KeepOriginal(id)
-    } else {
+    if !foreign_work.is_empty() {
         if foreign_work.iter().any(|work| work.open_owner.is_some()) {
             return CheckpointRecovery::OpenOwner;
         }
@@ -184,16 +150,56 @@ fn shared_commit_recovery(
         {
             return CheckpointRecovery::Review;
         }
-        ReplayPlan::CherryPick
+        return replay(context, reservation, commits, &[]);
+    }
+    let mut owners: Vec<&Reservation> = Vec::new();
+    for finding in unowned_paths {
+        let Some(reservation_id) = finding.check().protecting_reservation() else {
+            continue;
+        };
+        if owners.iter().any(|owner| owner.id() == reservation_id) {
+            continue;
+        }
+        let Ok(owner) = context.reservations.reservation(reservation_id) else {
+            return CheckpointRecovery::Review;
+        };
+        owners.push(owner);
+    }
+    let in_group = |owner: &Reservation| {
+        reservation.shares_checkpoint_group(
+            owner,
+            context.reservations,
+            context.coordination_events,
+        )
     };
-    replay(context, reservation, commits, plan)
+    match owners.as_slice() {
+        [] => return CheckpointRecovery::Standard,
+        [owner] if in_group(owner) => return CheckpointRecovery::Standard,
+        _ => {},
+    }
+    if owners
+        .iter()
+        .any(|owner| in_group(owner) || !matches!(owner.lifecycle(), ReservationLifecycle::Active))
+        || unowned_paths.iter().any(|path| {
+            path.commit != commits.protected_tip || path.check().protecting_reservation().is_none()
+        })
+    {
+        return CheckpointRecovery::Review;
+    }
+    replay(context, reservation, commits, &owners)
 }
 
+/// Give the steps that repeat one shared commit on a new branch.
+///
+/// `owners` are the claims that protect a path of the commit. It is empty when the refusal names
+/// only a shared commit and no protected path. The steps then repeat the full commit with
+/// `git cherry-pick`. One split separates the work of `reservation` from several owners only when
+/// it is the same split for each of them.
 fn replay(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     commits: &ReservationCheckpointCommits,
-    plan: ReplayPlan,
+    owners: &[&Reservation],
 ) -> CheckpointRecovery {
     // An `OrdinaryCommit` directly above `checkpoint_start` excludes merges and earlier phase
     // commits.
@@ -217,33 +223,41 @@ fn replay(
     {
         return CheckpointRecovery::Review;
     }
-    let plan = if let ReplayPlan::KeepOriginal(id) = plan
-        && let Ok(other) = context.reservations.reservation(id)
-        && let paths = reservation.first_claim_paths(
-            other,
+    let first_paths = |owner: &Reservation| {
+        reservation.first_claim_paths(
+            owner,
             context.reservations,
             context.coordination_events,
             context.repository,
             &commit.paths,
         )
+    };
+    let plan = if let [owner, others @ ..] = owners
+        && let paths = first_paths(owner)
         && !paths.is_empty()
+        && others.iter().all(|other| first_paths(other) == paths)
     {
-        if reservation.claimed_at() < other.claimed_at()
-            && matches!(
-                context.judging_branch,
-                ReservationJudgingBranch::MissingTargetFallback(_)
-            )
+        if matches!(
+            context.judging_branch,
+            ReservationJudgingBranch::MissingTargetFallback(_)
+        ) && owners
+            .iter()
+            .any(|owner| reservation.claimed_at() < owner.claimed_at())
         {
             return CheckpointRecovery::Review;
         }
         ReplayPlan::Split(paths)
-    } else if reservation.permits_checkpoint_replay(
-        context.reservations,
-        context.coordination_events,
-        context.repository,
-        &commit.paths,
-    ) {
-        plan
+    } else if owners.len() <= 1
+        && reservation.permits_checkpoint_replay(
+            context.reservations,
+            context.coordination_events,
+            context.repository,
+            &commit.paths,
+        )
+    {
+        owners.first().map_or(ReplayPlan::CherryPick, |owner| {
+            ReplayPlan::KeepOriginal(owner.id())
+        })
     } else {
         return CheckpointRecovery::Review;
     };

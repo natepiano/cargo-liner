@@ -1,0 +1,1917 @@
+[
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "whole tier B deduplicates multiple sites in one file",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 1,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md",
+      "--crate",
+      "crates/beta"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "whole tier B has zero cells outside its membership",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 0,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 0,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-d.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "tier D joins Rust and Markdown paths and compares their scopes",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "awaiting merge",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "current",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "current",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "stale",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "modules",
+              "path": "crates/beta/src/lib.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": ".",
+              "family": "modules",
+              "path": "notes.md",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "stale",
+              "tier": "D"
+            },
+            {
+              "crate": ".",
+              "family": "modules",
+              "path": "r\u00e9serve.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 1,
+              "current": 2,
+              "family": "modules",
+              "held": 0,
+              "open": 11,
+              "stale": 2
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 1,
+              "current": 2,
+              "held": 0,
+              "input_scope": "file",
+              "open": 11,
+              "rule_id": "local:docs/style/sites-d.md",
+              "stale": 2,
+              "tier": "D"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/no-generator.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "tier D without candidates covers Rust paths",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "stale",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "modules",
+              "path": "crates/beta/src/lib.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": ".",
+              "family": "modules",
+              "path": "r\u00e9serve.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "modules",
+              "held": 0,
+              "open": 14,
+              "stale": 1
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 14,
+              "rule_id": "local:docs/style/no-generator.md",
+              "stale": 1,
+              "tier": "D"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/manifests-d.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "manifest tier D includes the root and a crate without Rust files",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": ".",
+              "family": "modules",
+              "path": ".",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "stale",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "modules",
+              "path": "crates/beta",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/no-source",
+              "family": "modules",
+              "path": "crates/no-source",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "current",
+              "tier": "D"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "family": "modules",
+              "held": 0,
+              "open": 3,
+              "stale": 1
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "held": 0,
+              "input_scope": "manifest",
+              "open": 3,
+              "rule_id": "local:docs/style/manifests-d.md",
+              "stale": 1,
+              "tier": "D"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/alpha/style/prefilter.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "member prefilter uses the non-Rust paths of sibling generators",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/Cargo.toml",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "current",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/member.md",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/Cargo.toml",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "family": "names",
+              "held": 0,
+              "open": 3,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 3,
+              "rule_id": "local:docs/alpha/style/prefilter.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/alpha/style/member-sites.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "member generator excludes ignored and outside paths",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/member.md",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "modules",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "modules",
+              "held": 0,
+              "open": 14,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 14,
+              "rule_id": "local:docs/alpha/style/member-sites.md",
+              "stale": 0,
+              "tier": "D"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/partial.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "partial B projects both components and folds counts",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/partial.md",
+              "state": "current",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "types",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "types",
+              "path": "crates/beta/src/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": ".",
+              "family": "types",
+              "path": "r\u00e9serve.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "family": "types",
+              "held": 1,
+              "open": 14,
+              "stale": 1
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "held": 1,
+              "input_scope": "file",
+              "open": 14,
+              "rule_id": "local:docs/style/partial.md",
+              "stale": 1,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/partial.md#uncovered",
+      "--crate",
+      "crates/alpha"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "explicit uncovered projects and counts only C cells",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "stale",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 11,
+              "stale": 1
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 11,
+              "rule_id": "local:docs/style/partial.md",
+              "stale": 1,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md"
+    ],
+    "ledger": "before-site-removal.sqlite",
+    "name": "whole tier B includes a site at the earlier tip",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/ignored.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 3,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 3,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "9b2c343b4dbf969205ad5384185c69afa384c07f"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--crate",
+      "crates/alpha/nested"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "all five tiers with a nested crate filter",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/alpha/style/member-sites.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/alpha/style/member.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/Cargo.toml",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "types",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/crate.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": null,
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/lint-open.md",
+              "state": "open",
+              "tier": "A"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": null,
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/lint-stale.md",
+              "state": "stale",
+              "tier": "A"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": null,
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/lint.md",
+              "state": "current",
+              "tier": "A"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "values",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/manifest.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested",
+              "rule": "local:docs/style/manifests-d.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/modules.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/no-generator.md",
+              "state": "open",
+              "tier": "D"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "types",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/partial.md#uncovered",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha/nested",
+              "family": "modules",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/sites-d.md",
+              "state": "open",
+              "tier": "D"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "family": null,
+              "held": 0,
+              "open": 1,
+              "stale": 1
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "modules",
+              "held": 0,
+              "open": 5,
+              "stale": 0
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "names",
+              "held": 0,
+              "open": 3,
+              "stale": 0
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 2,
+              "stale": 0
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "values",
+              "held": 0,
+              "open": 1,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/alpha/style/member-sites.md",
+              "stale": 0,
+              "tier": "D"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/alpha/style/member.md",
+              "stale": 0,
+              "tier": "C"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 1,
+              "rule_id": "local:docs/alpha/style/prefilter.md",
+              "stale": 0,
+              "tier": "B"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 1,
+              "rule_id": "local:docs/style/crate.md",
+              "stale": 0,
+              "tier": "C"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 1,
+              "rule_id": "local:docs/style/lint-open.md",
+              "stale": 0,
+              "tier": "A"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 0,
+              "rule_id": "local:docs/style/lint-stale.md",
+              "stale": 1,
+              "tier": "A"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 0,
+              "rule_id": "local:docs/style/lint.md",
+              "stale": 0,
+              "tier": "A"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "manifest",
+              "open": 1,
+              "rule_id": "local:docs/style/manifest.md",
+              "stale": 0,
+              "tier": "C"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "manifest",
+              "open": 1,
+              "rule_id": "local:docs/style/manifests-d.md",
+              "stale": 0,
+              "tier": "D"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 0,
+              "rule_id": "local:docs/style/manual.md",
+              "stale": 0,
+              "tier": "E"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/modules.md",
+              "stale": 0,
+              "tier": "C"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/names.md",
+              "stale": 0,
+              "tier": "C"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 1,
+              "rule_id": "local:docs/style/no-generator.md",
+              "stale": 0,
+              "tier": "D"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/partial.md",
+              "stale": 0,
+              "tier": "B"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 0,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 1,
+              "rule_id": "local:docs/style/sites-d.md",
+              "stale": 0,
+              "tier": "D"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "global:rust/guide.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "known unclassified rule has no cells or count row",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [],
+          "families": [],
+          "rules": [],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "global:rust/affixes.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "unclassified field_affixes has empty coverage",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [],
+          "families": [],
+          "rules": [],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--rule",
+      "local:docs/style/partial.md"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "partial B counts without the cell projection",
+    "result": {
+      "body": {
+        "coverage": {
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "family": "types",
+              "held": 1,
+              "open": 14,
+              "stale": 1
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 1,
+              "held": 1,
+              "input_scope": "file",
+              "open": 14,
+              "rule_id": "local:docs/style/partial.md",
+              "stale": 1,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/alpha/style/prefilter.md",
+      "--checkout",
+      "@FIXTURE@/alternate rules"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "the separate checkout controls membership and pin",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/member.md",
+              "rule": "local:docs/alpha/style/prefilter.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "names",
+              "held": 0,
+              "open": 1,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "crate",
+              "open": 1,
+              "rule_id": "local:docs/alpha/style/prefilter.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "alternate rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md",
+      "--checkout",
+      "@FIXTURE@/symlink rules"
+    ],
+    "ledger": "schema-54.sqlite",
+    "name": "fresh symlinked B rule repeats the listed rule key",
+    "result": {
+      "diagnostic": "UNIQUE constraint failed: listed_rules.rule, listed_rules.rule_blob, listed_rules.tip",
+      "kind": "refused"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/sites-b.md",
+      "--checkout",
+      "@FIXTURE@/symlink rules"
+    ],
+    "ledger": "symlink rules.sqlite",
+    "name": "symlinked B rule repeats the cell and count row",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "types",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/sites-b.md",
+              "state": "open",
+              "tier": "B"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "types",
+              "held": 0,
+              "open": 4,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 2,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            },
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 2,
+              "rule_id": "local:docs/style/sites-b.md",
+              "stale": 0,
+              "tier": "B"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "e4a9c0e1ab8c671a5af61e20a17c75471bea5252"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  },
+  {
+    "flags": [
+      "--cells",
+      "--rule",
+      "local:docs/style/names.md",
+      "--checkout",
+      "@FIXTURE@/rules without generators"
+    ],
+    "ledger": "candidate cache without generators.sqlite",
+    "name": "old candidate cache without generators or markers does not read the missing blob",
+    "result": {
+      "body": {
+        "coverage": {
+          "cells": [
+            {
+              "crate": "crates/alpha/nested",
+              "family": "names",
+              "path": "crates/alpha/nested/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/branch-removed.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/branch.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/comment.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/comments/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/explicit.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/inactive.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/inner.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/missing.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/removed-site.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/removed.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/alpha",
+              "family": "names",
+              "path": "crates/alpha/src/stale.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": "crates/beta",
+              "family": "names",
+              "path": "crates/beta/src/lib.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            },
+            {
+              "crate": ".",
+              "family": "names",
+              "path": "r\u00e9serve.rs",
+              "rule": "local:docs/style/names.md",
+              "state": "open",
+              "tier": "C"
+            }
+          ],
+          "families": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "family": "names",
+              "held": 0,
+              "open": 15,
+              "stale": 0
+            }
+          ],
+          "rules": [
+            {
+              "awaiting_merge": 0,
+              "current": 0,
+              "held": 0,
+              "input_scope": "file",
+              "open": 15,
+              "rule_id": "local:docs/style/names.md",
+              "stale": 0,
+              "tier": "C"
+            }
+          ],
+          "status": "available"
+        },
+        "observed": {
+          "ledger_revision": "absent",
+          "synced_tip": "65fc2e8164209c2c27b0acaa73060753c3d2f323"
+        },
+        "schema": 1
+      },
+      "kind": "reply"
+    },
+    "rules": "rules.json"
+  }
+]

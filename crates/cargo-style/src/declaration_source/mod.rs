@@ -22,7 +22,6 @@ pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
 use crate::constants::DECLARATION_SOURCE_BYTES;
-use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -37,7 +36,6 @@ use crate::finding_source::Utf8Source;
 use crate::name_sites;
 use crate::name_sites::BodyFacts;
 use crate::name_sites::NameSiteReading;
-use crate::name_sites::UnreadableBody;
 use crate::retained_reads::RetainedReads;
 use crate::source_lines::SiteLine;
 use crate::source_lines::SourceLines;
@@ -113,7 +111,6 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
-        refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)
@@ -194,10 +191,10 @@ impl DeclarationFile {
     }
 
     pub(crate) fn name_sites(&self, item: &DeclaredItem) -> &NameSiteReading {
-        self.item_index(item).map_or(
-            &NameSiteReading::Unreadable(UnreadableBody::Unreadable),
-            |index| &self.body_facts().sites[index],
-        )
+        self.item_index(item)
+            .map_or(&NameSiteReading::Unreadable, |index| {
+                &self.body_facts().sites[index]
+            })
     }
 
     pub(crate) fn body(&self, item: &DeclaredItem) -> &ItemBody {
@@ -209,7 +206,7 @@ impl DeclarationFile {
     fn item_index(&self, item: &DeclaredItem) -> Option<usize> {
         self.item_indexes
             .get_or_init(|| {
-                // Python selects the first equal declaration.
+                // Equal declarations share the index of the first one.
                 let mut first_indexes = HashMap::new();
                 self.items()
                     .iter()

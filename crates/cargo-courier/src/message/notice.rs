@@ -113,6 +113,7 @@ const fn reason_text(reason: UnavailableReason) -> &'static str {
         UnavailableReason::NoSession => "the sender has no session",
         UnavailableReason::InvalidSession => "the session ID of the sender is not valid",
         UnavailableReason::RecordUnreadable => "the sender record is unreadable",
+        UnavailableReason::ServiceNotice => "the delivery service wrote this notice",
     }
 }
 

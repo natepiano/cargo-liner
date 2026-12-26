@@ -1904,7 +1904,7 @@ fn failed_head_deletion_preserves_the_release_and_retries_on_reconciliation() {
         .strip_suffix(". The next reconciliation will retry the deletion.")
         .expect("retry");
     assert!(diagnostic.starts_with(&format!(
-        "git ref write refused by lock {} (age: ",
+        "git ref write refused by lock {} (written: ",
         lock.canonicalize().expect("lock path").display()
     )));
     assert_eq!(
@@ -3288,6 +3288,24 @@ fn release_blocks_a_missing_identity_on_the_holder_branch() {
     let message = envelope["message"].as_str().expect("release message");
     assert!(message.contains("no cargo-berth identity"), "{message}");
     assert!(message.contains("refs/heads/absent-holder"), "{message}");
+
+    let head = linked_worktree_administrative_directory(&replacement).join("HEAD");
+    let saved = fs::read(&head).expect("read the replacement HEAD");
+    fs::write(&head, []).expect("empty the replacement HEAD");
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    fs::write(head, saved).expect("restore the replacement HEAD");
+    let envelope = json_output(&release);
+    assert_eq!(
+        release.status.code(),
+        Some(USAGE_ERROR_EXIT_CODE),
+        "{envelope}"
+    );
+    assert_eq!(envelope["status"], "invalid_input");
+    let message = envelope["message"].as_str().expect("release message");
+    assert!(
+        message.contains("no cargo-berth identity, and its HEAD cannot be read"),
+        "{message}"
+    );
 
     fs::remove_dir_all(&replacement).expect("leave the registration without a checkout");
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);

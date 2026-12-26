@@ -117,6 +117,11 @@ impl From<Answer> for Report {
                 "a delivery has the message".to_owned(),
             ),
             Answer::Failed { detail } => (Outcome::Failed, DeliveryState::Failed, detail),
+            Answer::DeliveryFailed { at } => (
+                Outcome::Failed,
+                DeliveryState::Failed,
+                format!("the delivery failed at {at}"),
+            ),
             Answer::InProgress => (
                 Outcome::Pending,
                 DeliveryState::Unknown,
@@ -156,9 +161,9 @@ pub(crate) fn run_without_settings(arguments: Arguments, detail: String) -> Exit
 
 fn reject(arguments: Arguments, error: OptionError) -> ExitCode {
     match error {
-        OptionError::Recipient(RecipientError::Address(AddressError::NotDelivered(_))) => {
-            cli::print(&Report::new(Outcome::Refused, error.to_string()))
-        },
+        OptionError::Recipient(RecipientError::Address(
+            AddressError::NoConversation(_) | AddressError::NotDelivered(_),
+        )) => cli::print(&Report::new(Outcome::Refused, error.to_string())),
         error => arguments.usage_error(error),
     }
 }
@@ -177,14 +182,14 @@ mod tests {
 
     #[test]
     fn each_answer_has_its_header_and_its_state() {
-        let due = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
+        let time = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
         let detail = || "a reason".to_owned();
         for (answer, header, state) in [
             (Answer::Confirmed, "SENT", "confirmed"),
             (Answer::Saved, "KEPT", "saved"),
             (
                 Answer::Kept {
-                    due,
+                    due:  time,
                     wait: HandoffWait::Nothing,
                 },
                 "KEPT",
@@ -192,7 +197,7 @@ mod tests {
             ),
             (
                 Answer::Kept {
-                    due,
+                    due:  time,
                     wait: HandoffWait::Batch,
                 },
                 "KEPT",
@@ -200,6 +205,7 @@ mod tests {
             ),
             (Answer::Claimed, "KEPT", "saved"),
             (Answer::Failed { detail: detail() }, "FAILED", "failed"),
+            (Answer::DeliveryFailed { at: time }, "FAILED", "failed"),
             (Answer::InProgress, "PENDING", "unknown"),
             (Answer::Held { detail: detail() }, "PENDING", "unknown"),
             (Answer::Refused { detail: detail() }, "PENDING", "unknown"),

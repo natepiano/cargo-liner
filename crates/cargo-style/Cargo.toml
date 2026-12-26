@@ -35,3 +35,4 @@ sha2 = { workspace = true }
 [dev-dependencies]
 cargo-berth-test-support = { workspace = true }
 nix                      = { workspace = true, features = ["signal"] }
+rusqlite                 = { workspace = true, features = ["load_extension"] }

@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 
 use cargo_berth_test_support::FIRST_RUN;
@@ -437,14 +438,20 @@ fn build_active_before_later_kept_checkpoint(root: &Path, kept_work: KeptWork) {
     if matches!(kept_work, KeptWork::PrunedBranch | KeptWork::SharedAncestor) {
         let _ = repo.board();
         if matches!(kept_work, KeptWork::SharedAncestor) {
-            repo.git(
+            // The active reservation also keeps the tip, because its holder left that commit.
+            let references = repo.git_stdout(
                 repo.root(),
                 &[
-                    "update-ref",
-                    "-d",
-                    &format!("refs/cargo-berth/kept-work/{later_id}"),
+                    "for-each-ref",
+                    "--format=%(refname)",
+                    "--points-at",
+                    &kept_tip,
+                    "refs/cargo-berth/",
                 ],
             );
+            for reference in references.lines() {
+                repo.git(repo.root(), &["update-ref", "-d", reference]);
+            }
         }
         repo.git(repo.root(), &["reflog", "expire", "--expire=now", "--all"]);
         repo.git(repo.root(), &["gc", "--prune=now"]);
@@ -565,11 +572,22 @@ pub(super) const SECOND_UNIT_CHECKPOINT_FOR_LANDING: LedgerTemplate = LedgerTemp
     ..CHECKPOINT_WITH_LATER_WORK
 };
 
+/// A second unit committed `other.rs` and then abandoned its claim. The commit is `HEAD`.
+pub(super) const SECOND_UNIT_ABANDONED: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "second-unit-abandoned",
+        build: |root| build_second_unit_work(root, SecondUnitStage::Abandoned),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
 #[derive(Clone, Copy)]
 enum SecondUnitStage {
     LeftClaimBranch,
     CommitAfterCheckpoint,
     CheckpointForLanding,
+    Abandoned,
 }
 
 /// A holder with a saved checkpoint of `branch.rs` on its claim branch.
@@ -587,6 +605,18 @@ pub(super) const SAVED_ON_DETACHED_HEAD: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
         name: "saved-on-detached-head",
         build: |root| build_saved_holder(root, HolderHead::Detached),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The same checkpoint after two earlier commits without a reservation. The first one had a line
+/// that the second one removed. `main` has the squash of the checkpoint, and the claim branch is
+/// gone.
+pub(super) const UNDONE_LINE_BEFORE_CLAIM: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "undone-line-before-claim",
+        build: build_undone_line_before_claim,
         ..CHECKPOINT_WITH_LATER_WORK.repository
     },
     ..CHECKPOINT_WITH_LATER_WORK
@@ -960,6 +990,11 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
         SecondUnitStage::CommitAfterCheckpoint | SecondUnitStage::CheckpointForLanding => {
             release_unlanded(&holder, &unit);
         },
+        SecondUnitStage::Abandoned => {
+            let _ = repo.board();
+            let abandon = ["release", &unit, "--abandon", "--why", "ended", "--json"];
+            assert_success(&berth(&holder, &abandon, FIRST_RUN));
+        },
     }
     if matches!(stage, SecondUnitStage::CommitAfterCheckpoint) {
         let work = "later work of the second unit\n";
@@ -971,23 +1006,51 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
 }
 
 fn build_saved_holder(root: &Path, head: HolderHead) {
-    IntegrationRepository::build_merge_extent_main(root, env!("CARGO_BIN_EXE_cargo-berth"));
-    let holder = root.join(".git/fixture-worktrees").join(SAVED_HOLDER);
-    GIT.add_worktree_without_hooks(root, &holder, SAVED_HOLDER, "main");
+    let holder = add_saved_holder(root);
     if matches!(head, HolderHead::Detached) {
         GIT.run(&holder, ["checkout", "--quiet", "--detach"]);
     }
+    save_checkpoint(root, &holder);
+}
+
+fn build_undone_line_before_claim(root: &Path) {
+    let holder = add_saved_holder(root);
+    commit_work(&holder, "earlier.rs", "earlier work\ndraft\n");
+    commit_work(&holder, "earlier.rs", "earlier work\n");
+    save_checkpoint(root, &holder);
+
+    GIT.run(root, ["merge", "--quiet", "--squash", SAVED_HOLDER]);
+    GIT.run(root, ["commit", "--quiet", "-m", "squash"]);
+    GIT.run(&holder, ["switch", "--quiet", "--detach", "main"]);
+    GIT.run(root, ["branch", "--quiet", "-D", SAVED_HOLDER]);
+}
+
+/// Create `main` and the worktree `SAVED_HOLDER` on its own branch.
+fn add_saved_holder(root: &Path) -> PathBuf {
+    IntegrationRepository::build_merge_extent_main(root, env!("CARGO_BIN_EXE_cargo-berth"));
+    let holder = root.join(".git/fixture-worktrees").join(SAVED_HOLDER);
+    GIT.add_worktree_without_hooks(root, &holder, SAVED_HOLDER, "main");
+    holder
+}
+
+/// Reserve `branch.rs`, commit it, and release it before it lands. Record the reservation and the
+/// saved commit below `root`.
+fn save_checkpoint(root: &Path, holder: &Path) {
     let claim = ["claim", "file:branch.rs", "--run", FIRST_RUN, "--json"];
-    let claimed = berth(&holder, &claim, FIRST_RUN);
+    let claimed = berth(holder, &claim, FIRST_RUN);
     assert_success(&claimed);
     let id = claim_id(&claimed);
-    fs::write(holder.join("branch.rs"), "saved work\n").expect("saved work should write");
-    GIT.run(&holder, ["add", "branch.rs"]);
-    GIT.run(&holder, ["commit", "--quiet", "-m", "saved work"]);
-    let saved = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+    commit_work(holder, "branch.rs", "saved work\n");
+    let saved = berth(holder, &["release", &id, "--json"], FIRST_RUN);
     assert_reservation_open(&saved);
     assert_eq!(json(&saved)["payload"]["reservation_state"], "open");
-    record_checkpoint_state(root, id, GIT.stdout(&holder, ["rev-parse", "HEAD"]));
+    record_checkpoint_state(root, id, GIT.stdout(holder, ["rev-parse", "HEAD"]));
+}
+
+fn commit_work(checkout: &Path, file: &str, contents: &str) {
+    fs::write(checkout.join(file), contents).expect("the work should write");
+    GIT.run(checkout, ["add", file]);
+    GIT.run(checkout, ["commit", "--quiet", "-m", file]);
 }
 
 /// Run `cargo-berth` in `checkout` as `run`, without a session.

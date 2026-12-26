@@ -6,8 +6,8 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::reservation;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 const SNAPSHOT: &str = r#"
 SELECT json_object(

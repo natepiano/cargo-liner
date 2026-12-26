@@ -76,8 +76,16 @@ impl ClaimRecoveryCommand {
         arguments
     }
 
-    pub(super) fn finish_arguments(&self, arguments: &mut Vec<String>) {
-        if matches!(self.replacement, OrderingReplacement::Replace) {
+    /// Add the output flag, and `--replace` when `replacement` asks for it.
+    ///
+    /// The caller of this function selects `replacement`, because a claim with `--replace` is
+    /// refused when its answer contradicts no recorded order.
+    pub(super) fn finish_arguments(
+        &self,
+        arguments: &mut Vec<String>,
+        replacement: OrderingReplacement,
+    ) {
+        if matches!(replacement, OrderingReplacement::Replace) {
             arguments.push("--replace".to_owned());
         }
         if matches!(self.output, CliOutputFormat::Json) {

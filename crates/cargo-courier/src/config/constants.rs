@@ -11,6 +11,9 @@ use super::rule::SecondsList;
 use super::rule::Text;
 use super::rule::Whole;
 use crate::constants::PROGRAM;
+use crate::mailbox::MAILBOX_MESSAGES;
+use crate::mailbox::RECEIPT_PAGE_ENTRIES as LARGEST_RECEIPT_PAGE_ENTRIES;
+use crate::mailbox::REPEAT_TEXTS;
 use crate::transport::claude;
 
 // codex daemon
@@ -28,8 +31,8 @@ pub(super) const CODEX_REQUEST_TIMEOUT: Seconds = Seconds {
 // delivery
 pub(super) const ATTEMPT_READ_BYTES: Whole = Whole {
     key:     "courier.attempt.read_bytes",
-    limits:  Limits::between(1, 1_048_576),
-    default: 1_048_576,
+    limits:  Limits::between(1, 2_097_152),
+    default: 2_097_152,
 };
 pub(super) const DELIVERY_TIMEOUT: Seconds = Seconds {
     key:     "delivery_timeout",
@@ -62,7 +65,7 @@ pub(super) const FILE_BYTES: usize = 64 * 1024;
 pub(super) const LOAD_BYTES: u64 = 1_048_576;
 pub(super) const MACHINES_FILE: &str = "machines.conf";
 pub(super) const REPEAT_FILE: &str = "send_repeat_guard.conf";
-pub(super) const SEND_FILE: &str = "send.conf";
+pub(crate) const SEND_FILE: &str = "send.conf";
 pub(super) const ZONE_FILE: &str = "user_zone.conf";
 
 // limits
@@ -85,14 +88,16 @@ pub(super) const BATCH_BYTES: Whole = Whole {
 };
 pub(super) const BATCH_MESSAGES: Whole = Whole {
     key:     "courier.batch.messages",
-    limits:  Limits::from(1),
-    default: 32,
+    limits:  Limits::between(1, LARGEST_BATCH_MESSAGES),
+    default: LARGEST_BATCH_MESSAGES,
 };
 pub(super) const BODY_BYTES: Whole = Whole {
     key:     "courier.message.body_bytes",
     limits:  Limits::between(1, 16_384),
     default: 16_384,
 };
+/// The messages of the largest group that a delivery can have.
+pub(super) const LARGEST_BATCH_MESSAGES: u64 = 32;
 pub(super) const MAILBOX_ROUTINE_BYTES: Whole = Whole {
     key:     "courier.mailbox.routine_bytes",
     limits:  Limits::from(1),
@@ -100,7 +105,7 @@ pub(super) const MAILBOX_ROUTINE_BYTES: Whole = Whole {
 };
 pub(super) const MAILBOX_ROUTINE_MESSAGES: Whole = Whole {
     key:     "courier.mailbox.routine_messages",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, MAILBOX_MESSAGES as u64),
     default: 256,
 };
 pub(super) const MAILBOX_URGENT_BYTES: Whole = Whole {
@@ -110,7 +115,7 @@ pub(super) const MAILBOX_URGENT_BYTES: Whole = Whole {
 };
 pub(super) const MAILBOX_URGENT_MESSAGES: Whole = Whole {
     key:     "courier.mailbox.urgent_messages",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, MAILBOX_MESSAGES as u64),
     default: 8,
 };
 pub(super) const PRODUCER_QUIET: Minutes = Minutes {
@@ -170,18 +175,15 @@ pub(super) const SETTINGS_VERSION: Whole = Whole {
 };
 
 // receipts
-/// The receipt checks that one attempt must have room for.
-pub(super) const RECEIPT_CHECKS_IN_ATTEMPT: u64 = 3;
-/// The minimum is enough for a group of the default size in which JSON escapes no character.
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
-    limits:  Limits::from(claude::smallest_check(BATCH_BYTES.default)),
-    default: 262_144,
+    limits:  Limits::from(SMALLEST_RECEIPT_CHECK),
+    default: 1_048_576,
 };
 pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {
     key:     "courier.receipt.check_offsets_seconds",
     order:   ListOrder::Ascending,
-    default: &[0, 30, 90],
+    default: &[0, 30, 90, 300, 900],
 };
 pub(super) const RECEIPT_CHECK_SECONDS: Whole = Whole {
     key:     "courier.receipt.check_seconds",
@@ -205,9 +207,12 @@ pub(super) const RECEIPT_PAGE_BYTES: Whole = Whole {
 };
 pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
     key:     "courier.receipt.page_entries",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, LARGEST_RECEIPT_PAGE_ENTRIES as u64),
     default: 64,
 };
+/// The minimum of `RECEIPT_CHECK_BYTES`. It is enough for a group of the default size in which JSON
+/// escapes no character.
+pub(crate) const SMALLEST_RECEIPT_CHECK: u64 = claude::smallest_check(BATCH_BYTES.default);
 
 // repeats
 pub(super) const RECEIVER_RATE_COUNT: Whole = Whole {
@@ -222,7 +227,7 @@ pub(super) const REPEAT_COUNT: Whole = Whole {
 };
 pub(super) const REPEAT_KEYS: Whole = Whole {
     key:     "max_keys",
-    limits:  Limits::from(1),
+    limits:  Limits::between(1, REPEAT_TEXTS as u64),
     default: 256,
 };
 pub(super) const REPEAT_WINDOW_SECONDS: Whole = Whole {
@@ -276,7 +281,7 @@ pub(super) const WAKE_CPU_SECONDS: Whole = Whole {
 };
 pub(super) const WAKE_RETRY_DELAYS: SecondsList = SecondsList {
     key:     "courier.wake.retry_delays_seconds",
-    order:   ListOrder::Any,
+    order:   ListOrder::Geometric,
     default: &[30, 60, 120],
 };
 

@@ -662,7 +662,7 @@ fn commit_predecessor_scopes(repository_root: &Path, predecessor_count: usize) {
     );
 }
 
-fn sequence(repository_root: &Path, before: &str, after: &str, why: &str) -> Output {
+pub(crate) fn sequence(repository_root: &Path, before: &str, after: &str, why: &str) -> Output {
     run_berth(
         repository_root,
         &["sequence", before, after, "--why", why, "--json"],
