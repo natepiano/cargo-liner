@@ -4177,6 +4177,56 @@ fn old_position_refusal_retries_once_after_restart() {
     }
 }
 
+#[test]
+fn old_position_refusal_releases_outstanding_reservation_after_retry() {
+    let fixture = rewritten_reservation_fixture(
+        TargetRewrite::Equivalent,
+        ReservationCompletion::Outstanding,
+    );
+    let root = fixture.repository.path();
+    let id = &fixture.reservation_id;
+    assert_eq!(reservation_verdicts(root, id), [] as [serde_json::Value; 0]);
+    assert_eq!(
+        journal_operation_count_for_reservation(root, "release", id),
+        0
+    );
+    append_journal_operation(
+        root,
+        &serde_json::json!({
+            "op": "scoped_patch_equivalence_checked",
+            "reservation_id": id,
+            "subject": 1,
+            "target": fixture.target,
+            "verdict": "trunk_rewritten",
+            "evaluator_version": "historical_candidate",
+        }),
+    );
+    for expected in [1, 0] {
+        invalidate_projection(root);
+        let pass = run_board_with_git_trace(root);
+        assert!(
+            pass.output.status.success(),
+            "{}",
+            json_output(&pass.output)
+        );
+        assert_eq!(
+            scoped_patch_comparison_attempts(&pass, &fixture.phase_start_head, &fixture.target),
+            expected
+        );
+        let verdicts = reservation_verdicts(root, id);
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts[0]["verdict"], "trunk_rewritten");
+        assert!(verdicts[0].get("position_rules").is_none());
+        assert_eq!(verdicts[1]["target"], fixture.target);
+        assert_eq!(verdicts[1]["verdict"], "integrated");
+        assert_eq!(verdicts[1]["position_rules"], "shared_history");
+        assert_eq!(
+            journal_operation_count_for_reservation(root, "release", id),
+            1
+        );
+    }
+}
+
 /// An absent evaluator version retries once, then the replacement survives process restarts.
 fn assert_legacy_negative_is_replaced_once() {
     let fixture =
