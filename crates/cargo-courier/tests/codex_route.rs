@@ -18,7 +18,11 @@ mod temporary_machine;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::io::Read;
+use std::io::Write;
+use std::net::Shutdown;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Output;
 use std::process::Stdio;
@@ -270,16 +274,54 @@ fn a_conversation_with_no_known_account_gets_no_request() -> io::Result<()> {
     )
 }
 
-#[test]
-fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Result<()> {
-    let scene = Scene::new()?;
-    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+fn assert_closed_before_request(scene: &Scene, server: &CodexServer) -> io::Result<()> {
     let output = scene.send()?;
     assert_outcome(&output, "FAILED: ", 3);
     // The system decides which write of the client is the first one that fails.
     let line = String::from_utf8_lossy(&output.stdout);
     assert!(line.contains("Broken pipe"), "{line}");
     assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn another_client_does_not_count_as_the_first_connection() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    let mut other = UnixStream::connect(scene.socket())?;
+    other.write_all(
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )?;
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"other"}}}"#;
+    let length = u8::try_from(request.len()).map_err(io::Error::other)?;
+    // A mask of four zero bytes leaves the text unchanged.
+    other.write_all(&[0x81, 0x80 | length, 0, 0, 0, 0])?;
+    other.write_all(request)?;
+    other.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    other.read_to_end(&mut reply)?;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 101 "), "{reply:?}");
+    assert_eq!(
+        reply.split_once("\r\n\r\n").map(|(_, frames)| frames),
+        Some("")
+    );
+
+    assert_closed_before_request(&scene, &server)?;
+    let requests = server.received("initialize");
+    assert_eq!(requests.len(), 2);
+    for params in requests {
+        assert_eq!(params["clientInfo"]["name"], env!("CARGO_PKG_NAME"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    assert_closed_before_request(&scene, &server)?;
     drop(server);
     fs::remove_file(scene.socket())?;
 
