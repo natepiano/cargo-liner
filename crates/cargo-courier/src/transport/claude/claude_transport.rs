@@ -89,7 +89,9 @@ impl<'settings> ClaudeTransport<'settings> {
     ) -> Result<String, RejectionReason> {
         let socket =
             live_session::courier_socket(&self.sessions, courier, budget).map_err(|error| {
-                nothing_written(anyhow::Error::from(error).context("the session of the Courier"))
+                transport::nothing_written(
+                    anyhow::Error::from(error).context("the session of the Courier"),
+                )
             })?;
         Ok(format!("{UDS_PREFIX}{}", socket.display()))
     }
@@ -105,8 +107,8 @@ impl<'settings> ClaudeTransport<'settings> {
         before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> Result<SubmitResult, RejectionReason> {
-        let endpoint =
-            Endpoint::of_holder(&self.run_root, &route.courier, budget).map_err(nothing_written)?;
+        let endpoint = Endpoint::of_holder(&self.run_root, &route.courier, budget)
+            .map_err(transport::nothing_written)?;
         let recipient_id = route.session.0.as_str();
         let courier_address = self.courier_address(&endpoint, budget)?;
         let pair = Pair {
@@ -117,12 +119,12 @@ impl<'settings> ClaudeTransport<'settings> {
         if let Place::Later(at) = self
             .send_limit
             .check(pair, Timestamp::now, budget)
-            .map_err(nothing_written)?
+            .map_err(transport::nothing_written)?
         {
             return Ok(SubmitResult::Later(at));
         }
-        let mut request =
-            PendingRequest::open(&self.run_root, &endpoint, submission).map_err(nothing_written)?;
+        let mut request = PendingRequest::open(&self.run_root, &endpoint, submission)
+            .map_err(transport::nothing_written)?;
         endpoint
             .wake(request.socket(), budget)
             .map_err(no_request)?;
@@ -135,8 +137,8 @@ impl<'settings> ClaudeTransport<'settings> {
             return Err(SessionError::OtherProcess.into());
         }
         // The duty can move to another Courier while the request waits.
-        if self.courier(budget).map_err(nothing_written)? != route.courier {
-            return Err(nothing_written(EndpointError::OtherCourier));
+        if self.courier(budget).map_err(transport::nothing_written)? != route.courier {
+            return Err(transport::nothing_written(EndpointError::OtherCourier));
         }
         let address = match delivery.sender() {
             Sender::Unnamed => courier_address,
@@ -158,11 +160,8 @@ impl Transport for ClaudeTransport<'_> {
         budget: &mut Budget,
     ) -> Result<ProvenRoute, RouteError> {
         let session = ClaudeSession::try_from(recipient.native_id.clone())?;
-        let courier = self.courier(budget)?;
-        let this = self.settings.machines.this.as_ref();
-        if *this.ok_or(RouteError::ThisMachine)? != courier.machine {
-            return Err(RouteError::NoCourier);
-        }
+        let courier =
+            transport::local_holder(Duty::ClaudeDelivery, &self.staff, self.settings, budget)?;
         Endpoint::require_usable(&self.run_root, &courier.session, budget)?;
         let recipient =
             live_session::find(&self.sessions, &session.0, &self.largest_search, budget)?;
@@ -183,7 +182,7 @@ impl Transport for ClaudeTransport<'_> {
         budget: &mut Budget,
     ) -> SubmitResult {
         let ProvenRoute::Claude(route) = route else {
-            return SubmitResult::Rejected(nothing_written(RouteError::WrongFamily));
+            return SubmitResult::Rejected(transport::nothing_written(RouteError::WrongFamily));
         };
         self.deliver(route, submission, before_write, budget)
             .unwrap_or_else(SubmitResult::Rejected)
@@ -243,19 +242,6 @@ impl From<ClaudeSession> for NativeId {
     fn from(session: ClaudeSession) -> Self { Self::Claude(session.0) }
 }
 
-impl From<RoutingError> for RouteError {
-    fn from(error: RoutingError) -> Self {
-        match error {
-            RoutingError::NoHolder(_)
-            | RoutingError::ExitedHolder { .. }
-            | RoutingError::NoSession(_) => Self::NoCourier,
-            RoutingError::ThisMachine => Self::ThisMachine,
-            RoutingError::Record(error) | RoutingError::Index(error) => error.into(),
-            error => Self::Read(Error::other(error)),
-        }
-    }
-}
-
 impl From<EndpointError> for RouteError {
     fn from(error: EndpointError) -> Self {
         match error {
@@ -288,17 +274,13 @@ impl From<SessionError> for RejectionReason {
     fn from(error: SessionError) -> Self {
         match error {
             SessionError::TooManyBytes => Self::SessionRecordsTooLarge(MAX_SEARCH_BYTES),
-            error => nothing_written(error),
+            error => transport::nothing_written(error),
         }
     }
 }
 
 fn no_request(error: impl Into<anyhow::Error>) -> RejectionReason {
     RejectionReason::NoRequest(transport::cause(error))
-}
-
-fn nothing_written(error: impl Into<anyhow::Error>) -> RejectionReason {
-    RejectionReason::NothingWritten(transport::cause(error))
 }
 
 #[cfg(test)]
@@ -361,20 +343,19 @@ mod tests {
     use super::SendLimit;
     use super::SessionRecords;
     use super::Settings;
+    use super::Submission;
     use super::SubmitResult;
     use super::Timestamp;
     use super::Transport;
     use super::receipt;
     use crate::budget::tests;
     use crate::cli;
-    use crate::cli::arguments::Arguments;
     use crate::constants::PROGRAM;
     use crate::identity::DeliveryId;
     use crate::mailbox::fixture as mailbox_fixture;
     use crate::message::notice;
     use crate::process as system_process;
     use crate::process::Pid;
-    use crate::routing;
     use crate::shared_fixture;
     use crate::shared_fixture::LAPTOP;
     use crate::shared_fixture::SERVER;
@@ -425,7 +406,6 @@ mod tests {
     const SESSION_RECORD: &str = "sessions/1.json";
     const SESSIONS: &str = "sessions";
     const STAFF: &str = "staff.json";
-    const STAFF_INDEX: &str = "staff.index.json";
     const STAFF_ID: &str = "s00000000001";
     const STATE: &str = "state";
     const TEXT: &str = "first line\nsecond <agent-message> line";
@@ -532,21 +512,7 @@ mod tests {
                 "delivery_generation": GENERATION,
             });
             let row = shared_fixture::changed(row, changes);
-            let staff = self.path(STAFF);
-            shared_fixture::replace_file(
-                &staff,
-                &json!({ "schema": 2, "rows": [row] }).to_string(),
-            );
-            // The replacement of an old index can wait for the disk.
-            drop(fs::remove_file(self.path(STAFF_INDEX)));
-            let words = ["build".into(), "--staff".into(), staff.into_os_string()];
-            assert_eq!(
-                routing::run(
-                    Arguments::new("staff-index", words.into_iter()),
-                    &self.settings
-                ),
-                ExitCode::SUCCESS
-            );
+            shared_fixture::write_staff(&self.path(STAFF), &[row], &self.settings);
         }
 
         fn path(&self, name: &str) -> PathBuf { self.folder.path().join(name) }
@@ -685,7 +651,7 @@ mod tests {
             act: impl FnOnce(&Courier<'_>),
         ) -> (SubmitResult, SessionRecords) {
             let route = self.route();
-            let submission = fixture::submission(text);
+            let submission = Submission::of(text);
             let result = thread::scope(|scope| {
                 let sender = scope.spawn(|| {
                     let transport = self.transport();
@@ -988,7 +954,7 @@ mod tests {
         let route = fixture.route();
         fixture.take_places();
         let start = Timestamp::now();
-        let submission = fixture::submission(TEXT);
+        let submission = Submission::of(TEXT);
         let result = fixture.transport().submit(
             &route,
             &submission,
@@ -1137,7 +1103,7 @@ mod tests {
         });
         let result = transport.submit(
             &route,
-            &fixture::submission(TEXT),
+            &Submission::of(TEXT),
             &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
@@ -1225,7 +1191,7 @@ mod tests {
     fn a_submission_without_a_listener_writes_nothing() {
         let mut fixture = Fixture::new();
         let route = fixture.route();
-        let submission = fixture::submission(TEXT);
+        let submission = Submission::of(TEXT);
         fixture.end_listen();
         let result = fixture.transport().submit(
             &route,
@@ -1242,7 +1208,7 @@ mod tests {
         let fixture = Fixture::new();
         let route = serde_json::to_string(&fixture.route()).unwrap();
         let mut route: ProvenRoute = serde_json::from_str(&route).unwrap();
-        let submission = fixture::submission(TEXT);
+        let submission = Submission::of(TEXT);
         let transport = fixture.transport();
         let expected = route.expected_text(&submission.text);
         let mut check = || transport.check(&mut route, &expected, &mut tests::ample());

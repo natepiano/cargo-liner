@@ -118,7 +118,11 @@ pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use constants::NOTICE_MESSAGES;
 pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
 pub(crate) use constants::REPEAT_TEXTS;
+#[cfg(test)]
+pub(crate) use constants::ROUTE_BYTES;
 pub(crate) use constants::SCHEDULE_FILE;
+#[cfg(test)]
+pub(crate) use constants::WRITE_BYTES;
 pub(crate) use immediate::deliver_now;
 pub(crate) use immediate::wake_next;
 pub(crate) use prompt::record_prompt;

@@ -202,7 +202,7 @@ struct ClaimRecord {
     submitted_at:    Option<Timestamp>,
     checks_done:     usize,
     read_bytes_left: Option<u64>,
-    /// The time of the next attempt. It is absent when no attempt remains.
+    /// The time of the next attempt. It is `null` when no attempt remains.
     retry_at:        Option<Timestamp>,
     /// A rejected claim has the cause of its attempt, and a prepared retry the cause of the
     /// attempt before it.

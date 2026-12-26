@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::Error;
 
 use super::constants::ALERT_TIME;
+use super::constants::DELIVERY_SETTLEMENT_TIME;
 use super::constants::SEND_COMMAND;
 use super::direct;
 use super::direct::DirectError;
@@ -107,7 +108,10 @@ impl Decision {
         {
             return;
         }
-        let alert_time = AlertTime::Until(Deadline::after(ALERT_TIME));
+        // The removal of an alert that was not stored ends at the same time. A reservation that
+        // stays is no message, and the next pass of the mailbox removes it.
+        let end = Deadline::after(ALERT_TIME).settled_within(Duration::ZERO);
+        let alert_time = AlertTime::Until(end);
         match FailureAlerts::of_this_machine(settings, now, alert_time) {
             Ok(failure_alerts) => {
                 failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
@@ -161,7 +165,8 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     let urgent_time = settings.delivery.urgent_total;
     // The role of the recipient decides the priority, so the lookup has the longer time. The time
     // of each priority starts here.
-    let (routine_end, urgent_end) = (Deadline::after(routine_time), Deadline::after(urgent_time));
+    let [routine_end, urgent_end] = [routine_time, urgent_time]
+        .map(|limit| Deadline::after(limit).settled_within(DELIVERY_SETTLEMENT_TIME));
     let limits = settings.new_attempt(routine_time.max(urgent_time));
     let mut budget = Budget::for_attempt(settings, limits);
 
@@ -500,7 +505,9 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::ALERT_TIME;
     use super::Answer;
+    use super::DELIVERY_SETTLEMENT_TIME;
     use super::Delivered;
     use super::EndsError;
     use super::IdSource;
@@ -515,6 +522,18 @@ mod tests {
     use crate::transport::RouteError;
 
     const ASK: &str = "SEND_STATE: unknown\nSEND_ACTION: ask with status\n";
+
+    /// The number is larger than the sum, because the start and the end of the process take time
+    /// too.
+    #[test]
+    fn the_readme_has_the_longest_time_after_the_limit() {
+        let seconds = (DELIVERY_SETTLEMENT_TIME + ALERT_TIME).as_secs() + 1;
+        let sentence = format!("`send` ends at most {seconds} seconds after ");
+        assert!(
+            include_str!("../../README.md").contains(&sentence),
+            "{sentence}"
+        );
+    }
 
     fn detail() -> String { "a reason".to_owned() }
 

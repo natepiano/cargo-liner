@@ -720,6 +720,15 @@ pub(super) fn start_submission(schedule: &mut Schedule, facts: &ClaimFacts, term
 /// own budget does not take this one away.
 pub(super) fn budget(settings: &Settings) -> Budget { end_budget(settings.delivery.read_bytes) }
 
+/// As `budget`, after an attempt with the deadline `deadline`. A command whose caller waits has one
+/// end for all such work.
+pub(super) fn budget_after(deadline: Deadline, settings: &Settings) -> Budget {
+    Budget {
+        deadline: deadline.for_settlement(SETTLEMENT_TIME),
+        ..budget(settings)
+    }
+}
+
 /// The budget for the end of an attempt that has `bytes` left. Only its time is new.
 pub(super) fn end_budget(bytes: u64) -> Budget {
     Budget {

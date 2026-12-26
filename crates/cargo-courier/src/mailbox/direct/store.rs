@@ -37,6 +37,28 @@ use crate::transport::ProvenRoute;
 use crate::transport::Submission;
 use crate::wake::timer::Timers;
 
+/// Why the record of a direct message has no wake.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum KeepError {
+    /// The mailbox has no record, so no later check follows.
+    #[error(transparent)]
+    NoRecord(#[from] MailboxError),
+    /// The record could not be removed again, so a later pass of the mailbox can check it.
+    #[error(transparent)]
+    RecordStays(MailboxError),
+}
+
+impl KeepError {
+    /// The error of a store that failed with `error` and then removed its record with the result
+    /// `removal`.
+    const fn after_removal<E>(error: MailboxError, removal: &Result<(), E>) -> Self {
+        match removal {
+            Ok(()) => Self::NoRecord(error),
+            Err(_) => Self::RecordStays(error),
+        }
+    }
+}
+
 /// A direct message that went out with no proof of its arrival.
 pub(crate) struct UnprovenMail<'a> {
     pub(crate) message:         &'a StoredMessage,
@@ -100,18 +122,19 @@ impl UnprovenMail<'_> {
 }
 
 /// Stores the record of `mail` in the folder `root` of the mailboxes, with the wake for its next
-/// check. After an error, no later check follows. The delivery can have used all of its time, so
-/// the store has a budget of its own.
+/// check. The delivery can have used all of its time up to `deadline`, so the store has a budget of
+/// its own.
 pub(crate) fn keep(
     root: &Path,
     mail: &UnprovenMail<'_>,
     now: Timestamp,
     timers: &Timers,
+    deadline: Deadline,
     settings: &Settings,
-) -> Result<(), MailboxError> {
+) -> Result<(), KeepError> {
     let id = mail.message.mailbox();
     let open = |budget: &mut Budget| Mailbox::open_in(root, &id, settings, budget);
-    keep_in(open, mail, now, timers, settings)
+    keep_in(open, mail, now, timers, deadline, settings)
 }
 
 /// Stores the record of `mail` in the mailbox that `open` gives.
@@ -120,16 +143,19 @@ pub(crate) fn keep_in(
     mail: &UnprovenMail<'_>,
     now: Timestamp,
     timers: &Timers,
+    deadline: Deadline,
     settings: &Settings,
-) -> Result<(), MailboxError> {
-    let budget = &mut settlement::budget(settings);
+) -> Result<(), KeepError> {
+    let budget = &mut settlement::budget_after(deadline, settings);
     let mut store = || {
         let mailbox = open(budget)?;
         store_in(&mailbox, mail, now, timers, settings, budget)
     };
     match store() {
         // A cleanup removed the files of the empty mailbox before the lock of the store.
-        Err(MailboxError::Schedule(ScheduleError::Record(RecordError::Missing))) => store(),
+        Err(KeepError::NoRecord(MailboxError::Schedule(ScheduleError::Record(
+            RecordError::Missing,
+        )))) => store(),
         stored => stored,
     }
 }
@@ -141,7 +167,7 @@ fn store_in(
     timers: &Timers,
     settings: &Settings,
     budget: &mut Budget,
-) -> Result<(), MailboxError> {
+) -> Result<(), KeepError> {
     let terms = Terms {
         settings,
         now,
@@ -150,12 +176,12 @@ fn store_in(
     let lock = mailbox.lock(budget)?;
     let mut books = Books::open(mailbox, &lock, terms, budget)?;
     if direct_claims(mailbox, budget.deadline)? >= DIRECT_CLAIMS {
-        return Err(MailboxError::DirectClaimsFull);
+        return Err(MailboxError::DirectClaimsFull.into());
     }
     let claim = mail.claim(now, settings, budget)?;
     let delivery = claim.facts.delivery;
     let at = claim.sent.next_check(settings);
-    let version = schedule::next_version(books.schedule.version)?;
+    let version = schedule::next_version(books.schedule.version).map_err(MailboxError::from)?;
     let wake = if books.schedule.has_wake_for(version, at, now) {
         books.keep_wake()?;
         None
@@ -166,15 +192,13 @@ fn store_in(
     books
         .save(claim)
         .and_then(|()| books.commit_schedule(budget))
-        .inspect_err(|_| {
-            // The first error is the result.
-            let _ = claim::remove(&lock, &[delivery]);
-        })?;
+        .map_err(|error| KeepError::after_removal(error, &claim::remove(&lock, &[delivery])))?;
     drop(lock);
     wake.map_or(Ok(()), |wake| {
         wake.start(mailbox, timers, settings, budget)
-            .inspect_err(|_| {
-                let _ = withdraw(mailbox, delivery, terms);
+            .map_err(|error| {
+                let withdrawn = withdraw(mailbox, delivery, terms, budget.deadline);
+                KeepError::after_removal(error, &withdrawn)
             })
     })
 }
@@ -194,8 +218,13 @@ fn direct_claims(mailbox: &Mailbox, deadline: Deadline) -> Result<usize, Mailbox
 }
 
 /// Removes a stored record whose wake did not start.
-fn withdraw(mailbox: &Mailbox, delivery: DeliveryId, terms: Terms<'_>) -> Result<(), MailboxError> {
-    let budget = &mut settlement::budget(terms.settings);
+fn withdraw(
+    mailbox: &Mailbox,
+    delivery: DeliveryId,
+    terms: Terms<'_>,
+    deadline: Deadline,
+) -> Result<(), MailboxError> {
+    let budget = &mut settlement::budget_after(deadline, terms.settings);
     let lock = mailbox.lock(budget)?;
     Books::open(mailbox, &lock, terms, budget)?.end_direct(delivery, budget)
 }

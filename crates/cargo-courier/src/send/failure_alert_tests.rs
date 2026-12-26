@@ -234,13 +234,11 @@ fn one_condition_gives_one_alert_until_a_message_arrives() {
 #[test]
 fn only_a_fault_gives_an_alert() {
     let now = fixture::message(BODY).sent_at;
-    let no_faults: [DirectError; 8] = [
+    let no_faults: [DirectError; 6] = [
         DirectError::Moved,
         DirectError::Later(now),
         RouteError::Off(Family::Claude).into(),
-        RouteError::NotBuilt.into(),
         RouteError::NotLive.into(),
-        RejectionReason::NotBuilt.into(),
         RejectionReason::Stopped.into(),
         RoutingError::Unknown("builder".to_owned()).into(),
     ];
@@ -259,7 +257,7 @@ fn only_a_fault_gives_an_alert() {
     let faults: [DirectError; 6] = [
         SlotError::Busy.into(),
         RouteError::NoCourier.into(),
-        RouteError::RecipientRefused.into(),
+        RouteError::UnknownAccount.into(),
         RejectionReason::NothingWritten("a cause".to_owned()).into(),
         RejectionReason::Refused.into(),
         RoutingError::NoIndex.into(),

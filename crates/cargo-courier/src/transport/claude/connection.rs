@@ -1,14 +1,11 @@
 //! One connection to the socket of a Claude process, for one request.
 
 use std::io::Error;
-use std::io::ErrorKind;
-use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use super::constants::CLOSE_BYTES;
-use super::constants::WRITE_BYTES;
 use super::frame::Frame;
 use super::live_session::LiveSession;
 use crate::bounded;
@@ -17,6 +14,7 @@ use crate::process;
 use crate::process::ProcessError;
 use crate::stream;
 use crate::stream::TimedStream;
+use crate::stream::WriteError;
 
 /// A connection whose other end is the process of a `LiveSession`.
 #[derive(Debug)]
@@ -43,29 +41,18 @@ impl VerifiedConnection {
     /// Writes the request, ends the input of the process and waits for the close of its side. The
     /// wait ends after `close_wait`, or at `Budget::deadline` when that is sooner. It never changes
     /// the result.
+    ///
+    /// The socket also takes the bytes for a process that does not read, so `Ok` does not prove an
+    /// arrival.
     pub(super) fn write_once(
         self,
         frame: &Frame,
         close_wait: Duration,
         budget: &mut Budget,
-    ) -> WriteResult {
-        let mut stream = TimedStream::new(&self.stream, budget.deadline);
-        let mut rest = frame.bytes();
-        while !rest.is_empty() {
-            let written = match stream.write(&rest[..rest.len().min(WRITE_BYTES)]) {
-                Ok(0) => Err(ErrorKind::WriteZero.into()),
-                result => result,
-            };
-            match written {
-                Ok(count) => rest = &rest[count..],
-                Err(error) if rest.len() == frame.bytes().len() => {
-                    return WriteResult::NothingWritten(error);
-                },
-                Err(error) => return WriteResult::Partial(error),
-            }
-        }
+    ) -> Result<(), WriteError> {
+        TimedStream::new(&self.stream, budget.deadline).write_message(frame.bytes())?;
         self.wait_for_close(close_wait, budget);
-        WriteResult::Complete
+        Ok(())
     }
 
     /// Ends the input of the process, and waits until the process closes its side or sends more
@@ -88,18 +75,6 @@ pub(super) enum ConnectionError {
     Connect(#[source] Error),
     #[error("another process holds the socket of the Claude process")]
     OtherPeer,
-}
-
-/// What is known about the bytes of a `Frame` after `VerifiedConnection::write_once`.
-#[derive(Debug)]
-pub(super) enum WriteResult {
-    /// The socket took each byte. It also takes them for a process that does not read, so this does
-    /// not prove an arrival.
-    Complete,
-    /// Proof that no byte left this process.
-    NothingWritten(Error),
-    /// The socket took some of the bytes, so the write is possible.
-    Partial(Error),
 }
 
 fn require_same_process(session: &LiveSession, budget: &mut Budget) -> Result<(), ConnectionError> {
@@ -132,10 +107,10 @@ mod tests {
     use super::ConnectionError;
     use super::LiveSession;
     use super::VerifiedConnection;
-    use super::WRITE_BYTES;
-    use super::WriteResult;
+    use super::WriteError;
     use crate::budget::Deadline;
     use crate::budget::tests;
+    use crate::constants::WRITE_CHUNK_BYTES;
     use crate::process as system_process;
     use crate::process::Pid;
     use crate::process::ProcessIdentity;
@@ -198,7 +173,7 @@ mod tests {
     #[test]
     fn a_verified_connection_carries_the_exact_request_one_time() {
         let fixture = Fixture::new();
-        for text in [TEXT, &LETTER.repeat(3 * WRITE_BYTES)] {
+        for text in [TEXT, &LETTER.repeat(3 * WRITE_CHUNK_BYTES)] {
             let frame = fixture::frame(text);
             let connection = fixture.connect().unwrap();
             let claude = Peer::start(fixture.accept(), |mut peer| {
@@ -207,7 +182,7 @@ mod tests {
                 bytes
             });
             let result = connection.write_once(&frame, LONG_WAIT, &mut tests::ample());
-            assert!(matches!(result, WriteResult::Complete), "{result:?}");
+            assert!(result.is_ok(), "{result:?}");
             assert_eq!(claude.join(), frame.bytes());
         }
         fixture.assert_no_connection();
@@ -222,7 +197,7 @@ mod tests {
         let claude = fixture.accept();
         let mut budget = tests::ample();
         let result = connection.write_once(&frame, Duration::ZERO, &mut budget);
-        assert!(matches!(result, WriteResult::Complete), "{result:?}");
+        assert!(result.is_ok(), "{result:?}");
         assert!(budget.deadline.remaining().is_ok());
         assert_eq!(received(claude), frame.bytes());
     }
@@ -263,7 +238,7 @@ mod tests {
         drop(fixture.accept());
         assert!(matches!(
             connection.write_once(&fixture::frame(TEXT), LONG_WAIT, &mut tests::ample()),
-            WriteResult::NothingWritten(_)
+            Err(WriteError::NothingWritten(_))
         ));
 
         let connection = fixture.connect().unwrap();
@@ -271,7 +246,7 @@ mod tests {
         late.deadline = Deadline::after(Duration::ZERO);
         assert!(matches!(
             connection.write_once(&fixture::frame(TEXT), LONG_WAIT, &mut late),
-            WriteResult::NothingWritten(error) if error.kind() == ErrorKind::TimedOut
+            Err(WriteError::NothingWritten(error)) if error.kind() == ErrorKind::TimedOut
         ));
         assert_eq!(received(fixture.accept()), [] as [u8; 0]);
     }
@@ -296,7 +271,7 @@ mod tests {
         assert!(
             matches!(
                 &result,
-                WriteResult::Partial(error)
+                Err(WriteError::Partial(error))
                     if matches!(
                         error.kind(),
                         ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
@@ -321,7 +296,7 @@ mod tests {
                 bytes
             });
             let result = connection.write_once(&frame, LONG_WAIT, &mut tests::ample());
-            assert!(matches!(result, WriteResult::Complete), "{result:?}");
+            assert!(result.is_ok(), "{result:?}");
             assert_eq!(claude.join(), frame.bytes());
         }
     }

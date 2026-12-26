@@ -1,47 +1,20 @@
-//! The route to a Codex conversation.
+//! The route to a Codex conversation through the queue of its account.
 
-use serde::Deserialize;
-use serde::Serialize;
+mod client;
+// macOS gives the arguments of another process through no safe call. So a standalone client is not
+// found there, and its thread has no proved owner.
+#[cfg(target_os = "linux")]
+mod client_process;
+mod codex_transport;
+mod constants;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod fixture;
+mod route;
+mod websocket;
 
-use super::Destination;
-use super::ExpectedText;
-use super::PreWrite;
-use super::ProvenRoute;
-use super::ReceiptCheck;
-use super::RejectionReason;
-use super::RouteError;
-use super::StopReason;
-use super::Submission;
-use super::SubmitResult;
-use super::Transport;
-use crate::budget::Budget;
-use crate::identity::NativeId;
-
-pub(super) struct CodexTransport;
-
-impl Transport for CodexTransport {
-    fn prove(&self, _: &Destination, _: &mut Budget) -> Result<ProvenRoute, RouteError> {
-        Err(RouteError::NotBuilt)
-    }
-
-    fn submit(
-        &self,
-        _: &ProvenRoute,
-        _: &Submission,
-        _: &dyn Fn(&mut Budget) -> PreWrite,
-        _: &mut Budget,
-    ) -> SubmitResult {
-        SubmitResult::Rejected(RejectionReason::NotBuilt)
-    }
-
-    fn check(&self, _: &mut ProvenRoute, _: &ExpectedText, _: &mut Budget) -> ReceiptCheck {
-        ReceiptCheck::Stopped(StopReason::NotBuilt)
-    }
-}
-
-/// The facts that `CodexTransport::prove` found.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CodexRoute {
-    pub(super) native_id: NativeId,
-}
+pub(super) use codex_transport::CodexTransport;
+pub(super) use route::CodexRoute;
