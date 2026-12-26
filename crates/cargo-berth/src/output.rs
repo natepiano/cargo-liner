@@ -4239,8 +4239,9 @@ impl OutputEnvelope {
         )
     }
 
-    /// Name the next step when the recorded target is not confirmed to have the work: a branch that
-    /// has it, or the fetch of a missing copy.
+    /// Explain why the recorded target does not have proof of the merge.
+    /// Ask for a commit of uncommitted changes, name the branch with the work, or give the fetch
+    /// command.
     pub(crate) fn with_unconfirmed_work(self, reason: String) -> Self {
         self.with_notices(
             "The recorded target is not confirmed to have the work of the reservation.",

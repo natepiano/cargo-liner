@@ -80,7 +80,9 @@ When a second `release` finds differing files, its message names the branch and
 the commit that judge the reservation. It lists the pending paths of the
 reservation, and it gives other files only as a count. Then it gives the reason
 and the next step. For example, the trunk can have the work while the recorded
-target does not. The message then gives the `cargo-berth retarget` command.
+target does not. Merge the work into the recorded target if other units still need protection.
+The alternative, `cargo-berth retarget` to the trunk followed by release, ends
+file protection for units that merge into the recorded target.
 
 If only the local target branch has the saved commit, `release` can read the
 remote. The read takes at most 5 seconds. If it fails, the reservation stays open

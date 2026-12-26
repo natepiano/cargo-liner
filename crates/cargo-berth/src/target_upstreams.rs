@@ -186,11 +186,20 @@ pub(crate) struct TargetUpstreams {
 }
 
 impl TargetUpstreams {
-    /// Start the next pass of the same command with the branches that are already read.
+    /// Keep the reservations that still need a failed read. The next pass checks the other branches
+    /// again.
     pub(crate) fn for_next_pass(&self) -> Self {
         Self {
             read:       self.read.clone(),
-            awaiting:   BTreeMap::new(),
+            awaiting:   self
+                .unread
+                .iter()
+                .filter_map(|failure| {
+                    self.awaiting
+                        .get_key_value(&failure.target)
+                        .map(|(branch, reservations)| (branch.clone(), reservations.clone()))
+                })
+                .collect(),
             local_only: self.local_only.clone(),
             unread:     self.unread.clone(),
             deadline:   self.deadline,

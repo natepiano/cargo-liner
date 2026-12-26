@@ -125,7 +125,7 @@ Active and checkpointed work keeps its evidence under judgment at any age.
 
 `cargo-berth retarget <reservation> --target <local-branch>` changes an unreleased reservation's recorded target and resets its integration evidence. `init` pins old reservations that have no recorded target to the current repository trunk once; repeated `init` does not append another pin. Reconciliation and release judge each reservation at its recorded target; the reference-transaction gate judges every live target and the repository trunk. A malformed `--target` names why it is not a local branch, while a well-formed branch without a ref reports that it does not resolve.
 
-A `release` never changes the recorded target. If the trunk has the work but the recorded target does not, `release` gives the exact `retarget` command. The setting `branch.<name>.cargoBerthTarget` can cause such a target. The message then names the setting, because new claims on that branch also use its target. See [Open release](diagnostics.md#open-release-list-6298).
+A `release` never changes the recorded target. If only the trunk has the work, merge the work into the recorded target when other units still need protection. The message also gives the `retarget` command unless the claim branch is the trunk. A change of the target to the trunk followed by release ends file protection for units that merge into the recorded target. The setting `branch.<name>.cargoBerthTarget` can cause such a target. The message then names the setting, because new claims on that branch also use its target. See [Open release](diagnostics.md#open-release-list-6298).
 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof.
 
@@ -200,6 +200,9 @@ the holder is absent, or when only the release itself can prove the merge:
 Cannot read the branch <name> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <Git error>
 [exit 8]
 ```
+
+If only the local target has the saved work, the message also names the push.
+A successful read of another target does not clear this failure.
 
 If the remote deleted the target branch, a second try cannot help. The answer names
 the commands that end the wait:

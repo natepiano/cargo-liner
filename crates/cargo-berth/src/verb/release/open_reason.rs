@@ -1,6 +1,7 @@
 //! Why a release leaves a checkpointed reservation open, and the next step.
 
 use super::ReleaseRepositoryContext;
+use super::holder_worktree_is_removed;
 use crate::git;
 use crate::git::GIT_LOCAL_BRANCH_REF_PREFIX;
 use crate::git::RemoteBranchCopy;
@@ -40,7 +41,7 @@ pub(super) fn open_reason(
             saved_commit_step(id, target, protected_tip, pending_files)
         },
         IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten => {
-            landed_elsewhere(context, reservation, protected_tip)
+            next_step_without_proof(context, reservation, protected_tip)
                 .unwrap_or_else(|| merge_step(id, target))
         },
     }
@@ -78,18 +79,28 @@ pub(super) fn missing_copy(
     )
 }
 
-/// Name the local target branch or the trunk when it has the protected tip, and the step that lets
-/// the reservation end.
-///
-/// The ref that supplies the proof does not have the protected tip. The local target branch comes
-/// first, because a push of it needs no change of the target.
-pub(super) fn landed_elsewhere(
+/// The ref that supplies the proof does not have the protected tip.
+/// If the holder worktree still exists with an uncommitted change, ask for a commit.
+/// Otherwise name the local target branch, then the trunk.
+/// The local target branch comes first, because a push of it needs no change of the target.
+pub(super) fn next_step_without_proof(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     protected_tip: &ProtectedReservationTip,
 ) -> Option<String> {
-    let judged_commit = context.current_trunk().ok()?;
     let branch = context.judging_branch.target().short_name();
+    if unconfirmed_merge::has_uncommitted_change(
+        &context.repository.object_reader(),
+        reservation,
+        &reservation.landing_scopes(),
+    ) && !holder_worktree_is_removed(context, reservation)
+    {
+        return Some(format!(
+            "Commit the change. {}",
+            merge_step(reservation.id(), branch)
+        ));
+    }
+    let judged_commit = context.current_trunk().ok()?;
     local_branch_has_tip(context, protected_tip, branch, &judged_commit)
         .then(|| {
             unconfirmed_merge::local_only_merge(
@@ -106,7 +117,8 @@ pub(super) fn landed_elsewhere(
 ///
 /// The reservation stays open. A recorded target that exists is live, and the proof on the trunk
 /// does not show that this target has the work. The units that merge there still need the
-/// protection. The holder decides with the retarget command.
+/// protection. The holder chooses whether to merge the work into the target or to change the
+/// target.
 fn landed_on_trunk(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -191,17 +203,23 @@ fn has_protected_tip(
 }
 
 fn retarget_step(id: ReservationId, target: &str, trunk: &str, landing: &TrunkLanding) -> String {
-    let commands = format!(
-        "`cargo-berth retarget {id} --target {trunk}`. Then run `cargo-berth release {id}`."
-    );
-    match landing {
-        TrunkLanding::Proven => format!(
-            "The trunk {trunk} contains this work, but the recorded target {target} does not. Run {commands}"
+    let (where_landed, retarget_start) = match landing {
+        TrunkLanding::Proven => (
+            format!(
+                "The trunk {trunk} contains this work, but the recorded target {target} does not."
+            ),
+            "Run".to_owned(),
         ),
-        TrunkLanding::LocalOnly { copy } => format!(
-            "The local trunk {trunk} contains this work, but {copy} is not confirmed to contain it. The recorded target {target} does not contain it. Push {trunk}. Then run {commands}"
+        TrunkLanding::LocalOnly { copy } => (
+            format!(
+                "The local trunk {trunk} contains this work, but {copy} is not confirmed to contain it. The recorded target {target} does not contain it."
+            ),
+            format!("Push {trunk}. Then run"),
         ),
-    }
+    };
+    format!(
+        "{where_landed} Choose one. (1) If units that merge into {target} still need protection, merge the work into {target}. Then run `cargo-berth release {id}`. (2) {retarget_start} `cargo-berth retarget {id} --target {trunk}`. Then run `cargo-berth release {id}`. Choice 2 ends protection of these files for units that merge into {target}."
+    )
 }
 
 /// Give the step for a claim branch that is the trunk, which cannot be the target.

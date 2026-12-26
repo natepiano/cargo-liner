@@ -69,12 +69,13 @@ If the next release can move the reservation to its rewritten commits, the messa
 
 | State | Text |
 |---|---|
+| The target does not have the saved work. The holder worktree still exists and has an uncommitted change to a file of the reservation. | "Commit the change. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | The target does not have the work. | "Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | The target has the saved commit, and a file of the reservation differs. | "<target> has the saved commit <commit>, but not the later work. Commit and merge the later work into <target>. Then run `cargo-berth release <id>`." |
 | The target has the saved commit, and only other files differ. | "<target> has the saved commit <commit>. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release <id> --json` to list them in `pending_paths`. When <target> and the holder worktree agree on these files, run `cargo-berth release <id>`." |
 | Only the local target branch has the work, also through a squash. | "Reservation <id>: the local branch <target> contains this work, but <copy> is not confirmed to contain it. Push <target>. If <remote> already has the merge, run `git fetch <remote>`. Then try again." |
-| The trunk has the work, but the recorded target does not. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`." |
-| Only the local trunk has the work. | "The local trunk <trunk> contains this work, but <copy> is not confirmed to contain it. The recorded target <target> does not contain it. Push <trunk>. Then run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`." |
+| The trunk has the work, but the recorded target does not. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
+| Only the local trunk has the work. | "The local trunk <trunk> contains this work, but <copy> is not confirmed to contain it. The recorded target <target> does not contain it. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Push <trunk>. Then run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
 | The trunk has the work, and it is the claim branch. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | Only the local trunk has the work, and it is the claim branch. | "The local trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | This repository has no copy of the remote branch of the target. | "Reservation <id>: a merge into <target> is not confirmed, because this repository has no copy of <copy>. Run `git fetch <remote>`, then try again." |
@@ -86,7 +87,7 @@ If the setting of the claim branch names the recorded target, a text with the `r
 The setting `branch.<name>.cargoBerthTarget` is <target>, so new claims on this branch also use <target>.
 ```
 
-The answer `evidence_revalidated` with `not_integrated` does not start with these texts. When applicable, it adds a notice about the local target branch or the trunk. It omits that notice if the next release can move the reservation to its rewritten commits. The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
+The answer `evidence_revalidated` with `not_integrated` does not start with these texts. If the holder worktree still exists, the last observation determines the next step. If it shows an uncommitted change to a file of the reservation, the notice asks for a commit first. Otherwise, the answer adds a notice about the local target branch or the trunk when applicable. It omits that notice if the next release can move the reservation to its rewritten commits. The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
 
 If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, `payload.data.status` is `target_unread`, and the exit code is 8:
 
@@ -94,9 +95,11 @@ If only the local target branch has the saved commit, `release` can read the rem
 Cannot read the branch <branch> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <detail>
 ```
 
+If only the local target has the saved work, the message also gives the push instruction from the table.
+
 With `CARGO_BERTH_NO_REMOTE_READ=1` there is no such read. The status stays `outstanding`, and the message gives the text for the local target branch.
 
-A `release` does not end a reservation because the trunk has the work. A recorded target that exists is live: units that merge there still need the protection. The holder decides with the `retarget` command.
+A `release` does not end a reservation because the trunk has the work. If other units still need protection, merge the work into the recorded target. A change of the target to the trunk followed by release ends that protection.
 
 ## Release after the worktree is removed (List 6218)
 

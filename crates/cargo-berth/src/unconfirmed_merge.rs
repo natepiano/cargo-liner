@@ -68,7 +68,7 @@ impl MergeableWork {
 }
 
 /// Whether the holder changed one of these files after its last commit.
-fn has_uncommitted_change(
+pub(crate) fn has_uncommitted_change(
     objects: &OperationObjectReader,
     reservation: &Reservation,
     scopes: &ReservationScopeSet,

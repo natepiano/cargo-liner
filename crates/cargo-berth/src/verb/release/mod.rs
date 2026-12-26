@@ -126,6 +126,7 @@ use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
+use crate::unconfirmed_merge;
 use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
@@ -243,8 +244,20 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     ) {
         // Only the remote can confirm this merge, so the reservation must stay open.
         (ReleaseSelection::IntegrationCheckpoint, Some(unread)) => {
-            OutputEnvelope::release_target_unread(release_request.reservation_id, unread.clone())
-                .with_alerts(reconciliation_report.alerts)
+            let id = release_request.reservation_id;
+            let output = OutputEnvelope::release_target_unread(id, unread.clone());
+            let objects = &reconciliation_report.object_reader;
+            let snapshot = &reconciliation_report.repository_snapshot;
+            let output = if observed.reservation(id).is_ok_and(|reservation| {
+                unconfirmed_merge::remote_can_confirm_saved_work(objects, snapshot, reservation)
+            }) && let Some(step) =
+                unconfirmed_merge::local_only_merge(objects, id, unread.target.short_name())
+            {
+                output.with_unconfirmed_work(step)
+            } else {
+                output
+            };
+            output.with_alerts(reconciliation_report.alerts)
         },
         _ => release_reconciled_request(
             &invocation_directory,
@@ -1241,8 +1254,8 @@ fn operation_for_state(
     }
 }
 
-/// Name the branch that has the work or the fetch that supplies the missing ref.
-/// Skip this step when the outcome or a rewrite notice already gives the reason.
+/// Ask for a commit of uncommitted changes, name the branch with the work, or give the fetch
+/// command. Skip this step when the outcome or a rewrite notice already gives the reason.
 fn with_unconfirmed_work(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -1262,7 +1275,11 @@ fn with_unconfirmed_work(
             ..
         } => open_reason::missing_copy(release_repository_context, reservation.id()),
         seed if matches!(seed.unlanded_file_report(), UnlandedFileReport::AllFiles) => {
-            open_reason::landed_elsewhere(release_repository_context, reservation, protected_tip)
+            open_reason::next_step_without_proof(
+                release_repository_context,
+                reservation,
+                protected_tip,
+            )
         },
         _ => None,
     };
@@ -2693,8 +2710,9 @@ enum ReleaseNotice {
         reservation_id: ReservationId,
         files:          UnlandedAcceptedFiles,
     },
-    /// The ref that supplies the proof does not have the work. This text names the local target
-    /// branch or the trunk that has it, or the fetch when Git has no copy of that ref.
+    /// The ref that supplies the proof does not prove the merge. The notice asks for a commit of
+    /// uncommitted changes, names the branch with the work, or gives the fetch command for a
+    /// missing ref.
     UnconfirmedWork(String),
     /// A second release kept the protected tip, and later work has no protection.
     KeptTip(Vec<String>),
