@@ -1,35 +1,13 @@
-//! Prepare worker paths from the reservation and the committed widening.
+//! Update worker paths after the ticket reservation widens.
 
-use std::collections::BTreeSet;
 use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Item 1691 supplies the reservation paths grouped by role.
-#[derive(Deserialize)]
-pub(super) struct Dispatch {
-    direct:     BTreeSet<String>,
-    references: BTreeSet<String>,
-    /// Edits from rename findings and splits with a named destination.
-    edits:      BTreeSet<String>,
-}
-
-impl Dispatch {
-    pub(super) fn paths(&self) -> BTreeSet<&str> {
-        self.direct
-            .iter()
-            .chain(self.references.intersection(&self.edits))
-            .map(String::as_str)
-            .collect()
-    }
-}
-
-/// The caller reads the phase files under the ticket paths lock after item 1691 commits.
 #[derive(Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(super) enum Widen {
-    Inactive,
     Active {
         ticket:       String,
         widened:      Vec<String>,
@@ -75,10 +53,7 @@ impl Widen {
             manifests,
             files,
             ticket_paths,
-        } = self
-        else {
-            return Update::Done;
-        };
+        } = self;
         let worker = format!("style-ticket-{ticket}");
         let Some(manifest) = manifests
             .iter()

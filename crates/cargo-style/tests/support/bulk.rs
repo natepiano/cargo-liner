@@ -107,10 +107,11 @@ fn bulk_refusals_check_person_membership_and_publication() -> TestResult<()> {
         &request,
         "1: refusal requires an assigned or checkpointed proposal ticket",
     )?;
+    request["reason"] = json!(" ");
     refused(
         &path,
-        &json!({"operation":"bulk_release","id":"1","entries":[{"identity":"b","reason":" "}]}),
-        "bulk refusal requires a reason",
+        &request,
+        "ticket refuse requires a non-empty --by and --reason",
     )?;
     Ok(())
 }

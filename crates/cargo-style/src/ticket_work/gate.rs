@@ -146,13 +146,13 @@ impl GateInput {
     }
 }
 
-pub(super) struct ChangedPaths {
-    pub(super) changed: BTreeSet<String>,
-    replaced:           BTreeSet<String>,
+struct ChangedPaths {
+    changed:  BTreeSet<String>,
+    replaced: BTreeSet<String>,
 }
 
 impl ChangedPaths {
-    pub(super) fn read(repo: &Path) -> Result<Self, RequestError> {
+    fn read(repo: &Path) -> Result<Self, RequestError> {
         let output = finding_source::git(
             repo,
             "status",

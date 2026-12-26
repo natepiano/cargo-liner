@@ -23,12 +23,12 @@ const BUILD_PATHS: [&str; 3] = [".rs", MANIFEST, "Cargo.lock"];
 
 #[derive(Deserialize)]
 pub(super) struct VerifyInput {
-    pub(super) repo:     PathBuf,
-    pub(super) snapshot: String,
+    repo:     PathBuf,
+    snapshot: String,
     /// Item 1691 supplies the assigned crate and the ticket history.
     #[serde(rename = "crate")]
-    krate:               String,
-    changed:             Changes,
+    krate:    String,
+    changed:  Changes,
 }
 
 #[derive(Deserialize)]
@@ -83,11 +83,11 @@ impl Changes {
 
 #[derive(Serialize)]
 pub(super) struct VerifyPlan {
-    pub(super) tree:  String,
-    pub(super) steps: Vec<VerifyStep>,
+    tree:  String,
+    steps: Vec<VerifyStep>,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Stage {
     Check,
@@ -95,8 +95,8 @@ enum Stage {
     Test,
 }
 
-#[derive(Deserialize, PartialEq, Eq, Serialize)]
-pub(super) struct VerifyStep {
+#[derive(Serialize)]
+struct VerifyStep {
     stage:   Stage,
     /// An empty package name selects workspace verification.
     package: String,
