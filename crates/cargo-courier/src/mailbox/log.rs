@@ -212,7 +212,7 @@ impl From<&Result<Delivered, DeliveryError>> for LogOutcome {
             Ok(Delivered::Submitted) => Self::Submitted,
             Ok(Delivered::Later(_)) => Self::Later,
             Ok(Delivered::Postponed) => Self::Postponed,
-            Ok(Delivered::Rejected) => Self::Rejected,
+            Ok(Delivered::Rejected(_)) => Self::Rejected,
             Ok(Delivered::Lost) => Self::NoMessage,
             Ok(Delivered::Uncertain) => Self::Uncertain,
             Ok(Delivered::RouteRefused(_)) => Self::RouteRefused,

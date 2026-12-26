@@ -7,6 +7,7 @@ use crate::identity::Priority;
 use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::lock::MailboxLock;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::ClaimWork;
@@ -162,7 +163,8 @@ impl Agenda<'_> {
     const fn cleanup_time(&self) -> Option<Timestamp> { self.books.schedule.cleanup_due() }
 
     fn can_go(&self, priority: Priority) -> bool {
-        priority == Priority::Urgent || self.hold == Hold::Active
+        self.books.schedule.writer_state() == WriterState::Taking
+            && (priority == Priority::Urgent || self.hold == Hold::Active)
     }
 
     /// The time of the mail that no delivery has.

@@ -16,10 +16,21 @@ use crate::mailbox::claim::NextAttempt;
 use crate::mailbox::claim::RejectedClaim;
 use crate::mailbox::claim::StoredClaim;
 use crate::mailbox::schedule::DeliveryCondition;
+use crate::mailbox::schedule::ScheduleHead;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::Terms;
 use crate::message::Timestamp;
 use crate::wake::timer::Timers;
+
+/// Check before the timer search and again under the lock before the restart.
+pub(super) fn require_taking(mailbox: &Mailbox, budget: &mut Budget) -> Result<(), ReviewError> {
+    let head = ScheduleHead::read(&mailbox.folder, budget)?;
+    if WriterState::of(head.writer_generation) == WriterState::Stopped {
+        return Err(Refusal::Stopped.into());
+    }
+    Ok(())
+}
 
 /// Gives the messages of `delivery`, which was rejected after its last attempt, to a new delivery
 /// with a first attempt, and gives these messages. The next pass makes the new delivery. Their
@@ -34,6 +45,7 @@ pub(super) fn restart(
 ) -> Result<Vec<MessageId>, ReviewError> {
     let (messages, wake) = {
         let lock = mailbox.lock(budget)?;
+        require_taking(mailbox, budget)?;
         let facts = failed_facts(delivery, super::read_claim(mailbox, delivery, budget)?)?;
         let terms = Terms {
             settings,

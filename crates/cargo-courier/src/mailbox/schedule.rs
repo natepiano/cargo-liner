@@ -343,6 +343,8 @@ pub(crate) enum ScheduleError {
     },
     #[error("the schedule has the last version, and no version comes after it")]
     LastVersion,
+    #[error("the mailbox has the last writer generation")]
+    LastGeneration,
     #[error(transparent)]
     Durable(#[from] DurableError),
 }
@@ -385,6 +387,23 @@ pub(super) struct ScheduleHead {
     pub(super) receipt_pages:     NonZeroU64,
 }
 
+/// Whether the mailbox takes mail. The writer generation shows it: an odd number takes mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterState {
+    Taking,
+    Stopped,
+}
+
+impl WriterState {
+    pub(super) const fn of(generation: u64) -> Self {
+        if generation % 2 == 1 {
+            Self::Taking
+        } else {
+            Self::Stopped
+        }
+    }
+}
+
 /// Whether mail of one priority waits for a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Waiting {
@@ -422,6 +441,18 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    pub(crate) const fn writer_state(&self) -> WriterState {
+        WriterState::of(self.writer_generation)
+    }
+
+    pub(super) fn change_writer_state(&mut self) -> Result<(), ScheduleError> {
+        self.writer_generation = self
+            .writer_generation
+            .checked_add(1)
+            .ok_or(ScheduleError::LastGeneration)?;
+        Ok(())
+    }
+
     /// The schedule of a mailbox with no mail, an index of version `index_version` and
     /// `receipt_pages` pages in each group of receipts.
     pub(super) fn first(index_version: u64, receipt_pages: NonZeroU64) -> Self {
@@ -602,6 +633,9 @@ impl Schedule {
     }
 
     fn waits(&self, index: &Index, priority: Priority) -> Waiting {
+        if self.writer_state() == WriterState::Stopped {
+            return Waiting::Nothing;
+        }
         let reserved = || {
             self.open_reservations()
                 .any(|held| held.priority == priority)

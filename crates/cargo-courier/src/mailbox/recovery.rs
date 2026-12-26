@@ -15,6 +15,7 @@ use super::damaged;
 use super::damaged::ItemPlace;
 use super::index::EntryState;
 use super::index::Index;
+use super::lock::MailboxLock;
 use super::log;
 use super::log::LogCommand;
 use super::log::LogEvent;
@@ -81,6 +82,17 @@ pub(crate) fn recover(
     budget: &mut Budget,
 ) -> Result<RecoveryStep, MailboxError> {
     let lock = mailbox.lock(budget)?;
+    recover_locked(mailbox, &lock, terms, limit, budget)
+}
+
+/// A move must keep the lock from recovery through the change of generation.
+pub(super) fn recover_locked(
+    mailbox: &Mailbox,
+    lock: &MailboxLock,
+    terms: Terms<'_>,
+    limit: usize,
+    budget: &mut Budget,
+) -> Result<RecoveryStep, MailboxError> {
     let schedule = Schedule::read(&mailbox.folder, budget)?;
     let index = Index::read(&mailbox.folder, budget).map_err(MailboxError::Index)?;
     if index.version < schedule.index_version {
@@ -92,7 +104,7 @@ pub(crate) fn recover(
     }
     let index_is_newer = index.version > schedule.index_version;
     let before = schedule.clone();
-    let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
+    let mut books = Books::new(mailbox, lock, terms, (schedule, index));
     if index_is_newer {
         books.adopt_index(budget.deadline)?;
     }
@@ -256,12 +268,17 @@ impl Books<'_> {
         repairs: &mut Repairs,
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
+        // A damaged message can have a new rejection while the index still names its prepared
+        // claim. Settle the rejection first. Otherwise undo makes the message look ready for retry.
+        let mut prepared = Vec::new();
         for delivery in claim::list(&self.mailbox.folder)? {
             let content = StoredClaim::read_content(self.mailbox, delivery, budget.deadline)?;
             if self.claim_change(delivery, &content, budget)? == ClaimChange::Finished {
                 continue;
             }
-            if repairs.next() == RecoveryStep::More {
+            let prepared_claim = matches!(&content, ClaimContent::Readable(claim)
+                if matches!(claim.as_ref(), StoredClaim::Prepared(_)));
+            if !prepared_claim && repairs.next() == RecoveryStep::More {
                 return Ok(RecoveryStep::More);
             }
             match content {
@@ -271,7 +288,12 @@ impl Books<'_> {
                     let messages = claim.facts().messages.len();
                     let pages = &mut receipts::claim_budget(messages, budget.deadline);
                     match *claim {
-                        StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                        StoredClaim::Prepared(claim) => {
+                            // One extra claim tells the caller that another pass must continue.
+                            if prepared.len() <= repairs.limit {
+                                prepared.push(claim);
+                            }
+                        },
                         StoredClaim::Rejected(claim) if self.was_released(&claim) => {
                             self.end_released(&claim.facts);
                         },
@@ -285,6 +307,12 @@ impl Books<'_> {
                     }
                 },
             }
+        }
+        for claim in prepared {
+            if repairs.next() == RecoveryStep::More {
+                return Ok(RecoveryStep::More);
+            }
+            self.undo(claim, self.terms.now)?;
         }
         Ok(RecoveryStep::Clean)
     }
@@ -327,10 +355,13 @@ impl Books<'_> {
         })
     }
 
-    /// Whether a restart gave the messages of `claim` back. A stop can leave the claim without its
-    /// messages in another way: `Books::set_aside` stores a claim before the index names it. The
-    /// messages then have the claim before it, and this claim has no notice. No later claim can
-    /// have them, because each pass does this recovery before it makes a delivery.
+    /// Whether a restart gave the messages of `claim` back, or a move took them out of the mailbox.
+    /// The index has the messages of a claim with a next attempt until one of these changes.
+    ///
+    /// A stop can leave a claim with no next attempt without its messages in another way:
+    /// `Books::set_aside` stores a claim before the index names it. The messages then have the
+    /// claim before it, and this claim has no notice. No later claim can have them, because each
+    /// pass does this recovery before it makes a delivery.
     fn was_released(&self, claim: &RejectedClaim) -> bool {
         let RejectedClaim {
             facts: ClaimFacts {
@@ -340,11 +371,11 @@ impl Books<'_> {
             ..
         } = claim;
         let delivery = *delivery;
-        *next_attempt == NextAttempt::Never
-            && self.index.claimed(delivery).next().is_none()
-            && (self
-                .schedule
-                .has_notice(DeliveryCondition::Failed { delivery })
+        self.index.claimed(delivery).next().is_none()
+            && (*next_attempt != NextAttempt::Never
+                || self
+                    .schedule
+                    .has_notice(DeliveryCondition::Failed { delivery })
                 || messages
                     .iter()
                     .filter_map(|id| self.index.find(*id))

@@ -3,6 +3,9 @@
 ## Unreleased
 
 - Show the current result after `review --action retry` in `status` and repeated `send --id` commands.
+- Refuse `review --action retry` while the mailbox is stopped.
+- After a rejection, `send` reports a saved message. The mailbox tries again or waits for the owner to decide with `review`.
+- Refuse a message ID in `moved/` for direct mail too.
 - Add the command table, the result lines and the settings reader.
 - Add the options of `send`, the rule for urgent mail and the text that a recipient reads.
 - Show the time of a message in the time zone of `user_zone.conf`.
@@ -145,3 +148,4 @@
 - Send one alert to the owner when a direct message fails because the account of a Codex conversation is not known, or because the proof of its route needs too many reads.
 - Add `review`, which shows the mail of one mailbox that needs its owner. With `--evidence` it ends a delivery that a record of the recipient proves. With `--action retry` it gives the messages of a failed delivery to a new one.
 - Permit messages of a `rejected` claim with no `retry_at` to go again after `review --action retry`. Before, they never went again.
+- Add `move stop` and `move start` to transfer one mailbox and keep its waiting messages.

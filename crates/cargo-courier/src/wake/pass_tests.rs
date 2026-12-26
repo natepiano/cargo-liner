@@ -63,6 +63,7 @@ use crate::message::QuietPeriod;
 use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::routing::MailService;
 use crate::routing::RoutingError;
 use crate::send::constants::DIRECT_FAILURES_FOLDER;
 use crate::send::constants::MACHINE_FAILURES_FOLDER;
@@ -88,14 +89,14 @@ const HOLD_FILE: &str = "hold";
 const FEW_BYTES: u64 = 65_536;
 
 /// The state folder and the service manager of some mailboxes.
-pub(super) struct Machine {
-    pub(super) fixture:  Fixture,
-    pub(super) programs: TempDir,
+pub(crate) struct Machine {
+    pub(crate) fixture:  Fixture,
+    pub(crate) programs: TempDir,
     pub(super) timers:   Timers,
 }
 
 impl Machine {
-    pub(super) fn new() -> Self { Self::with_systemd_run(STARTS) }
+    pub(crate) fn new() -> Self { Self::with_systemd_run(STARTS) }
 
     /// A machine whose `systemd-run` ends with the lines `end`.
     fn with_systemd_run(end: &str) -> Self {
@@ -111,7 +112,7 @@ impl Machine {
 
     fn second_mailbox(&self) -> Scene { Scene::open_mailbox(self.fixture.root(), SECOND_MAILBOX) }
 
-    pub(super) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
+    pub(crate) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
         self.pass_on(scene, PassRoute::On(transport), now).unwrap();
     }
 
@@ -189,10 +190,11 @@ impl Machine {
 pub(super) fn owner() -> Receiver {
     let staff_id = StaffId::try_from(OWNER).unwrap();
     Receiver {
-        address: Address::Staff(staff_id.clone()),
-        bound:   BoundRecipient::Staff { staff_id },
-        quiet:   QuietPeriod::None,
-        hold:    Hold::Active,
+        address:      Address::Staff(staff_id.clone()),
+        mail_service: MailService::Courier,
+        bound:        BoundRecipient::Staff { staff_id },
+        quiet:        QuietPeriod::None,
+        hold:         Hold::Active,
     }
 }
 
@@ -215,7 +217,7 @@ pub(super) fn messages(machine: &Machine, name: &str) -> Vec<StoredMessage> {
 }
 
 /// The text of each alert in the mailbox of the owner.
-pub(super) fn alerts(machine: &Machine) -> Vec<String> {
+pub(crate) fn alerts(machine: &Machine) -> Vec<String> {
     messages(machine, &format!("{STAFF_MAILBOX_PREFIX}{OWNER}"))
         .into_iter()
         .map(|message| message.body)

@@ -18,6 +18,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use self::list::Review;
+#[cfg(test)]
+pub(super) use self::tests::restart_another;
+#[cfg(test)]
+pub(super) use self::tests::restarted;
 use super::Mailbox;
 use super::MailboxError;
 use super::arming;
@@ -94,6 +98,8 @@ enum ReviewError {
 /// Why a review cannot do what its owner asks for. It changed no file.
 #[derive(Debug, thiserror::Error)]
 enum Refusal {
+    #[error("the mailbox is stopped")]
+    Stopped,
     #[error("mailbox {0} does not exist")]
     NoMailbox(MailboxId),
     #[error("the mailbox has no delivery {0}")]
@@ -225,6 +231,7 @@ fn answer(
             format!("closed {delivery}: {}", MessageList(&messages))
         },
         ReviewRequest::Retry { delivery } => {
+            restart::require_taking(mailbox, budget)?;
             let timers = Timers::from_path(settings.machines.timer_place())?;
             let now = Timestamp::now();
             let messages = restart::restart(mailbox, *delivery, now, &timers, settings, budget)?;

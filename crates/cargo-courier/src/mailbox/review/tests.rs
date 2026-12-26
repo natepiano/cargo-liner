@@ -23,6 +23,7 @@ use crate::mailbox::constants::INDEX_FILE;
 use crate::mailbox::constants::MESSAGE_LIMITS;
 use crate::mailbox::constants::PENDING_FOLDER;
 use crate::mailbox::delivery::Delivered;
+use crate::mailbox::delivery::Retry;
 use crate::mailbox::delivery_tests;
 use crate::mailbox::delivery_tests::REFUSED;
 use crate::mailbox::delivery_tests::Scene;
@@ -33,6 +34,7 @@ use crate::mailbox::fixture::Fixture;
 use crate::mailbox::fixture::FlushMode;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::index::EntryState;
+use crate::mailbox::index::Index;
 use crate::mailbox::receipts;
 use crate::mailbox::receipts::ReceiptResult;
 use crate::mailbox::recovery::RecoveryStep;
@@ -41,6 +43,7 @@ use crate::mailbox::result;
 use crate::mailbox::result::ResultQuery;
 use crate::mailbox::result::StoredResult;
 use crate::mailbox::schedule::DeliveryCondition;
+use crate::mailbox::transfer_tests;
 use crate::message::Protection;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
@@ -72,7 +75,10 @@ fn refuse(scene: &Scene, message: &StoredMessage, now: Timestamp) {
     let transport = ScriptedTransport::with(&[REFUSED], &[]);
     let selection = delivery_tests::select(&[message]);
     let delivered = scene.deliver(&transport, &selection, now).unwrap();
-    assert!(matches!(delivered, Delivered::Rejected), "{delivered:?}");
+    assert!(
+        matches!(delivered, Delivered::Rejected(Retry::OwnerReview)),
+        "{delivered:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::Never);
 }
 
@@ -106,6 +112,28 @@ fn restart(
         &scene.settings,
         &mut fixture::budget(),
     )
+}
+
+/// Give a second failed message to a new delivery in the same mailbox.
+pub(in crate::mailbox) fn restart_another(scene: &Scene, message: &StoredMessage, timers: &Timers) {
+    scene.add(message, delivery_tests::arrival());
+    refuse(scene, message, delivery_tests::due());
+    assert_eq!(scene.state().0.counts.receipts.entries, 1);
+    assert_eq!(
+        restart(scene, scene.delivery(), timers).unwrap(),
+        [message.id]
+    );
+    assert_eq!(scene.state().0.counts.receipts.entries, 0);
+    assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Failed));
+}
+
+/// A message that the owner gave to a new delivery after the last attempt failed.
+pub(in crate::mailbox) fn restarted(fixture: &Fixture) -> (Scene, StoredMessage) {
+    let (scene, message) = failed(fixture);
+    let (timers, _programs) = fixture::scripted(STARTS);
+    restart(&scene, scene.delivery(), &timers).unwrap();
+    assert_waits_again(&scene, &message);
+    (scene, message)
 }
 
 /// Checks that `message` waits as if no delivery had it before.
@@ -262,6 +290,18 @@ fn a_delivery_with_more_attempts_is_not_restarted() {
     );
     assert_eq!(scene.state(), before);
     assert_eq!(fixture::calls(programs.path()).len(), 0);
+
+    let fixture = Fixture::new();
+    let (scene, _) = failed(&fixture);
+    transfer_tests::list(&scene);
+    let before = (scene.state(), scene.claims());
+    let result = restart(&scene, scene.delivery(), &timers);
+    assert!(
+        matches!(result, Err(ReviewError::Refused(Refusal::Stopped))),
+        "{result:?}"
+    );
+    assert_eq!((scene.state(), scene.claims()), before);
+    assert_eq!(fixture::calls(programs.path()).len(), 0);
 }
 
 /// Runs `work` on the mailbox of `fixture` and gives the copies that a stop at each flush leaves.
@@ -295,8 +335,17 @@ fn a_stop_at_each_point_of_a_restart_keeps_the_message_in_one_place() {
     });
 
     let mut released = 0;
+    let mut recovered_release = false;
     for flush in 1..=flushes {
+        let snapshot = Scene::open(&copies.path().join(flush.to_string()));
+        let index = Index::read(&snapshot.mailbox.folder, &mut fixture::budget()).unwrap();
+        let interrupted =
+            index.entries[0].state == EntryState::Pending && !snapshot.claims().is_empty();
         let copy = repaired(&copies, flush);
+        if interrupted {
+            recovered_release = true;
+            assert!(copy.claims().is_empty(), "flush {flush}");
+        }
         if copy.claims().is_empty() {
             released += 1;
             assert_waits_again(&copy, &message);
@@ -310,6 +359,7 @@ fn a_stop_at_each_point_of_a_restart_keeps_the_message_in_one_place() {
         }
         deliver(&copy, &message);
     }
+    assert!(recovered_release);
     assert!(released > 0);
     assert!(released < flushes);
 }
@@ -384,19 +434,24 @@ fn close(
 
 #[test]
 fn the_record_of_the_input_ends_the_delivery() {
-    let fixture = Fixture::new();
-    let (scene, messages, text) = unproved(&fixture, &format!("session:{CONVERSATION}"));
-    let delivery = scene.delivery();
-    let evidence = format!("{}\n", record(CONVERSATION, &text));
-    assert_eq!(close(&scene, delivery, &evidence).unwrap(), messages);
-    scene.assert_delivered(&messages);
-    assert!(scene.state().0.deadlines.cleanup.is_some());
+    for stopped in [false, true] {
+        let fixture = Fixture::new();
+        let (scene, messages, text) = unproved(&fixture, &format!("session:{CONVERSATION}"));
+        if stopped {
+            transfer_tests::list(&scene);
+        }
+        let delivery = scene.delivery();
+        let evidence = format!("{}\n", record(CONVERSATION, &text));
+        assert_eq!(close(&scene, delivery, &evidence).unwrap(), messages);
+        scene.assert_delivered(&messages);
+        assert!(scene.state().0.deadlines.cleanup.is_some());
 
-    let again = close(&scene, delivery, &evidence);
-    assert!(
-        matches!(again, Err(ReviewError::Refused(Refusal::NoDelivery(_)))),
-        "{again:?}"
-    );
+        let again = close(&scene, delivery, &evidence);
+        assert!(
+            matches!(again, Err(ReviewError::Refused(Refusal::NoDelivery(_)))),
+            "{again:?}"
+        );
+    }
 }
 
 #[test]

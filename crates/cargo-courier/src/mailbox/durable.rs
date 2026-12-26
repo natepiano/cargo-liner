@@ -101,6 +101,36 @@ pub(super) fn publish(
     rename(temporary, &target)
 }
 
+/// Gives each file `(from, to)` of the locked folder the second name `to`, with one flush. The
+/// names `to` are in one folder, which must exist. A name that already belongs to the same file is
+/// correct.
+pub(super) fn link(lock: &MailboxLock, names: &[(PathBuf, PathBuf)]) -> Result<(), DurableError> {
+    let folder = lock.folder();
+    for (from, to) in names {
+        require_parent(folder, from)?;
+        require_parent(folder, to)?;
+        match fs::hard_link(from, to) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                if !is_same_file(from, to)? {
+                    return Err(DurableError::Exists(to.clone()));
+                }
+            },
+            linked => linked.map_err(DurableError::at(to))?,
+        }
+    }
+    // An earlier process can have stopped before its flush, so the names that exist need it also.
+    names.first().map_or(Ok(()), |(_, to)| flush_parent(to))
+}
+
+fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
+    let place = |path: &Path| {
+        fs::symlink_metadata(path)
+            .map(|metadata| (metadata.dev(), metadata.ino()))
+            .map_err(DurableError::at(path))
+    };
+    Ok(place(first)? == place(second)?)
+}
+
 /// Removes files of one folder in the locked folder with one flush, and gives the size of their
 /// disk blocks. A file that is already gone is no error. A folder in the place of a file stays, and
 /// frees nothing.

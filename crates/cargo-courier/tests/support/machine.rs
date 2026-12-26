@@ -38,8 +38,10 @@ esac; done
 exit 0;; esac
 ";
 
-/// The staff record that both machines have. Two members have the name twin, and courier delivers
-/// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
+/// Both machines use this staff record. Only planner, courier and reader have the
+/// new mailbox, because notices go to them.
+/// Two members have the name twin. Courier delivers Claude mail.
+/// Only builder, planner and sleeper have a quiet period. Sleeper is paused.
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder",
       "current_session": "00000000-0000-4000-8000-000000000001", "home": "/home/a/.claude",
@@ -51,16 +53,19 @@ const RECORD: &str = r#"{ "schema": 2, "rows": [
       "current_session": "00000000-0000-4000-8000-000000000003", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000004", "kind": "producer", "name": "planner",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000004", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000005", "kind": "worker", "name": "helper",
       "current_session": "00000000-0000-4000-8000-000000000005", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000006", "kind": "session", "name": "courier",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000006", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": ["claude-delivery"],
       "delivery_generation": 1 },
     { "id": "s00000000007", "kind": "session", "name": "reader",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000007", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000008", "kind": "unit", "name": "sleeper",

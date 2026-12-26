@@ -33,6 +33,7 @@ use crate::mailbox::notices::NoticeFacts;
 use crate::mailbox::notices::NoticedMail;
 use crate::mailbox::notices::OpenNotice;
 use crate::mailbox::schedule::DeliveryNoticeState;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::Terms;
 use crate::message::ReplyAddress;
@@ -70,7 +71,15 @@ pub(super) enum NoticeProgress {
 enum Told {
     Yes,
     /// No notice can reach the sender, for this reason.
-    No(String),
+    No(MissedReason),
+}
+
+#[derive(Debug, thiserror::Error)]
+enum MissedReason {
+    #[error("the sender uses the old mailbox")]
+    OldMailbox,
+    #[error("{0}")]
+    Unreachable(String),
 }
 
 /// What one due notice did.
@@ -180,7 +189,9 @@ impl MailboxNotices<'_> {
                 .into_iter()
                 .map(DueNotice::Condition)
                 .collect();
-            if self.delay_notices == DelayNotices::Sent {
+            if books.schedule.writer_state() == WriterState::Taking
+                && self.delay_notices == DelayNotices::Sent
+            {
                 let delayed_mail = books.delayed_mail(&books.claim_times(budget.deadline)?);
                 due.extend(delayed_mail.into_iter().map(DueNotice::Delay));
             }
@@ -305,7 +316,7 @@ impl MailboxNotices<'_> {
         for (route, _) in senders(slice::from_ref(mail), &mut missed) {
             let id = self.notice_id(notice.submitted_at, &name);
             if let Told::No(reason) = self.tell(route, (id, Priority::Urgent), text.clone())? {
-                missed.push(missed_line(mail, &reason));
+                missed.push(missed_line(mail, &reason.to_string()));
             }
         }
         let Some(line) = missed.first() else {
@@ -343,7 +354,9 @@ impl MailboxNotices<'_> {
                 Ok(Told::Yes) => told.extend(ids),
                 Ok(Told::No(reason)) => {
                     not_reached.extend(ids);
-                    let line = mail.first().map(|mail| missed_line(mail, &reason));
+                    let line = mail
+                        .first()
+                        .map(|mail| missed_line(mail, &reason.to_string()));
                     if alert_is_open {
                         missed.extend(line);
                     } else if let Some(line) = line {
@@ -399,12 +412,20 @@ impl MailboxNotices<'_> {
         let mut missed = Vec::new();
         for (route, _) in senders(&mail, &mut missed) {
             let id = self.notice_id(*since, &format!("delayed {}", route.address));
+            if !self.delay_is_due(delayed_mail)? {
+                return Ok(NoticeEnd::Done);
+            }
             match self.tell(route, (id, Priority::Routine), text.clone())? {
                 Told::Yes => {
                     missed.clear();
                     break;
                 },
-                Told::No(reason) => missed.push(missed_line(first, &reason)),
+                Told::No(reason @ MissedReason::OldMailbox) => {
+                    cli::print_error(missed_line(first, &reason.to_string()));
+                    missed.clear();
+                    break;
+                },
+                Told::No(reason) => missed.push(missed_line(first, &reason.to_string())),
             }
         }
         if let Some(line) = missed.into_iter().next() {
@@ -441,12 +462,23 @@ impl MailboxNotices<'_> {
             &mut text,
             &format!("See cargo-courier review --mailbox {}.", self.mailbox.id()),
         );
+        if !self.delay_is_due(delayed_mail)? {
+            return Ok(());
+        }
         self.alert(self.notice_id(*since, "delayed alert"), text)?;
         Ok(self.change(|books| {
             for sender in missed {
                 books.mark_sender_told(sender.message, *since);
             }
         })?)
+    }
+
+    /// A stop ends the delay even if the mailbox takes mail again before the notice.
+    fn delay_is_due(&self, selected: &DelayedMail) -> Result<bool, MailboxError> {
+        Ok(self.due()?.iter().any(|notice| {
+            matches!(notice, DueNotice::Delay(mail)
+                if mail.since == selected.since && mail.messages == selected.messages)
+        }))
     }
 
     /// Stores the notice `text` for the sender that `route` names. A sender on another machine gets
@@ -460,17 +492,19 @@ impl MailboxNotices<'_> {
         let settings = self.terms.settings;
         if settings.machines.this.as_ref() != Some(&route.machine) {
             let reason = format!("the sender is on the machine `{}`", route.machine);
-            return Ok(Told::No(reason));
+            return Ok(Told::No(MissedReason::Unreachable(reason)));
         }
         let budget = &mut pass::attempt_budget(settings);
         let receiver = match (self.find_sender)(&route.address, settings, budget) {
             Err(error) if error.outcome() == Outcome::Refused => {
-                return Ok(Told::No(error.to_string()));
+                return Ok(Told::No(MissedReason::Unreachable(error.to_string())));
             },
             receiver => receiver.map_err(NoticeError::Sender)?,
         };
-        self.notifier.store(receiver, notice, text, budget)?;
-        Ok(Told::Yes)
+        match self.notifier.store(receiver, notice, text, budget) {
+            Err(NoticeError::OldMailbox) => Ok(Told::No(MissedReason::OldMailbox)),
+            result => result.map(|()| Told::Yes),
+        }
     }
 
     /// The address that names the owner of the mailbox.
@@ -656,5 +690,157 @@ fn append_lines(text: &mut String, lines: &[String], rest: &str) {
 fn append_count(text: &mut String, count: usize, rest: &str) {
     if count > 0 {
         append_line(text, &format!("{count} more {rest}."));
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::slice;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::DelayNotices;
+    use super::DueNotice;
+    use super::MailboxNotices;
+    use super::NoticeEnd;
+    use super::NoticeError;
+    use super::Notifier;
+    use super::Told;
+    use crate::identity::MessageId;
+    use crate::identity::Priority;
+    use crate::mailbox::DELAY_MINUTES;
+    use crate::mailbox::delivery_tests;
+    use crate::mailbox::delivery_tests::due;
+    use crate::mailbox::settlement::Terms;
+    use crate::mailbox::transfer_tests;
+    use crate::message::Timestamp;
+    use crate::routing::MailService;
+    use crate::wake::notices_tests;
+    use crate::wake::notices_tests::OWNER;
+    use crate::wake::notices_tests::Office;
+    use crate::wake::notices_tests::SESSION;
+    use crate::wake::notices_tests::UNLISTED;
+    use crate::wake::pass_tests;
+
+    fn notices(office: &Office, now: Timestamp) -> MailboxNotices<'_> {
+        let settings = &office.scene.settings;
+        MailboxNotices {
+            mailbox:       &office.scene.mailbox,
+            terms:         Terms {
+                settings,
+                now,
+                quiet: Duration::ZERO,
+            },
+            delay_notices: DelayNotices::Sent,
+            notifier:      Notifier {
+                mailboxes: office.machine.fixture.root(),
+                timers: &office.machine.timers,
+                find_owner: &|_, _| Ok(pass_tests::owner()),
+                settings,
+                now,
+            },
+            find_sender:   &|address, _, _| notices_tests::find_sender(address),
+        }
+    }
+
+    fn delayed<'a>(office: &'a Office, sender: &str) -> MailboxNotices<'a> {
+        let message = office.message(sender, "text", delivery_tests::arrival());
+        office
+            .scene
+            .admit(&message, &office.machine.timers, delivery_tests::arrival());
+        office.change_schedule(|schedule| {
+            schedule["delay"] = json!({ "kind": "delayed", "since": due(), "cause": "busy" });
+        });
+        notices(office, due().plus(Duration::from_mins(DELAY_MINUTES)))
+    }
+
+    #[test]
+    fn an_old_mailbox_ends_the_delay_notice_without_an_owner_alert() {
+        let office = Office::new();
+        let mut notices = delayed(&office, SESSION);
+        notices.find_sender = &|address, _, _| {
+            let mut sender = notices_tests::find_sender(address)?;
+            sender.mail_service = MailService::Old;
+            Ok(sender)
+        };
+        assert!(matches!(
+            notices.due().unwrap().as_slice(),
+            [DueNotice::Delay(_)]
+        ));
+        notices.send().unwrap();
+        assert_eq!(office.counts(), [0, 0, 0]);
+        assert!(notices.due().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stop_after_selection_prevents_the_delay_notice_and_the_owner_alert() {
+        for sender in [SESSION, UNLISTED] {
+            let office = Office::new();
+            let notices = delayed(&office, sender);
+            let due = notices.due().unwrap();
+            assert!(matches!(due.as_slice(), [DueNotice::Delay(_)]));
+            let DueNotice::Delay(mail) = &due[0] else {
+                return;
+            };
+            if sender == SESSION {
+                transfer_tests::list(&office.scene);
+                assert!(matches!(notices.send_delay(mail).unwrap(), NoticeEnd::Done));
+            } else {
+                let end = notices.send_delay(mail).unwrap();
+                assert!(matches!(end, NoticeEnd::Missed(_)));
+                if let NoticeEnd::Missed(missed) = end {
+                    transfer_tests::list(&office.scene);
+                    notices
+                        .send_delay_alert(mail, slice::from_ref(&missed))
+                        .unwrap();
+                    assert_eq!(office.counts(), [0, 0, 0]);
+                    // Restore the writer state that start sets after the stop.
+                    office.change_schedule(|schedule| {
+                        let generation = schedule["writer_generation"].as_u64().unwrap();
+                        schedule["writer_generation"] = json!(generation + 1);
+                    });
+                    notices.send_delay_alert(mail, &[missed]).unwrap();
+                }
+            }
+            assert_eq!(office.counts(), [0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn notices_make_no_mailbox_for_a_sender_or_owner_with_the_old_service() {
+        let office = Office::new();
+        let now = due();
+        let mut notices = notices(&office, now);
+        notices.notifier.find_owner = &|_, _| {
+            let mut owner = pass_tests::owner();
+            owner.mail_service = MailService::Old;
+            Ok(owner)
+        };
+        notices.find_sender = &|address, _, _| {
+            let mut sender = notices_tests::find_sender(address)?;
+            sender.mail_service = MailService::Old;
+            Ok(sender)
+        };
+        let route = office.message(SESSION, "text", now).reply_route.unwrap();
+        let told = notices
+            .tell(
+                &route,
+                (MessageId::new(), Priority::Routine),
+                "notice".to_owned(),
+            )
+            .unwrap();
+        assert!(
+            matches!(told, Told::No(reason) if reason.to_string() == "the sender uses the old mailbox")
+        );
+        let alert = notices.alert(MessageId::new(), "alert".to_owned());
+        assert!(matches!(alert, Err(NoticeError::OldMailbox)));
+        for address in [SESSION, OWNER] {
+            assert!(!office.folder_of(address).exists());
+        }
     }
 }

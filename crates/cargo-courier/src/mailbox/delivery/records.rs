@@ -152,7 +152,7 @@ impl DeliveryContext<'_> {
             },
             Some(StoredClaim::Submitting(_)) => Delivered::Submitted,
             Some(StoredClaim::Uncertain(_)) => Delivered::Uncertain,
-            Some(StoredClaim::Rejected(_)) => Delivered::Rejected,
+            Some(StoredClaim::Rejected(claim)) => Delivered::Rejected(claim.next_attempt.into()),
             Some(StoredClaim::Prepared(claim)) => {
                 return Err(ClaimError::NotReady(claim.facts.delivery).into());
             },

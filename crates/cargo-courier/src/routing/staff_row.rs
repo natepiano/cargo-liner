@@ -31,10 +31,32 @@ struct MemberFolder {
     machine: Option<MachineName>,
 }
 
+/// An absent field leaves delivery with the old mailbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) enum StaffMailbox {
+    Courier,
+    #[default]
+    Old,
+}
+
+impl TryFrom<String> for StaffMailbox {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "cargo-courier" => Ok(Self::Courier),
+            _ => Err("mailbox must be cargo-courier"),
+        }
+    }
+}
+
 /// One staff member, with the fields of the staff record that the crate uses.
 #[derive(Debug, Deserialize)]
 pub(super) struct StaffRow {
     pub(super) id:              StaffId,
+    #[serde(default)]
+    pub(super) mailbox:         StaffMailbox,
     /// The staff record adds kinds, so each text is valid.
     pub(super) kind:            String,
     pub(super) name:            String,
@@ -186,7 +208,21 @@ mod tests {
     use serde_json::json;
 
     use super::RoutingError;
+    use super::StaffRow;
     use crate::routing::fixture;
+
+    #[test]
+    fn the_mailbox_field_refuses_an_object_and_an_unknown_service() {
+        for value in [
+            json!({"cargo-courier": null}),
+            json!("unknown"),
+            json!(null),
+        ] {
+            let mut row = fixture::row(&json!({}));
+            row["mailbox"] = value;
+            assert!(serde_json::from_value::<StaffRow>(row).is_err());
+        }
+    }
 
     #[test]
     fn only_a_row_with_a_folder_gives_the_home_of_the_account() {

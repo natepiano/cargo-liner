@@ -100,7 +100,7 @@ pub(super) const RESTART_LAST: &str = "--property=RestartMaxDelaySec=";
 pub(super) const RESTART_MODE: &str = "--property=RestartMode=direct";
 /// The number of steps from the first wait to the last one.
 pub(super) const RESTART_STEPS: &str = "--property=RestartSteps=";
-pub(super) const SERVICE_SUFFIX: &str = ".service";
+pub(crate) const SERVICE_SUFFIX: &str = ".service";
 /// The delay of a pass that is due.
 pub(super) const SHORTEST_DELAY: Duration = Duration::from_millis(1);
 pub(super) const SHOW_COMMAND: &str = "show";
@@ -113,7 +113,7 @@ pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 /// A timer can start one minute late without this property.
 pub(super) const TIMER_ACCURACY: &str = "--timer-property=AccuracySec=1ms";
-pub(super) const TIMER_SUFFIX: &str = ".timer";
+pub(crate) const TIMER_SUFFIX: &str = ".timer";
 /// The exit status of `systemctl stop` for a unit that does not exist.
 pub(super) const UNIT_ABSENT_STATUS: i32 = 5;
 /// The mark between the answers for two units.
