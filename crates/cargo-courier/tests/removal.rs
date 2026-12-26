@@ -31,7 +31,9 @@ mod temporary_machine;
 use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
@@ -40,6 +42,7 @@ use std::process::Output;
 use std::process::Stdio;
 
 use claude_peers::ClaudePeers;
+use claude_peers::SMALL_RECORD;
 use claude_peers::Scene;
 use machine::BUILDER;
 use machine::Machine;
@@ -64,6 +67,7 @@ const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 /// The start of the text of a checksum.
 const CHECKSUM_PREFIX: &str = "sha256:";
 const CLAUDE_ON: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
+const COURIER: &str = "staff-s00000000006";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 const INDEX: &str = "index.json";
 const LISTEN: [&str; 3] = ["listen", "--session", COURIER_SESSION];
@@ -158,6 +162,16 @@ fn assert_all_kept(planted: &[Planted]) -> io::Result<()> {
 fn run(sandbox: &Sandbox, words: &[&str]) -> io::Result<()> {
     let output = sandbox.run(sandbox.command(words), b"")?;
     assert!(output.status.success(), "{words:?}: {output:?}");
+    Ok(())
+}
+
+/// Runs a wake whose cleanup must keep the mailbox because of an unknown entry in `folder`.
+fn assert_cleanup_refused(sandbox: &Sandbox, folder: &Path, case: &str) -> io::Result<()> {
+    let output = sandbox.run(sandbox.command(&WAKE), b"")?;
+    assert!(!output.status.success(), "{case}: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("is no part of a mailbox"), "{stderr}");
+    assert!(stderr.contains(&folder.display().to_string()), "{stderr}");
     Ok(())
 }
 
@@ -556,11 +570,7 @@ fn an_empty_mailbox_with_a_hostile_entry_keeps_its_files() -> io::Result<()> {
             UNKNOWN.folder,
         ] {
             make_cleanup_due(&sandbox, &Value::Null)?;
-            let output = sandbox.run(sandbox.command(&WAKE), b"")?;
-            assert!(!output.status.success(), "{name}: {output:?}");
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(stderr.contains("is no part of a mailbox"), "{stderr}");
-            assert!(stderr.contains(&folder.display().to_string()), "{stderr}");
+            assert_cleanup_refused(&sandbox, &folder, name)?;
             for record in &records {
                 assert!(record.exists(), "{name}: {}", record.display());
             }
@@ -1069,15 +1079,16 @@ fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
 }
 
 /// Sends the urgent `text` to builder direct, with a transcript that gives no proof. It gives the
-/// record for the later checks.
-fn leave_direct_record(
+/// output of the command and the envelope that arrived.
+fn send_without_proof(
     sandbox: &Sandbox,
     peers: &ClaudePeers<'_>,
     text: &str,
-) -> io::Result<PathBuf> {
+) -> io::Result<(Output, String)> {
     // The transcript gets shorter during the delivery, so the first check ends the command.
     let transcript = peers.scene.transcript();
-    fs::write(&transcript, claude_peers::SMALL_RECORD)?;
+    fs::write(&transcript, SMALL_RECORD)?;
+    let mut envelope = String::new();
     let output = sandbox.watch(|| {
         let sender = sandbox
             .command(&urgent(text))
@@ -1085,11 +1096,39 @@ fn leave_direct_record(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        peers.deliver_next_with(|_| fs::write(&transcript, ""))?;
+        peers.deliver_next_with(|arrived| {
+            arrived.clone_into(&mut envelope);
+            fs::write(&transcript, "")
+        })?;
         sender.wait_with_output()
     })?;
     assert!(output.stdout.starts_with(b"PENDING"), "{output:?}");
+    Ok((output, envelope))
+}
+
+/// The record that a direct message left for its later checks.
+fn direct_record(sandbox: &Sandbox) -> io::Result<PathBuf> {
     claim_file(sandbox)?.ok_or_else(|| io::Error::other("no record"))
+}
+
+/// Sends `text` as `send_without_proof` does, and gives its record.
+fn leave_direct_record(
+    sandbox: &Sandbox,
+    peers: &ClaudePeers<'_>,
+    text: &str,
+) -> io::Result<PathBuf> {
+    send_without_proof(sandbox, peers, text)?;
+    direct_record(sandbox)
+}
+
+/// Runs the last check of the direct message in `record`, which must remove the record.
+fn run_last_check(sandbox: &Sandbox, record: &Path) -> io::Result<()> {
+    let mut checked = read_json(record)?;
+    checked["submitted_at"] = json!(PAST);
+    fs::write(record, checked.to_string())?;
+    run(sandbox, &WAKE)?;
+    assert_removed(record);
+    Ok(())
 }
 
 /// A machine whose direct mail can leave a record, and the owner of its alerts.
@@ -1110,13 +1149,50 @@ fn the_end_of_a_direct_record_removes_only_its_own_file() -> io::Result<()> {
     let planted = [sandbox.plant(&delivery, &UNKNOWN)?];
     let before = names(&delivery)?;
 
-    // The last check is due, and it gives a notice.
+    // The last check finds no proof and gives a notice.
     let record = leave_direct_record(&sandbox, &peers, "first")?;
-    let mut checked = read_json(&record)?;
-    checked["submitted_at"] = json!(PAST);
-    fs::write(&record, checked.to_string())?;
-    run(&sandbox, &WAKE)?;
-    assert_removed(&record);
+    run_last_check(&sandbox, &record)?;
+    assert_eq!(names(&delivery)?, before);
+    let notices = sandbox.machine.mailbox(COURIER).join("pending");
+    assert_eq!(names(&notices)?.len(), 1);
+
+    // The end of the record makes the cleanup due. The cleanup finds unknown entries, so it keeps
+    // the mailbox.
+    assert_cleanup_refused(&sandbox, &delivery, "direct record")?;
+    assert_eq!(names(&delivery)?, before);
+
+    // The last check finds the proof.
+    let (_, envelope) = send_without_proof(&sandbox, &peers, "second")?;
+    fs::write(peers.scene.transcript(), SMALL_RECORD)?;
+    peers.record(&envelope)?;
+    run_last_check(&sandbox, &direct_record(&sandbox)?)?;
+    assert_eq!(names(&delivery)?, before);
+    assert_eq!(names(&notices)?.len(), 1);
+
+    // The timer does not start. Its program writes the names of the records before it fails.
+    let log = sandbox.machine.log(SYSTEMD_RUN);
+    let script = format!(
+        "echo '{}'/*.json >> '{}'\nexit 1\n",
+        delivery.display(),
+        log.display()
+    );
+    sandbox.machine.add_recorder(SYSTEMD_RUN, &script)?;
+    send_without_proof(&sandbox, &peers, "third")?;
+    let calls = sandbox.machine.calls(SYSTEMD_RUN)?;
+    let records = calls.lines().last().unwrap_or_default();
+    // With no record the shell writes the `*` of the pattern.
+    assert!(records.contains(".json"), "{calls}");
+    assert!(!records.contains('*'), "{calls}");
+    assert_eq!(names(&delivery)?, before);
+
+    // The schedule cannot be stored after the record. Its folder permits no new name.
+    let folder = sandbox.machine.mailbox(BUILDER);
+    fs::set_permissions(&folder, Permissions::from_mode(0o500))?;
+    let sent = send_without_proof(&sandbox, &peers, "fourth");
+    fs::set_permissions(&folder, Permissions::from_mode(0o700))?;
+    let (output, _) = sent?;
+    let causes = String::from_utf8_lossy(&output.stderr);
+    assert!(causes.contains(SCHEDULE), "{causes}");
     assert_eq!(names(&delivery)?, before);
     assert_all_kept(&planted)
 }

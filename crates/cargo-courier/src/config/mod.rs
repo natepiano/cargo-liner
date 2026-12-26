@@ -72,7 +72,6 @@ use crate::transport::RouteState;
 use crate::zone::Zone;
 
 /// Every setting that a command reads. `Settings::load` never fails.
-#[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
     pub(crate) alert_duty:       String,
@@ -81,7 +80,7 @@ pub(crate) struct Settings {
     /// The bytes of the settings files and the zone file.
     pub(crate) bytes_read:       u64,
     pub(crate) clock_skew:       Duration,
-    codex_daemon:                CodexDaemonSettings,
+    pub(crate) codex_daemon:     CodexDaemonSettings,
     pub(crate) delivery:         DeliverySettings,
     pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
@@ -107,9 +106,9 @@ pub(crate) struct Capacity {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct CodexDaemonSettings {
-    queue_timeout:   Duration,
-    request_timeout: Duration,
+pub(crate) struct CodexDaemonSettings {
+    pub(crate) queue_timeout:   Duration,
+    pub(crate) request_timeout: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]

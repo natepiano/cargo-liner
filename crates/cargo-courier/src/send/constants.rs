@@ -17,9 +17,14 @@ pub(super) const SEND_COMMAND: &str = "send";
 /// The time between two tries to take a slot, and between two receipt checks.
 pub(super) const DIRECT_INTERVAL: Duration = Duration::from_secs(1);
 
+// end of the delivery
+/// The time after the time limit of a message in which `send` stores the result of its delivery.
+pub(super) const DELIVERY_SETTLEMENT_TIME: Duration = Duration::from_secs(3);
+
 // failure alerts
-/// The time in `AlertTime::Until` for all alerts of one `send` after its result line. The caller
-/// waits for the end of the command.
+/// The time in `AlertTime::Until` for all alerts of one `send` after its result line. The README
+/// has the sum of this time and `DELIVERY_SETTLEMENT_TIME`, because the caller waits for the end of
+/// the command.
 pub(super) const ALERT_TIME: Duration = Duration::from_millis(1_500);
 /// The folder in the state root with a mark for each recipient whose deliveries fail.
 pub(crate) const DIRECT_FAILURES_FOLDER: &str = "direct-failures";

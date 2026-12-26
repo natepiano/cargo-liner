@@ -23,9 +23,6 @@ pub(super) const CLOSE_BYTES: usize = 1_024;
 /// message, so the first receipt check usually finds a record. The slot of the delivery stays in
 /// use during this wait.
 pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(1);
-/// The bytes of one write. A socket takes a write of this size in one step, so an error of the
-/// first write proves that no byte left.
-pub(super) const WRITE_BYTES: usize = 4_096;
 
 // courier end
 /// The longest part of a wait between two checks of the Courier process.
@@ -119,7 +116,6 @@ pub(super) const SEND_TOOL: &str = "SendMessage";
 pub(super) const CONFLICT: &str = "HTTP/1.1 409 Conflict";
 pub(super) const CONTENT_LENGTH: &str = "Content-Length";
 pub(super) const GET_REQUEST: &str = "GET /request HTTP/1.1";
-pub(super) const HEAD_END: &[u8] = b"\r\n\r\n";
 /// The largest message that is read, with its head.
 pub(super) const MESSAGE_BYTES: usize = 65_536;
 pub(super) const MESSAGE_CHUNK_BYTES: usize = 4_096;

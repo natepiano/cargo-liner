@@ -24,6 +24,8 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
+/// The word of the first start of a program. The program then does nothing.
+const FIRST_START: &str = "--first-start";
 /// The answer of the fixture `systemctl` to a question about a unit. It knows each unit, but no
 /// repair wake.
 const KNOWS_EACH_WAKE: &str = "\
@@ -128,8 +130,16 @@ impl Machine {
 
     pub(super) fn add_program(&self, name: &str, script: &str) -> io::Result<()> {
         let path = self.programs().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}"))?;
-        fs::set_permissions(path, PermissionsExt::from_mode(0o700))
+        let script = format!("#!/bin/sh\nif [ \"$1\" = {FIRST_START} ]; then exit; fi\n{script}");
+        fs::write(&path, script)?;
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o700))?;
+        if cfg!(target_os = "macos") {
+            // macOS checks a new program at its first start. With many tests, the check can take
+            // longer than the time that a command gives the program.
+            let status = Command::new(path).arg(FIRST_START).status()?;
+            assert!(status.success(), "{status}");
+        }
+        Ok(())
     }
 
     /// The folder with each file of the machine.

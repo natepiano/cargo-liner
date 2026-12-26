@@ -32,7 +32,7 @@ The index (`src/routing/staff_index/`) is a header and blocks of JSON lines. A l
 2. `submit` writes the exact text one time. It calls `before_write` immediately before the first byte.
 3. `check` reads the transcript after the saved position and looks for the text.
 
-`SubmitResult` separates what is known after a submission. `Rejected` proves that the recipient got no byte. `Later` means that nothing went out, and it has the time of the next try. `Uncertain` means that a write is possible.
+`SubmitResult` separates what is known after a submission. `Rejected` proves that the recipient got no byte. `Submitted` proves that the input queue of the recipient has the text, and only the Codex route gives it. `Later` means that nothing went out, and it has the time of the next try. `Uncertain` means that a write is possible.
 
 `check` gets an `ExpectedText`, which is a checksum and a length. So a stored record can wait for its proof and hold no part of the text.
 

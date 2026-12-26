@@ -1,5 +1,8 @@
 //! The recipient of an address.
 
+use std::path::Path;
+use std::path::PathBuf;
+
 use serde::Serialize;
 
 use super::command;
@@ -186,6 +189,19 @@ pub(crate) fn current_member(
     let rows = staff_index::lookup(&staff, &IndexKey::from(native_id), budget)?;
     let member = StaffRow::member(native_id, rows)?;
     Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
+}
+
+/// The configuration folder of the account of a staff member.
+pub(crate) fn account_home(
+    staff_id: &StaffId,
+    staff: &Path,
+    budget: &mut Budget,
+) -> Result<PathBuf, RoutingError> {
+    let address = Address::Staff(staff_id.clone());
+    let rows = staff_index::lookup(staff, &IndexKey::from(&address), budget)?;
+    StaffRow::only(&address.to_string(), rows)?
+        .ok_or_else(|| RoutingError::Unknown(address.to_string()))?
+        .account_home()
 }
 
 /// Finds the holder of the duty `name` on this machine as the recipient of a message. It compares

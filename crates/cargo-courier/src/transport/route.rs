@@ -1,5 +1,7 @@
 //! The route to a conversation, and the one place that selects it.
 
+use std::path::Path;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -21,6 +23,9 @@ use crate::identity::NativeId;
 use crate::identity::StaffId;
 use crate::message::BoundRecipient;
 use crate::process::ProcessIdentity;
+use crate::routing;
+use crate::routing::Duty;
+use crate::routing::DutyHolder;
 
 /// The size of the session records in the largest search of a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +134,8 @@ impl ProvenRoute {
     }
 
     /// The process that had the conversation at the proof of the route, when the route names it.
+    /// The queue of a Codex conversation stays after the end of each process, so its route names
+    /// none.
     pub(crate) const fn process(&self) -> Option<&ProcessIdentity> {
         match self {
             Self::Claude(route) => Some(route.process()),
@@ -162,8 +169,24 @@ pub(crate) fn for_family(
     }
     Ok(match family {
         Family::Claude => Box::new(ClaudeTransport::new(settings)?),
-        Family::Codex => Box::new(CodexTransport),
+        Family::Codex => Box::new(CodexTransport::new(settings)?),
     })
+}
+
+/// The holder of `duty`, when it is on this machine.
+pub(super) fn local_holder(
+    duty: Duty,
+    staff: &Path,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<DutyHolder, RouteError> {
+    let holder = routing::duty_holder(duty, staff, settings, budget)?;
+    let this = settings.machines.this.as_ref();
+    if *this.ok_or(RouteError::ThisMachine)? == holder.machine {
+        Ok(holder)
+    } else {
+        Err(RouteError::NoCourier)
+    }
 }
 
 #[cfg(test)]
@@ -172,34 +195,19 @@ pub(crate) fn for_family(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::time::Duration;
-
+    use serde_json::json;
     use tempfile::TempDir;
 
-    use super::CodexRoute;
-    use super::CodexTransport;
     use super::ConversationOwner;
     use super::Destination;
-    use super::PreWrite;
     use super::ProvenRoute;
-    use super::ReceiptCheck;
     use super::RouteError;
     use super::RouteState;
-    use super::Submission;
-    use super::SubmitResult;
-    use super::Transport;
     use super::for_family;
-    use crate::budget::Budget;
-    use crate::budget::Deadline;
-    use crate::budget::ReadAllowance;
     use crate::config::Settings;
-    use crate::identity::Checksum;
-    use crate::identity::DeliveryId;
     use crate::identity::Family;
     use crate::identity::NativeId;
     use crate::identity::StaffId;
-    use crate::transport::submission::RejectionReason;
-    use crate::transport::submission::StopReason;
 
     #[test]
     fn a_route_is_off_by_default() {
@@ -219,38 +227,6 @@ mod tests {
     }
 
     #[test]
-    fn the_codex_route_is_not_built() {
-        let native_id = NativeId::try_from("codex:a").unwrap();
-        let mut budget = Budget {
-            reads:    ReadAllowance::new(1),
-            deadline: Deadline::after(Duration::from_secs(1)),
-        };
-        let submission = Submission {
-            delivery: DeliveryId::new(),
-            text:     "text".to_owned(),
-            checksum: Checksum::try_from(format!("sha256:{}", "0".repeat(64)).as_str()).unwrap(),
-        };
-        let destination = Destination {
-            native_id: native_id.clone(),
-            owner:     ConversationOwner::Unlisted,
-        };
-        assert!(matches!(
-            CodexTransport.prove(&destination, &mut budget),
-            Err(RouteError::NotBuilt)
-        ));
-        let mut route = ProvenRoute::Codex(CodexRoute { native_id });
-        assert!(matches!(
-            CodexTransport.submit(&route, &submission, &|_| PreWrite::Proceed, &mut budget),
-            SubmitResult::Rejected(RejectionReason::NotBuilt)
-        ));
-        let expected = route.expected_text(&submission.text);
-        assert_eq!(
-            CodexTransport.check(&mut route, &expected, &mut budget),
-            ReceiptCheck::Stopped(StopReason::NotBuilt)
-        );
-    }
-
-    #[test]
     fn a_claim_can_store_a_destination_and_a_route() {
         let native_id = NativeId::try_from("codex:a").unwrap();
         let destination = Destination {
@@ -265,9 +241,21 @@ mod tests {
             destination
         );
 
-        let route = ProvenRoute::Codex(CodexRoute { native_id });
-        let json = serde_json::to_string(&route).unwrap();
-        assert_eq!(json, r#"{"kind":"codex","native_id":"codex:a"}"#);
-        assert_eq!(serde_json::from_str::<ProvenRoute>(&json).unwrap(), route);
+        let stored = json!({
+            "kind": "codex",
+            "thread": native_id,
+            "staff_id": "s0a1b2c3d4e5",
+            "home": "/a",
+            "server": { "pid": 7, "start": "a" },
+            "owner": { "kind": "daemon" },
+            "courier": {
+                "staff_id": "s5e4d3c2b1a0",
+                "session": native_id,
+                "machine": "server",
+                "generation": 4,
+            },
+        });
+        let route: ProvenRoute = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(route).unwrap(), stored);
     }
 }

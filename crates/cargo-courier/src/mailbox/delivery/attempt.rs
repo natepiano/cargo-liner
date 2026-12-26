@@ -13,7 +13,6 @@ use super::IndexBuild;
 use super::awaited::Awaited;
 use super::awaited::SubmittedText;
 use crate::budget::Budget;
-use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::cli;
 use crate::constants::PROGRAM;
@@ -252,15 +251,18 @@ impl DeliveryContext<'_> {
             }),
             // The permission to write came before `SubmitResult::Later`, so only a check can show
             // what the recipient has.
-            (Stage::Begun(claim), SubmitResult::Uncertain(_) | SubmitResult::Later(_)) => {
-                Outcome::Begun(Awaited {
-                    facts: claim.facts,
-                    sent: claim.sent,
-                    text: SubmittedText::Found(submission.text),
-                    generation,
-                })
+            (
+                Stage::Begun(claim),
+                SubmitResult::Submitted | SubmitResult::Uncertain(_) | SubmitResult::Later(_),
+            ) => Outcome::Begun(Awaited {
+                facts: claim.facts,
+                sent: claim.sent,
+                text: SubmittedText::Found(submission.text),
+                generation,
+            }),
+            (Stage::Waiting(ready), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
+                Outcome::Unasked(ready)
             },
-            (Stage::Waiting(ready), SubmitResult::Uncertain(_)) => Outcome::Unasked(ready),
             (Stage::Running, _) => Outcome::Unsent(Unsent {
                 give_back: GiveBack::Failed,
                 result: Err(ClaimError::NotReady(delivery).into()),
@@ -559,7 +561,7 @@ impl DeliveryContext<'_> {
             route,
         } = ready;
         let facts = claim.facts.clone();
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
         head.require_generation(generation)?;
@@ -590,7 +592,7 @@ impl DeliveryContext<'_> {
         generation: u64,
         budget: &mut Budget,
     ) -> Result<(), DeliveryError> {
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         if self.reserve(messages, 0)?.back() > budget.reads.remaining() {
             return Ok(());
@@ -610,7 +612,7 @@ impl DeliveryContext<'_> {
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
         cli::print_error(format_args!("{PROGRAM}: {reason}"));
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
         head.require_generation(generation)?;

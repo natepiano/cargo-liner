@@ -310,10 +310,8 @@ impl From<&DirectError> for FailureAlert {
         match error {
             DirectError::Moved
             | DirectError::Later(_)
-            | DirectError::Route(RouteError::Off(_) | RouteError::NotBuilt | RouteError::NotLive)
-            | DirectError::Rejected(RejectionReason::NotBuilt | RejectionReason::Stopped) => {
-                Self::None
-            },
+            | DirectError::Route(RouteError::Off(_) | RouteError::NotLive)
+            | DirectError::Rejected(RejectionReason::Stopped) => Self::None,
             DirectError::Route(RouteError::SessionRecordsTooLarge(_))
             | DirectError::Rejected(RejectionReason::SessionRecordsTooLarge(_)) => {
                 Self::SendForMachine
@@ -340,15 +338,16 @@ impl From<&DirectError> for FailureAlert {
                 RouteError::WrongFamily
                 | RouteError::ThisMachine
                 | RouteError::NoCourier
+                | RouteError::UnknownAccount
                 | RouteError::StaleEndpoint
                 | RouteError::NoTranscript
                 | RouteError::SeveralTranscripts
                 | RouteError::NoServer
                 | RouteError::SeveralOwners
                 | RouteError::ServerRefused
-                | RouteError::RecipientRefused
                 | RouteError::ReadLimit { .. }
                 | RouteError::ReadsTooLarge { .. }
+                | RouteError::ProofTooLarge(_)
                 | RouteError::Allowance(_)
                 | RouteError::Deadline(_)
                 | RouteError::Home(_)

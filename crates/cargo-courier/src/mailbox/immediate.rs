@@ -15,6 +15,7 @@ use super::delivery::SlotUse;
 use super::settlement;
 use super::support;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::Priority;
 use crate::message::StoredMessage;
@@ -56,20 +57,25 @@ pub(crate) fn deliver_now(
     };
     let delivered = delivery::deliver(&context, mail, budget);
     if !matches!(delivered, Ok(Delivered::Confirmed)) {
-        let budget = &mut settlement::budget(settings);
+        let budget = &mut settlement::budget_after(budget.deadline, settings);
         // The admission left a wake too, so the message is not lost after an error here.
         support::print_failure(arming::wake_again(&mailbox, now, &timers, settings, budget));
     }
     if slot_use.get() == SlotUse::Held {
-        wake_next(&slots, message.priority, settings);
+        wake_next(&slots, message.priority, budget.deadline, settings);
     }
     delivered
 }
 
 /// Wakes the mailbox that waits longest for a slot of `priority`, after a delivery of this process
-/// gave its slot back. The delivery can use up its budget, so this has its own. That mailbox also
-/// has its own next wake, so an error here stops nothing.
-pub(crate) fn wake_next(slots: &Slots, priority: Priority, settings: &Settings) {
+/// gave its slot back. The delivery can use its budget up to `deadline`, so this has its own. That
+/// mailbox also has its own next wake, so an error here stops nothing.
+pub(crate) fn wake_next(
+    slots: &Slots,
+    priority: Priority,
+    deadline: Deadline,
+    settings: &Settings,
+) {
     let timers = Timers::from_path(settings.machines.timer_place());
     let (Ok(root), Ok(timers)) = (super::root(), timers) else {
         return;
@@ -81,6 +87,6 @@ pub(crate) fn wake_next(slots: &Slots, priority: Priority, settings: &Settings) 
         Timestamp::now(),
         &timers,
         settings,
-        &mut settlement::budget(settings),
+        &mut settlement::budget_after(deadline, settings),
     );
 }

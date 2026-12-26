@@ -18,6 +18,8 @@ mod staff_row;
 pub(crate) use command::run;
 pub(crate) use constants::BUILD;
 pub(crate) use constants::CODEX_THREAD;
+#[cfg(test)]
+pub(crate) use constants::LOOKUP_BYTES;
 pub(crate) use duty::Duty;
 pub(crate) use duty::DutyHolder;
 pub(crate) use duty::duty_holder;
@@ -28,6 +30,7 @@ pub(crate) use lookup::EndsError;
 pub(crate) use lookup::MessageEnds;
 pub(crate) use lookup::Recipient;
 pub(crate) use lookup::Scope;
+pub(crate) use lookup::account_home;
 pub(crate) use lookup::current_member;
 pub(crate) use lookup::duty_recipient;
 pub(crate) use lookup::resolve_ends;

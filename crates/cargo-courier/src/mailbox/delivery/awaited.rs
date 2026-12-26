@@ -221,7 +221,7 @@ impl DeliveryContext<'_> {
             .remaining()
             .saturating_sub(sent.read_bytes_left);
         let used = budget.reads.used();
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
         head.require_generation(generation)?;
@@ -288,7 +288,7 @@ impl DeliveryContext<'_> {
         generation: u64,
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
-        budget.deadline = Deadline::after(SETTLEMENT_TIME);
+        budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, delivery, budget)?;
         head.require_generation(generation)?;

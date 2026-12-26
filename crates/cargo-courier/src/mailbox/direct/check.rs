@@ -235,13 +235,13 @@ impl DirectContext<'_> {
     }
 
     /// Stores what the look gave. A record that another process changed during the look stays.
-    fn settle(&self, finished: Look, seen: Seen) -> Result<DirectCheck, MailboxError> {
+    fn settle(&self, started: Look, seen: Seen) -> Result<DirectCheck, MailboxError> {
         let Look {
             mut claim,
             bytes,
             checks_done,
             ..
-        } = finished;
+        } = started;
         let budget = &mut settlement::budget(self.terms.settings);
         let lock = self.mailbox.lock(budget)?;
         let delivery = claim.facts.delivery;

@@ -30,6 +30,22 @@ impl Budget {
             deadline: Deadline::after(Duration::from_millis(limits.milliseconds)),
         }
     }
+
+    /// Gives `work` at most `bytes` and `time` of this budget, and debits what it reads.
+    pub(crate) fn with_part<T>(
+        &mut self,
+        bytes: u64,
+        time: Duration,
+        work: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let mut part = Self {
+            reads:    ReadAllowance::new(self.reads.remaining().min(bytes)),
+            deadline: self.deadline.within(time),
+        };
+        let result = work(&mut part);
+        self.reads.debit(part.reads.used());
+        result
+    }
 }
 
 /// The bytes that one attempt can read. Each read reserves its bytes first.
@@ -90,16 +106,48 @@ pub(crate) enum AllowanceError {
     Exhausted { requested: u64, remaining: u64 },
 }
 
+/// The latest end of the work that stores the result of an attempt after its deadline.
+#[derive(Clone, Copy, Debug)]
+enum SettlementEnd {
+    /// Each such work has its complete time.
+    Open,
+    /// The caller of the command waits, so all such work ends at this time.
+    At(Instant),
+}
+
 /// The monotonic end time of an attempt.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Deadline {
-    end: Instant,
+    end:            Instant,
+    settlement_end: SettlementEnd,
 }
 
 impl Deadline {
     pub(crate) fn after(limit: Duration) -> Self {
         Self {
-            end: Instant::now() + limit.min(LONGEST_DEADLINE),
+            end:            Instant::now() + limit.min(LONGEST_DEADLINE),
+            settlement_end: SettlementEnd::Open,
+        }
+    }
+
+    /// The same deadline. All settlements after it end at most `limit` later.
+    pub(crate) fn settled_within(self, limit: Duration) -> Self {
+        Self {
+            settlement_end: SettlementEnd::At(self.end + limit),
+            ..self
+        }
+    }
+
+    /// The deadline of a settlement with the time `limit` from now. It can be later than this
+    /// deadline, and never later than the end of `settled_within`.
+    pub(crate) fn for_settlement(self, limit: Duration) -> Self {
+        let end = Self::after(limit).end;
+        Self {
+            end: match self.settlement_end {
+                SettlementEnd::Open => end,
+                SettlementEnd::At(latest) => end.min(latest),
+            },
+            ..self
         }
     }
 
@@ -116,6 +164,7 @@ impl Deadline {
     pub(crate) fn within(&self, limit: Duration) -> Self {
         Self {
             end: self.end.min(Self::after(limit).end),
+            ..*self
         }
     }
 }
@@ -211,12 +260,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_part_has_its_own_limits_and_the_budget_pays_for_it() {
+        let mut budget = ample();
+        budget.reads = ReadAllowance::new(100);
+        let end = budget.deadline.end;
+        let part = budget.with_part(30, Duration::ZERO, |part| {
+            part.reads.debit(20);
+            (part.reads.remaining(), part.deadline.remaining())
+        });
+        assert_eq!(part, (10, Err(DeadlineError::Passed)));
+        assert_eq!((budget.reads.remaining(), budget.deadline.end), (80, end));
+        assert_eq!(
+            budget.with_part(200, Duration::MAX, |part| part.reads.remaining()),
+            80
+        );
+    }
+
+    #[test]
     fn a_child_deadline_never_extends_its_parent() {
         let limit = Duration::from_secs(10);
         let parent = Deadline::after(limit);
         assert_eq!(parent.within(Duration::MAX).end, parent.end);
         assert!(parent.within(Duration::from_secs(1)).end < parent.end);
         assert!(parent.remaining().unwrap() + SHUTDOWN_HEADROOM <= limit);
+    }
+
+    #[test]
+    fn all_settlements_of_one_deadline_have_one_end() {
+        let time = Duration::from_secs(5);
+        let passed = Deadline::after(Duration::ZERO);
+        assert!(passed.for_settlement(time).end >= passed.end + time);
+
+        let limit = Duration::from_secs(3);
+        let limited = passed.settled_within(limit);
+        assert_eq!(limited.end, passed.end);
+        let first = limited.for_settlement(time);
+        assert_eq!(first.end, passed.end + limit);
+        assert_eq!(first.for_settlement(time).end, first.end);
+        assert_eq!(
+            first.within(Duration::ZERO).for_settlement(time).end,
+            first.end
+        );
+        assert!(limited.for_settlement(Duration::from_secs(1)).end < first.end);
     }
 
     #[test]

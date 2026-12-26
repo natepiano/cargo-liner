@@ -1,13 +1,25 @@
 //! The forms of the process records.
 
 // linux record
+/// The start of the arguments of a program that a search reads.
+#[cfg(target_os = "linux")]
+pub(super) const ARGUMENTS_BYTES: u64 = 8_192;
+/// The bytes of one read of the variables of a program.
+#[cfg(target_os = "linux")]
+pub(super) const ENVIRONMENT_CHUNK_BYTES: usize = 4_096;
 /// The process exited, and the system removes its record.
 #[cfg(target_os = "linux")]
 pub(super) const EXITED_STATES: [&str; 2] = ["X", "x"];
+/// More than the longest name of a program in `/proc/<pid>/comm`.
+#[cfg(target_os = "linux")]
+pub(super) const NAME_BYTES: usize = 64;
 /// The position after the name of the process, as in each `_FIELD`. The name can hold spaces and
 /// parentheses.
 #[cfg(target_os = "linux")]
 pub(super) const PARENT_FIELD: usize = 1;
+/// The folder with one folder for each process.
+#[cfg(target_os = "linux")]
+pub(super) const PROCESSES: &str = "/proc";
 #[cfg(target_os = "linux")]
 pub(super) const START_FIELD: usize = 19;
 #[cfg(target_os = "linux")]
