@@ -14,6 +14,18 @@ use crate::project::AbsolutePath;
 use crate::scan::DiskUsageMeasurements;
 use crate::scan::MetadataRefreshQueue;
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum TargetSizeUpdate {
+    Applied,
+    Stale,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum DispatchFreshness {
+    Current,
+    Stale,
+}
+
 pub(crate) enum CheckoutMetadataCoverage<T> {
     Uncovered,
     Checkout(T),
@@ -138,20 +150,20 @@ impl WorkspaceMetadataStore {
         checkout_root: &AbsolutePath,
         target_dir: &AbsolutePath,
         bytes: u64,
-    ) -> bool {
+    ) -> TargetSizeUpdate {
         let Some(workspace_metadata) = self.by_checkout_root.get_mut(checkout_root) else {
-            return false;
+            return TargetSizeUpdate::Stale;
         };
         if workspace_metadata.target_directory != *target_dir {
-            return false;
+            return TargetSizeUpdate::Stale;
         }
         workspace_metadata.out_of_tree_target_bytes = Some(bytes);
-        true
+        TargetSizeUpdate::Applied
     }
 
     /// Bump the dispatch generation for `workspace_root` and return the new
     /// value. Callers should stamp the spawned work with this value and use
-    /// [`Self::is_current_generation`] at merge time.
+    /// [`Self::dispatch_freshness`] at merge time.
     pub(crate) fn next_generation(&mut self, workspace_root: &AbsolutePath) -> u64 {
         self.latest_dispatch = self.latest_dispatch.saturating_add(1);
         self.dispatch_generations
@@ -159,15 +171,18 @@ impl WorkspaceMetadataStore {
         self.latest_dispatch
     }
 
-    /// `true` when the captured `generation` still matches the latest
-    /// dispatch for `workspace_root`. Arrivals that fail this check are
-    /// stale and should be discarded.
-    pub(crate) fn is_current_generation(
+    /// Return [`DispatchFreshness::Current`] when `generation` matches the latest dispatch for
+    /// `workspace_root`. Discard stale arrivals.
+    pub(crate) fn dispatch_freshness(
         &self,
         workspace_root: &AbsolutePath,
         generation: u64,
-    ) -> bool {
-        self.dispatch_generations.get(workspace_root).copied() == Some(generation)
+    ) -> DispatchFreshness {
+        if self.dispatch_generations.get(workspace_root).copied() == Some(generation) {
+            DispatchFreshness::Current
+        } else {
+            DispatchFreshness::Stale
+        }
     }
 }
 
@@ -195,14 +210,18 @@ mod tests {
     }
 
     #[test]
-    fn is_current_generation_rejects_stale_stamps() {
+    fn dispatch_freshness_rejects_stale_stamps() {
         let mut store = WorkspaceMetadataStore::new();
         let root = AbsolutePath::from(PathBuf::from("/ws"));
         let gen_a = store.next_generation(&root);
-        assert!(store.is_current_generation(&root, gen_a));
+        assert_eq!(
+            store.dispatch_freshness(&root, gen_a),
+            DispatchFreshness::Current
+        );
         let _ = store.next_generation(&root);
-        assert!(
-            !store.is_current_generation(&root, gen_a),
+        assert_eq!(
+            store.dispatch_freshness(&root, gen_a),
+            DispatchFreshness::Stale,
             "older generation no longer current after a new dispatch"
         );
     }
@@ -355,8 +374,12 @@ mod tests {
         let target = AbsolutePath::from(PathBuf::from("/elsewhere/target"));
         store.upsert(fake_metadata(root.clone(), target.clone()));
 
-        let applied = store.set_out_of_tree_target_bytes(&root, &target, 42_000);
-        assert!(applied, "matching target_directory accepts the stamp");
+        let target_size_update = store.set_out_of_tree_target_bytes(&root, &target, 42_000);
+        assert_eq!(
+            target_size_update,
+            TargetSizeUpdate::Applied,
+            "matching target_directory accepts the stamp"
+        );
         assert_eq!(
             store.get(&root).and_then(|s| s.out_of_tree_target_bytes),
             Some(42_000)
@@ -374,10 +397,11 @@ mod tests {
         let current_target = AbsolutePath::from(PathBuf::from("/new/target"));
         store.upsert(fake_metadata(root.clone(), current_target));
 
-        let applied = store.set_out_of_tree_target_bytes(&root, &stale_target, 999);
-        assert!(
-            !applied,
-            "stale target_dir is discarded; a fresh walk is already in flight"
+        let target_size_update = store.set_out_of_tree_target_bytes(&root, &stale_target, 999);
+        assert_eq!(
+            target_size_update,
+            TargetSizeUpdate::Stale,
+            "A new walk is in progress for the current target directory. Ignore the stale result."
         );
         assert!(
             store
@@ -392,7 +416,11 @@ mod tests {
         let mut store = WorkspaceMetadataStore::new();
         let root = AbsolutePath::from(PathBuf::from("/ws"));
         let target = AbsolutePath::from(PathBuf::from("/elsewhere/target"));
-        let applied = store.set_out_of_tree_target_bytes(&root, &target, 1);
-        assert!(!applied, "no metadata → nothing to stamp");
+        let target_size_update = store.set_out_of_tree_target_bytes(&root, &target, 1);
+        assert_eq!(
+            target_size_update,
+            TargetSizeUpdate::Stale,
+            "No metadata exists for this checkout."
+        );
     }
 }

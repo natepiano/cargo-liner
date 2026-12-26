@@ -20,6 +20,7 @@ use crate::project::AbsolutePath;
 use crate::project::CheckoutMetadataCoverage;
 use crate::project::CommitDate;
 use crate::project::ManifestFingerprint;
+use crate::project::TargetSizeUpdate;
 use crate::project::WorkspaceMetadataStore;
 use crate::scan::SourceMeasurements;
 use crate::tui::app::DiscoveryShimmer;
@@ -219,7 +220,9 @@ impl Scan {
         let Ok(mut store) = self.metadata_store.lock() else {
             return;
         };
-        if !store.set_out_of_tree_target_bytes(workspace_root, target_dir, bytes) {
+        if store.set_out_of_tree_target_bytes(workspace_root, target_dir, bytes)
+            == TargetSizeUpdate::Stale
+        {
             tracing::debug!(
                 workspace_root = %workspace_root.as_path().display(),
                 target_dir = %target_dir.as_path().display(),
