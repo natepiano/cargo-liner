@@ -625,6 +625,7 @@ mod tests {
     use super::Recipient;
     use super::THERE;
     use super::peers;
+    use super::peers::Folders;
     use super::stop_wake;
     use crate::constants::MEASURE_FILE;
     use crate::mailbox::DIRECT_CLAIMS;
@@ -633,7 +634,7 @@ mod tests {
     fn the_cleanup_timer_spares_a_parent_with_other_arguments() -> io::Result<()> {
         let root = TempDir::new()?;
         let shell = Path::new("/bin/sh");
-        let folders = peers::Folders {
+        let folders = Folders {
             root:    root.path().to_owned(),
             runtime: root.path().to_owned(),
         };
