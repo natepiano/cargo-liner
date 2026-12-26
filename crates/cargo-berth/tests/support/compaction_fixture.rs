@@ -39,10 +39,9 @@ const STRAYING_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a2c";
 
 /// A committed policy with no journal records, before the holder/incursion scenario begins.
 const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       EXECUTABLE,
-    name:             "compaction-main",
-    build:            |root| {
+    executable: EXECUTABLE,
+    name:       "compaction-main",
+    build:      |root| {
         let built = build_initialized_repository(root);
         assert!(built.is_ok(), "compaction base should build: {built:?}");
     },

@@ -30,10 +30,9 @@ pub(super) const GIT: GitDriver = GitDriver {
 /// The repository most tests here start from: a source and a test file committed on `main`,
 /// then `cargo-berth init`.
 pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "edges-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "edges-initialized",
+    build:      build_initialized_repository,
 };
 
 /// The source checkout with berth policy committed before linked lanes branch.

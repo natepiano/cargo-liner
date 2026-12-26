@@ -2,13 +2,13 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::LintPlan;
-use super::build;
 use super::features::FeatureScope;
 use super::features::FeatureSelection;
-use super::nextest;
-use crate::call::Command;
+use crate::call::Check;
+use crate::call::Doc;
 use crate::call::FailureMode;
+use crate::call::Features;
+use crate::call::Scope;
 use crate::constants::CARGO;
 use crate::constants::FLAG_ALL_TARGETS;
 use crate::constants::FLAG_FEATURES;
@@ -29,21 +29,10 @@ pub(crate) enum DevFeatureUse {
     TargetsOnly,
 }
 
-pub(crate) struct Inputs<'a> {
-    pub(crate) tests:    TestOptions<'a>,
-    pub(crate) doc_jobs: NonZeroUsize,
-}
-
 pub(crate) struct TestOptions<'a> {
-    pub(crate) gpu_filter:   &'a str,
-    pub(crate) platform:     Platform,
-    pub(crate) dev_features: DevFeatureUse,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CommandPlan {
-    Complete(Vec<CargoCommand>),
-    Lint(LintPlan),
+    pub(super) gpu_filter:   &'a str,
+    pub(super) platform:     Platform,
+    pub(super) dev_features: DevFeatureUse,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -131,7 +120,7 @@ impl CargoCommand {
     }
 }
 
-pub(super) fn check(
+pub(super) fn check_with_features(
     facts: &WorkspaceFacts,
     failure_mode: FailureMode,
     names: &[String],
@@ -144,57 +133,34 @@ pub(super) fn check(
     command
 }
 
-pub(super) fn commands(
-    command: &Command,
+fn selected_features(scope: &Scope, features: &Features, dev: &DevTable) -> FeatureSelection {
+    FeatureSelection::new(
+        FeatureScope::from(scope),
+        features,
+        Vec::new(),
+        &dev.features,
+    )
+}
+
+pub(crate) fn check(step: &Check, facts: &WorkspaceFacts, dev: &DevTable) -> CargoCommand {
+    let names = selected_features(&step.scope, &step.features, dev);
+    check_with_features(facts, step.failure_mode, names.with_dev())
+}
+
+pub(crate) fn doc(
+    step: &Doc,
     facts: &WorkspaceFacts,
     dev: &DevTable,
-    inputs: &Inputs<'_>,
-) -> Result<CommandPlan, CommandError> {
-    let single = match command {
-        Command::Check(step) => check(
-            facts,
-            step.failure_mode,
-            FeatureSelection::new(
-                FeatureScope::from(&step.scope),
-                &step.features,
-                Vec::new(),
-                &dev.features,
-            )
-            .with_dev(),
-        ),
-        Command::Build(step) => build::build(step, facts, dev)?,
-        Command::Example(step) => build::example(step, facts, dev)?,
-        Command::Lint(step) => return Ok(CommandPlan::Lint(LintPlan::new(step, facts))),
-        Command::Doc(step) => {
-            let mut doc = CargoCommand::cargo(facts, &["doc", FLAG_NO_DEPS]);
-            doc.private_jobs(inputs.doc_jobs);
-            doc.env.push(EnvironmentChange::Set(
-                "RUSTDOCFLAGS".into(),
-                "-D warnings".into(),
-            ));
-            doc.args.push(FLAG_WORKSPACE.into());
-            doc.features(
-                FeatureSelection::new(
-                    FeatureScope::from(&step.scope),
-                    &step.features,
-                    Vec::new(),
-                    &dev.features,
-                )
-                .with_dev(),
-            );
-            doc
-        },
-        Command::Test(step) => {
-            return nextest::test(step, facts, dev, &inputs.tests).map(CommandPlan::Complete);
-        },
-        Command::Final(step) => {
-            return Ok(CommandPlan::Complete(nextest::final_step(
-                step,
-                facts,
-                dev,
-                &inputs.tests,
-            )));
-        },
-    };
-    Ok(CommandPlan::Complete(vec![single]))
+    jobs: NonZeroUsize,
+) -> CargoCommand {
+    let mut doc = CargoCommand::cargo(facts, &["doc", FLAG_NO_DEPS]);
+    doc.private_jobs(jobs);
+    doc.env.push(EnvironmentChange::Set(
+        "RUSTDOCFLAGS".into(),
+        "-D warnings".into(),
+    ));
+    doc.args.push(FLAG_WORKSPACE.into());
+    let names = selected_features(&step.scope, &step.features, dev);
+    doc.features(names.with_dev());
+    doc
 }

@@ -6,13 +6,17 @@
 //! Repository builders release their temporary storage on return and unwinding.
 
 use std::env;
+use std::error::Error;
 use std::fs;
+use std::io;
+use std::io::Read as _;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt as _;
 use std::panic;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
@@ -23,11 +27,14 @@ use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FIXTURE_CACHE_ROOT_ENV;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::IntegrationRepository;
+use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::copy_git_repository_seed;
 use cargo_berth_test_support::fixture_cache_root;
 use cargo_berth_test_support::fixture_git_command;
 
+const CACHE_WAIT_LIMIT: Duration = Duration::from_millis(500);
+const CACHE_CHECK_INTERVAL: Duration = Duration::from_millis(5);
 /// `ps` starts the state of a process that ended but is not collected with this letter.
 const ENDED_PROCESS_STATE: char = 'Z';
 const EXPECTED_SCRATCH_PARENT: &str = "CARGO_BERTH_SCRATCH_EXPECTED_PARENT";
@@ -210,8 +217,7 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
     // This assertion checks hard links on the cache filesystem.
-    let executable = env::current_exe().expect("test executable should resolve");
-    let cache = fixture_cache_root(&executable);
+    let cache = fixture_cache_root();
     let parent = cache.join("private");
     fs::create_dir_all(&parent).expect("cache fixture parent should exist");
     let temporary = tempfile::Builder::new()
@@ -244,6 +250,166 @@ fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
         "installed script should link to {}",
         cache.display()
     );
+}
+
+/// The child publishes a symlink only after it can use the cache.
+fn reported_cache(report: &Path) -> io::Result<PathBuf> {
+    let deadline = Instant::now() + CACHE_WAIT_LIMIT;
+    while !report.is_symlink() && Instant::now() < deadline {
+        thread::sleep(CACHE_CHECK_INTERVAL);
+    }
+    fs::read_link(report)
+}
+
+fn assert_cache_removed(parent: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + CACHE_WAIT_LIMIT;
+    while let Some(entry) = fs::read_dir(parent)?.next() {
+        let remaining = entry?.path();
+        assert!(
+            Instant::now() < deadline,
+            "cleanup left {}",
+            remaining.display()
+        );
+        thread::sleep(CACHE_CHECK_INTERVAL);
+    }
+    Ok(())
+}
+
+#[test]
+fn direct_fixture_cache_ends_with_the_test_process() -> Result<(), Box<dyn Error>> {
+    const NAME: &str = "direct_fixture_cache_ends_with_the_test_process";
+    const REPORT: &str = "CARGO_BERTH_DIRECT_CACHE_REPORT";
+    if let Some(report) = env::var_os(REPORT) {
+        let copy = RepositoryTemplate {
+            executable: env!("CARGO_BIN_EXE_cargo-berth"),
+            name:       "direct-cache",
+            build:      |root| {
+                let temporary = env::temp_dir()
+                    .canonicalize()
+                    .expect("TMPDIR should resolve");
+                let template = root
+                    .canonicalize()
+                    .expect("the template path should resolve");
+                assert!(
+                    template.starts_with(&temporary),
+                    "template outside TMPDIR: {template:?}"
+                );
+                fs::write(root.join("history"), "first commit").expect("template should write");
+            },
+        }
+        .instantiate();
+        let cache = fixture_cache_root();
+        assert_eq!(
+            fs::read_to_string(copy.path().join("history"))?,
+            "first commit"
+        );
+        assert!(copy.path().starts_with(cache.join("private")));
+        assert_eq!(fs::metadata(&cache)?.mode() & 0o777, 0o700);
+        let locked = cache.join("read-only");
+        fs::create_dir(&locked)?;
+        fs::write(locked.join("state"), "active")?;
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))?;
+        symlink(cache, report)?;
+        // The parent closes this pipe for a normal return or kills the group.
+        io::stdin().read_to_end(&mut Vec::new())?;
+        return Ok(());
+    }
+
+    for exit in ["return", "SIGKILL"] {
+        let proof = tempfile::tempdir()?;
+        let parent = proof.path().canonicalize()?.join("temporary");
+        fs::create_dir(&parent)?;
+        let report = proof.path().join("cache");
+        let process = TestProcessGroup::spawn(
+            Command::new(env::current_exe()?)
+                .args(["--exact", NAME, "--nocapture"])
+                .env_remove(FIXTURE_CACHE_ROOT_ENV)
+                .env_remove("CARGO_BERTH_TEST_SCRATCH_ROOT")
+                .env("TMPDIR", &parent)
+                .env(REPORT, &report)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        let cache = reported_cache(&report)?;
+        assert_eq!(cache.parent(), Some(parent.as_path()), "{exit}");
+        assert!(!cache.starts_with(env!("CARGO_TARGET_TMPDIR")));
+        if exit == "return" {
+            let output = process.wait_with_output()?;
+            assert!(output.status.success(), "{output:?}");
+        } else {
+            drop(process);
+        }
+        assert_cache_removed(&parent)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn disk_fixture_cache_ends_with_its_shell_owner() -> Result<(), Box<dyn Error>> {
+    const SELECT: &str = r#"
+        set -eu
+        . "$1"
+        FIXTURE_OWNER_CHECK_SECONDS=0.01
+        fixture_memory_cache() { printf 'no memory'; return 1; }
+        CARGO_BERTH_FIXTURE_ROOT=$2/supplied
+        fixture_select_storage "$2/target/debug/deps/test" "$3"
+        test "$CARGO_BERTH_FIXTURE_ROOT" = "$2/supplied"
+        unset CARGO_BERTH_FIXTURE_ROOT
+        fixture_select_storage "$2/target/debug/deps/test" "$3"
+        test "$storage_reason" = 'no memory'
+        printf active > "$CARGO_BERTH_FIXTURE_ROOT/state"
+        mkdir "$CARGO_BERTH_FIXTURE_ROOT/read-only"
+        printf active > "$CARGO_BERTH_FIXTURE_ROOT/read-only/state"
+        chmod 0555 "$CARGO_BERTH_FIXTURE_ROOT/read-only"
+        ln -s "$CARGO_BERTH_FIXTURE_ROOT" "$2/selected"
+    "#;
+    const OWNER: &str = r#"
+        set -eu
+        if [ "$3" = setup ]; then
+            bash "$2/select.sh" "$1" "$2" "$3"
+            # Give the monitor three checks after the setup script ends.
+            sleep 0.03
+        else
+            . "$2/select.sh"
+        fi
+        mv "$2/selected" "$2/report"
+        read -r continuation
+    "#;
+    let storage = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../cargo-berth-test-support/src/fixture-storage.sh");
+    for mode in ["setup", "test"] {
+        let proof = tempfile::tempdir()?;
+        let root = proof.path().canonicalize()?;
+        let parent = root.join("temporary");
+        fs::create_dir(&parent)?;
+        fs::write(root.join("select.sh"), SELECT)?;
+        let old = root.join("target/tmp/cargo-berth-templates");
+        let supplied = root.join("supplied");
+        for directory in [&old, &supplied] {
+            fs::create_dir_all(directory)?;
+            fs::write(directory.join("state"), "keep")?;
+        }
+        let process = TestProcessGroup::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", OWNER, "owner"])
+                .arg(&storage)
+                .arg(&root)
+                .arg(mode)
+                .env("TMPDIR", &parent)
+                .stdin(Stdio::piped()),
+        )?;
+        let cache = reported_cache(&root.join("report"))?;
+        assert_eq!(cache.parent(), Some(parent.as_path()), "{mode}");
+        assert_eq!(fs::metadata(&cache)?.mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(cache.join("state"))?, "active");
+        drop(process);
+        assert_cache_removed(&parent)?;
+        for directory in [&old, &supplied] {
+            assert_eq!(fs::read_to_string(directory.join("state"))?, "keep");
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -282,6 +448,7 @@ fn repository_builders_leave_no_temporary_directory_after_return_or_panic() {
         let output = Command::new(env::current_exe().expect("test binary should resolve"))
             .args(["--exact", TEST_NAME, "--nocapture"])
             .env(FIXTURE_EXIT_ENVIRONMENT, exit)
+            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache_root())
             .env("TMPDIR", temporary.path())
             .env("TMP", temporary.path())
             .env("TEMP", temporary.path())

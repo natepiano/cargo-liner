@@ -22,10 +22,9 @@ pub(super) struct TargetCheckpoint {
 
 pub(super) const MISSING_TARGET_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       env!("CARGO_BIN_EXE_cargo-berth"),
-        name:             "missing-target-outstanding-checkpoint",
-        build:            |root| build_checkpoint(root, TargetChange::Missing),
+        executable: env!("CARGO_BIN_EXE_cargo-berth"),
+        name:       "missing-target-outstanding-checkpoint",
+        build:      |root| build_checkpoint(root, TargetChange::Missing),
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

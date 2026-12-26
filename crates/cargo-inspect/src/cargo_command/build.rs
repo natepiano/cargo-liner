@@ -56,7 +56,7 @@ fn required_features(package: &Package, target: &Target) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     step: &Build,
     facts: &WorkspaceFacts,
     dev: &DevTable,
@@ -118,7 +118,7 @@ pub(super) fn build(
     Ok(command)
 }
 
-pub(super) fn example(
+pub(crate) fn example(
     step: &Example,
     facts: &WorkspaceFacts,
     dev: &DevTable,

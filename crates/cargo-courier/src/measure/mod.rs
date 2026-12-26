@@ -6,6 +6,7 @@ mod child;
 mod claim;
 mod claude_scenarios;
 mod constants;
+mod disk_use;
 mod limits;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -17,6 +18,8 @@ mod report;
 mod request;
 mod scenarios;
 mod step;
+mod storage_scenarios;
+mod timer_calls;
 mod usage;
 mod workspace;
 
