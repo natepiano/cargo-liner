@@ -6,6 +6,7 @@ mod anchored_renames;
 mod continuations;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/parity.rs"]
 mod support;
 
 use std::path::Path;
@@ -20,9 +21,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
-use support::git;
-use support::git_input;
-use support::parity::output_with_input;
 
 const BUILD_CASE: &str = "unchanged crate inputs with build history";
 
@@ -62,17 +60,6 @@ struct OracleAnswers {
 fn original_site_matches_python_in_request_order() -> TestResult<()> {
     let directory = fixture_tempdir("cargo-style-original-site-");
     let root = directory.path();
-    let repository = root.join("repo");
-    std::fs::create_dir(&repository)?;
-    git(
-        &repository,
-        &[
-            "init",
-            "-q",
-            "--object-format=sha1",
-            "--initial-branch=main",
-        ],
-    )?;
     let oracle = original_site_answers(root)?;
     let ledger = root.join("ledger.sqlite");
     let before = std::fs::read(&ledger)?;
@@ -105,7 +92,7 @@ fn finding(root: &Path, rules: &str, ids: &[&str]) -> TestResult<Output> {
 }
 
 fn finding_in_ledger(root: &Path, ledger: &str, rules: &str, ids: &[&str]) -> TestResult<Output> {
-    output_with_input(finding_command(root, ledger, rules).args(ids), &[])
+    support::output_with_input(finding_command(root, ledger, rules).args(ids), &[])
 }
 
 fn finding_command(root: &Path, ledger: &str, rules: &str) -> FixtureCommand {
@@ -171,7 +158,7 @@ fn assert_site_reply_with_policy(root: &Path, oracle: &OracleAnswers) -> TestRes
         .ok_or("missing build finding id")?;
     let policy = root.join("rename_policy.toml");
     std::fs::write(&policy, b"inert_attributes = []\nstd_macros = []\n")?;
-    let output = output_with_input(
+    let output = support::output_with_input(
         finding_command(root, "ledger.sqlite", "rules.json")
             .arg("--rename-policy")
             .arg(policy)
@@ -286,21 +273,30 @@ fn assert_request_error(root: &Path, failure: &FailedSiteRequest) -> TestResult<
 }
 
 fn commit_owner(repo: &Path, parent: &str, path: &str, source: &str) -> TestResult<String> {
-    git(repo, &["read-tree", parent])?;
-    let blob = git_input(repo, &["hash-object", "-w", "--stdin"], source.as_bytes())?;
-    git(
-        repo,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            "100644",
-            &blob,
+    commit_sources(repo, parent, [(path, source)])
+}
+
+fn commit_sources<'a>(
+    repo: &Path,
+    parent: &str,
+    files: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> TestResult<String> {
+    let repository = gix::open(repo)?;
+    let parent = repository.find_commit(gix::ObjectId::from_hex(parent.as_bytes())?)?;
+    let mut commit = parent.decode()?.into_owned()?;
+    let mut tree = repository.edit_tree(commit.tree)?;
+    for (path, source) in files {
+        tree.upsert(
             path,
-        ],
-    )?;
-    let tree = git(repo, &["write-tree"])?;
-    git(repo, &["commit-tree", &tree, "-p", parent, "-m", "Owner"])
+            gix::objs::tree::EntryKind::Blob,
+            repository.write_blob(source)?,
+        )?;
+    }
+    commit.tree = tree.write()?.detach();
+    commit.parents.clear();
+    commit.parents.push(parent.id);
+    commit.message = "Owner\n".into();
+    Ok(repository.write_object(commit)?.to_string())
 }
 
 fn assert_owner_move_refused(prefix: &str) -> TestResult<()> {
@@ -323,21 +319,9 @@ fn check_sites(
     line: usize,
     revisions: &[(&str, Option<usize>)],
 ) -> TestResult<()> {
-    check_revisions(name, before, line, None, revisions)
-}
-
-fn check_revisions(
-    name: &str,
-    before: &str,
-    line: usize,
-    edited_path: Option<&str>,
-    revisions: &[(&str, Option<usize>)],
-) -> TestResult<()> {
     let directory = fixture_tempdir("cargo-style-owner-move-");
     let root = directory.path();
     let repo = root.join("repo");
-    std::fs::create_dir(&repo)?;
-    git(&repo, &["init", "-q", "--object-format=sha1"])?;
     let oracle = original_site_answers(root)?;
     let case = oracle
         .cases
@@ -356,7 +340,7 @@ fn check_revisions(
     )?;
     assert_eq!(finding_count, 1);
     if name == TYPES_CASE {
-        let blob = git(&repo, &["rev-parse", &format!("{judged}:{path}")])?;
+        let blob = gix::open(&repo)?.write_blob(before)?.to_string();
         let updated = db.execute(
             r#"UPDATE judgments SET "commit"=?1, input_fingerprint=?2
                WHERE ticket=(SELECT ticket FROM held_findings WHERE finding_id=?3)"#,
@@ -366,27 +350,37 @@ fn check_revisions(
     }
     let mut tip = judged.clone();
     for &(after, expected) in revisions {
-        tip = commit_owner(&repo, &tip, edited_path.unwrap_or(path), after)?;
+        tip = commit_owner(&repo, &tip, path, after)?;
         db.execute("UPDATE sync SET tip=?1", [&tip])?;
         let output = finding(root, "rules.json", &[id])?;
         let reply = site_reply_at(&output, &tip, &ledger)?;
-        let row = &reply["findings"][0];
-        assert_eq!(row["status"], "anchored", "{row}");
-        assert_eq!(row["commit"], judged);
-        for field in ["original_site", "site_evidence"] {
-            if let Some(mapped) = expected {
-                let site = json!({
-                    "status": "unchanged",
-                    "site": {"path": path, "line": mapped},
-                    "anchor": {"commit": judged, "path": path, "line": line}
-                });
-                assert_eq!(row[field], site, "{after} {row}");
-            } else {
-                assert_eq!(row[field]["status"], "needs_judgment", "{after} {row}");
-            }
-        }
+        assert_owner(&reply["findings"][0], &judged, path, line, expected, after);
     }
     Ok(())
+}
+
+fn assert_owner(
+    row: &Value,
+    judged: &str,
+    path: &str,
+    line: usize,
+    expected: Option<usize>,
+    source: &str,
+) {
+    assert_eq!(row["status"], "anchored", "{source}: {row}");
+    assert_eq!(row["commit"], judged, "{source}");
+    for field in ["original_site", "site_evidence"] {
+        if let Some(mapped) = expected {
+            let site = json!({
+                "status": "unchanged",
+                "site": {"path": path, "line": mapped},
+                "anchor": {"commit": judged, "path": path, "line": line}
+            });
+            assert_eq!(row[field], site, "{source} {row}");
+        } else {
+            assert_eq!(row[field]["status"], "needs_judgment", "{source} {row}");
+        }
+    }
 }
 
 fn assert_continuation(expression: &str) -> TestResult<()> {
@@ -445,27 +439,81 @@ fn bracket_prefix_cannot_hide_owner_move() -> TestResult<()> {
     assert_owner_move_refused("unknown [fragment]")
 }
 
+fn copy_finding(
+    db: &Connection,
+    template: &str,
+    id: &str,
+    path: &str,
+    line: usize,
+    text: &str,
+    judged: &str,
+) -> TestResult<()> {
+    let count = db.execute(
+        "INSERT INTO held_findings
+             (finding_id, rule, path, line, text, kind, before, after, rule_blob, ticket,
+              state, proposal, created_at, updated_at, anchor_commit)
+             SELECT ?1, rule, ?2, ?3, ?4, kind, before, after, rule_blob, ticket,
+                    state, proposal, created_at, updated_at, ?5
+             FROM held_findings WHERE finding_id=?6",
+        params![id, path, i64::try_from(line)?, text, judged, template],
+    )?;
+    assert_eq!(count, 1, "{id} at {path}:{line}");
+    Ok(())
+}
+
 #[test]
 fn unreadable_owners_affect_only_their_sites_in_an_unchanged_file() -> TestResult<()> {
-    for (source, line, expected) in [
+    let directory = fixture_tempdir("cargo-style-unchanged-");
+    let root = directory.path();
+    let repo = root.join("repo");
+    let oracle = original_site_answers(root)?;
+    let template = oracle
+        .cases
+        .iter()
+        .find(|case| case.name == NAMES_CASE)
+        .and_then(|case| case.answer["id"].as_str())
+        .ok_or("missing owner fixture")?;
+    let cases = [
         (
+            "face000000000001",
+            "crates/alpha/src/unreadable.rs",
             "fn bad() {\n    let old = 791;\n    unknown::<T> fn hidden() {}\n}\n",
             2,
             None,
         ),
         (
+            "face000000000002",
+            "crates/alpha/src/readable.rs",
             "fn bad() { unknown::<T> fn hidden() {} }\nfn work() {\n    let old = 791;\n}\n",
             3,
             Some(3),
         ),
-    ] {
-        check_revisions(
-            NAMES_CASE,
-            source,
-            line,
-            Some("crates/alpha/src/other.rs"),
-            &[("fn unrelated() {}\n", expected)],
-        )?;
+    ];
+    let judged = commit_sources(
+        &repo,
+        &oracle.synced_tip,
+        cases.iter().map(|&(_, path, source, _, _)| (path, source)),
+    )?;
+    let tip = commit_owner(
+        &repo,
+        &judged,
+        "crates/alpha/src/other.rs",
+        "fn unrelated() {}\n",
+    )?;
+    let ledger = root.join("ledger.sqlite");
+    let db = Connection::open(&ledger)?;
+    for (id, path, source, line, _) in cases {
+        let text = source.lines().nth(line - 1).ok_or("missing finding line")?;
+        copy_finding(&db, template, id, path, line, text, &judged)?;
+    }
+    db.execute("UPDATE sync SET tip=?1", [&tip])?;
+    let output = finding(root, "rules.json", &cases.map(|case| case.0))?;
+    let reply = site_reply_at(&output, &tip, &ledger)?;
+    let rows = reply["findings"].as_array().ok_or("missing findings")?;
+    assert_eq!(rows.len(), cases.len());
+    for ((id, path, source, line, expected), row) in cases.into_iter().zip(rows) {
+        assert_eq!(row["id"], id, "{source}");
+        assert_owner(row, &judged, path, line, expected, source);
     }
     Ok(())
 }

@@ -180,8 +180,10 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         String::from_utf8_lossy(&installed.stderr)
     );
     host::check(root.path())?;
-    check_guards(root.path(), &filename)?;
-    check_held_judgments(root.path(), &filename)
+    let checks = ledger_checks(root.path(), &filename)?;
+    check_guards(&checks["guards"])?;
+    check_held_judgments(&checks["judgments"]);
+    Ok(())
 }
 
 /// Open a ledger with the installed extension, and call the extension.
@@ -210,11 +212,15 @@ def call(db, action, request):
     return json.loads(row[0])
 "#;
 
-/// Run a script after `LEDGER_EXTENSION` and read its reply.
-fn run_script(root: &Path, library: &str, script: &str) -> TestResult<Value> {
+/// Run `OPEN_LEDGERS` and `HELD_JUDGMENTS` after `LEDGER_EXTENSION` in one Python process.
+/// Each script opens its own ledgers.
+fn ledger_checks(root: &Path, library: &str) -> TestResult<Value> {
+    let script = format!(
+        "{LEDGER_EXTENSION}{OPEN_LEDGERS}{HELD_JUDGMENTS}\nprint(json.dumps(dict(guards=guards, judgments=judgments)))"
+    );
     let mut command = FixtureCommand::new("python3");
     command
-        .args(["-I", "-c", &format!("{LEDGER_EXTENSION}{script}")])
+        .args(["-I", "-c", &script])
         .arg(root.join("cargo/bin").join(library))
         .arg(root.join("guards.sqlite"));
     successful(&fixture_output_with_deadline(
@@ -241,11 +247,10 @@ db, old, first = guarded()
 db.close()
 db, again, second = guarded()
 db.close()
-print(json.dumps({"new": new, "old": old, "again": again, "unchanged": first == second}))
+guards = {"new": new, "old": old, "again": again, "unchanged": first == second}
 "#;
 
-fn check_guards(root: &Path, library: &str) -> TestResult<()> {
-    let ledgers = run_script(root, library, OPEN_LEDGERS)?;
+fn check_guards(ledgers: &Value) -> TestResult<()> {
     let triggers: Vec<_> = ledgers["new"]
         .as_array()
         .ok_or("missing the guards")?
@@ -353,7 +358,7 @@ def recorded_outside(commit):
     return rows(db)["findings"]
 
 
-print(json.dumps({
+judgments = {
     "only": corrected([], {"closed": WITHDRAWN}),
     "one_of_two": corrected(["open"], {
         "open": "", "closed": WITHDRAWN, "equal": WITHDRAWN + ",duplicate_of='open'"}),
@@ -366,11 +371,10 @@ print(json.dumps({
     "other_verdicts": corrected([], OTHER_VERDICTS[0], 3, *OTHER_VERDICTS[1:]),
     "recorded_again": recorded_again(),
     "outside": [recorded_outside("later"), recorded_outside("newest")],
-}))
+}
 "#;
 
-fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
-    let cells = run_script(root, library, HELD_JUDGMENTS)?;
+fn check_held_judgments(cells: &Value) {
     let held = json!([[1, "held"]]);
     let clean = json!([[1, "clean"]]);
     assert_eq!(
@@ -436,7 +440,6 @@ fn check_held_judgments(root: &Path, library: &str) -> TestResult<()> {
         json!([{"earlier":"withdrawn","changed":"unfiled"},
             {"earlier":"withdrawn","changed":"withdrawn"}])
     );
-    Ok(())
 }
 
 #[test]
