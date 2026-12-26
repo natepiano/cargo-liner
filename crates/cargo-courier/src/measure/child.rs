@@ -31,8 +31,8 @@ use super::constants::SIGNAL_STATUS_BASE;
 use super::platform;
 use super::platform::ByteCounter;
 use super::usage;
-use super::usage::ByteCount;
 use super::usage::MissingReason;
+use super::usage::OwnCounts;
 use super::usage::ResourceUsage;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
@@ -108,12 +108,10 @@ impl MeasuredCommand {
         let bytes = counter.stop(pid_text.len());
         let children = resource::getrusage(UsageWho::RUSAGE_CHILDREN)?;
         let peak = u64::try_from(children.max_rss()).map_err(io::Error::other)?;
-        let counted_read_bytes = if status.code().is_some() {
-            usage::counted_reads(&count_file, pid)
+        let own_counts = if status.code().is_some() {
+            usage::own_counts(&count_file, pid)
         } else {
-            ByteCount::Incomplete {
-                reason: MissingReason::NoCountLine,
-            }
+            OwnCounts::missing(MissingReason::NoCountLine)
         };
         let record = ChildRecord {
             started,
@@ -125,7 +123,7 @@ impl MeasuredCommand {
                 system_cpu: processor_time(children.system_time())?,
                 peak_resident_bytes: peak.saturating_mul(PEAK_UNIT),
                 bytes,
-                counted_read_bytes,
+                own_counts,
             },
         };
         fs::write(&self.record, serde_json::to_vec(&record)?)?;

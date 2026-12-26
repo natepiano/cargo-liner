@@ -9,8 +9,8 @@ use libproc::pid_rusage::RUsageInfoV0;
 use nix::sys::resource;
 use nix::sys::resource::UsageWho;
 
-use super::usage::ByteCount;
 use super::usage::ByteCounts;
+use super::usage::Count;
 use super::usage::MissingReason;
 
 /// The byte counts of a child, which this system does not give.
@@ -20,7 +20,7 @@ pub(super) struct ByteCounter {
 
 impl ByteCounter {
     pub(super) const fn start() -> Self {
-        let count = ByteCount::Incomplete {
+        let count = Count::Incomplete {
             reason: MissingReason::System,
         };
         Self {
@@ -41,7 +41,7 @@ pub(super) struct LiveMemory {
     /// the compressed pages and the pages in swap.
     pub(super) added:    u64,
     /// The pages in swap, which this system does not give apart from `added`.
-    pub(super) swapped:  ByteCount,
+    pub(super) swapped:  Count,
 }
 
 impl LiveMemory {
@@ -51,7 +51,7 @@ impl LiveMemory {
         Ok(Self {
             resident: usage.ri_resident_size,
             added:    usage.ri_phys_footprint,
-            swapped:  ByteCount::Incomplete {
+            swapped:  Count::Incomplete {
                 reason: MissingReason::System,
             },
         })

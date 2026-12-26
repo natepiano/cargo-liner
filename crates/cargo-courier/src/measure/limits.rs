@@ -43,7 +43,7 @@ use super::report::Run;
 use super::scenarios;
 use super::step;
 use super::step::StepError;
-use super::usage::ByteCount;
+use super::usage::Count;
 use super::workspace::Workspace;
 use crate::config::SMALLEST_RECEIPT_CHECK;
 use crate::constants::RECEIVE;
@@ -325,12 +325,7 @@ fn exhausted(attempt: &Attempt) -> Result<(), StepError> {
         EXHAUSTED_CHECK,
         format_args!("{read_bytes} bytes were left before it, and {left} bytes after it"),
     )?;
-    let pending = attempt.machine().pending(BUILDER)?;
-    step::require(
-        pending.len() == 1,
-        EXHAUSTED_CHECK,
-        format_args!("{pending:?}"),
-    )
+    attempt.require_one_pending(EXHAUSTED_CHECK, BUILDER)
 }
 
 /// A stored schedule with too many values. The memory of the refusal does not grow with them.
@@ -395,13 +390,10 @@ fn http_length(attempt: &Attempt) -> Result<(), StepError> {
     peers.finish()?;
 
     let run = attempt.finish()?;
-    let without = run
-        .child(SEND_WITHOUT_LARGE_MESSAGE)?
-        .usage
-        .counted_read_bytes;
-    let with = run.child(SEND_WITH_LARGE_MESSAGE)?.usage.counted_read_bytes;
+    let without = run.child(SEND_WITHOUT_LARGE_MESSAGE)?.usage.own_counts.read;
+    let with = run.child(SEND_WITH_LARGE_MESSAGE)?.usage.own_counts.read;
     let stopped = match (without, with) {
-        (ByteCount::Complete { value: without }, ByteCount::Complete { value: with }) => {
+        (Count::Complete { value: without }, Count::Complete { value: with }) => {
             with < without + ADDED_READ_BYTES
         },
         _ => false,

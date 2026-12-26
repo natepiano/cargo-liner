@@ -65,6 +65,8 @@ exec "$0" "$@"
 pub(crate) enum Writable {
     State,
     StateAndSockets,
+    /// `Sandbox::temporary_folder` is in the place of `/tmp`.
+    StateAndTemporary,
 }
 
 /// The names of the four entries that `Sandbox::plant` makes.
@@ -156,6 +158,7 @@ impl Sandbox {
             namespace,
         };
         fs::create_dir(sandbox.machine.state())?;
+        fs::create_dir(sandbox.temporary_folder())?;
         fs::create_dir_all(sandbox.outside_folder().join("nested"))?;
         for file in [
             sandbox.outside_file(),
@@ -184,6 +187,10 @@ impl Sandbox {
             .iter()
             .map(|folder| format!("--bind '{0}' '{0}'", folder.display()))
             .collect();
+        if writable == Writable::StateAndTemporary {
+            let folder = self.temporary_folder();
+            options.push(format!("--bind '{}' /tmp", folder.display()));
+        }
         if Path::new(SESSION_SOCKETS).exists() {
             options.push(format!("--tmpfs {SESSION_SOCKETS}"));
         }
@@ -198,6 +205,9 @@ impl Sandbox {
     }
 
     fn outside(&self) -> PathBuf { self.machine.root().join("outside") }
+
+    /// The folder that the program sees as `/tmp` with `Writable::StateAndTemporary`.
+    pub(crate) fn temporary_folder(&self) -> PathBuf { self.machine.root().join("temporary") }
 
     pub(crate) fn outside_file(&self) -> PathBuf { self.outside().join("file") }
 

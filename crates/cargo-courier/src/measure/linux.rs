@@ -12,8 +12,8 @@ use super::constants::KIBIBYTE;
 use super::constants::SELF_IO;
 use super::constants::SELF_STATUS;
 use super::constants::TMPFS_MAGIC;
-use super::usage::ByteCount;
 use super::usage::ByteCounts;
+use super::usage::Count;
 use super::usage::MissingReason;
 
 /// The byte counts of this process before it starts a child. After the wait, the system adds those
@@ -60,7 +60,7 @@ pub(super) struct LiveMemory {
     /// in parts.
     pub(super) added:    u64,
     /// The pages in swap, which `added` does not have. They count in parts too.
-    pub(super) swapped:  ByteCount,
+    pub(super) swapped:  Count,
 }
 
 impl LiveMemory {
@@ -72,19 +72,19 @@ impl LiveMemory {
         Ok(Self {
             resident: kibibytes(text, "Rss:")?,
             added:    kibibytes(text, "Pss:")?,
-            swapped:  ByteCount::Complete {
+            swapped:  Count::Complete {
                 value: kibibytes(text, "SwapPss:")?,
             },
         })
     }
 }
 
-fn difference(value: Option<u64>) -> ByteCount {
+fn difference(value: Option<u64>) -> Count {
     value.map_or(
-        ByteCount::Incomplete {
+        Count::Incomplete {
             reason: MissingReason::NotReadable,
         },
-        |value| ByteCount::Complete { value },
+        |value| Count::Complete { value },
     )
 }
 
@@ -127,7 +127,7 @@ fn field(text: &str, name: &str) -> Option<u64> {
 mod tests {
     use std::io;
 
-    use super::ByteCount;
+    use super::Count;
     use super::KIBIBYTE;
     use super::LiveMemory;
 
@@ -149,7 +149,7 @@ Locked:                0 kB
         assert_eq!(memory.added, 340 * KIBIBYTE);
         assert_eq!(
             memory.swapped,
-            ByteCount::Complete {
+            Count::Complete {
                 value: 128 * KIBIBYTE,
             }
         );

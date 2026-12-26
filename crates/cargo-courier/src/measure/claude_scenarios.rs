@@ -9,12 +9,15 @@ use std::process::Output;
 use std::thread;
 use std::time::Instant;
 
+use serde_json::Value;
+
 use super::attempt::Attempt;
 use super::child;
 use super::claim::ClaimFile;
 use super::constants::BUILDER_NAME;
 use super::constants::CLAUDE_ON;
 use super::constants::CODEX_CONVERSATION;
+use super::constants::EACH_WAKE;
 use super::constants::FILL;
 use super::constants::GROUP_TEXT_BYTES;
 use super::constants::IDLE_TIME;
@@ -24,6 +27,7 @@ use super::constants::ONE_MESSAGE;
 use super::constants::QUIET_WAIT;
 use super::constants::SEND;
 use super::constants::SHORT_QUIET;
+use super::constants::SHORT_TEXT;
 use super::constants::SHORT_URGENT;
 use super::constants::SMALL_TEXT_BYTES;
 use super::constants::WAKE;
@@ -43,6 +47,7 @@ use super::step::StepError;
 use super::workspace::Workspace;
 use crate::constants::PROGRAM;
 use crate::constants::TO;
+use crate::mailbox::SCHEDULE_FILE;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 use crate::routing::CODEX_THREAD;
@@ -50,6 +55,7 @@ use crate::send::TEXT;
 use crate::send::URGENT;
 use crate::transport::claude::SEND_LIMIT_FOLDER;
 use crate::transport::claude::SEND_PLACES;
+use crate::wake::constants::SCHEDULE_VERSION_OPTION;
 
 /// What the recipient of one delivery got.
 #[derive(Clone, Copy)]
@@ -298,8 +304,7 @@ pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let claim = ClaimFile::read(attempt.machine())?;
     let uncertain = DeliveryState::Uncertain.to_string();
     step::require(*claim.state() == uncertain, LAST_CHECK, claim.state())?;
-    let pending = attempt.machine().pending(BUILDER)?;
-    step::require(pending.len() == 1, LAST_CHECK, format_args!("{pending:?}"))?;
+    attempt.require_one_pending(LAST_CHECK, BUILDER)?;
     peers.require_no_arrival()?;
     peers.finish()?;
     let mut run = attempt.finish()?;
@@ -307,6 +312,37 @@ pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let times = route_times(&run, ONE_MESSAGE, SEND, arrival, mailbox_time)?;
     run.routes.push(times);
     Ok(run)
+}
+
+/// Two passes over a mailbox with urgent mail whose recipient has no process. The mail stays. Each
+/// pass has the version of the stored wake, as its timer gives it, and starts the timer of the next
+/// pass.
+pub(super) fn wake_not_live(workspace: &Workspace) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, CLAUDE_ON)?;
+    let output = through_mailbox(&attempt, SEND, SHORT_TEXT).output()?;
+    step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Saved)?;
+    for name in EACH_WAKE {
+        let version = stored_wake_version(&attempt)?;
+        let words = [&WAKE[..], &[SCHEDULE_VERSION_OPTION, &version]].concat();
+        let output = attempt.run(name, &words, b"")?;
+        step::require_success(name, &output)?;
+        attempt.require_one_pending(name, BUILDER)?;
+    }
+    attempt.finish()
+}
+
+/// The version at the end of the name of the timer that the schedule of builder has.
+fn stored_wake_version(attempt: &Attempt) -> Result<String, StepError> {
+    let path = attempt.machine().mailbox(BUILDER).join(SCHEDULE_FILE);
+    let schedule: Value = serde_json::from_slice(&fs::read(path)?)?;
+    schedule["wake"]["unit"]
+        .as_str()
+        .and_then(|unit| unit.rsplit_once('-'))
+        .map(|(_, version)| version.to_owned())
+        .ok_or_else(|| StepError::Unexpected {
+            step:  "read the version of the wake".to_owned(),
+            found: schedule.to_string(),
+        })
 }
 
 #[cfg(test)]

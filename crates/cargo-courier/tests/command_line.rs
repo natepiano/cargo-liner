@@ -147,7 +147,8 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             &["measure", "other"],
             "cargo-courier measure: unknown scenario `other`. The scenarios are: startup, \
              send-stored, send-direct-claude, claude-stored, hook-check, listen-idle, \
-             receipt-checks, status, prompt-record, urgent-deadline, limits",
+             receipt-checks, status, prompt-record, urgent-deadline, wake-not-live, \
+             restore-paused, limits",
         ),
         (
             &["measure", "startup"],

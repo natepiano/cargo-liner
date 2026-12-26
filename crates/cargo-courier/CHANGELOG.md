@@ -126,3 +126,6 @@
 - Send one alert to the owner when the files that a delivery must read before its write are too large, for direct mail and for stored mail.
 - Send one alert to the owner when due mail waits 15 minutes and no notice can reach some of its senders. The alert names these senders and the reasons.
 - Send one alert to the owner when a search of the Claude session records reads more than 98,304 bytes, so the alert arrives before the limit of 131,072 bytes stops each delivery.
+- Add the scenarios `wake-not-live` and `restore-paused` to `measure`, and show the number of processes that each command started.
+- Add `check.py`, which compares the message encoder of the installed Claude Code with the recorded texts.
+- Refuse a direct message whose `--id` has a time that the mailbox refuses for stored mail. Before, the message went to the recipient.
