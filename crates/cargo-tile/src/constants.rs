@@ -784,6 +784,9 @@ pub(crate) const ACCOUNT_GROUPS_INITIAL_CAPACITY: usize = 32;
 pub(crate) const ACCOUNT_GROUPS_MAX_CAPACITY: usize = 65_536;
 /// Hidden per-account hook protocol shared by the admin command and account process.
 pub(crate) const ACCOUNT_HOOK_REPORT_FLAG: &str = "account-hook-report";
+/// `CAPTURE_FALLBACK_CLOSED_STREAM` names the cause for `CaptureEntry::Passthrough`.
+#[cfg(not(test))]
+pub(crate) const CAPTURE_FALLBACK_CLOSED_STREAM: &str = "stdout or stderr is closed";
 /// `CAPTURE_FALLBACK_ENV` carries the capture failure without a terminal diagnostic.
 pub(crate) const CAPTURE_FALLBACK_ENV: &str = "CARGOTILE_CAPTURE_FALLBACK";
 /// `CAPTURE_FALLBACK_PUBLICATION` names a registration or log publication failure.

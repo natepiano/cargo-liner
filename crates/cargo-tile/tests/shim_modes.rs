@@ -1223,6 +1223,10 @@ exec sh "$SHIM_TEST_SHIM" "$@"
             // closed stdout is sure to reach the shim's probe closed.
             if redirection == "1>&-" {
                 assert_eq!(toolchain.observed("environment"), UNCAPTURED_ENVIRONMENT);
+                assert_eq!(
+                    toolchain.observed("capture-fallback"),
+                    b"terminal: stdout or stderr is closed"
+                );
                 assert!(!toolchain.root.exists());
             }
         }
