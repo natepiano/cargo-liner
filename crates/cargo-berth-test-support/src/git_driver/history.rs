@@ -190,3 +190,18 @@ impl GitDriver {
             .to_owned()
     }
 }
+
+/// Remove the loose object of `commit`, so that Git cannot read it.
+///
+/// # Panics
+/// Panics when `commit` is not a loose object of `repository_root`.
+pub fn remove_loose_object(repository_root: &Path, commit: &str) {
+    let (object_directory, object_file) = commit.split_at(2);
+    fs::remove_file(
+        repository_root
+            .join(".git/objects")
+            .join(object_directory)
+            .join(object_file),
+    )
+    .expect("commit object should delete");
+}

@@ -71,6 +71,7 @@ pub use git_driver::GitDriver;
 pub use git_driver::OptionalLocks;
 pub use git_driver::fixture_git_command;
 pub use git_driver::git_command;
+pub use git_driver::remove_loose_object;
 pub use git_trace::GitTraceError;
 pub use git_trace::capture_git_trace;
 pub use hook_command::AmbientHarnessSession;

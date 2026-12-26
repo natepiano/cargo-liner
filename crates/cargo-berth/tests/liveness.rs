@@ -123,6 +123,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::journal_events;
 use cargo_berth_test_support::last_journal_event;
 use cargo_berth_test_support::read_journal;
+use cargo_berth_test_support::remove_loose_object;
 pub use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
@@ -298,18 +299,6 @@ fn remove_protected_tip_recovery_sources(
         ],
     );
     remove_loose_object(repository, protected_tip);
-}
-
-/// Remove the loose object of `commit`, so that Git cannot read it.
-fn remove_loose_object(repository: &Path, commit: &str) {
-    let (object_directory, object_file) = commit.split_at(2);
-    fs::remove_file(
-        repository
-            .join(".git/objects")
-            .join(object_directory)
-            .join(object_file),
-    )
-    .expect("commit object should delete");
 }
 
 fn assert_marker_claim_revalidation(repository: &TempDir) {
