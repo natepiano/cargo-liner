@@ -76,7 +76,7 @@
 - Start when the style branches r1691rest, l113h, l113e and s5 are on main. The showrunner reports each one. They change `tests/ticket.rs`, `src/finding_source.rs` and `src/binding/applied/mod.rs`.
 - `tests/ticket.rs` passes a `FixtureCommand` to `tests/support/process.rs`. That file and `tests/support/git_command.rs` serve almost all other test roots. One change therefore moves all of them.
 - Delete `tests/support/process.rs`. Its callers use `test_process`. Keep `TestResult` in `tests/support/mod.rs` or beside its users.
-- `next_directory` in `tests/next.rs` keeps its `/dev/shm` choice and uses `private_directory` for the other case.
+- `tests/next.rs` already mounts the runner and uses `private_directory`. It still runs its commands through `FixtureCommand` and `tests/support/process.rs`.
 - The builder in `tests/support/fixed.rs` returns a `Command`. Its callers in `src/footprint/reservations_tests.rs` and `tests/coverage.rs` then use the runner, not `Command::output`.
 - Remove the `cargo-berth-test-support` line from `Cargo.toml`.
 

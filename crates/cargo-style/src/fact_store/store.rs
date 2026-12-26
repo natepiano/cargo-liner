@@ -512,10 +512,7 @@ mod tests {
 
     #[test]
     fn retry_a_checkpoint_during_lookup() -> Result<(), Box<dyn Error>> {
-        #[cfg(target_os = "linux")]
-        let directory = tempfile::tempdir_in("/dev/shm")?;
-        #[cfg(not(target_os = "linux"))]
-        let directory = tempfile::tempdir()?;
+        let directory = test_process::private_directory("checkpoint-lookup-");
         let path = directory.path().join("test + facts.sqlite");
         let writer = Connection::open(&path)?;
         super::enable_wal(&writer)?;

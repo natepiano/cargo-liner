@@ -1,5 +1,7 @@
 //! Compare next outcomes and apply their effects to a copy of the initial state.
 
+#[path = "../src/child_wait.rs"]
+mod child_wait;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 #[path = "support/search.rs"]
@@ -8,6 +10,9 @@ mod search;
 mod stage_times_constants;
 #[path = "support/parity.rs"]
 mod support;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -33,7 +38,6 @@ use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
 use support::process::start;
-use tempfile::TempDir;
 
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
@@ -283,37 +287,12 @@ enum Entry {
     Symlink(PathBuf),
 }
 
-// SQLite synchronizes each new cache and ledger. Keep those writes on tmpfs when
-// the fixture can also execute its Git and SSH scripts there.
-fn next_directory(prefix: &str) -> TempDir {
-    #[cfg(target_os = "linux")]
-    if env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").is_none()
-        && fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
-            mounts.lines().any(|line| {
-                let mut fields = line.split_whitespace().skip(1);
-                fields.next() == Some("/dev/shm")
-                    && fields.next() == Some("tmpfs")
-                    && fields
-                        .next()
-                        .is_some_and(|flags| !flags.split(',').any(|flag| flag == "noexec"))
-            })
-        })
-        && let Ok(directory) = tempfile::Builder::new()
-            .prefix(prefix)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/dev/shm")
-    {
-        return directory;
-    }
-    cargo_berth_test_support::fixture_tempdir(prefix)
-}
-
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
 fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-timing-");
+    let fixture = test_process::private_directory("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
     fs::create_dir(&reports)?;
@@ -488,7 +467,7 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 
 #[test]
 fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-board-");
+    let fixture = test_process::private_directory("cargo-style-board-");
     let root = fixture.path();
     let case = oracle_cases(root, "sync-second-board")?
         .pop()
@@ -670,7 +649,7 @@ fn next_waives_only_settled_decision_findings() -> TestResult<()> {
 
 #[test]
 fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-waive-later-judgment")?
         .into_iter()
@@ -810,7 +789,7 @@ fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult
 
 #[test]
 fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-queued-rename-");
+    let fixture = test_process::private_directory("cargo-style-queued-rename-");
     let root = fixture.path();
     let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
         .try_into()
@@ -969,7 +948,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-stores-");
+    let fixture = test_process::private_directory("cargo-style-decision-stores-");
     let root = fixture.path();
     for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
@@ -1052,7 +1031,7 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-work-tree-");
+    let fixture = test_process::private_directory("cargo-style-decision-work-tree-");
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
@@ -1076,7 +1055,7 @@ fn open_wal(directory: &Path) -> TestResult<Connection> {
 
 #[test]
 fn next_reads_wal_with_remote_staff() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-remote-wal-");
+    let fixture = test_process::private_directory("cargo-style-remote-wal-");
     let root = fixture.path();
     let case = oracle_cases(root, "remote-staff")?
         .into_iter()
@@ -1137,7 +1116,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "selected")?
         .into_iter()
@@ -1871,7 +1850,7 @@ fn with_next_fixture(
     group: &str,
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, group)?
         .into_iter()
@@ -2127,7 +2106,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     for case in oracle_cases(root, group)? {
         compare_case(root, case)?;
