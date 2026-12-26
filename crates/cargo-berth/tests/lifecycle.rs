@@ -2811,6 +2811,12 @@ mod merge_extent {
     /// Removing only this cache forces ordinary journal replay on the next command.
     const PROJECTION: &str = ".git/cargo-berth/reservations.json";
 
+    /// Two files of the holder. A move on main can hide a missing change of the first one.
+    const FIRST_FILE: &str = "held/one.txt";
+    const SECOND_FILE: &str = "held/two.txt";
+    const SECOND_FILE_BASE: &str =
+        "old\n1\n2\n3\n4\n5\n6\n7\nside\n8\n9\n10\n11\n12\n13\n14\nlast\n";
+
     /// Whether `main` has the commits of a phase when its first release starts.
     #[derive(Clone, Copy, Debug)]
     enum PhaseLanding {
@@ -11945,6 +11951,187 @@ mod merge_extent {
         delete_claim_branch(&fixture.holder);
 
         assert_end_keeps_commit(&fixture, &second, &tip);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum FileMoveHistory {
+        LaterEdit,
+        InterveningCommit,
+        HolderMergedMain,
+        CompleteBeforeMove,
+        /// Main has all the work. The proof does not follow the move, so the ref stays. This is
+        /// safe.
+        EditAfterCompleteMove,
+        HolderDeletedFirstFile,
+    }
+
+    #[test]
+    fn a_ref_stays_if_a_move_on_main_hides_the_proof() {
+        std::thread::scope(|scope| {
+            for history in [
+                FileMoveHistory::LaterEdit,
+                FileMoveHistory::InterveningCommit,
+                FileMoveHistory::HolderMergedMain,
+                FileMoveHistory::CompleteBeforeMove,
+                FileMoveHistory::EditAfterCompleteMove,
+                FileMoveHistory::HolderDeletedFirstFile,
+            ] {
+                std::thread::Builder::new()
+                    .name(format!("{history:?}"))
+                    .spawn_scoped(scope, move || assert_ref_after_file_move(history))
+                    .expect("start the file move test");
+            }
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum HolderChange {
+        Edit,
+        Delete,
+        EditAndMergeMain,
+    }
+
+    /// Only two.txt belongs to the reservation. The holder also edits or deletes one.txt, and
+    /// that change needs its own proof. Return the reservation ID, checkpoint and holder tip.
+    fn record_file_move_checkpoint(
+        fixture: &Repository,
+        change: HolderChange,
+    ) -> (String, String, String) {
+        let main = fixture.trunk();
+        let holder = &fixture.holder;
+        commit(main, FIRST_FILE, "first\nunchanged text in one.txt\n");
+        reset_claim_branch(holder);
+
+        let id = claim(holder, &format!("file:{SECOND_FILE}"), FIRST_RUN);
+        commit(
+            holder,
+            SECOND_FILE,
+            &SECOND_FILE_BASE.replace("last", "last part"),
+        );
+        let saved = head_of(holder);
+        assert_reservation_open(&berth(holder, &["release", &id, "--json"], FIRST_RUN));
+
+        // Replace the checkpoint on the branch with one commit that changes both files.
+        match change {
+            HolderChange::Delete => {
+                fs::remove_file(holder.join(FIRST_FILE)).expect("delete one.txt");
+            },
+            HolderChange::Edit | HolderChange::EditAndMergeMain => {
+                write(
+                    holder,
+                    FIRST_FILE,
+                    "first edit\nunchanged text in one.txt\n",
+                );
+            },
+        }
+        GIT.run(
+            holder,
+            ["commit", "--quiet", "--amend", "--no-edit", FIRST_FILE],
+        );
+        if matches!(change, HolderChange::EditAndMergeMain) {
+            commit(
+                main,
+                SECOND_FILE,
+                &SECOND_FILE_BASE.replace("side", "side main"),
+            );
+            GIT.run(holder, ["merge", "--quiet", "--no-edit", "main"]);
+        }
+        let tip = head_of(holder);
+        board(main);
+        assert!(
+            kept_commits(fixture, &id).contains(&tip),
+            "missing ref for {tip}"
+        );
+        (id, saved, tip)
+    }
+
+    #[test]
+    fn a_move_over_a_second_file_on_main_keeps_a_ref() {
+        let fixture = Repository::with_trunk_requester();
+        let main = fixture.trunk();
+        // Git can detect a move to two.txt only if the base lacks that path.
+        let (id, saved, tip) = record_file_move_checkpoint(&fixture, HolderChange::Edit);
+        GIT.run(main, ["merge", "--quiet", "--ff-only", &saved]);
+        GIT.run(main, ["mv", "-f", FIRST_FILE, SECOND_FILE]);
+        commit(main, SECOND_FILE, "main edit\nunchanged text in one.txt\n");
+        delete_claim_branch(&fixture.holder);
+        assert_end_keeps_commit(&fixture, &id, &tip);
+    }
+
+    fn assert_ref_after_file_move(history: FileMoveHistory) {
+        let fixture = Repository::with_trunk_requester();
+        let main = fixture.trunk();
+        write(main, SECOND_FILE, SECOND_FILE_BASE);
+        GIT.run(main, ["add", SECOND_FILE]);
+        let move_file = || {
+            fs::create_dir(main.join("elsewhere")).expect("create the destination");
+            GIT.run(main, ["mv", FIRST_FILE, "elsewhere/one.txt"]);
+            GIT.run(main, ["commit", "--quiet", "-m", "move one.txt"]);
+        };
+        let move_then_land_checkpoint = |change| {
+            let (id, saved, tip) = record_file_move_checkpoint(&fixture, change);
+            move_file();
+            squash_into_trunk(&fixture, &saved);
+            (id, tip)
+        };
+        let land_both_then_move = || {
+            let (id, _, tip) = record_file_move_checkpoint(&fixture, HolderChange::Edit);
+            squash_into_trunk(&fixture, &tip);
+            move_file();
+            (id, tip)
+        };
+        let second_file = || fs::read_to_string(main.join(SECOND_FILE)).expect("read two.txt");
+        let (id, tip) = match history {
+            FileMoveHistory::LaterEdit => move_then_land_checkpoint(HolderChange::Edit),
+            FileMoveHistory::HolderDeletedFirstFile => {
+                move_then_land_checkpoint(HolderChange::Delete)
+            },
+            FileMoveHistory::HolderMergedMain => {
+                move_then_land_checkpoint(HolderChange::EditAndMergeMain)
+            },
+            FileMoveHistory::InterveningCommit => {
+                let (id, tip) = move_then_land_checkpoint(HolderChange::Edit);
+                commit(main, SECOND_FILE, &second_file().replace("old", "old main"));
+                (id, tip)
+            },
+            FileMoveHistory::EditAfterCompleteMove => land_both_then_move(),
+            FileMoveHistory::CompleteBeforeMove => {
+                let (id, _) = land_both_then_move();
+                delete_claim_branch(&fixture.holder);
+                assert_board_stage(&fixture, &id, "released");
+                assert_eq!(kept_commits(&fixture, &id), BTreeSet::new());
+                return;
+            },
+        };
+        commit(
+            main,
+            SECOND_FILE,
+            &second_file().replace("last part", "later edit"),
+        );
+        delete_claim_branch(&fixture.holder);
+        assert_end_keeps_commit(&fixture, &id, &tip);
+    }
+
+    #[test]
+    fn a_new_file_in_a_folder_that_main_moved_keeps_a_ref() {
+        let fixture = Repository::with_trunk_requester();
+        let main = fixture.trunk();
+        write(main, "held/dir/a.txt", "a\n");
+        write(main, "held/dir/b.txt", "b\n");
+        GIT.run(main, ["add", "held/dir"]);
+        commit(main, "held/dir/c.txt", "c\n");
+        reset_claim_branch(&fixture.holder);
+        let id = save_checkpoint(&fixture);
+        let saved = head_of(&fixture.holder);
+        commit(&fixture.holder, "held/dir/new.txt", "only copy\n");
+        let tip = head_of(&fixture.holder);
+        board(main);
+
+        GIT.run(main, ["mv", "held/dir", "moved"]);
+        GIT.run(main, ["commit", "--quiet", "-m", "move the folder"]);
+        squash_into_trunk(&fixture, &saved);
+        delete_claim_branch(&fixture.holder);
+        assert_end_keeps_commit(&fixture, &id, &tip);
     }
 
     /// The first line was only a draft, and a later commit of the same reservation removed it. The

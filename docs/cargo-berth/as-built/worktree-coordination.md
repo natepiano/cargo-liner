@@ -853,7 +853,10 @@ The proof of one commit (`commit_proof_on`) obeys these rules:
 
 - It needs a net change in each file that one of the commits up to it changed. If a later commit removed a file, or gave it back its first content, there is no proof. The proof covers all files, not only the reserved files.
 - If no commit changed a file, a merge of the commit into the target must change nothing. This is the case for a merge that takes each file from one of its parents.
-- If a merge of the commit changes a file of the target, cargo-berth merges the commit again and keeps the target lines at each conflict (`replayed_change`). A line that the target edited again stays as it is. A part that the target gave back, or never had, changes the file, so there is no proof and the ref stays. A file that the target removed or moved also gives no proof. This check comes before the search of the target history, so a missing part starts no such search.
+- If the merge changes nothing on the target, the proof succeeds even after a file or folder move.
+- Otherwise, each path that the merge names must belong to the change. If the target moved a file or folder, the merge can name a new path. If no commit in the range changed that path, the ref stays.
+- The replay (`replayed_change`) checks every original path and keeps the target lines at each line conflict. It does not follow moves. A missing part or a conflict between an edit and a deletion stops the proof before the history search. For example, the target takes both edits and moves one file. If it then edits the same or adjacent lines in the other file, the ref stays.
+- If the replay finds no missing part, cargo-berth checks only the files that the merge names on the target and in its history.
 
 If the target history has the commit itself, a later revert does not matter, because that history keeps the commit. After the proof, the refs go.
 
@@ -875,8 +878,8 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 
 - One proof starts at most approximately 24 Git processes. The number depends on the step that gives the answer (`commit_proof_on`):
   - 3, if a later commit removed a file or gave it back its first content.
-  - 4, if a merge of the commit changes nothing on the target.
-  - 5 or 6, if the target does not have a part of the change.
+  - 4 if the merge changes nothing on the target or names a path outside the change. The path check needs no Git process.
+  - 5 or 6 if the replay finds a missing part.
   - 12 to 24, if the target changed the same lines and the proof reads the target history. A target commit that has the full change adds a second comparison of up to 10 processes.
 
   All proofs of one pass use one `git merge-tree --stdin` process, so a later proof starts one process less. If Git must read the history, each proof can start a few more. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If that read needs Git, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
