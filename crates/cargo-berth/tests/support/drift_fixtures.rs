@@ -16,10 +16,9 @@ pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 ///
 /// Most drift tests start here, so the setup script builds it before they start.
 pub(super) const INITIALIZED_REPOSITORY: LedgerTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "drift-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "drift-initialized",
+    build:      build_initialized_repository,
 }
 .before_run();
 

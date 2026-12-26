@@ -24,10 +24,9 @@ pub(super) const GIT: GitDriver = GitDriver {
 
 /// An initialized main checkout with untracked policy and no reservations.
 pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "overlap-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "overlap-initialized",
+    build:      build_initialized_repository,
 };
 
 /// Initialized main with committed policy for integration-target scenarios.

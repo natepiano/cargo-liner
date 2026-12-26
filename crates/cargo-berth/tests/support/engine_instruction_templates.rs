@@ -39,10 +39,9 @@ const GIT: GitDriver = GitDriver {
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "engine-instructions-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "engine-instructions-initialized",
+    build:      build_initialized_repository,
 };
 
 pub(super) const OVERLAPPING_HOLDER: LedgerTemplate =

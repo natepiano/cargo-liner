@@ -329,7 +329,7 @@ fn main() {
         )
         .expect("template directory should publish");
         if !cold_probe {
-            let cache = fixture_cache_root(Path::new(BERTH_EXECUTABLE));
+            let cache = fixture_cache_root();
             writeln!(environment, "{FIXTURE_CACHE_ROOT_ENV}={}", cache.display())
                 .expect("fixture cache root should publish");
         }
@@ -623,10 +623,7 @@ fn assert_stalled_template_deadline() {
 }
 
 fn template_cache_directory() -> PathBuf {
-    env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(
-        || fixture_cache_root(Path::new(BERTH_EXECUTABLE)),
-        PathBuf::from,
-    )
+    env::var_os("CARGO_BERTH_TEMPLATE_CACHE").map_or_else(fixture_cache_root, PathBuf::from)
 }
 
 /// Start the suite's template cache through the wrapper with an explicit builder.

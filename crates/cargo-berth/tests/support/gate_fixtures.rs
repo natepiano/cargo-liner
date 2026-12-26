@@ -38,10 +38,9 @@ pub(super) const GIT: GitDriver = GitDriver {
 
 /// The repository most tests here start from; see `build_initialized_repository`.
 pub(super) const INITIALIZED_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "gate-initialized",
-    build:            build_initialized_repository,
+    executable: BERTH_EXECUTABLE,
+    name:       "gate-initialized",
+    build:      build_initialized_repository,
 };
 
 /// A repository after `cargo-berth init`; see `build_staged_configuration_repository`.

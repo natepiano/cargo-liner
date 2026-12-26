@@ -1,4 +1,5 @@
 FIXTURE_MIN_FREE_MIB=500
+FIXTURE_OWNER_CHECK_SECONDS=1
 
 # Find the Cargo profile directory from an executable path.
 fixture_profile_directory() {
@@ -155,14 +156,43 @@ fixture_hold_memory_cache() {
         [ "${1%/*}" -ef "/proc/$$/fd/7" ] && [ -d "$1" ]
 }
 
+# Python starts a separate session on Linux and macOS. Only the launcher
+# inherits the script descriptors. The monitor gets three null streams.
+fixture_watch_disk_cache() {
+    python3 -c '
+import subprocess, sys
+subprocess.Popen(
+    [sys.executable, "-c", *sys.argv[1:]],
+    start_new_session=True, close_fds=True, stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)' '
+import os, subprocess, sys, time
+
+owner, interval, root = sys.argv[1:]
+pid = int(owner)
+delay = float(interval)
+while True:
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        pass
+    except ProcessLookupError:
+        break
+    time.sleep(delay)
+if root:
+    subprocess.run(["chmod", "-R", "u+rwX", root], check=False)
+    subprocess.run(["rm", "-rf", "--", root], check=False)
+    ' "$1" "$FIXTURE_OWNER_CHECK_SECONDS" "$2"
+}
+
 fixture_select_storage() {
     fixture_profile_directory "$1"
-    storage_reason=
+    storage_reason="the fixture root was supplied"
     if [ -z "${CARGO_BERTH_FIXTURE_ROOT:-}" ]; then
         if selected=$(fixture_memory_cache "$profile" "$2"); then
             CARGO_BERTH_FIXTURE_ROOT=$selected
         else
-            storage_reason=$selected
+            storage_reason=${selected:-the memory cache is unavailable}
         fi
     fi
     if fixture_is_memory_cache "${CARGO_BERTH_FIXTURE_ROOT:-}"; then
@@ -175,6 +205,22 @@ fixture_select_storage() {
         storage_reason='the memory cache disappeared during selection'
     fi
     storage_place=disk
-    CARGO_BERTH_FIXTURE_ROOT=${CARGO_BERTH_FIXTURE_ROOT:-${profile%/*}/tmp/cargo-berth-templates}
-    storage_reason=${storage_reason:-the fixture root was supplied}
+    if [ -n "${CARGO_BERTH_FIXTURE_ROOT:-}" ]; then
+        return 0
+    fi
+    owner=$$
+    if [ "$2" = setup ]; then
+        owner=$PPID
+    fi
+    temporary=$(CDPATH= cd -P -- "${TMPDIR:-/tmp}" && pwd -P) || exit 1
+    if ! created=$(mktemp -d "${temporary%/}/cargo-berth-templates-XXXXXXXXXX") || [ -z "$created" ]; then
+        printf 'cannot create a cargo-berth fixture cache in %s\n' "$temporary" >&2
+        exit 1
+    fi
+    if ! fixture_watch_disk_cache "$owner" "$created"; then
+        rmdir "$created"
+        printf 'cannot start cleanup for %s\n' "$created" >&2
+        exit 1
+    fi
+    CARGO_BERTH_FIXTURE_ROOT=$created
 }
