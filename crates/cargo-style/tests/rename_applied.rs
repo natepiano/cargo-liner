@@ -10,10 +10,9 @@ mod ticket_proofs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,6 +20,7 @@ use serde_json::json;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process::private_directory;
 
 #[derive(Deserialize)]
 struct AppliedCase {
@@ -101,7 +101,7 @@ struct ProofTargetCase {
 
 #[test]
 fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-rename-applied-");
+    let directory = private_directory("cargo-style-rename-applied-");
     let root = directory.path();
     let repository = root.join("repo");
     std::fs::create_dir(&repository)?;
@@ -258,7 +258,7 @@ fn finding(
 ) -> TestResult<Output> {
     let ledger = root.join(fixture.filename());
     let before = std::fs::read(&ledger)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -413,7 +413,7 @@ fn assert_proof_target(root: &Path, case: &ProofTargetCase, tip: &str) -> TestRe
 
 #[test]
 fn gate_uses_the_ledger_rename_proofs_at_the_selected_snapshot() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-gate-renames-");
+    let directory = private_directory("cargo-style-gate-renames-");
     let root = directory.path();
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
@@ -433,7 +433,7 @@ fn gate_uses_the_ledger_rename_proofs_at_the_selected_snapshot() -> TestResult<(
         "ledger":root.join("ledger.sqlite"),"policy":root.join("rename_policy.toml"),
         "snapshot":oracle.synced_tip,"ids":ids,"moves":{}});
     let output = output_with_input(
-        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style")).arg("ticket-work"),
+        Command::new(env!("CARGO_BIN_EXE_cargo-style")).arg("ticket-work"),
         &serde_json::to_vec(&request)?,
     )?;
     assert!(

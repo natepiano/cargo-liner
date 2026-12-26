@@ -6,10 +6,9 @@ mod search;
 mod wal;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use serde::Deserialize;
 use serde_json::Value;
 use wal::read_wal;
@@ -17,7 +16,8 @@ use wal::read_wal;
 use crate::support;
 use crate::support::TestResult;
 use crate::support::parity::STATE_DIRECTORY;
-use crate::support::parity::process;
+use crate::support::parity::test_process;
+use crate::support::parity::test_process::TestProcess;
 
 #[derive(Deserialize)]
 pub(super) struct SitesParityCase {
@@ -35,11 +35,11 @@ pub(super) enum ExpectedSites {
 }
 
 impl SitesParityCase {
-    fn run(&self, root: &Path, reader: &mut FixtureCommand) -> TestResult<Output> {
+    fn run(&self, root: &Path, reader: &mut Command) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
         let wal_before = read_wal(&ledger)?;
-        let output = process::start(
+        let output = TestProcess::start(
             reader
                 .env("PATH", search::path()?)
                 .env("HOME", root.join("home"))
@@ -76,7 +76,7 @@ impl SitesParityCase {
     pub(super) fn difference(
         &self,
         root: &Path,
-        reader: &mut FixtureCommand,
+        reader: &mut Command,
     ) -> TestResult<Option<(String, Value, Value)>> {
         let output = self.run(root, reader)?;
         let name = &self.name;
@@ -106,8 +106,8 @@ impl SitesParityCase {
 
 /// Create a reader command that keeps its state in `state`. A later command with the same folder
 /// reads what an earlier command stored.
-pub(super) fn reader(state: &Path) -> FixtureCommand {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+pub(super) fn reader(state: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command.env(STATE_DIRECTORY, state);
     command
 }
@@ -136,13 +136,13 @@ pub(super) fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesPar
 }
 
 pub(super) fn run_sites_parity(oracle: &str, directory_prefix: &str) -> TestResult<()> {
-    let directory = fixture_tempdir(directory_prefix);
+    let directory = test_process::private_directory(directory_prefix);
     let root = directory.path();
     let mut mismatches = Vec::new();
     let cases = oracle_cases(root, oracle)?;
     assert!(!cases.is_empty(), "empty group {oracle}");
     for case in cases {
-        let state = fixture_tempdir("cargo-style-sites-state-");
+        let state = test_process::private_directory("cargo-style-sites-state-");
         mismatches.extend(case.difference(root, &mut reader(state.path()))?);
     }
     assert!(

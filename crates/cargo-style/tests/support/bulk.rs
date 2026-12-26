@@ -3,15 +3,15 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::TestResult;
 use super::call;
 use super::edit_fixture;
-use super::process::TestResult;
 use super::successful;
+use super::test_process;
 
 fn setup(path: &Path) -> TestResult<Connection> {
     let db = edit_fixture(path)?;
@@ -35,7 +35,7 @@ fn refused(path: &Path, request: &Value, message: &str) -> TestResult<()> {
 
 #[test]
 fn bulk_share_checks_the_entire_group_and_limits_companions() -> TestResult<()> {
-    let root = fixture_tempdir("bulk-share-");
+    let root = test_process::private_directory("bulk-share-");
     let path = root.path().join("db");
     let db = setup(&path)?;
     let request = json!({"operation":"share_checkpoint","ids":["2","1","1"]});
@@ -78,7 +78,7 @@ fn bulk_share_checks_the_entire_group_and_limits_companions() -> TestResult<()> 
 
 #[test]
 fn bulk_refusals_check_person_membership_and_publication() -> TestResult<()> {
-    let root = fixture_tempdir("bulk-checks-");
+    let root = test_process::private_directory("bulk-checks-");
     let path = root.path().join("db");
     let db = setup(&path)?;
     let mut request =
@@ -118,7 +118,7 @@ fn bulk_refusals_check_person_membership_and_publication() -> TestResult<()> {
 
 #[test]
 fn bulk_refusals_preserve_each_rule_and_skip_repeats() -> TestResult<()> {
-    let root = fixture_tempdir("bulk-decisions-");
+    let root = test_process::private_directory("bulk-decisions-");
     let path = root.path().join("db");
     let db = setup(&path)?;
     for (name, rule) in [("proposal.md", "rule"), ("other.md", "other")] {
@@ -165,7 +165,7 @@ fn bulk_refusals_preserve_each_rule_and_skip_repeats() -> TestResult<()> {
 
 #[test]
 fn build_checks_claims_prefixes_and_person_readings() -> TestResult<()> {
-    let root = fixture_tempdir("build-claims-");
+    let root = test_process::private_directory("build-claims-");
     let path = root.path().join("db");
     let db = edit_fixture(&path)?;
     let request = |decision: Value| json!({"operation":"build","decision":decision});

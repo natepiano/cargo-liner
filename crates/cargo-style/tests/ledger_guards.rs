@@ -1,7 +1,12 @@
 //! Check that no ledger change can lose a finding.
 
-#[path = "support/process.rs"]
-mod process;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
+#[path = "support/test_result.rs"]
+mod test_result;
 #[path = "support/ticket_fixture.rs"]
 mod ticket_fixture;
 #[path = "support/ticket_writer.rs"]
@@ -11,13 +16,13 @@ use std::path::Path;
 use std::process::Output;
 use std::time::Instant;
 
-use cargo_berth_test_support::fixture_tempdir;
-use process::TestResult;
 use rusqlite::Connection;
 use rusqlite::StatementStatus;
 use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
+use test_process::private_directory;
+use test_result::TestResult;
 use ticket_fixture::draft;
 use ticket_writer::call;
 use ticket_writer::fixture_ledger;
@@ -313,7 +318,7 @@ fn a_shorter_finding_list_removes_the_decision_without_a_finding() -> TestResult
 
 #[test]
 fn a_fold_and_its_separation_record_each_reason() -> TestResult<()> {
-    let root = fixture_tempdir("guard-fold-");
+    let root = private_directory("guard-fold-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     let fold = json!({"first":"finding","identity":"joined","text":"joined","before":"","after":"",
@@ -337,7 +342,7 @@ fn a_fold_and_its_separation_record_each_reason() -> TestResult<()> {
 
 #[test]
 fn an_equal_finding_must_exist() -> TestResult<()> {
-    let root = fixture_tempdir("guard-duplicate-");
+    let root = private_directory("guard-duplicate-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_finding(&db, "filed", "src/lib.rs", "one.md")?;
@@ -355,7 +360,7 @@ fn an_equal_finding_must_exist() -> TestResult<()> {
 
 #[test]
 fn a_removed_declaration_withdraws_its_finding() -> TestResult<()> {
-    let root = fixture_tempdir("guard-follow-");
+    let root = private_directory("guard-follow-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     let follow = json!({"tip":"tip","moves":[],"renames":[],"removals":["finding"]});
@@ -372,7 +377,7 @@ fn withdrawal(cancelled: &[&str], identity: &str, reason: &Value) -> Value {
 
 #[test]
 fn only_a_judgment_without_a_fault_supersedes_a_finding() -> TestResult<()> {
-    let root = fixture_tempdir("guard-superseded-");
+    let root = private_directory("guard-superseded-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     let superseded =
@@ -387,7 +392,7 @@ fn only_a_judgment_without_a_fault_supersedes_a_finding() -> TestResult<()> {
 
 #[test]
 fn a_rule_change_and_the_restore_of_its_ticket_pass() -> TestResult<()> {
-    let root = fixture_tempdir("guard-rule-change-");
+    let root = private_directory("guard-rule-change-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -409,7 +414,7 @@ fn a_rule_change_and_the_restore_of_its_ticket_pass() -> TestResult<()> {
 /// Withdraw the finding with this SQL, then hold it for the ticket "next".
 /// Give the reply and the finding after it.
 fn hold_after(withdrawal: &str) -> TestResult<(Output, String)> {
-    let root = fixture_tempdir("guard-hold-");
+    let root = private_directory("guard-hold-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     db.execute_batch(withdrawal)?;
@@ -553,7 +558,7 @@ fn plan() -> String { json!({"base":"base","paths":[["a.rs","edit"]]}).to_string
 
 #[test]
 fn a_path_yield_keeps_each_finding_and_opens_what_its_judgment_withdrew() -> TestResult<()> {
-    let root = fixture_tempdir("guard-yield-path-");
+    let root = private_directory("guard-yield-path-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -582,7 +587,7 @@ fn a_path_yield_keeps_each_finding_and_opens_what_its_judgment_withdrew() -> Tes
 
 #[test]
 fn a_finding_yield_removes_the_decision_without_a_finding() -> TestResult<()> {
-    let root = fixture_tempdir("guard-yield-findings-");
+    let root = private_directory("guard-yield-findings-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -600,7 +605,7 @@ fn a_finding_yield_removes_the_decision_without_a_finding() -> TestResult<()> {
 
 #[test]
 fn a_refusal_keeps_each_decision() -> TestResult<()> {
-    let root = fixture_tempdir("guard-refuse-");
+    let root = private_directory("guard-refuse-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -623,7 +628,7 @@ fn a_refusal_keeps_each_decision() -> TestResult<()> {
 
 #[test]
 fn a_ticket_passes_from_add_to_drop() -> TestResult<()> {
-    let root = fixture_tempdir("guard-drop-");
+    let root = private_directory("guard-drop-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     db.execute_batch(
@@ -711,7 +716,7 @@ fn assert_earlier_opened(db: &Connection) -> TestResult<()> {
 
 #[test]
 fn an_unwaive_opens_what_an_earlier_judgment_of_the_ticket_withdrew() -> TestResult<()> {
-    let root = fixture_tempdir("guard-unwaive-earlier-");
+    let root = private_directory("guard-unwaive-earlier-");
     let path = root.path().join("db");
     let db = waived_ledger(&path)?;
     add_earlier_judgments(&db, "waived.rs")?;
@@ -723,7 +728,7 @@ fn an_unwaive_opens_what_an_earlier_judgment_of_the_ticket_withdrew() -> TestRes
 
 #[test]
 fn an_unwaive_opens_what_its_judgment_withdrew() -> TestResult<()> {
-    let root = fixture_tempdir("guard-unwaive-");
+    let root = private_directory("guard-unwaive-");
     let path = root.path().join("db");
     let db = waived_ledger(&path)?;
     let request = json!({"restore":restoration(&db)?,"identities":["waived"],"person":"person"});
@@ -733,7 +738,7 @@ fn an_unwaive_opens_what_its_judgment_withdrew() -> TestResult<()> {
 
 #[test]
 fn a_replaced_waive_opens_what_its_judgment_withdrew() -> TestResult<()> {
-    let root = fixture_tempdir("guard-replace-");
+    let root = private_directory("guard-replace-");
     let path = root.path().join("db");
     let db = waived_ledger(&path)?;
     let request =
@@ -751,7 +756,7 @@ fn merge(restamps: &Value) -> Value {
 /// Merge a held judgment over a stored judgment with this verdict, which withdrew the finding.
 /// Give the finding after the merge.
 fn restamp_over(verdict: &str) -> TestResult<String> {
-    let root = fixture_tempdir("guard-restamp-");
+    let root = private_directory("guard-restamp-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -784,7 +789,7 @@ fn a_restamp_over_a_held_judgment_keeps_its_old_finding_closed() -> TestResult<(
 
 #[test]
 fn a_restamp_to_a_new_held_row_opens_what_an_earlier_judgment_withdrew() -> TestResult<()> {
-    let root = fixture_tempdir("guard-restamp-new-");
+    let root = private_directory("guard-restamp-new-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;
@@ -799,7 +804,7 @@ fn a_restamp_to_a_new_held_row_opens_what_an_earlier_judgment_withdrew() -> Test
 
 #[test]
 fn a_merge_keeps_each_finding_and_decision() -> TestResult<()> {
-    let root = fixture_tempdir("guard-merge-");
+    let root = private_directory("guard-merge-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
     add_ticket(&db)?;

@@ -10,10 +10,9 @@ mod ticket_proofs;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
@@ -21,6 +20,7 @@ use serde_json::json;
 use support::TestResult;
 use support::git;
 use support::parity::output_with_input;
+use support::parity::test_process::private_directory;
 
 const POLICY_FLAG: &str = "--rename-policy";
 
@@ -74,7 +74,7 @@ struct OracleAnswers {
 
 #[test]
 fn rename_admission_matches_python_in_request_order() -> TestResult<()> {
-    let directory = fixture_tempdir("cargo-style-rename-admission-");
+    let directory = private_directory("cargo-style-rename-admission-");
     let root = directory.path();
     let repository = root.join("repo");
     std::fs::create_dir(&repository)?;
@@ -109,7 +109,7 @@ fn read_oracle(root: &Path) -> TestResult<OracleAnswers> {
 fn finding(root: &Path, policy: &RenamePolicyFixture, ids: &[&str]) -> TestResult<Output> {
     let ledger = root.join("ledger.sqlite");
     let before = std::fs::read(&ledger)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("HOME", root.join("home"))
         .env("GIT_CONFIG_NOSYSTEM", "1")

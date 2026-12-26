@@ -1645,18 +1645,15 @@ mod tests {
     use std::env;
     use std::error::Error;
     use std::fs;
-    use std::process::Stdio;
-
-    use cargo_berth_test_support::FixtureCommand;
-    use cargo_berth_test_support::TestProcessGroup;
-    use cargo_berth_test_support::fixture_tempdir;
 
     use super::*;
     use crate::state_directory::STATE_DIRECTORY;
+    use crate::test_process;
+    use crate::test_process::TestProcess;
 
     #[test]
     fn reuses_parsed_syntax_after_source_eviction() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-retained-syntax-");
+        let directory = test_process::private_directory("cargo-style-retained-syntax-");
         let repository = gix::init(directory.path())?;
         let first = repository.write_blob(b"fn first() {}")?.to_string();
         let second = repository.write_blob(b"fn second() {}")?.to_string();
@@ -1678,7 +1675,7 @@ mod tests {
 
     #[test]
     fn line_count_refuses_a_blob_that_is_not_utf8() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-line-count-encoding-");
+        let directory = test_process::private_directory("cargo-style-line-count-encoding-");
         let repository = gix::init(directory.path())?;
         let blob = repository.write_blob(b"valid\n\xff\n")?.to_string();
         let mut source = FindingSource::open(directory.path())?;
@@ -1691,7 +1688,7 @@ mod tests {
 
     #[test]
     fn a_missing_commit_has_an_unresolved_state() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-unresolved-commit-");
+        let directory = test_process::private_directory("cargo-style-unresolved-commit-");
         let _ = gix::init(directory.path())?;
         let mut source = FindingSource::open(directory.path())?;
         assert_eq!(
@@ -1741,15 +1738,16 @@ mod tests {
             return Ok(());
         }
 
-        let fixture = fixture_tempdir("cargo-style-failed-snapshot-");
-        let output = FixtureCommand::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "finding_source::tests::failed_ledger_read_keeps_only_code_identities",
-            ])
-            .env(STATE_PROBE, fixture.path())
-            .env(STATE_DIRECTORY, fixture.path().join("state"))
-            .output()?;
+        let fixture = test_process::private_directory("cargo-style-failed-snapshot-");
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "finding_source::tests::failed_ledger_read_keeps_only_code_identities",
+                ])
+                .env(STATE_PROBE, fixture.path())
+                .env(STATE_DIRECTORY, fixture.path().join("state")),
+        )?;
         assert!(
             output.status.success(),
             "{}
@@ -1764,7 +1762,7 @@ mod tests {
     #[test]
     fn touched_paths_come_from_history_without_reading_the_workspace() -> Result<(), Box<dyn Error>>
     {
-        let directory = fixture_tempdir("cargo-style-history-");
+        let directory = test_process::private_directory("cargo-style-history-");
         let repo = directory.path();
         let synced = initialize_history(repo)?;
         fs::write(repo.join("README.md"), "Change in main.\n")?;
@@ -1783,7 +1781,7 @@ mod tests {
 
     #[test]
     fn touched_paths_include_only_the_destination_of_a_weak_copy() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-history-copy-");
+        let directory = test_process::private_directory("cargo-style-history-copy-");
         let repo = directory.path();
         let synced = initialize_history(repo)?;
         let mut copied = fs::read_to_string(repo.join("source.rs"))?;
@@ -1822,7 +1820,7 @@ mod tests {
 
     #[test]
     fn touched_paths_include_both_rename_endpoints() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-history-rename-");
+        let directory = test_process::private_directory("cargo-style-history-rename-");
         let repo = directory.path();
         let synced = initialize_history(repo)?;
         let _ = history_git(repo, ["mv", "source.rs", "moved.rs"])?;
@@ -1838,7 +1836,7 @@ mod tests {
 
     #[test]
     fn touched_paths_reject_non_utf8_history() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("cargo-style-history-text-");
+        let directory = test_process::private_directory("cargo-style-history-text-");
         let repo = directory.path();
         let synced = initialize_history(repo)?;
         let blob = history_git_input(
@@ -1919,17 +1917,8 @@ mod tests {
         args: [&str; N],
         input: &[u8],
     ) -> Result<String, Box<dyn Error>> {
-        let output = TestProcessGroup::spawn(
-            FixtureCommand::new("git")
-                .current_dir(repo)
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?
-        .output_with_input(input)?;
+        let output = TestProcess::start(test_process::git_command().current_dir(repo).args(args))?
+            .output_with_input(input)?;
         assert!(
             output.status.success(),
             "git {args:?}: {}",

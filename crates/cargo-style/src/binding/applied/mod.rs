@@ -176,8 +176,6 @@ impl BindingProof {
 mod tests {
     use std::error::Error;
 
-    use cargo_berth_test_support::fixture_tempdir;
-
     use super::BindingOutcome;
     use super::BindingProof;
     use super::BindingScan;
@@ -186,6 +184,7 @@ mod tests {
     use crate::rename_admission::MissingPolicyFlag;
     use crate::rename_admission::OwnedRename;
     use crate::rename_admission::PolicyInput;
+    use crate::test_process;
 
     const MODULE: &str = "#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n\
         fn check() { self::crates_io_tests::run(); }\n";
@@ -208,7 +207,7 @@ mod tests {
 
     #[test]
     fn resolution_does_not_relax_the_file_name_check() -> Result<(), Box<dyn Error>> {
-        let directory = fixture_tempdir("strict-rename-");
+        let directory = test_process::private_directory("strict-rename-");
         let path = directory.path().join("policy.toml");
         std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
         let policy = PolicyInput::from(path);
