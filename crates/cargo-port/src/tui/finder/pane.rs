@@ -449,6 +449,7 @@ mod tests {
     use crate::project::HeadState;
     use crate::project::LocalGitState;
     use crate::project::Package;
+    use crate::project::PackageDeclaredName;
     use crate::project::RootItem;
     use crate::project::RustProject;
     use crate::project::TrackedRef;
@@ -651,7 +652,7 @@ mod tests {
     fn finder_app(path: AbsolutePath) -> App {
         let mut package = Package {
             path,
-            name: Some("match-project".to_string()),
+            name: PackageDeclaredName::Named("match-project".to_string()),
             ..Package::default()
         };
         package.cargo = Cargo {

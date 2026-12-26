@@ -29,6 +29,7 @@ use crate::compiler::SOURCE_DIR_SRC;
 use crate::config::DiagnosticCode;
 use crate::fixes::facade_redirect::NamingTokens;
 use crate::fixes::imports::ConditionalAttributes;
+use crate::fixes::imports::ImportBlock;
 use crate::fixes::imports::ImportGroup;
 use crate::fixes::imports::ImportProposal;
 use crate::fixes::imports::ImportReservation;
@@ -212,9 +213,9 @@ pub(super) struct InlineCallFindingInputs<'a> {
     pub(super) file_insertion: FileInsertionSite,
 }
 
-/// Where a file-level `use` goes: after the last top-level `use`, before the first item,
-/// or at the start of an empty file. `BeforeFirstItem` and `EmptyFile` have no existing
-/// top-level `use`, so inserted imports need a blank line separating them from any following item.
+/// `AfterImport` inserts after the first import block. `BeforeFirstItem` and
+/// `EmptyFile` have no import block, so new imports need a blank line before
+/// any following item.
 #[derive(Clone, Copy)]
 pub(super) enum FileInsertionSite {
     AfterImport { offset: usize },
@@ -660,25 +661,14 @@ fn file_level_insertion(
     text: &str,
     source: &ImportSource<'_>,
 ) -> Result<FileInsertionSite> {
-    let mut last_use_end: Option<usize> = None;
-    let mut first_item_start: Option<usize> = None;
-    for item in &syntax.items {
-        let item_start = support::offset(source, item.span().start())?.byte();
-        first_item_start.get_or_insert(item_start);
-        if let Item::Use(item_use) = item {
-            let end = support::offset(source, item_use.span().end())?.byte();
-            let end = if text.as_bytes().get(end) == Some(&b'\n') {
-                end + 1
-            } else {
-                end
-            };
-            last_use_end = Some(end);
-        }
-    }
-    Ok(match (last_use_end, first_item_start) {
-        (Some(offset), _) => FileInsertionSite::AfterImport { offset },
-        (None, Some(offset)) => FileInsertionSite::BeforeFirstItem { offset },
-        (None, None) => FileInsertionSite::EmptyFile,
+    Ok(match ImportBlock::first(&syntax.items, text, source)? {
+        ImportBlock::Present { end, .. } => FileInsertionSite::AfterImport { offset: end },
+        ImportBlock::Absent => match syntax.items.first() {
+            Some(item) => FileInsertionSite::BeforeFirstItem {
+                offset: support::offset(source, item.span().start())?.byte(),
+            },
+            None => FileInsertionSite::EmptyFile,
+        },
     })
 }
 
@@ -1367,15 +1357,26 @@ mod tests {
     /// The import of `second::tools` in `check` does not stop the change in `other`.
     #[test]
     fn inline_call_is_shortened_where_no_nearer_name_exists() -> anyhow::Result<()> {
-        assert_scopes_rewritten(&[(
-            "use crate::second::helpers;\n\
-             fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
-             fn other() { crate::first::tools::run(); }\n",
-            "use crate::second::helpers;\n\
-             use crate::first::tools;\n\
-             fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
-             fn other() { tools::run(); }\n",
-        )])
+        assert_scopes_rewritten(&[
+            (
+                "use crate::second::helpers;\n\
+                 fn check() { crate::first::tools::run(); }\n\
+                 use std::path::Path;\n",
+                "use crate::second::helpers;\n\
+                 use crate::first::tools;\n\
+                 fn check() { tools::run(); }\n\
+                 use std::path::Path;\n",
+            ),
+            (
+                "use crate::second::helpers;\n\
+                 fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
+                 fn other() { crate::first::tools::run(); }\n",
+                "use crate::second::helpers;\n\
+                 use crate::first::tools;\n\
+                 fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
+                 fn other() { tools::run(); }\n",
+            ),
+        ])
     }
 
     #[test]

@@ -34,6 +34,11 @@ impl CratesIoRelease {
     }
 }
 
+pub(crate) enum CratesIoVersion<'a> {
+    AwaitingRelease,
+    Available(&'a str),
+}
+
 /// Whether a crates.io lookup has supplied a release for this package.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CratesIoReleaseState {
@@ -43,10 +48,14 @@ pub(crate) enum CratesIoReleaseState {
 }
 
 impl CratesIoReleaseState {
-    pub(crate) fn version(&self) -> Option<&str> {
+    pub(crate) fn accept(&mut self, release: CratesIoRelease) { *self = Self::Released(release); }
+
+    pub(crate) fn version(&self) -> CratesIoVersion<'_> {
         match self {
-            Self::Awaiting => None,
-            Self::Released(crates_io_release) => Some(&crates_io_release.version),
+            Self::Awaiting => CratesIoVersion::AwaitingRelease,
+            Self::Released(crates_io_release) => {
+                CratesIoVersion::Available(&crates_io_release.version)
+            },
         }
     }
 }

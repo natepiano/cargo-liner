@@ -17,7 +17,10 @@ use rustc_middle::middle::resolve::Reexport;
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::Visibility;
 use rustc_span::BytePos;
+use rustc_span::ExpnId;
+use rustc_span::ExpnKind;
 use rustc_span::Ident;
+use rustc_span::MacroKind;
 use rustc_span::Pos;
 use rustc_span::Span;
 use rustc_span::Symbol;
@@ -563,10 +566,27 @@ fn cfg_trace_spans(tcx: TyCtxt<'_>, hir_id: HirId) -> impl Iterator<Item = Span>
         .map(|(_, span)| *span)
 }
 
-/// The line after the last `use` directly in `module`'s own file, or the
-/// module's first item position when it has none. A `use` under `#[cfg]` is
-/// skipped: it exists only in some compilation units, and every unit must pick
-/// the same anchor or `load` drops the fact as conflicting.
+/// A macro can copy an item with its original source span.
+/// Check only macros inside the module. Its declaration can also come from a macro.
+fn macro_controls_item(tcx: TyCtxt<'_>, item: &Item<'_>, module_expansion: ExpnId) -> bool {
+    let mut expansion = tcx.expn_that_defined(item.owner_id.def_id.to_def_id());
+    while expansion != module_expansion && expansion != ExpnId::root() {
+        let data = expansion.expn_data();
+        match data.kind {
+            ExpnKind::Macro(MacroKind::Bang, _) => return true,
+            ExpnKind::Macro(MacroKind::Attr, _) if matches!(item.kind, ItemKind::Fn { .. }) => {
+                return true;
+            },
+            _ => {},
+        }
+        expansion = data.parent;
+    }
+    false
+}
+
+/// Insert after the first import block in the module's file, or before its first item.
+/// Items with `#[cfg]` and macro output inside the module can vary across compilation units.
+/// They neither extend nor end the block. If anchors differ, `load` drops the fact.
 fn insertion_anchor(
     tcx: TyCtxt<'_>,
     module: LocalDefId,
@@ -576,16 +596,24 @@ fn insertion_anchor(
     let placement = ModulePlacement::for_module(module, item_span, hir_module.spans.inner_span);
     let file = placement.source_file(tcx, hir_module.spans.inner_span, crate_root_file)?;
     let source_map = tcx.sess.source_map();
-    let last_use = hir_module
+    let module_expansion = tcx.expn_that_defined(module.to_def_id());
+    let mut items: Vec<_> = hir_module
         .item_ids
         .iter()
         .map(|item_id| tcx.hir_item(*item_id))
         .filter(|item| {
-            matches!(item.kind, ItemKind::Use(..))
+            !item.span.is_dummy()
                 && !item.span.from_expansion()
+                && !macro_controls_item(tcx, item, module_expansion)
                 && cfg_trace_spans(tcx, item.hir_id()).next().is_none()
                 && source::real_file_path(tcx, item.span).is_some_and(|path| path == file)
         })
+        .collect();
+    items.sort_unstable_by_key(|item| item.span.lo());
+    let last_use = items
+        .into_iter()
+        .skip_while(|item| !matches!(item.kind, ItemKind::Use(..)))
+        .take_while(|item| matches!(item.kind, ItemKind::Use(..)))
         .max_by_key(|item| item.span.hi());
     let (offset, indent) = last_use.map_or_else(
         || before_first_item(source_map, hir_module.spans.inject_use_span.lo()),

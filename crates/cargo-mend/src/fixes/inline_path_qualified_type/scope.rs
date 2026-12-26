@@ -16,6 +16,7 @@ use super::offsets;
 use crate::fixes::imports;
 use crate::fixes::imports::BindingSpelling;
 use crate::fixes::imports::ConditionalAttributes;
+use crate::fixes::imports::ImportBlock;
 use crate::fixes::imports::ImportSource;
 use crate::rust_syntax::PathAnchor;
 
@@ -174,33 +175,31 @@ pub(super) fn collect_scopes(
 ) -> Result<()> {
     let mut scope_imports = ScopeImports::default();
     let mut declared_names = BTreeSet::new();
-    let mut last_use_start = None;
-    let mut last_use_end = None;
-    let mut first_item_start = None;
 
     for item in items {
-        let item_start = offsets::offset(source, item.span().start())?;
-        first_item_start.get_or_insert(item_start);
         if let Some(name) = declared_item_name(item) {
             declared_names.insert(name.unraw().to_string());
         }
 
         if let Item::Use(item_use) = item {
             scope_imports.record(source, item_use);
-            last_use_start = Some(item_start);
-            let item_end = offsets::offset(source, item_use.span().end())?;
-            last_use_end = Some(
-                if scope_collection_context.text.as_bytes().get(item_end) == Some(&b'\n') {
-                    item_end + 1
-                } else {
-                    item_end
-                },
-            );
         }
     }
 
-    let anchor_offset = last_use_start.or(first_item_start).unwrap_or(span.start);
-    let insertion_offset = last_use_end.or(first_item_start).unwrap_or(span.end);
+    let (anchor_offset, insertion_offset) =
+        match ImportBlock::first(items, scope_collection_context.text, source)? {
+            ImportBlock::Present {
+                last_import_start,
+                end,
+            } => (last_import_start, end),
+            ImportBlock::Absent => match items.first() {
+                Some(item) => {
+                    let start = offsets::offset(source, item.span().start())?;
+                    (start, start)
+                },
+                None => (span.start, span.end),
+            },
+        };
     let indent = indentation_at(scope_collection_context.text, anchor_offset);
     scope_collection_context.scopes.push(ScopeInfo {
         span_start: span.start,

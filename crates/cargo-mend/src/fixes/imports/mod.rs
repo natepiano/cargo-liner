@@ -1,6 +1,7 @@
 mod chain_edits;
 mod conditional_attributes;
 mod gate_tracking;
+mod import_block;
 mod import_condition;
 mod import_scan;
 mod module_imports;
@@ -23,6 +24,7 @@ pub(super) use gate_tracking::item_gate_attributes;
 pub(super) use gate_tracking::pattern_attributes;
 pub(super) use gate_tracking::trait_item_attributes;
 pub(super) use gate_tracking::type_attributes;
+pub(super) use import_block::ImportBlock;
 pub(super) use import_scan::AppliedEdits;
 pub(super) use import_scan::FixSetPresence;
 pub(super) use import_scan::ImportGroup;
