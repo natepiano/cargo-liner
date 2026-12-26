@@ -224,6 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
 
+- `cargo-berth` now reads a full ref name such as `refs/heads/topic` only as that exact ref. Before, if the branch `topic` did not exist, a branch with the full name `refs/heads/refs/heads/topic` could supply its commit. Then the gate could permit a new branch that contains held work, and a read of the target could use the history of the wrong branch (List 6503).
+
 - When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
 
 - A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
@@ -571,6 +573,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   second `release` says the same when HEAD does not contain the protected commit. The
   messages for a file name that is not valid, and for a rebase onto the target of a
   predecessor, also say it (List 6407).
+- If Git refuses the ref of a new commit, `cargo-berth` now saves the finished comparisons.
+  The next command can then compare another reservation for the same target. Before, each
+  command could repeat the same comparison until a person removed the lock. If `integrate`
+  rejects a reservation that does not enter the target update, the message now also names
+  the lock file (List 6407).
+- A command is faster while a rebase is stopped or Git refuses a ref, if many reservations
+  merged the target. In a test repository with 100 reservations, `board` took 240 ms in
+  place of 636 ms (List 6510).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).
