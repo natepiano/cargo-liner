@@ -19,6 +19,7 @@ pub(crate) use cargo::CheckoutMetadataCoverage;
 pub(crate) use cargo::CratesIoRelease;
 pub(crate) use cargo::CratesIoReleaseState;
 pub(crate) use cargo::CratesIoVersion;
+pub(crate) use cargo::DispatchFreshness;
 #[cfg(test)]
 pub(crate) use cargo::ExampleGroup;
 #[cfg(test)]
@@ -46,6 +47,7 @@ pub(crate) use cargo::RustInfo;
 pub(crate) use cargo::RustProject;
 #[cfg(test)]
 pub(crate) use cargo::TargetRecord;
+pub(crate) use cargo::TargetSizeUpdate;
 pub(crate) use cargo::VendoredPackage;
 pub(crate) use cargo::Workspace;
 pub(crate) use cargo::WorkspaceMetadata;
