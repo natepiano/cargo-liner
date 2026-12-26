@@ -19,8 +19,9 @@ pub(crate) const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 
 // immediate stop
-/// The summary of `post_tool_use_feedback` for each stop, of the collision block in
-/// `drift_non_incursion_presentation`, and of the board block for outstanding incursions.
+/// The summary of `post_tool_use_feedback` for each stop, of the block for collisions and an
+/// ambiguous attribution in `drift_non_incursion_presentation`, and of the board block for
+/// outstanding incursions.
 pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
     "cargo-berth detected drift that requires an immediate stop.";
 

@@ -4857,7 +4857,7 @@ mod merge_extent {
         let observed = board(trunk);
         merged.assert_stage(&observed, "outstanding");
         let open = format!(
-            "{UNREAD_MAIN} Merged reservations on it stay open for now. Cause: git fetch at"
+            "{UNREAD_MAIN} Merged reservations on it stay open for now. When Git can read the remote, run `cargo-berth board`. Cause: git fetch at"
         );
         assert_message_line(&observed, &open);
 
@@ -4909,7 +4909,7 @@ mod merge_extent {
             .to_owned();
         assert!(
             message.starts_with(&format!(
-                "{UNREAD_MAIN} Reservation {id} stays open. Run `cargo-berth release {id}` again when the network works. Cause: ",
+                "{UNREAD_MAIN} Reservation {id} stays open. When Git can read the remote, run `cargo-berth release {id}` again. Cause: ",
                 id = merged.id
             )),
             "{message}"

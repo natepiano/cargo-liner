@@ -199,6 +199,24 @@ fn target_without_a_registered_checkout_alerts_and_keeps_merged_lane_outstanding
             }),
         "{response}"
     );
+
+    // The alert names these two steps, and they end the wait.
+    let steps = "Register a worktree for the target. When the target has the work of a listed reservation, run `cargo-berth release <id>`.";
+    assert!(board["presentation"].to_string().contains(steps), "{board}");
+    repo.git(
+        repo.root(),
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            repo.integration.to_str().expect("UTF-8 worktree"),
+            "integration",
+        ],
+    );
+    let released = repo.run(&lane, &["release", &id, "--json"]);
+    assert_success(&released);
+    let response = json(&released);
+    assert_eq!(response["status"], "integrated", "{response}");
 }
 
 #[test]
