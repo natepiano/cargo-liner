@@ -1047,10 +1047,12 @@ before it takes the lock. Under the lock, drift checks current protection with c
 from the first read can block the file after reconciliation updates its extent. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
 represent the same worktree under the lock without causing a collision. Drift checks the evidence
-for each blocker. A new blocker causes no collision if every change is older than its claim or is
-already on the integration target. If a write enters a holder's scope, drift reports an incursion
-for a holder from the first read. For a new blocker, drift reports a collision even if another
-worktree already held the file.
+for each blocker. If no holder held the file at the first read, drift has no history for it.
+A new blocker then causes a collision. If a holder held the file, drift checks the history of
+committed changes. A new blocker causes no collision if all changes predate its claim or the
+integration target already contains them. If a write enters a holder's scope, drift reports an
+incursion for a holder from the first read. For a new blocker, drift reports a collision even if
+another worktree already held the file.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
@@ -1169,7 +1171,14 @@ cover prevents that proof. Without proof, a commit outside the integration targe
 `phase_authored` states only “on this phase's own line, not on the first-parent line of a named
 holder”.
 
-**A committed-only path is judged against the holders in force when an entering commit wrote it.** `classification::blocking_coverage` drops holders whose `claimed_at` follows the latest entering commit's committer time. Target-reachable commits cannot make a later holder appear to have been entered. A staged, unstaged, or untracked path is judged against present holders. `RecordedAt::follows` compares at whole seconds, matching `%ct`, so a claim and commit in the same second retain the holder. A holder's claim time also stands in for scopes widened later, conservatively retaining it. A holder arriving between the pre-lock pass and lock is judged against the present because its path had no pre-lock attribution candidate.
+**Drift checks the claim time of each holder for committed changes.** For each blocker,
+drift finds the latest entering commit on the path that the unit did not receive from that blocker.
+A commit from one holder can still enter another holder's scope. Drift excludes finished work
+and commits that the integration target already contains. It drops a blocker only if its claim
+follows the latest applicable commit. Without a commit time, drift keeps the blocker.
+`RecordedAt::follows` compares whole seconds, so a claim in the same second as the commit counts.
+Drift uses the original claim time even when the holder added the path later. For staged,
+unstaged or untracked changes, drift checks the current blockers without a time filter.
 
 **An incursion answer covers each path and the commits that entered it.** Each `BlockedIncursionPath` pairs the path, its actual holders, and `IncursionCoverageEvidence`. `KnownEnteringCommits` carries a non-empty commit set: an observation of a subset remains covered even when new holders appear; a new entering commit reopens the path. `WorkingTreeWrites` covers repeated working-tree observations and the single commit recording that write; a further entering commit reopens the path, and `HistoryUnavailable` covers repeated observations whose history remains unavailable. These are distinct states, with no optional or empty commit list standing for either. Earlier paired records lacking evidence and the older independent holder/path arrays decode as `LegacyHolderCoverage`, retaining their holder-subset coverage rule.
 
