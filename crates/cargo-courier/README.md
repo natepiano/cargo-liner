@@ -684,9 +684,28 @@ The Courier then gets no approval from the check, and the sender refuses the req
 
 The account server must run before delivery. The command starts no server.
 The staff record must name the account, also for a `codex:<id>` address.
-The server must have the thread loaded, or one Linux client must have its history file open for writing.
-Two different history files open for writing in one client give no proof of ownership.
+The server proves ownership when it has the thread loaded.
+On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
+A client of this account that writes only this thread’s history proves ownership.
+A client that also writes another history is a possible owner.
+
+The command reports several owners and writes nothing in these cases.
+
+- Another app server writes this history.
+- A client of another account writes only this history.
+- Two or more programs prove ownership.
+- A possible owner exists alongside a proven owner.
+
+Otherwise, the command reports no owner if no program proves ownership.
 A new standalone client opens its history file on its first turn. Until then, stored mail waits and direct mail fails.
+
+The history search counts up to 16,384 entries across the folders of a thread.
+More entries stop mail to that thread.
+Every search counts each entry directly in `archived_sessions/`, including folders.
+More than 16,384 entries there stop mail to all threads.
+The same limit applies to `prompt settle` and each wake pass.
+Above the limit, neither can prove the turn from the history.
+Without proof, a hold delays routine mail for one quiet period.
 
 The command saves the end of the newest history file before submission.
 Only an `item_completed` event for a `UserMessage` in that thread can confirm the delivery.

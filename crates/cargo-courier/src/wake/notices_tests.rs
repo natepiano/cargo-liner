@@ -172,6 +172,7 @@ impl Office {
             timers: &self.machine.timers,
             used_unit: None,
             settings: &scene.settings,
+            settle_time: pass_tests::SETTLE_TIME,
             now,
         })
     }

@@ -14,6 +14,7 @@ use constants::HOLD_COMMAND;
 pub(crate) use constants::NATIVE;
 pub(crate) use constants::RECORD;
 use constants::RECORD_COMMAND;
+pub(crate) use constants::RECORD_TIMEOUT;
 use constants::SETTLE;
 use constants::SETTLE_COMMAND;
 

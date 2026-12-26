@@ -2,9 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use anyhow::Error;
 use anyhow::Result;
 use anyhow::ensure;
 
@@ -35,6 +37,7 @@ use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::CHECKSUM_PREFIX;
+use crate::constants::HomeError;
 use crate::identity;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -44,6 +47,7 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::TURN_BYTES;
 use crate::mailbox::arming;
+use crate::mailbox::schedule::Schedule;
 use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::schedule::TurnProof;
 use crate::mailbox::schedule::WakeChange;
@@ -59,7 +63,6 @@ use crate::transport::codex::Event;
 use crate::transport::codex::HistoryRecord;
 use crate::transport::codex::Item;
 use crate::transport::codex::TurnTrigger;
-use crate::wake::timer::ArmedWake;
 use crate::wake::timer::Timers;
 
 enum Action {
@@ -71,6 +74,22 @@ struct TurnPrompt {
     thread: String,
     turn:   String,
     action: Action,
+}
+
+/// The mailbox and recipient of a turn that still has a hold.
+struct TurnSettlement<'a> {
+    mailbox:  &'a Mailbox,
+    snapshot: Schedule,
+    quiet:    Duration,
+    hold:     Hold,
+    settings: &'a Settings,
+}
+
+/// A timer failure leaves the old wake in place. The command still succeeds.
+#[derive(Debug)]
+enum SettlementWake {
+    Complete,
+    TimerFailed(Error),
 }
 
 impl TurnPrompt {
@@ -110,7 +129,10 @@ impl TurnPrompt {
     fn apply(&self, settings: &Settings) -> Result<()> {
         let root = mailbox::root()?;
         let mut budget = Budget::for_attempt(settings, settings.new_attempt(RECORD_TIMEOUT));
-        let mut history = History::new(budget.deadline.within(HISTORY_TIMEOUT));
+        let mut history = History::new(
+            constants::staff_record(),
+            budget.deadline.within(HISTORY_TIMEOUT),
+        );
         let native = NativeId::Codex(self.thread.clone());
         let search = record::mailboxes(native, &mut budget);
         let mut errors = Vec::new();
@@ -155,46 +177,66 @@ impl TurnPrompt {
             settings,
             budget,
         )?;
-        let quiet = recipient.quiet_period.into();
+        let settlement = TurnSettlement {
+            mailbox,
+            snapshot: *snapshot,
+            quiet: recipient.quiet_period.into(),
+            hold: recipient.hold,
+            settings,
+        };
+        let wake = self.settle_recipient(
+            settlement,
+            || Ok(Timers::from_path(settings.machines.timer_place())?),
+            history,
+            budget,
+        )?;
+        if let SettlementWake::TimerFailed(error) = wake {
+            cli::print_command_error(SETTLE_COMMAND, error);
+        }
+        Ok(())
+    }
+
+    fn settle_recipient(
+        &self,
+        settlement: TurnSettlement<'_>,
+        timers: impl FnOnce() -> Result<Timers>,
+        history: &mut History,
+        budget: &mut Budget,
+    ) -> Result<SettlementWake> {
+        let TurnSettlement {
+            mailbox,
+            snapshot,
+            quiet,
+            hold,
+            settings,
+        } = settlement;
         let change = mailbox.settle_turn(
-            *snapshot,
+            snapshot,
             &self.thread,
             &self.turn,
             quiet,
             |thread, turn, digest| history.proof(thread, turn, digest),
             budget,
         )?;
-        if let WakeChange::ArmEarlier(stored) = change
-            && recipient.hold == Hold::Active
-            && let Err(error) = earlier_wake(mailbox, &stored, quiet, settings, budget)
-        {
-            cli::print_command_error(SETTLE_COMMAND, error);
-        }
-        Ok(())
+        let (WakeChange::ArmEarlier(stored), Hold::Active) = (change, hold) else {
+            return Ok(SettlementWake::Complete);
+        };
+        let replacement = timers().and_then(|timers| {
+            Ok(arming::replace_wake(
+                mailbox,
+                Some(&stored),
+                |_, schedule, _| {
+                    schedule
+                        .delivery_due(quiet)
+                        .filter(|due| *due < stored.armed_for)
+                },
+                &timers,
+                settings,
+                budget,
+            )?)
+        });
+        Ok(replacement.map_or_else(SettlementWake::TimerFailed, |_| SettlementWake::Complete))
     }
-}
-
-fn earlier_wake(
-    mailbox: &Mailbox,
-    stored: &ArmedWake,
-    quiet: Duration,
-    settings: &Settings,
-    budget: &mut Budget,
-) -> Result<()> {
-    let timers = Timers::from_path(settings.machines.timer_place())?;
-    arming::replace_wake(
-        mailbox,
-        Some(stored),
-        |_, schedule, _| {
-            schedule
-                .delivery_due(quiet)
-                .filter(|due| *due < stored.armed_for)
-        },
-        &timers,
-        settings,
-        budget,
-    )?;
-    Ok(())
 }
 
 pub(super) fn run_hold(arguments: Arguments, settings: &Settings) -> ExitCode {
@@ -304,15 +346,17 @@ impl ThreadHistory {
 
 /// All threads of one pass or command share the same read limit and deadline.
 struct History {
+    staff:   Result<PathBuf, HomeError>,
     threads: BTreeMap<String, ThreadHistory>,
     budget:  Budget,
 }
 
 impl History {
-    const fn new(deadline: Deadline) -> Self {
+    const fn new(staff: Result<PathBuf, HomeError>, deadline: Deadline) -> Self {
         Self {
+            staff,
             threads: BTreeMap::new(),
-            budget:  Budget {
+            budget: Budget {
                 reads: ReadAllowance::new(SETTLE_BYTES),
                 deadline,
             },
@@ -320,19 +364,9 @@ impl History {
     }
 
     fn proof(&mut self, thread: &str, turn: &str, digest: &Checksum) -> TurnProof {
-        let Ok(staff) = constants::staff_record() else {
+        let Ok(staff) = &self.staff else {
             return TurnProof::Unknown;
         };
-        self.proof_from(&staff, thread, turn, digest)
-    }
-
-    fn proof_from(
-        &mut self,
-        staff: &Path,
-        thread: &str,
-        turn: &str,
-        digest: &Checksum,
-    ) -> TurnProof {
         if self.budget.deadline.remaining().is_err() {
             return TurnProof::Unknown;
         }
@@ -362,15 +396,30 @@ impl History {
 }
 
 /// The pass gives urgent mail a separate budget even if a history read fails.
-pub(crate) fn settle_pass(mailbox: &Mailbox, terms: Terms<'_>) -> Result<(), MailboxError> {
-    let mut budget =
-        Budget::for_attempt(terms.settings, terms.settings.new_attempt(RECORD_TIMEOUT));
-    let mut history = History::new(budget.deadline.within(HISTORY_TIMEOUT));
+pub(crate) fn settle_pass(
+    mailbox: &Mailbox,
+    terms: Terms<'_>,
+    settle_time: Duration,
+) -> Result<(), MailboxError> {
+    let mut budget = Budget::for_attempt(terms.settings, terms.settings.new_attempt(settle_time));
+    let mut history = History::new(
+        constants::staff_record(),
+        budget.deadline.within(HISTORY_TIMEOUT),
+    );
+    settle_pass_from(mailbox, terms, &mut history, &mut budget)
+}
+
+fn settle_pass_from(
+    mailbox: &Mailbox,
+    terms: Terms<'_>,
+    history: &mut History,
+    budget: &mut Budget,
+) -> Result<(), MailboxError> {
     mailbox.settle_holds(
         terms.now,
         terms.quiet,
         |thread, turn, digest| history.proof(thread, turn, digest),
-        &mut budget,
+        budget,
     )
 }
 
@@ -468,7 +517,7 @@ mod tests {
         let path = fixture.root().join(fixture::MAILBOX).join(SCHEDULE_FILE);
         fs::write(path, schedule.to_string()).unwrap();
         let mut budget = tests::ample();
-        let mut history = History::new(budget.deadline);
+        let mut history = History::new(Ok(staff), budget.deadline);
         scene
             .mailbox
             .settle_holds(
@@ -476,7 +525,7 @@ mod tests {
                 delivery_tests::QUIET,
                 |thread, turn, digest| {
                     let before = history.budget.reads.used();
-                    let proof = history.proof_from(&staff, thread, turn, digest);
+                    let proof = history.proof(thread, turn, digest);
                     if turn != "turn-0" {
                         assert_eq!(history.budget.reads.used(), before);
                     }
@@ -499,3 +548,11 @@ mod tests {
         assert!((HOLD_TAIL_BYTES..=SETTLE_BYTES).contains(&history.budget.reads.used()));
     }
 }
+
+#[cfg(test)]
+#[path = "codex_tests.rs"]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod codex_tests;

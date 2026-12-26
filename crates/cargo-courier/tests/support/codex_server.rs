@@ -1,6 +1,5 @@
 //! A Codex server on a local socket for the tests of the Codex route.
 
-use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
@@ -28,8 +27,6 @@ const ACCEPTED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket
 /// The longest wait for bytes of the program. A test that passes does not wait so long.
 const CLIENT_WAIT: Duration = Duration::from_secs(30);
 const HEAD_END: &[u8] = b"\r\n\r\n";
-/// The size that a reply of `Behavior::DeclareLargeReply` declares.
-const LARGE_REPLY_BYTES: u64 = 1_260_000_000;
 /// The bits of the second byte of a frame that hold its length.
 const LENGTH_BITS: u8 = 0x7f;
 /// The mark of a frame whose bytes are changed with a mask.
@@ -37,28 +34,16 @@ const MASKED: u8 = 0x80;
 pub(crate) const QUEUE_ADD: &str = "thread/queue/add";
 /// The length byte of a frame with its length in the next two bytes.
 const SHORT_LENGTH: u8 = 126;
-const TEXT_FRAME: u8 = 0x81;
+pub(crate) const TEXT_FRAME: u8 = 0x81;
 /// The length byte of a frame with its length in the next eight bytes.
-const WIDE_LENGTH: u8 = 127;
+pub(crate) const WIDE_LENGTH: u8 = 127;
 
 /// What the server does with the queue request.
 pub(crate) enum Behavior {
+    /// Accepts the message and leaves the history unchanged.
+    Accept,
     /// Records the completed input before the reply.
     Complete(PathBuf),
-    /// Accepts the message without proof of a read.
-    Queue(PathBuf),
-    #[cfg(target_os = "linux")]
-    SwitchThread(Box<dyn Fn() -> io::Result<()> + Send>),
-    Refuse,
-    /// Reads nothing after `initialize` of each connection after the first one, and closes it. The
-    /// program proves its route with the first connection, so no request can arrive.
-    CloseBeforeRequest,
-    /// Reads the request and closes the connection with no reply.
-    CloseAfterRequest(PathBuf),
-    /// Sends the header of a reply that is much too large.
-    DeclareLargeReply(PathBuf),
-    /// Refuses `initialize` with `experimentalApi`.
-    RefuseExperimental,
 }
 
 /// A server with the loaded threads `threads`. The drop ends it.
@@ -73,11 +58,24 @@ pub(crate) struct CodexServer {
 
 impl CodexServer {
     pub(crate) fn start(socket: &Path, behavior: Behavior, threads: &[&str]) -> io::Result<Self> {
+        Self::start_with(socket, behavior, threads, |stream, _, request, answer| {
+            write_reply(stream, request, answer)
+        })
+    }
+
+    /// Sends each answer through the reply function of the caller.
+    pub(crate) fn start_with(
+        socket: &Path,
+        behavior: Behavior,
+        threads: &[&str],
+        reply: impl Fn(&mut UnixStream, usize, &Value, Value) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
         let listener = UnixListener::bind(socket)?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
         let current = Arc::new(Mutex::new(None));
         let connection = Connection {
+            reply,
             behavior,
             threads: threads.iter().copied().map(str::to_owned).collect(),
             requests: Arc::clone(&requests),
@@ -146,13 +144,17 @@ impl Drop for CodexServer {
     }
 }
 
-struct Connection {
+struct Connection<Reply> {
+    reply:    Reply,
     behavior: Behavior,
     threads:  Vec<String>,
     requests: Arc<Mutex<Vec<Value>>>,
 }
 
-impl Connection {
+impl<Reply> Connection<Reply>
+where
+    Reply: Fn(&mut UnixStream, usize, &Value, Value) -> io::Result<()>,
+{
     /// Answers the requests of one connection, which comes after `earlier` other ones.
     fn serve(&self, mut stream: UnixStream, earlier: usize) -> io::Result<()> {
         stream.set_read_timeout(Some(CLIENT_WAIT))?;
@@ -168,55 +170,25 @@ impl Connection {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(request.clone());
             let method = request["method"].as_str().unwrap_or_default();
-            if method == QUEUE_ADD {
-                match &self.behavior {
-                    Behavior::Complete(path) => append_input(path, &request["params"])?,
-                    Behavior::Queue(path)
-                    | Behavior::CloseAfterRequest(path)
-                    | Behavior::DeclareLargeReply(path) => {
-                        // Keep the original file for a later proof. Stop the current check.
-                        fs::rename(path, path.with_extension("original"))?;
-                        fs::write(path, b"")?;
-                    },
-                    _ => {},
-                }
+            if method == QUEUE_ADD
+                && let Behavior::Complete(path) = &self.behavior
+            {
+                append_input(path, &request["params"])?;
             }
-            let answer = match (method, &self.behavior) {
-                #[cfg(target_os = "linux")]
-                ("initialize", Behavior::SwitchThread(change)) if earlier == 1 => {
-                    change()?;
-                    json!({ "result": {} })
-                },
-                ("initialized", _) => continue,
-                ("initialize", Behavior::RefuseExperimental)
-                    if request["params"]["capabilities"]["experimentalApi"] == true =>
-                {
-                    refused()
-                },
-                (QUEUE_ADD, Behavior::Refuse) => refused(),
-                (QUEUE_ADD, Behavior::CloseAfterRequest(_)) => return Ok(()),
-                (QUEUE_ADD, Behavior::DeclareLargeReply(_)) => {
-                    stream.write_all(&[TEXT_FRAME, WIDE_LENGTH])?;
-                    stream.write_all(&LARGE_REPLY_BYTES.to_be_bytes())?;
-                    continue;
-                },
-                ("thread/loaded/list", _) => json!({ "result": { "data": self.threads } }),
-                ("thread/read", _) => json!({ "result": { "thread": {
+            let answer = match method {
+                "initialized" => continue,
+                "thread/loaded/list" => json!({ "result": { "data": self.threads } }),
+                "thread/read" => json!({ "result": { "thread": {
                     "id": request["params"]["threadId"],
                     "threadSource": "user",
                     "ephemeral": false,
                     "parentThreadId": null,
                     "status": { "type": "idle" },
                 } } }),
-                ("initialize" | QUEUE_ADD, _) => json!({ "result": {} }),
+                "initialize" | QUEUE_ADD => json!({ "result": {} }),
                 _ => json!({ "error": { "code": -32_601, "message": "unknown" } }),
             };
-            if matches!(self.behavior, Behavior::CloseBeforeRequest) && earlier > 0 {
-                // The next write of the client fails, also before the close.
-                stream.shutdown(Shutdown::Read)?;
-                return write_reply(&mut stream, &request, answer);
-            }
-            write_reply(&mut stream, &request, answer)?;
+            (self.reply)(&mut stream, earlier, &request, answer)?;
         }
     }
 }
@@ -233,9 +205,11 @@ pub(crate) fn append_input(path: &Path, params: &Value) -> io::Result<()> {
     writeln!(file, "{record}")
 }
 
-fn refused() -> Value { json!({ "error": { "code": -32_600, "message": "refused" } }) }
-
-fn write_reply(stream: &mut UnixStream, request: &Value, mut answer: Value) -> io::Result<()> {
+pub(crate) fn write_reply(
+    stream: &mut UnixStream,
+    request: &Value,
+    mut answer: Value,
+) -> io::Result<()> {
     answer["id"] = request["id"].clone();
     let text = answer.to_string();
     let length = u16::try_from(text.len()).map_err(io::Error::other)?;

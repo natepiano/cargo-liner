@@ -228,6 +228,8 @@ pub(super) struct Pass<'a> {
     /// The timer that started this pass.
     pub(super) used_unit:      Option<&'a str>,
     pub(super) settings:       &'a Settings,
+    /// The time limit for settling prompt holds in this pass.
+    pub(super) settle_time:    Duration,
     pub(super) now:            Timestamp,
 }
 
@@ -259,7 +261,8 @@ impl Pass<'_> {
             return Ok(());
         }
         if !matches!(self.route, PassRoute::OfClaims)
-            && let Err(error) = prompt::settle_pass(self.mailbox, self.terms(recipient))
+            && let Err(error) =
+                prompt::settle_pass(self.mailbox, self.terms(recipient), self.settle_time)
         {
             cli::print_command_error(WAKE_COMMAND, error);
         }
@@ -774,6 +777,7 @@ fn wake(
         slots: &Slots::open()?,
         timers: &timers,
         used_unit: version.unit(id, settings).as_deref(),
+        settle_time: prompt::RECORD_TIMEOUT,
         settings,
         now,
     }

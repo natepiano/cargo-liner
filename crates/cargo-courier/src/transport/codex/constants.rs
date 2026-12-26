@@ -39,7 +39,7 @@ pub(super) const USER_HOME: &[u8] = b"HOME=";
 // history
 pub(super) const ARCHIVE: &str = "archived_sessions";
 /// The total number of entries in all folders of one search.
-pub(super) const HISTORY_ENTRIES: usize = 4_096;
+pub(super) const HISTORY_ENTRIES: usize = 16_384;
 pub(super) const HISTORY_PREFIX: &str = "rollout-";
 pub(super) const HISTORY_SUFFIX: &str = ".jsonl";
 pub(super) const SESSIONS: &str = "sessions";

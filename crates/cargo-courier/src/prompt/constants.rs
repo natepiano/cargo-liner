@@ -44,4 +44,4 @@ pub(super) const SETTLE_BYTES: u64 = 262_144;
 pub(super) const HISTORY_TIMEOUT: Duration = Duration::from_millis(500);
 /// The time for the search of the staff member, and then for each mailbox. The user waits for the
 /// prompt hook, so it is short.
-pub(super) const RECORD_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const RECORD_TIMEOUT: Duration = Duration::from_secs(1);
