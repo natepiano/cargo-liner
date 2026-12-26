@@ -159,11 +159,12 @@ An ownership refusal reports any path findings from the scope proof together wit
 
 | Liveness | Tip |
 | --- | --- |
-| `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
+| `Live` | Use the HEAD that Git reports. Without a resolved HEAD, the first checkpoint uses the same path proof as for `Unknown`. |
+| `Unavailable` | Use the HEAD that Git reports for the locked checkout. Without a resolved HEAD, refuse the checkpoint. |
 | `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
 | `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Without that proof, the first checkpoint can proceed if no unlanded commit touches the holder's reserved files or folders. An overlap or a failed path check causes refusal. |
 
-For an unknown holder, the first checkpoint refusal names the first overlapping path and the commit that changes it. A later commit that restores the path does not remove the overlap. The user can restore access to the holder’s worktree. With the holder’s agreement, the user can instead remove the changes to that path from each unlanded commit. If the path check fails, the refusal gives the cause. The refusal ends with the command to retry the release. A live or unavailable holder without a resolved HEAD retains the instruction to restore the checkpoint evidence.
+For a live holder without a resolved HEAD or an unknown holder, the path proof checks each unlanded commit. A refusal names the first overlapping path and the commit that changes it. A later commit that restores the path does not remove the overlap. The user can restore access to the holder's worktree. With the holder's agreement, the user can instead remove the changes to that path from each unlanded commit. If the path check fails, the refusal gives the cause. The refusal ends with the command to retry the release. Without a resolved HEAD, a locked holder blocks the first checkpoint. Both live and locked holders without a resolved HEAD block a resnapshot. These refusals tell the user to restore the checkpoint evidence.
 
 A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
 
