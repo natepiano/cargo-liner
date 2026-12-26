@@ -88,7 +88,7 @@ fn transcript_in(project: &Path) -> PathBuf {
 }
 
 fn check(cursor: &mut Cursor, budget: &mut Budget) -> ReceiptCheck {
-    receipt::check(cursor, SESSION, TEXT, budget)
+    receipt::check(cursor, SESSION, &receipt::expected_text(TEXT), budget)
 }
 
 /// The last record of `records`, with its line end.
@@ -141,7 +141,8 @@ fn a_text_with_one_other_byte_is_not_found() {
         let mut cursor = fixture.end();
         fixture.append(records.as_bytes());
         let text = TEXT.replace("yes", "yet");
-        let answer = receipt::check(&mut cursor, SESSION, &text, &mut tests::ample());
+        let expected = receipt::expected_text(&text);
+        let answer = receipt::check(&mut cursor, SESSION, &expected, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::NotFound);
     }
 }
@@ -291,13 +292,14 @@ fn the_smallest_check_reads_a_full_group_and_passes_a_larger_record() {
         let check_bytes = receipt::smallest_check(group_bytes);
         let larger = "a".repeat(usize::try_from(check_bytes).unwrap());
         fixture.append(format!("{larger}\n{record}").as_bytes());
+        let expected_text = receipt::expected_text(&text);
         // The first check uses all its bytes for the larger record.
         for expected in [
             ReceiptCheck::Stopped(StopReason::Allowance),
             ReceiptCheck::Confirmed,
         ] {
             let mut budget = fixture::budget(check_bytes);
-            let answer = receipt::check(&mut cursor, SESSION, &text, &mut budget);
+            let answer = receipt::check(&mut cursor, SESSION, &expected_text, &mut budget);
             assert_eq!(answer, expected);
         }
     }

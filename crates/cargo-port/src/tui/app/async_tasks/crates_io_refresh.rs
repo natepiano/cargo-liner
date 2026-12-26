@@ -151,6 +151,7 @@ mod tests {
     use crate::project::AbsolutePath;
     use crate::project::CratesIoRelease;
     use crate::project::Package;
+    use crate::project::PackageDeclaredName;
     use crate::project::RootItem;
     use crate::project::RustProject;
     use crate::project::Workspace;
@@ -186,12 +187,12 @@ mod tests {
         };
         let ecs = Package {
             path: ecs_path.clone(),
-            name: Some("bevy_ecs".to_string()),
+            name: PackageDeclaredName::Named("bevy_ecs".to_string()),
             ..Package::default()
         };
         let settings = Package {
             path: settings_path.clone(),
-            name: Some("bevy-settings".to_string()),
+            name: PackageDeclaredName::Named("bevy-settings".to_string()),
             ..Package::default()
         };
         let mut cargo_port_config = CargoPortConfig::default();

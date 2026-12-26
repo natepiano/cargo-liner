@@ -18,6 +18,7 @@ use crate::project::DiskMeasurement;
 use crate::project::FirstCommit;
 use crate::project::GitStatus;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::ResolvedBranch;
 use crate::project::RustProject;
 use crate::scan::ProjectStorage;
@@ -978,7 +979,7 @@ fn app_with_paged_worktrees(root: &Path) -> anyhow::Result<App> {
         )?;
         let mut package = Package {
             path: crate::project::AbsolutePath::from(path),
-            name: Some("proof_crate [claude-build-followups-sdlc-merge-gate/scripts/aws_target/production]".to_string()),
+            name: PackageDeclaredName::Named("proof_crate [claude-build-followups-sdlc-merge-gate/scripts/aws_target/production]".to_string()),
             ..crate::project::Package::default()
         };
         package.disk = DiskMeasurement::TotalOnly(1 << 30);

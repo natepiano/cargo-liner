@@ -52,6 +52,7 @@ pub(super) enum Scenario {
     ClaudeStored,
     HookCheck,
     ListenIdle,
+    ListenShort,
     ReceiptChecks,
     Status,
     PromptRecord,
@@ -62,13 +63,14 @@ pub(super) enum Scenario {
 }
 
 impl Scenario {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::Startup,
         Self::SendStored,
         Self::SendDirectClaude,
         Self::ClaudeStored,
         Self::HookCheck,
         Self::ListenIdle,
+        Self::ListenShort,
         Self::ReceiptChecks,
         Self::Status,
         Self::PromptRecord,
@@ -92,6 +94,7 @@ impl Scenario {
             Self::ClaudeStored => "claude-stored",
             Self::HookCheck => "hook-check",
             Self::ListenIdle => "listen-idle",
+            Self::ListenShort => "listen-short",
             Self::ReceiptChecks => "receipt-checks",
             Self::Status => "status",
             Self::PromptRecord => "prompt-record",
@@ -115,6 +118,7 @@ impl Scenario {
             Self::ClaudeStored => claude_scenarios::stored(workspace),
             Self::HookCheck => hook_check(workspace),
             Self::ListenIdle => claude_scenarios::listen_idle(workspace),
+            Self::ListenShort => claude_scenarios::listen_short(workspace),
             Self::ReceiptChecks => claude_scenarios::receipt_checks(workspace),
             Self::Status => status(workspace),
             Self::PromptRecord => prompt_record(workspace),

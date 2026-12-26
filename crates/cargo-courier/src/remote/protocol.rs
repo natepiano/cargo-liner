@@ -14,6 +14,7 @@ use super::answer;
 use super::answer::Answer;
 use super::constants::LINE_END;
 use super::constants::PROTOCOL_VERSION;
+use super::constants::SETTINGS_VERSION;
 use crate::address::AddressError;
 use crate::bounded;
 use crate::bounded::ReadError;
@@ -48,11 +49,8 @@ impl Request {
         if self.version != PROTOCOL_VERSION {
             return Err(RequestError::ProtocolVersion(self.version));
         }
-        if self.settings_version != settings.version {
-            return Err(RequestError::SettingsVersion {
-                sender:   self.settings_version,
-                receiver: settings.version,
-            });
+        if self.settings_version != SETTINGS_VERSION {
+            return Err(RequestError::SettingsVersion(self.settings_version));
         }
         // One of the two is zero.
         let skew = now
@@ -70,8 +68,8 @@ impl Request {
 pub(super) enum RequestError {
     #[error("the request has protocol version {0}, and this program has {PROTOCOL_VERSION}")]
     ProtocolVersion(u64),
-    #[error("the sender has settings version {sender}, and this machine has {receiver}")]
-    SettingsVersion { sender: u64, receiver: u64 },
+    #[error("the sender has settings version {0}, and this program has {SETTINGS_VERSION}")]
+    SettingsVersion(u64),
     #[error("the clocks of the two machines differ too much")]
     ClockSkew,
     #[error("the header has the text of the message")]

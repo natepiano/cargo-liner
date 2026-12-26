@@ -22,8 +22,6 @@ pub(super) trait Rule {
 /// Why a setting takes its default.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum SettingError {
-    #[error("the setting is missing")]
-    Missing,
     #[error("the value is empty")]
     Empty,
     #[error("the value is not a whole number")]
@@ -59,8 +57,6 @@ pub(crate) enum RelatedRule {
     BatchFitsMailbox,
     #[error("courier.message.body_bytes is at most courier.batch.bytes")]
     BodyFitsBatch,
-    #[error("courier.helper.target_bytes is at most courier.helper.maximum_bytes")]
-    HelperTargetBelowMaximum,
     #[error(
         "the sum of courier.mailbox.routine_messages and courier.mailbox.urgent_messages is at \
          most {MAILBOX_MESSAGES}"

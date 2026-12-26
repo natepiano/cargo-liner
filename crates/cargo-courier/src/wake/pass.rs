@@ -46,7 +46,6 @@ use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants::HomeError;
 use crate::identity::DeliveryId;
-use crate::identity::Family;
 use crate::identity::IdentityError;
 use crate::identity::MailboxId;
 use crate::identity::Priority;
@@ -70,6 +69,8 @@ use crate::mailbox::delivery::Mail;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery::SlotUse;
+use crate::mailbox::direct::DirectCheck;
+use crate::mailbox::direct::DirectContext;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
 use crate::mailbox::schedule::StoredSchedule;
@@ -85,6 +86,7 @@ use crate::send::failure_alert::AlertTime;
 use crate::send::failure_alert::ConditionChange;
 use crate::send::failure_alert::FailureAlerts;
 use crate::transport;
+use crate::transport::FindRoute;
 use crate::transport::RouteError;
 use crate::transport::Transport;
 
@@ -160,10 +162,6 @@ pub(super) enum PassError {
     Request(#[from] StateError),
 }
 
-/// Finds the route of an agent family.
-pub(super) type FindRoute<'a> =
-    dyn Fn(Family, &Settings) -> Result<Box<dyn Transport + '_>, RouteError> + 'a;
-
 /// The route of a pass.
 #[derive(Clone, Copy)]
 pub(super) enum PassRoute<'a> {
@@ -172,7 +170,7 @@ pub(super) enum PassRoute<'a> {
     On(&'a dyn Transport),
     /// The staff record does not have the recipient, so its family is not known. Only a claim names
     /// a route, which looks for the proof of its submission. All other mail waits.
-    OfClaims(&'a FindRoute<'a>),
+    OfClaims,
 }
 
 /// What a part of the pass did.
@@ -184,7 +182,7 @@ enum Progress {
     Waits,
     /// The route takes the work from this time.
     WaitsUntil(Timestamp),
-    /// No route or no slot takes the work now.
+    /// No route or no slot takes the work now, or a notice about direct mail had an error.
     Blocked,
     /// The mailbox has no files and no work.
     Emptied,
@@ -214,6 +212,8 @@ pub(super) struct Pass<'a> {
     pub(super) root:           &'a Path,
     pub(super) mailbox:        &'a Mailbox,
     pub(super) route:          PassRoute<'a>,
+    /// Finds the route that a claim names.
+    pub(super) find_route:     &'a FindRoute<'a>,
     pub(super) read_recipient: &'a ReadRecipient<'a>,
     pub(super) find_owner:     &'a FindOwner<'a>,
     pub(super) find_sender:    &'a FindSender<'a>,
@@ -393,6 +393,7 @@ impl Pass<'_> {
                 delivery::deliver(context, Mail::Oldest(priority), budget)
             }),
             Work::Check(delivery) => self.check(delivery),
+            Work::Direct(delivery) => self.check_direct(delivery, recipient, evidence),
             Work::Retry { delivery, priority } => {
                 self.deliver(priority, evidence, |context, budget| {
                     delivery::retry(context, delivery, budget)
@@ -444,13 +445,13 @@ impl Pass<'_> {
         let transport = match self.route {
             PassRoute::Off => return Ok(Progress::Blocked),
             PassRoute::On(transport) => transport,
-            PassRoute::OfClaims(find_route) => {
+            PassRoute::OfClaims => {
                 let budget = &mut attempt_budget(self.settings);
                 let family = match delivery::submitted_family(self.mailbox, delivery, budget) {
                     Err(error) if error.is_done_elsewhere() => return Ok(Progress::Waits),
                     family => family?,
                 };
-                claim_route = match find_route(family, self.settings) {
+                claim_route = match (self.find_route)(family, self.settings) {
                     Err(RouteError::Off(_)) => return Ok(Progress::Blocked),
                     route => route?,
                 };
@@ -461,6 +462,33 @@ impl Pass<'_> {
         let checked = delivery::check(&self.context(transport, &slot_use), delivery);
         self.tell_owner(transport, &checked);
         progress(checked)
+    }
+
+    /// Does the due check of a direct message. After the last one, it sends the notice and ends the
+    /// record. The claim names the route. A notice with an error is no failure of the pass, because
+    /// the record stays for the next try.
+    fn check_direct(
+        &self,
+        delivery: DeliveryId,
+        recipient: &RecipientFacts,
+        evidence: &DeliveryEvidence,
+    ) -> Result<Progress, PassError> {
+        let context = DirectContext {
+            mailbox:    self.mailbox,
+            find_route: self.find_route,
+            terms:      self.terms(recipient),
+        };
+        let notice = match context.check(delivery)? {
+            DirectCheck::Waits => return Ok(Progress::Waits),
+            DirectCheck::Moved => return Ok(Progress::Moved),
+            DirectCheck::Ended(notice) => notice,
+        };
+        if let Err(error) = self.notices(recipient, evidence).send_direct(&notice) {
+            cli::print_command_error(WAKE_COMMAND, error);
+            return Ok(Progress::Blocked);
+        }
+        context.end(&notice)?;
+        Ok(Progress::Moved)
     }
 
     /// Opens and ends the alerts to the owner after a delivery or its check. An error here is no
@@ -672,10 +700,7 @@ fn wake(
     let address = Address::from(id);
     let transport;
     let (route, recipient) = match routing::resolve_here(&address, settings, budget) {
-        Err(RoutingError::Unknown(_)) => (
-            PassRoute::OfClaims(&transport::for_family),
-            RecipientFacts::removed(),
-        ),
+        Err(RoutingError::Unknown(_)) => (PassRoute::OfClaims, RecipientFacts::removed()),
         recipient => {
             let recipient = recipient?;
             let route = match transport::for_family(recipient.family, settings) {
@@ -693,6 +718,7 @@ fn wake(
         root: &root,
         mailbox: &mailbox,
         route,
+        find_route: &transport::for_family,
         read_recipient: &|index_build, budget| {
             listed_or_removed(RecipientFacts::read(
                 &address,

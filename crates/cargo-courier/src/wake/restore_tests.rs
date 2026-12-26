@@ -166,7 +166,7 @@ fn add_without_wake(machine: &Machine, number: usize) -> Scene {
     scene
 }
 
-fn check<'a>(machine: &'a Machine, settings: &'a Settings) -> WakeCheck<'a> {
+pub(super) fn check<'a>(machine: &'a Machine, settings: &'a Settings) -> WakeCheck<'a> {
     WakeCheck {
         mailboxes: machine.fixture.root(),
         timers: &machine.timers,

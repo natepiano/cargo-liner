@@ -60,7 +60,6 @@ use super::schedule::DeliveryCondition;
 use super::schedule::Notice;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
-use super::schedule::Writer;
 use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
@@ -76,6 +75,7 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process;
 use crate::process::Pid;
+use crate::process::ProcessIdentity;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 
@@ -683,7 +683,7 @@ fn stored_and_reserved_messages_keep_their_places() {
         bytes: 500,
         receipt_page: page,
         expires: end(),
-        writer: Writer {
+        writer: ProcessIdentity {
             pid,
             start: process::process_start(pid, &mut fixture::budget()).unwrap(),
         },

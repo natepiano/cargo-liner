@@ -17,6 +17,27 @@ use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
 use crate::project::status::Visibility;
 
+/// An empty `[package] name` is `Named("")`, not `Unspecified`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) enum PackageDeclaredName<T> {
+    #[default]
+    Unspecified,
+    Named(T),
+}
+
+impl PackageDeclaredName<String> {
+    fn as_deref(&self) -> PackageDeclaredName<&str> {
+        match self {
+            Self::Unspecified => PackageDeclaredName::Unspecified,
+            Self::Named(name) => PackageDeclaredName::Named(name),
+        }
+    }
+}
+
+impl From<Option<String>> for PackageDeclaredName<String> {
+    fn from(name: Option<String>) -> Self { name.map_or(Self::Unspecified, Self::Named) }
+}
+
 /// A standalone Rust package project. Derefs to `RustInfo` for uniform access.
 ///
 /// Construct via struct literal: `Package { path, name, rust: RustInfo { .. } }`.
@@ -24,7 +45,7 @@ use crate::project::status::Visibility;
 #[derive(Clone, Default)]
 pub(crate) struct Package {
     pub path:            AbsolutePath,
-    pub name:            Option<String>,
+    pub name:            PackageDeclaredName<String>,
     pub worktree_status: WorktreeStatus,
     pub rust:            RustInfo,
 }
@@ -32,10 +53,10 @@ pub(crate) struct Package {
 impl Package {
     /// Cargo package name when present, otherwise directory leaf.
     pub(crate) fn package_label(&self) -> PackageLabel {
-        PackageLabel(self.name.as_deref().map_or_else(
-            || paths::directory_leaf(self.path.as_path()),
-            str::to_string,
-        ))
+        PackageLabel(match self.name.as_deref() {
+            PackageDeclaredName::Unspecified => paths::directory_leaf(self.path.as_path()),
+            PackageDeclaredName::Named(name) => name.to_string(),
+        })
     }
 
     /// Language icon for the project list.
@@ -45,7 +66,12 @@ impl Package {
 impl ProjectFields for Package {
     fn path(&self) -> &AbsolutePath { &self.path }
 
-    fn name(&self) -> Option<&str> { self.name.as_deref() }
+    fn name(&self) -> Option<&str> {
+        match self.name.as_deref() {
+            PackageDeclaredName::Unspecified => None,
+            PackageDeclaredName::Named(name) => Some(name),
+        }
+    }
 
     fn visibility(&self) -> Visibility { self.rust.project_info.visibility }
 
@@ -66,9 +92,7 @@ impl ProjectFields for Package {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> Option<&str> {
-        self.name
-            .as_deref()
-            .filter(|_| self.rust.cargo.publishable())
+        self.name().filter(|_| self.rust.cargo.publishable())
     }
 }
 

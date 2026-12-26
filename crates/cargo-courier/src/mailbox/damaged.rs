@@ -1,6 +1,7 @@
-//! The items of `pending/` that gave no message. No step of the program deletes one. The owner of
-//! the mailbox removes it by hand.
+//! The items of `pending/` that gave no message, and the damaged claims that no stored message
+//! belongs to. No step of the program deletes one. The owner of the mailbox removes it by hand.
 
+use std::fmt::Display;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -9,6 +10,7 @@ use std::path::PathBuf;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::claim;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::DAMAGED_ITEMS;
 use super::constants::DAMAGED_NOTICES;
@@ -22,6 +24,8 @@ use super::schedule::NoticeCondition;
 use super::schedule::NoticeRecord;
 use super::schedule::RequestedNotice;
 use super::schedule::Schedule;
+use super::support;
+use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::message::Timestamp;
 
@@ -54,13 +58,7 @@ impl ItemPlace {
             Self::Pending => pending::path(folder, id),
             Self::Absent => return Ok(None),
         };
-        match fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            metadata => {
-                metadata.map_err(DurableError::at(&path))?;
-                Ok(Some(path))
-            },
-        }
+        Ok(is_present(&path)?.then_some(path))
     }
 }
 
@@ -127,26 +125,67 @@ pub(super) fn keep(lock: &MailboxLock, id: MessageId) -> Result<ItemPlace, Durab
     if !ItemPlace::Pending.has_item(mailbox, id)? {
         return Ok(ItemPlace::Absent);
     }
+    move_item(lock, &pending::path(mailbox, id), id)?;
+    Ok(if ItemPlace::Pending.has_item(mailbox, id)? {
+        ItemPlace::Pending
+    } else {
+        ItemPlace::Damaged
+    })
+}
+
+/// Moves the damaged claim `delivery` from `delivery/` to `damaged/` with its content, and gives
+/// the path that it has after that. It stays where it is as an item of `pending/` does, and also
+/// when the move fails. A second call finds the item of the first one.
+pub(super) fn keep_claim(
+    lock: &MailboxLock,
+    delivery: DeliveryId,
+) -> Result<PathBuf, DurableError> {
+    let claim = lock.folder().join(claim::file_name(delivery));
+    if is_present(&claim)?
+        && let Err(error) = move_item(lock, &claim, delivery)
+    {
+        support::print_with_causes(error);
+    }
+    let kept = path(lock.folder(), delivery);
+    Ok(if !is_present(&claim)? && is_present(&kept)? {
+        kept
+    } else {
+        claim
+    })
+}
+
+/// Moves `item` to the item `id` of `damaged/` when that folder has a place for it.
+fn move_item(lock: &MailboxLock, item: &Path, id: impl Copy + Display) -> Result<(), DurableError> {
+    let mailbox = lock.folder();
     let folder = mailbox.join(DAMAGED_FOLDER);
     durable::create_folder_below(mailbox, &folder)?;
     let items = fs::read_dir(&folder)
         .map_err(DurableError::at(&folder))?
         .take(DAMAGED_ITEMS)
         .count();
-    if items == DAMAGED_ITEMS || ItemPlace::Damaged.has_item(mailbox, id)? {
-        return Ok(ItemPlace::Pending);
+    if items == DAMAGED_ITEMS || is_present(&path(mailbox, id))? {
+        return Ok(());
     }
-    let item = pending::path(mailbox, id);
-    durable::publish(lock, &item, &file_name(id))?;
-    durable::flush_parent(&item)?;
-    Ok(ItemPlace::Damaged)
+    durable::publish(lock, item, &file_name(id))?;
+    durable::flush_parent(item)
 }
 
-/// The path of the kept item of message `id`.
-pub(super) fn path(folder: &Path, id: MessageId) -> PathBuf { folder.join(file_name(id)) }
+/// Whether `path` has an entry. It looks only at the name, so a link needs no target.
+pub(super) fn is_present(path: &Path) -> Result<bool, DurableError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        metadata => {
+            metadata.map_err(DurableError::at(path))?;
+            Ok(true)
+        },
+    }
+}
 
-/// The kept item of message `id` in the folder of the mailbox.
-fn file_name(id: MessageId) -> String { format!("{DAMAGED_FOLDER}/{id}{RECORD_SUFFIX}") }
+/// The path of the kept item `id`.
+pub(super) fn path(folder: &Path, id: impl Copy + Display) -> PathBuf { folder.join(file_name(id)) }
+
+/// The kept item `id` in the folder of the mailbox.
+fn file_name(id: impl Copy + Display) -> String { format!("{DAMAGED_FOLDER}/{id}{RECORD_SUFFIX}") }
 
 #[cfg(test)]
 #[allow(

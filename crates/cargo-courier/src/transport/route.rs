@@ -3,11 +3,13 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::claude;
 use super::claude::ClaudeRoute;
 use super::claude::ClaudeTransport;
 use super::codex::CodexRoute;
 use super::codex::CodexTransport;
 use super::error::RouteError;
+use super::submission::ExpectedText;
 use super::submission::PreWrite;
 use super::submission::ReceiptCheck;
 use super::submission::Submission;
@@ -18,6 +20,7 @@ use crate::identity::Family;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
 use crate::message::BoundRecipient;
+use crate::process::ProcessIdentity;
 
 /// The size of the session records in the largest search of a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,15 +60,15 @@ pub(crate) trait Transport {
         budget: &mut Budget,
     ) -> SubmitResult;
 
-    /// Checks the original submission only. Reads from the saved cursor, and never moves it after
-    /// the record that confirms the submission. The caller stores the route for the next check.
-    /// The cursor can move after the proof of `ReceiptCheck::Queued` or
+    /// Looks for the text of the original submission only. Reads from the saved cursor, and never
+    /// moves it after the record that confirms the submission. The caller stores the route for the
+    /// next check. The cursor can move after the proof of `ReceiptCheck::Queued` or
     /// `ReceiptCheck::QueuedThenStopped`, so a later check can give `ReceiptCheck::NotFound`, and
     /// the caller keeps this fact.
     fn check(
         &self,
         route: &mut ProvenRoute,
-        submission: &Submission,
+        expected: &ExpectedText,
         budget: &mut Budget,
     ) -> ReceiptCheck;
 
@@ -116,12 +119,34 @@ pub(crate) enum ProvenRoute {
     Codex(CodexRoute),
 }
 
+impl ProvenRoute {
+    /// What a receipt check of this route looks for after the submission of `text`.
+    pub(crate) fn expected_text(&self, text: &str) -> ExpectedText {
+        match self {
+            Self::Claude(_) => claude::expected_text(text),
+            Self::Codex(_) => ExpectedText::of(text),
+        }
+    }
+
+    /// The process that had the conversation at the proof of the route, when the route names it.
+    pub(crate) const fn process(&self) -> Option<&ProcessIdentity> {
+        match self {
+            Self::Claude(route) => Some(route.process()),
+            Self::Codex(_) => None,
+        }
+    }
+}
+
 /// Whether the settings permit a submission to a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RouteState {
     Off,
     On,
 }
+
+/// Finds the route of an agent family.
+pub(crate) type FindRoute<'a> =
+    dyn Fn(Family, &Settings) -> Result<Box<dyn Transport + '_>, RouteError> + 'a;
 
 /// The route to the conversations of `family`, when the settings permit it.
 pub(crate) fn for_family(
@@ -218,8 +243,9 @@ mod tests {
             CodexTransport.submit(&route, &submission, &|_| PreWrite::Proceed, &mut budget),
             SubmitResult::Rejected(RejectionReason::NotBuilt)
         ));
+        let expected = route.expected_text(&submission.text);
         assert_eq!(
-            CodexTransport.check(&mut route, &submission, &mut budget),
+            CodexTransport.check(&mut route, &expected, &mut budget),
             ReceiptCheck::Stopped(StopReason::NotBuilt)
         );
     }

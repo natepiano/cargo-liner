@@ -126,7 +126,7 @@ impl DeliveryContext<'_> {
             },
             StoredClaim::Rejected(claim) => books.settle_rejection(claim, budget)?,
             StoredClaim::Uncertain(_) => books.settle_doubt(facts.delivery),
-            StoredClaim::Prepared(_) | StoredClaim::Submitting(_) => {},
+            StoredClaim::Prepared(_) | StoredClaim::Submitting(_) | StoredClaim::Direct(_) => {},
         }
         books.keep_claim_time(claim)?;
         books.commit_schedule(budget)?;
@@ -154,6 +154,9 @@ impl DeliveryContext<'_> {
             Some(StoredClaim::Uncertain(_)) => Delivered::Uncertain,
             Some(StoredClaim::Rejected(_)) => Delivered::Rejected,
             Some(StoredClaim::Prepared(claim)) => {
+                return Err(ClaimError::NotReady(claim.facts.delivery).into());
+            },
+            Some(StoredClaim::Direct(claim)) => {
                 return Err(ClaimError::NotReady(claim.facts.delivery).into());
             },
         })

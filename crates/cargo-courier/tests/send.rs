@@ -35,6 +35,7 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -127,6 +128,8 @@ const TRIED_AGAIN: Lines<'static> = (
     ["KEPT", "saved; the mailbox tries again"],
     [None, Some("saved"), None],
 );
+/// The text of a direct message that no record can have.
+const UNPROVEN_TEXT: &str = "private words";
 
 /// The lines that the command prints. An absent line is `None`.
 #[derive(Debug)]
@@ -401,6 +404,22 @@ fn assert_wakes(machine: &Machine, mailbox: &str, starts: usize) -> io::Result<(
     let schedule = stored(machine, mailbox, "schedule.json")?;
     assert_eq!(schedule["wake"]["unit"], *last);
     Ok(())
+}
+
+/// Requires that builder has one private record of the direct message `UNPROVEN_TEXT`, with no part
+/// of its text, and one timer for the next check.
+fn assert_only_direct_record(machine: &Machine) -> io::Result<()> {
+    let records: Vec<PathBuf> = fs::read_dir(machine.mailbox(BUILDER).join("delivery"))?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let mode = fs::metadata(&records[0])?.permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let record = fs::read_to_string(&records[0])?;
+    assert!(!record.contains(UNPROVEN_TEXT), "{record}");
+    assert_eq!(read_json(&records[0])?["state"], "direct");
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    assert_wakes(machine, BUILDER, 1)
 }
 
 /// Requires that no file is below the folder of the state, except the files of the slots and of the
@@ -1042,10 +1061,10 @@ fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
 
 #[test]
 fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
-    // The first check uses the last byte of the command, so no later check comes.
+    // The first check uses the last byte of the command, so the command does no second one.
     let machine = machine(&fewest_bytes())?;
     let peers = peers(&machine)?;
-    let command = urgent(&machine, "text");
+    let command = urgent(&machine, UNPROVEN_TEXT);
     let (output, _) =
         running_command::output_during(command, || peers.deliver_next(Recording::Queued, || {}))?;
     SendResult::read(&output)?.assert((
@@ -1056,19 +1075,22 @@ fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
         [
             None,
             Some("submitted"),
-            Some("do not send again; status has no record of direct mail"),
+            Some(
+                "do not send again; a later check sends a notice if it finds no proof. status has \
+                 no record of direct mail",
+            ),
         ],
     ));
     assert_no_cause(&machine, &output)?;
     peers.assert_no_arrival();
-    assert_nothing_stored(&machine)
+    assert_only_direct_record(&machine)
 }
 
 #[test]
 fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
-    let command = urgent(&machine, "text");
+    let command = urgent(&machine, UNPROVEN_TEXT);
     let (output, _) =
         running_command::output_during(command, || peers.deliver_with_empty_transcript())?;
     SendResult::read(&output)?.assert((
@@ -1076,7 +1098,10 @@ fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Res
         [
             None,
             Some("unknown"),
-            Some("do not send again; ask the recipient. status has no record of direct mail"),
+            Some(
+                "do not send again; a later check sends a notice if it finds no proof. ask the \
+                 recipient. status has no record of direct mail",
+            ),
         ],
     ));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1087,14 +1112,14 @@ fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Res
         assert!(stderr.contains(cause), "{stderr}");
     }
     peers.assert_no_arrival();
-    assert_nothing_stored(&machine)
+    assert_only_direct_record(&machine)
 }
 
 #[test]
 fn stored_and_direct_mail_share_the_send_limit() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
-    // Direct mail starts no timer, so each timer below comes from the stored message.
+    // A confirmed direct message starts no timer, so each timer below comes from the stored one.
     let command = urgent(&machine, "direct");
     let (result, _) = send_through(&peers, command, Recording::Written)?;
     result.assert(RECORDED);

@@ -35,7 +35,6 @@ use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
-use super::schedule::Writer;
 use super::settlement;
 use super::settlement::Books;
 use super::settlement::PublishedFile;
@@ -51,6 +50,7 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome::HandoffWait;
 use crate::process::Liveness;
+use crate::process::ProcessIdentity;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
@@ -357,7 +357,7 @@ pub(super) fn reserve(
         bytes:        entry.bytes,
         receipt_page: receipts::page_of(entry.id, schedule.receipt_pages),
         expires:      now.plus(settings.temporary_expiry),
-        writer:       Writer::current(budget)?,
+        writer:       ProcessIdentity::current(budget)?,
     };
     // The count is the last check, so a message that another check refuses is no copy.
     if let RepeatDecision::Hold { copy } =

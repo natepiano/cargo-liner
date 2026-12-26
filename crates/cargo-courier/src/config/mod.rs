@@ -20,8 +20,6 @@ use constants::CODEX_QUEUE_TIMEOUT;
 use constants::CODEX_REQUEST_TIMEOUT;
 use constants::CODEX_ROUTE;
 use constants::DELIVERY_TIMEOUT;
-use constants::HELPER_MAXIMUM_BYTES;
-use constants::HELPER_TARGET_BYTES;
 use constants::LOG_FILE_BYTES;
 use constants::LOG_FILES;
 use constants::LOG_KEEP_DAYS;
@@ -33,7 +31,6 @@ use constants::MAILBOX_URGENT_MESSAGES;
 use constants::OWNER_ALERT_DUTY;
 use constants::PEER_CONNECT_TIMEOUT;
 use constants::PRODUCER_QUIET;
-use constants::PROGRAM_NAME;
 use constants::RECEIPT_CHECK_BYTES;
 use constants::RECEIPT_CHECK_OFFSETS;
 use constants::RECEIPT_CHECK_SECONDS;
@@ -52,7 +49,6 @@ use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
 pub(crate) use constants::SEND_FILE;
 use constants::SESSION_QUIET;
-use constants::SETTINGS_VERSION;
 pub(crate) use constants::SMALLEST_RECEIPT_CHECK;
 use constants::TEMPORARY_EXPIRE_MINUTES;
 use constants::URGENT_SLOTS;
@@ -87,12 +83,9 @@ pub(crate) struct Settings {
     pub(crate) clock_skew:       Duration,
     codex_daemon:                CodexDaemonSettings,
     pub(crate) delivery:         DeliverySettings,
-    helper:                      HelperSettings,
     pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
     pub(crate) mailbox:          MailboxSettings,
-    /// The program that a timer starts.
-    pub(crate) program:          String,
     pub(crate) quiet:            QuietSettings,
     pub(crate) receipts:         ReceiptSettings,
     pub(crate) repair_interval:  Duration,
@@ -100,7 +93,6 @@ pub(crate) struct Settings {
     pub(crate) routes:           RouteSettings,
     pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
-    pub(crate) version:          u64,
     pub(crate) wake:             WakeSettings,
     /// The time zone of the user.
     pub(crate) zone:             Zone,
@@ -129,14 +121,6 @@ pub(crate) struct DeliverySettings {
     pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
     pub(crate) urgent_total:   Duration,
-}
-
-/// The memory that one idle helper adds: the proportional set size on Linux and the physical
-/// footprint on macOS.
-#[derive(Debug, PartialEq, Eq)]
-struct HelperSettings {
-    maximum_bytes: u64,
-    target_bytes:  u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -313,10 +297,6 @@ impl Settings {
             clock_skew: Duration::from_secs(reader.read(&CLOCK_SKEW_SECONDS)),
             codex_daemon,
             delivery: DeliverySettings::from(&mut reader),
-            helper: HelperSettings {
-                maximum_bytes: reader.read(&HELPER_MAXIMUM_BYTES),
-                target_bytes:  reader.read(&HELPER_TARGET_BYTES),
-            },
             log: LogSettings {
                 file_bytes: reader.read(&LOG_FILE_BYTES),
                 files:      reader.read(&LOG_FILES),
@@ -324,7 +304,6 @@ impl Settings {
             },
             machines,
             mailbox: MailboxSettings::from(&mut reader),
-            program: reader.read(&PROGRAM_NAME),
             quiet: QuietSettings {
                 producer_minutes: reader.read(&PRODUCER_QUIET),
                 session_minutes:  reader.read(&SESSION_QUIET),
@@ -341,7 +320,6 @@ impl Settings {
                 urgent:  reader.read(&URGENT_SLOTS),
             },
             temporary_expiry: minutes(reader.read(&TEMPORARY_EXPIRE_MINUTES)),
-            version: reader.read(&SETTINGS_VERSION),
             wake: WakeSettings {
                 cleanup_entries: reader.read(&WAKE_CLEANUP_ENTRIES),
                 cpu_time:        Duration::from_secs(reader.read(&WAKE_CPU_SECONDS)),
@@ -379,8 +357,6 @@ impl Settings {
             Some(RelatedRule::BatchFitsMailbox)
         } else if self.body_bytes > self.batch.bytes {
             Some(RelatedRule::BodyFitsBatch)
-        } else if self.helper.target_bytes > self.helper.maximum_bytes {
-            Some(RelatedRule::HelperTargetBelowMaximum)
         } else if self.mailbox.routine.messages + self.mailbox.urgent.messages
             > MAILBOX_MESSAGES as u64
         {
@@ -409,11 +385,6 @@ impl Settings {
                 self.body_bytes = BODY_BYTES.default;
                 self.batch.bytes = BATCH_BYTES.default;
                 BODY_BYTES.key
-            },
-            RelatedRule::HelperTargetBelowMaximum => {
-                self.helper.target_bytes = HELPER_TARGET_BYTES.default;
-                self.helper.maximum_bytes = HELPER_MAXIMUM_BYTES.default;
-                HELPER_TARGET_BYTES.key
             },
             RelatedRule::MessagesFitMailbox => {
                 self.mailbox.routine.messages = MAILBOX_ROUTINE_MESSAGES.default;
@@ -538,7 +509,6 @@ producer_batch_minutes=15
 session_batch_minutes=15
 delivery_timeout=40
 remote_transport_seconds=30
-courier.settings.version=1
 courier.route.claude=off
 courier.route.codex=off
 courier.urgent.total_seconds=30
@@ -567,11 +537,8 @@ courier.slots.urgent=1
 courier.wake.cleanup_entries=64
 courier.wake.cpu_seconds=1
 courier.wake.retry_delays_seconds=30 60 120
-courier.helper.target_bytes=1000000
-courier.helper.maximum_bytes=2000000
 courier.repair.interval_seconds=300
 courier.clock.skew_seconds=5
-courier.program=cargo-courier
 courier.timer.machine=natedev
 courier.alert.duty=message-owner-notices
 ";
@@ -713,6 +680,16 @@ max_keys=256
     }
 
     #[test]
+    fn an_old_line_of_a_removed_setting_changes_nothing() {
+        let old = load(
+            "courier.helper.target_bytes=20\ncourier.helper.maximum_bytes=10\n\
+             courier.program=\ncourier.settings.version=2",
+        );
+        assert_eq!(fault_lines(&old), [""; 0]);
+        assert_eq!(values(old), values(load("")));
+    }
+
+    #[test]
     fn a_value_that_cannot_be_used_takes_the_default() {
         let defaults = values(load(""));
         let check_minimum = claude::smallest_check(BATCH_BYTES.default);
@@ -746,7 +723,7 @@ max_keys=256
             (small_check.as_str(), check_reason.as_str()),
             ("courier.receipt.check_offsets_seconds=0 30 30", "ascending"),
             ("courier.retry.delays_seconds=", "empty"),
-            ("courier.program=", "empty"),
+            ("courier.alert.duty=", "empty"),
             ("courier.route.codex=yes", "not `off` or `on`"),
             ("courier.timer.machine=other", "no alias"),
             ("courier.timer.machine=a b", "not a machine name"),
@@ -870,7 +847,7 @@ max_keys=256
     }
 
     #[test]
-    fn a_missing_key_is_one_fault() {
+    fn the_missing_settings_of_a_file_are_one_fault() {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
             (SEND_FILE, SEND),
@@ -886,8 +863,7 @@ max_keys=256
             fault_lines(&settings),
             [
                 "send_repeat_guard.conf: repeat_count: the value is not in the range 3..",
-                "send_repeat_guard.conf: max_keys: the setting is missing",
-                "send_repeat_guard.conf: receiver_rate_count: the setting is missing",
+                "send_repeat_guard.conf: 2 settings are missing: max_keys, receiver_rate_count",
                 "user_zone.conf: zone: the setting is missing",
             ]
         );
@@ -910,10 +886,6 @@ max_keys=256
             (
                 "courier.message.body_bytes=16000\ncourier.batch.bytes=15000",
                 &["courier.message.body_bytes"],
-            ),
-            (
-                "courier.helper.target_bytes=20\ncourier.helper.maximum_bytes=10",
-                &["courier.helper.target_bytes"],
             ),
             (
                 "courier.receipt.keep_hours=1\ncourier.retry.delays_seconds=3000 500\n\

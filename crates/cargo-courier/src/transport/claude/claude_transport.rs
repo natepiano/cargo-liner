@@ -29,12 +29,14 @@ use crate::constants::HomeError;
 use crate::identity::NativeId;
 use crate::message::Timestamp;
 use crate::process::ProcessError;
+use crate::process::ProcessIdentity;
 use crate::routing;
 use crate::routing::Duty;
 use crate::routing::DutyHolder;
 use crate::routing::RoutingError;
 use crate::transport;
 use crate::transport::Destination;
+use crate::transport::ExpectedText;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
@@ -129,6 +131,9 @@ impl<'settings> ClaudeTransport<'settings> {
 
         let recipient =
             live_session::find(&self.sessions, recipient_id, &self.largest_search, budget)?;
+        if recipient.process != route.process {
+            return Err(SessionError::OtherProcess.into());
+        }
         // The duty can move to another Courier while the request waits.
         if self.courier(budget).map_err(nothing_written)? != route.courier {
             return Err(nothing_written(EndpointError::OtherCourier));
@@ -159,10 +164,12 @@ impl Transport for ClaudeTransport<'_> {
             return Err(RouteError::NoCourier);
         }
         Endpoint::require_usable(&self.run_root, &courier.session, budget)?;
-        live_session::find(&self.sessions, &session.0, &self.largest_search, budget)?;
+        let recipient =
+            live_session::find(&self.sessions, &session.0, &self.largest_search, budget)?;
         let cursor = receipt::transcript_end(&self.transcripts, &session.0, budget)?;
         Ok(ProvenRoute::Claude(ClaudeRoute {
             session,
+            process: recipient.process,
             courier,
             cursor,
         }))
@@ -185,7 +192,7 @@ impl Transport for ClaudeTransport<'_> {
     fn check(
         &self,
         route: &mut ProvenRoute,
-        submission: &Submission,
+        expected: &ExpectedText,
         budget: &mut Budget,
     ) -> ReceiptCheck {
         let ProvenRoute::Claude(route) = route else {
@@ -194,7 +201,7 @@ impl Transport for ClaudeTransport<'_> {
         let ClaudeRoute {
             session, cursor, ..
         } = route;
-        receipt::check(cursor, &session.0, &submission.text, budget)
+        receipt::check(cursor, &session.0, expected, budget)
     }
 
     fn take_session_records(&self) -> SessionRecords { self.largest_search.take() }
@@ -205,9 +212,15 @@ impl Transport for ClaudeTransport<'_> {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClaudeRoute {
     session: ClaudeSession,
+    /// The process of the conversation at the proof of the route.
+    process: ProcessIdentity,
     courier: DutyHolder,
     /// The place in the transcript where the next check starts.
     cursor:  Cursor,
+}
+
+impl ClaudeRoute {
+    pub(in crate::transport) const fn process(&self) -> &ProcessIdentity { &self.process }
 }
 
 /// The ID of a Claude conversation. A conversation of another family has no such value.
@@ -340,6 +353,7 @@ mod tests {
     use super::Pair;
     use super::Place;
     use super::PreWrite;
+    use super::ProcessIdentity;
     use super::ProvenRoute;
     use super::ReceiptCheck;
     use super::RejectionReason;
@@ -1117,6 +1131,7 @@ mod tests {
         let budget = &mut tests::ample();
         let route = ProvenRoute::Claude(ClaudeRoute {
             session: ClaudeSession(RECIPIENT.to_owned()),
+            process: ProcessIdentity::current(budget).unwrap(),
             courier: transport.courier(budget).unwrap(),
             cursor:  receipt::transcript_end(&transport.transcripts, RECIPIENT, budget).unwrap(),
         });
@@ -1182,6 +1197,31 @@ mod tests {
     }
 
     #[test]
+    fn another_process_of_the_recipient_before_the_write_gets_nothing() {
+        let fixture = Fixture::new();
+        let pid = Pid::from(fixture.listen.0.id());
+        let start = system_process::process_start(pid, &mut tests::ample()).unwrap();
+        let result = fixture.submit(PreWrite::Proceed, |courier| {
+            courier.approve();
+            let record = fs::read(fixture.path(SESSION_RECORD)).unwrap();
+            let record = shared_fixture::changed(
+                serde_json::from_slice(&record).unwrap(),
+                &json!({ "pid": pid, "procStart": start }),
+            );
+            fs::write(fixture.path(SESSION_RECORD), record.to_string()).unwrap();
+            courier.deliver(&frame_of(TEXT));
+        });
+        assert_eq!(
+            result,
+            SubmitResult::Rejected(RejectionReason::NothingWritten(
+                "another Claude process has this conversation now".to_owned()
+            ))
+        );
+        fixture.assert_no_arrival();
+        assert_eq!(fixture.limit_times(), [] as [Timestamp; 0]);
+    }
+
+    #[test]
     fn a_submission_without_a_listener_writes_nothing() {
         let mut fixture = Fixture::new();
         let route = fixture.route();
@@ -1204,7 +1244,8 @@ mod tests {
         let mut route: ProvenRoute = serde_json::from_str(&route).unwrap();
         let submission = fixture::submission(TEXT);
         let transport = fixture.transport();
-        let mut check = || transport.check(&mut route, &submission, &mut tests::ample());
+        let expected = route.expected_text(&submission.text);
+        let mut check = || transport.check(&mut route, &expected, &mut tests::ample());
         assert_eq!(check(), ReceiptCheck::NotFound);
 
         let mut record: Value =
@@ -1343,6 +1384,7 @@ mod tests {
         let route = json!({
             "kind": "claude",
             "session": format!("session:{RECIPIENT}"),
+            "process": { "pid": 1, "start": "1" },
             "courier": {
                 "staff_id": STAFF_ID,
                 "session": format!("session:{COURIER}"),

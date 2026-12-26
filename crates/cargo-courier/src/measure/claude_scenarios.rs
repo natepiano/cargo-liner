@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 
 use serde_json::Value;
@@ -29,6 +30,7 @@ use super::constants::SEND;
 use super::constants::SHORT_QUIET;
 use super::constants::SHORT_TEXT;
 use super::constants::SHORT_URGENT;
+use super::constants::SHORT_WAKES;
 use super::constants::SMALL_TEXT_BYTES;
 use super::constants::WAKE;
 use super::constants::WAKES;
@@ -239,6 +241,17 @@ pub(super) fn stored(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// The memory of one `listen` that waits.
 pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
+    listen(workspace, IDLE_TIME, WAKES)
+}
+
+/// The work of `listen_idle` with no idle time and with the fewest messages that need the removal
+/// of the send limit.
+pub(super) fn listen_short(workspace: &Workspace) -> Result<Run, StepError> {
+    listen(workspace, Duration::ZERO, SHORT_WAKES)
+}
+
+/// The memory of one `listen` before and after `idle_time`, and after `wakes` messages.
+fn listen(workspace: &Workspace, idle_time: Duration, wakes: u32) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, CLAUDE_ON)?;
     let peers = attempt.peers()?;
     let pid = attempt.pid(LISTEN)?;
@@ -256,9 +269,9 @@ pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
         })
     };
     let start = memory("after its start")?;
-    thread::sleep(IDLE_TIME);
+    thread::sleep(idle_time);
     let idle = memory("after the idle time")?;
-    for number in 0..WAKES {
+    for number in 0..wakes {
         if number.is_multiple_of(SEND_PLACES) {
             remove_send_limit(&attempt.machine().state())?;
         }

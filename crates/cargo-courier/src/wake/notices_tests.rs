@@ -59,32 +59,32 @@ use crate::transport::StopReason;
 use crate::transport::SubmitResult;
 
 /// Two senders of this machine.
-const SESSION: &str = "session:00000000-0000-4000-8000-00000000000a";
+pub(super) const SESSION: &str = "session:00000000-0000-4000-8000-00000000000a";
 const STAFF: &str = "staff:s0a1b2c3d4e8";
 /// More senders of this machine.
 const THIRD: &str = "session:00000000-0000-4000-8000-00000000000b";
 const FOURTH: &str = "session:00000000-0000-4000-8000-00000000000c";
 /// A sender that the staff record does not have.
-const UNLISTED: &str = "staff:s0a1b2c3d4e9";
+pub(super) const UNLISTED: &str = "staff:s0a1b2c3d4e9";
 /// The holder of the alert duty.
-const OWNER: &str = "staff:s0a1b2c3d4e7";
+pub(super) const OWNER: &str = "staff:s0a1b2c3d4e7";
 /// A text that is in each message and that no notice can have.
-const PRIVATE: &str = "a text for the recipient only";
+pub(super) const PRIVATE: &str = "a text for the recipient only";
 /// The seconds after which a sender learns that its due mail waits.
 const LATE: u64 = DELAY_MINUTES * 60;
-const NO_NOTICE: &str = "did not get a notice";
+pub(super) const NO_NOTICE: &str = "did not get a notice";
 
 /// A change of a message before its admission.
 type Change = fn(&mut StoredMessage);
 
 /// The mailbox of a recipient, on the machine with the mailboxes of the senders and of the owner.
-struct Office {
-    machine: Machine,
-    scene:   Scene,
+pub(super) struct Office {
+    pub(super) machine: Machine,
+    pub(super) scene:   Scene,
 }
 
 impl Office {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let machine = Machine::new();
         Self {
             scene: machine.mailbox(),
@@ -93,7 +93,7 @@ impl Office {
     }
 
     /// A message of the agent `sender` of this machine.
-    fn message(&self, sender: &str, body: &str, sent_at: Timestamp) -> StoredMessage {
+    pub(super) fn message(&self, sender: &str, body: &str, sent_at: Timestamp) -> StoredMessage {
         let address = ReplyAddress::try_from(sender).unwrap();
         let mut message = fixture::message(&format!("{PRIVATE}: {body}"));
         message.from.identity = match &address {
@@ -140,12 +140,32 @@ impl Office {
         find_owner: &FindOwner<'_>,
         now: Timestamp,
     ) -> Result<(), PassError> {
-        Pass {
+        self.with_pass(scene, now, |pass| {
+            Pass {
+                route,
+                read_recipient,
+                find_owner,
+                ..pass
+            }
+            .run(&scene.recipient)
+        })
+    }
+
+    /// Gives `work` a pass of the mailbox `scene` with its route off and a holder of the alert
+    /// duty.
+    pub(super) fn with_pass<T>(
+        &self,
+        scene: &Scene,
+        now: Timestamp,
+        work: impl FnOnce(Pass<'_>) -> T,
+    ) -> T {
+        work(Pass {
             root: self.machine.fixture.root(),
             mailbox: &scene.mailbox,
-            route,
-            read_recipient,
-            find_owner,
+            route: PassRoute::Off,
+            find_route: &|_, _| Ok(Box::new(confirms())),
+            read_recipient: &|_, _| Ok(scene.recipient.clone()),
+            find_owner: &|_, _| Ok(pass_tests::owner()),
             find_sender: &|address, _, _| find_sender(address),
             failure_alerts: &self.machine.failure_alerts(&scene.settings, now),
             slots: &scene.slots,
@@ -153,8 +173,7 @@ impl Office {
             used_unit: None,
             settings: &scene.settings,
             now,
-        }
-        .run(&scene.recipient)
+        })
     }
 
     /// Runs one pass of the mailbox of the recipient, with a holder of the alert duty.
@@ -168,7 +187,7 @@ impl Office {
     }
 
     /// The time of the pass after one at `now`.
-    fn next_pass(&self, now: Timestamp) -> Timestamp {
+    pub(super) fn next_pass(&self, now: Timestamp) -> Timestamp {
         pass_tests::stored_wake(&self.scene).map_or(now, |wake| wake.armed_for.max(now))
     }
 
@@ -253,7 +272,7 @@ impl Office {
         message
     }
 
-    fn change_schedule(&self, change: impl FnOnce(&mut Value)) {
+    pub(super) fn change_schedule(&self, change: impl FnOnce(&mut Value)) {
         let mut schedule = self.scene.schedule();
         change(&mut schedule);
         fs::write(fixture::schedule_file(&self.folder()), schedule.to_string()).unwrap();
@@ -282,10 +301,10 @@ impl Office {
     }
 
     /// The folder of the mailbox.
-    fn folder(&self) -> PathBuf { self.machine.fixture.root().join(MAILBOX) }
+    pub(super) fn folder(&self) -> PathBuf { self.machine.fixture.root().join(MAILBOX) }
 
     /// The folder of the mailbox of the agent `address`.
-    fn folder_of(&self, address: &str) -> PathBuf {
+    pub(super) fn folder_of(&self, address: &str) -> PathBuf {
         let name = address.replace(':', "-");
         self.machine.fixture.root().join(name)
     }
@@ -296,7 +315,7 @@ impl Office {
     }
 
     /// The notices in the mailbox of the agent `address`. None has the text of a message.
-    fn notices(&self, address: &str) -> Vec<StoredMessage> {
+    pub(super) fn notices(&self, address: &str) -> Vec<StoredMessage> {
         let notices = pass_tests::messages(&self.machine, &address.replace(':', "-"));
         for StoredMessage { body, .. } in &notices {
             assert!(!body.contains(PRIVATE), "{body}");
@@ -305,14 +324,14 @@ impl Office {
     }
 
     /// The text of the one notice in the mailbox of the agent `address`.
-    fn one_notice(&self, address: &str) -> String {
+    pub(super) fn one_notice(&self, address: &str) -> String {
         let mut notices = self.notices(address);
         assert_eq!(notices.len(), 1, "{address}: {notices:?}");
         notices.remove(0).body
     }
 
     /// The number of notices in the mailboxes of `SESSION`, `STAFF` and `OWNER`.
-    fn counts(&self) -> [usize; 3] {
+    pub(super) fn counts(&self) -> [usize; 3] {
         [SESSION, STAFF, OWNER].map(|address| self.notices(address).len())
     }
 }
@@ -337,7 +356,7 @@ fn receiver(address: &ReplyAddress) -> Receiver {
 }
 
 /// Finds each sender but `UNLISTED`.
-fn find_sender(address: &ReplyAddress) -> Result<Receiver, RoutingError> {
+pub(super) fn find_sender(address: &ReplyAddress) -> Result<Receiver, RoutingError> {
     if *address == ReplyAddress::try_from(UNLISTED).unwrap() {
         return Err(RoutingError::Unknown(UNLISTED.to_owned()));
     }
@@ -345,7 +364,7 @@ fn find_sender(address: &ReplyAddress) -> Result<Receiver, RoutingError> {
 }
 
 /// Nobody has the alert duty.
-fn no_owner(settings: &Settings, _: &mut Budget) -> Result<Receiver, RoutingError> {
+pub(super) fn no_owner(settings: &Settings, _: &mut Budget) -> Result<Receiver, RoutingError> {
     Err(RoutingError::Unknown(settings.alert_duty.clone()))
 }
 
@@ -1476,19 +1495,21 @@ fn the_mailbox_of_a_removed_staff_member_still_works() {
     office.admit(&waiting);
 
     office.scene.recipient = RecipientFacts::removed();
-    let route = PassRoute::OfClaims(&|_, _| Ok(Box::new(confirms())));
     // The claim of the first message gets its proof.
     let checked = office.next_pass(delivery_tests::due());
-    office.pass_on(route, checked);
+    office.pass_on(PassRoute::OfClaims, checked);
     let receipts = || office.scene.schedule()["counts"]["receipts"]["entries"].clone();
     assert_eq!((receipts(), office.scene.unclaimed()), (json!(1), 1));
 
-    office.pass_on(route, checked.plus(Duration::from_secs(LATE)));
+    office.pass_on(PassRoute::OfClaims, checked.plus(Duration::from_secs(LATE)));
     let notice = office.one_notice(STAFF);
     assert!(notice.contains(&waiting.id.to_string()), "{notice}");
 
     // The cleanup removes the receipt, and the mail stays.
-    office.pass_on(route, checked.plus(office.scene.settings.receipts.keep));
+    office.pass_on(
+        PassRoute::OfClaims,
+        checked.plus(office.scene.settings.receipts.keep),
+    );
     assert_eq!((receipts(), office.scene.unclaimed()), (json!(0), 1));
     assert_eq!(office.counts(), [0, 1, 0]);
 }

@@ -67,7 +67,7 @@ pub(super) struct Draft {
 
 /// Where a message goes.
 enum MessageRoute {
-    /// To the conversation of the recipient on this machine. No mailbox stores it.
+    /// To the conversation of the recipient on this machine. No mailbox stores its text.
     Direct,
     /// To the mailbox on this machine.
     MailboxHere,
