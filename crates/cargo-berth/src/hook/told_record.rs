@@ -25,6 +25,7 @@ use serde::Serialize;
 
 use super::constants::QUIET_NOTE_FILE_PREFIX;
 use super::constants::READER_FILE_SUFFIX;
+use super::constants::REPOSITORY_RECORD_NAME;
 use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use crate::git::FAILED_MERGES_FILE;
@@ -58,20 +59,21 @@ pub(super) struct HookReader {
 }
 
 /// What remains of one response's detail once the lines its reader was told are dropped.
-pub(super) enum UntoldDetail {
+pub(crate) enum UntoldDetail {
     /// Every line was stated to this reader before.
     NothingNew,
     /// These lines are new to this reader, in the order the response stated them.
     Untold(String),
 }
 
-/// The file form of one reader's record.
+/// The file form of one reader's record, or of the record of the repository.
 ///
 /// The file name is a hash of the reader, so the reader is stored beside its lines: a record
 /// whose stored reader differs belongs to another reader and counts as nothing told.
 #[derive(Deserialize, Serialize)]
 struct ToldRecordFile {
-    harness_session_id: String,
+    /// The record of the repository belongs to no session.
+    harness_session_id: Option<String>,
     agent_id:           Option<String>,
     lines:              BTreeSet<String>,
     /// Each line expires even when other notices keep this reader's file active.
@@ -80,6 +82,108 @@ struct ToldRecordFile {
     /// The facts of each incursion line in `lines`.
     #[serde(default)]
     incursions:         ToldIncursions,
+}
+
+impl ToldRecordFile {
+    fn empty(harness_session_id: Option<String>, agent_id: Option<String>) -> Self {
+        Self {
+            harness_session_id,
+            agent_id,
+            lines: BTreeSet::new(),
+            stated_at: BTreeMap::new(),
+            incursions: ToldIncursions::default(),
+        }
+    }
+
+    /// Read a record, taking a missing, unreadable or foreign one as `empty`.
+    fn read(record_path: &Path, empty: Self) -> Self {
+        fs::read(record_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
+            .filter(|stored| {
+                stored.harness_session_id == empty.harness_session_id
+                    && stored.agent_id == empty.agent_id
+            })
+            .unwrap_or(empty)
+    }
+
+    /// Read a record without the lines that are older than [`TOLD_RECORD_RETENTION`].
+    fn read_unexpired(record_path: &Path, empty: Self, now: SystemTime) -> Self {
+        let mut told_record_file = Self::read(record_path, empty);
+        let legacy_time = fs::metadata(record_path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(now);
+        told_record_file.lines.retain(|line| {
+            let at = told_record_file
+                .stated_at
+                .entry(line.clone())
+                .or_insert(legacy_time);
+            now.duration_since(*at)
+                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
+        });
+        told_record_file
+            .stated_at
+            .retain(|line, _| told_record_file.lines.contains(line));
+        told_record_file
+            .incursions
+            .retain_lines(&told_record_file.lines);
+        told_record_file
+    }
+
+    /// Drop the lines of `detail` that the record at `record_path` has, and record the rest.
+    fn tell_once(
+        ledger_directory: &Path,
+        record_path: &Path,
+        empty: Self,
+        detail: &str,
+        told_incursions: &ToldIncursions,
+    ) -> UntoldDetail {
+        let stated_lines = detail
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>();
+        if stated_lines.is_empty() {
+            return UntoldDetail::Untold(detail.to_owned());
+        }
+        let now = SystemTime::now();
+        remove_stale_records(ledger_directory, now);
+        let mut told_record_file = Self::read_unexpired(record_path, empty, now);
+        let untold_lines = stated_lines
+            .into_iter()
+            .filter(|line| !told_record_file.lines.contains(*line))
+            .collect::<Vec<_>>();
+        if untold_lines.is_empty() {
+            return UntoldDetail::NothingNew;
+        }
+        for line in &untold_lines {
+            told_record_file.lines.insert((*line).to_owned());
+            told_record_file.stated_at.insert((*line).to_owned(), now);
+        }
+        told_record_file
+            .incursions
+            .update(told_incursions, &told_record_file.lines);
+        publication::publish_record(record_path, &told_record_file);
+        UntoldDetail::Untold(untold_lines.join("\n"))
+    }
+}
+
+/// Drop the lines of `detail` that this repository was already told, and record the rest.
+///
+/// This record is for a line that one agent must act on. It is not for each reader.
+pub(crate) fn tell_repository_once(ledger_directory: &Path, detail: &str) -> UntoldDetail {
+    ToldRecordFile::tell_once(
+        ledger_directory,
+        &repository_record_path(ledger_directory),
+        ToldRecordFile::empty(None, None),
+        detail,
+        &ToldIncursions::default(),
+    )
+}
+
+fn repository_record_path(ledger_directory: &Path) -> PathBuf {
+    ledger_directory.join(format!(
+        "{TOLD_RECORD_FILE_PREFIX}{REPOSITORY_RECORD_NAME}{READER_FILE_SUFFIX}"
+    ))
 }
 
 impl HookReader {
@@ -129,40 +233,24 @@ impl HookReader {
         detail: &str,
         told_incursions: &ToldIncursions,
     ) -> UntoldDetail {
-        let stated_lines = detail
-            .split('\n')
-            .filter(|line| !line.is_empty())
-            .collect::<Vec<_>>();
-        if stated_lines.is_empty() {
-            return UntoldDetail::Untold(detail.to_owned());
-        }
-        remove_stale_records(ledger_directory, SystemTime::now());
-        let record_path = self.told_record_path(ledger_directory);
-        let now = SystemTime::now();
-        let mut told_record_file = self.read_unexpired_record(&record_path, now);
-        let untold_lines = stated_lines
-            .into_iter()
-            .filter(|line| !told_record_file.lines.contains(*line))
-            .collect::<Vec<_>>();
-        if untold_lines.is_empty() {
-            return UntoldDetail::NothingNew;
-        }
-        for line in &untold_lines {
-            told_record_file.lines.insert((*line).to_owned());
-            told_record_file.stated_at.insert((*line).to_owned(), now);
-        }
-        told_record_file
-            .incursions
-            .update(told_incursions, &told_record_file.lines);
-        publication::publish_record(&record_path, &told_record_file);
-        UntoldDetail::Untold(untold_lines.join("\n"))
+        ToldRecordFile::tell_once(
+            ledger_directory,
+            &self.told_record_path(ledger_directory),
+            self.empty_record(),
+            detail,
+            told_incursions,
+        )
     }
 
     /// The incursions that this reader was told within [`TOLD_RECORD_RETENTION`].
     pub(super) fn told_incursions(&self) -> ToldIncursions {
         current_ledger_directory().map_or_else(ToldIncursions::default, |ledger_directory| {
-            self.read_unexpired_record(&self.told_record_path(&ledger_directory), SystemTime::now())
-                .incursions
+            ToldRecordFile::read_unexpired(
+                &self.told_record_path(&ledger_directory),
+                self.empty_record(),
+                SystemTime::now(),
+            )
+            .incursions
         })
     }
 
@@ -196,50 +284,15 @@ impl HookReader {
         ledger_directory.join(format!("{prefix}{fingerprint:016x}{READER_FILE_SUFFIX}"))
     }
 
-    /// Read this reader's record without the lines that are older than [`TOLD_RECORD_RETENTION`].
-    fn read_unexpired_record(&self, record_path: &Path, now: SystemTime) -> ToldRecordFile {
-        let mut told_record_file = self.read_record(record_path);
-        let legacy_time = fs::metadata(record_path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(now);
-        told_record_file.lines.retain(|line| {
-            let at = told_record_file
-                .stated_at
-                .entry(line.clone())
-                .or_insert(legacy_time);
-            now.duration_since(*at)
-                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
-        });
-        told_record_file
-            .stated_at
-            .retain(|line, _| told_record_file.lines.contains(line));
-        told_record_file
-            .incursions
-            .retain_lines(&told_record_file.lines);
-        told_record_file
-    }
-
-    /// Read this reader's record, taking a missing, unreadable or foreign one as empty.
-    fn read_record(&self, record_path: &Path) -> ToldRecordFile {
-        let empty_told_record_file = ToldRecordFile {
-            harness_session_id: self.harness_session_id.as_str().to_owned(),
-            agent_id:           match &self.agent {
+    /// The record of this reader before it was told a line.
+    fn empty_record(&self) -> ToldRecordFile {
+        ToldRecordFile::empty(
+            Some(self.harness_session_id.as_str().to_owned()),
+            match &self.agent {
                 HookReaderAgent::Main => None,
                 HookReaderAgent::Subagent { agent_id } => Some(agent_id.clone()),
             },
-            lines:              BTreeSet::new(),
-            stated_at:          BTreeMap::new(),
-            incursions:         ToldIncursions::default(),
-        };
-        fs::read(record_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<ToldRecordFile>(&bytes).ok())
-            .filter(|stored_told_record_file| {
-                stored_told_record_file.harness_session_id
-                    == empty_told_record_file.harness_session_id
-                    && stored_told_record_file.agent_id == empty_told_record_file.agent_id
-            })
-            .unwrap_or(empty_told_record_file)
+        )
     }
 }
 
@@ -322,8 +375,11 @@ mod tests {
     use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
     use super::TOLD_RECORD_RETENTION;
+    use super::ToldRecordFile;
     use super::UntoldDetail;
     use super::remove_stale_records;
+    use super::repository_record_path;
+    use super::tell_repository_once;
     use crate::ledger::publication;
     use crate::session::HarnessSessionId;
     use crate::told_incursion::ToldIncursions;
@@ -438,16 +494,19 @@ mod tests {
         let main_hook_reader = reader(None);
         assert!(untold(&main_hook_reader, &directory, "old\nrecent").is_some());
         let path = main_hook_reader.told_record_path(directory.path());
-        let mut told_record_file = main_hook_reader.read_record(&path);
+        let mut told_record_file = ToldRecordFile::read(&path, main_hook_reader.empty_record());
         told_record_file.stated_at.insert(
             "old".to_owned(),
-            SystemTime::now() - Duration::from_hours(25),
+            SystemTime::now() - TOLD_RECORD_RETENTION - Duration::from_secs(1),
         );
         publication::publish_record(&path, &told_record_file);
         assert_eq!(
-            main_hook_reader
-                .read_unexpired_record(&path, SystemTime::now())
-                .lines,
+            ToldRecordFile::read_unexpired(
+                &path,
+                main_hook_reader.empty_record(),
+                SystemTime::now()
+            )
+            .lines,
             ["recent".to_owned()].into()
         );
         assert_eq!(
@@ -456,6 +515,34 @@ mod tests {
             "a continuously active reader still expires yesterday's notices"
         );
         assert_eq!(untold(&main_hook_reader, &directory, "old\nrecent"), None);
+    }
+
+    #[test]
+    fn a_repository_is_told_a_line_again_only_after_a_day() {
+        let directory = TempDir::new().expect("scratch ledger");
+        let is_told = |line| {
+            matches!(
+                tell_repository_once(directory.path(), line),
+                UntoldDetail::Untold(_)
+            )
+        };
+        assert!(is_told("first error"));
+        assert!(!is_told("first error"));
+        assert!(is_told("second error"));
+        assert!(
+            untold(&reader(None), &directory, "first error").is_some(),
+            "the record of a reader is a different record"
+        );
+
+        let path = repository_record_path(directory.path());
+        let mut told_record_file = ToldRecordFile::read(&path, ToldRecordFile::empty(None, None));
+        told_record_file.stated_at.insert(
+            "first error".to_owned(),
+            SystemTime::now() - TOLD_RECORD_RETENTION - Duration::from_secs(1),
+        );
+        publication::publish_record(&path, &told_record_file);
+        assert!(is_told("first error"));
+        assert!(!is_told("second error"));
     }
 
     #[test]

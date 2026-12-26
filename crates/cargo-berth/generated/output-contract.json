@@ -7193,6 +7193,45 @@
               "type": "object"
             },
             {
+              "description": "An edit or a claim passed although cargo-berth could not read a holder worktree.\n\nOne repository gets this alert one time for each folder and error, and again after 24 hours.",
+              "properties": {
+                "data": {
+                  "properties": {
+                    "failure": {
+                      "description": "The error of the read, in one line.",
+                      "type": "string"
+                    },
+                    "reservations": {
+                      "description": "The open reservations of that worktree.",
+                      "items": {
+                        "$ref": "#/$defs/uuid_v7_identifier"
+                      },
+                      "type": "array"
+                    },
+                    "worktree": {
+                      "$ref": "#/$defs/canonical_worktree_root",
+                      "description": "The folder of the worktree that was not read."
+                    }
+                  },
+                  "required": [
+                    "worktree",
+                    "reservations",
+                    "failure"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "holder_unread",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
               "description": "A released reservation no longer has affirmative integration evidence.",
               "properties": {
                 "data": {
@@ -9601,6 +9640,11 @@
             {
               "const": "contention",
               "description": "Another mutation retained the ledger lock through the retry window.",
+              "type": "string"
+            },
+            {
+              "const": "holder_unread",
+              "description": "A worktree with a reservation was not readable, moved or changed a requested file.",
               "type": "string"
             },
             {

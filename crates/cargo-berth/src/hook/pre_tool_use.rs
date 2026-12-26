@@ -592,12 +592,15 @@ struct PreToolUseAllowNoticeDetail<'detail> {
     hook_event_name:            &'static str,
     permission_decision:        &'static str,
     permission_decision_reason: &'detail str,
+    /// The text that Claude reads. Claude does not get the reason of an "allow" decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_context:         Option<&'detail str>,
 }
 
 /// Map one engine check answer onto the Claude `PreToolUse` hook protocol.
 fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> ExitCode {
     match output_envelope.exit_code() {
-        BerthExit::Clear => render_authorized(&output_envelope.presentation()),
+        BerthExit::Clear => render_authorized(output_envelope),
         BerthExit::LedgerUnreadable => render_fail_open(output_envelope),
         BerthExit::BlockedByOverlap
         | BerthExit::BlockedByOrdering
@@ -616,11 +619,12 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
     }
 }
 
-fn render_authorized(presentation: &EnvelopePresentation) -> ExitCode {
-    match presentation {
-        EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice(
+fn render_authorized(output_envelope: &OutputEnvelope) -> ExitCode {
+    match output_envelope.presentation() {
+        EnvelopePresentation::RenderedBlocks { blocks } => write_allow_notice_with_context(
             AUTHORIZED_SYSTEM_MESSAGE,
             &context_notice::render_blocks(blocks.as_slice()),
+            output_envelope.unread_holder_text().as_deref(),
         ),
         EnvelopePresentation::NothingToShow | EnvelopePresentation::NotProvided => {
             ExitCode::SUCCESS
@@ -658,12 +662,21 @@ fn render_refusal(presentation: &EnvelopePresentation) -> ExitCode {
 }
 
 fn write_allow_notice(system_message: &'static str, detail: &str) -> ExitCode {
+    write_allow_notice_with_context(system_message, detail, None)
+}
+
+fn write_allow_notice_with_context(
+    system_message: &'static str,
+    detail: &str,
+    additional_context: Option<&str>,
+) -> ExitCode {
     let notice = PreToolUseAllowNotice {
         system_message,
         hook_specific_output: PreToolUseAllowNoticeDetail {
-            hook_event_name:            HOOK_EVENT_NAME,
-            permission_decision:        "allow",
+            hook_event_name: HOOK_EVENT_NAME,
+            permission_decision: "allow",
             permission_decision_reason: detail,
+            additional_context,
         },
     };
     let mut standard_output = std::io::stdout().lock();

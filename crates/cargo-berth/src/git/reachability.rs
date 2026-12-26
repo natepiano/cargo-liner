@@ -61,6 +61,7 @@ use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::constants::MAXIMUM_BOUNDARY_COMMITS;
 use super::constants::MAXIMUM_JUDGED_MERGES;
+use super::constants::PIPE_EOF_DEADLINE;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
@@ -1118,6 +1119,23 @@ impl MergeTreeProcess {
         })
     }
 
+    /// Read the error text of an ended child. It is empty when the read reaches its time limit.
+    ///
+    /// The time limit is `PIPE_EOF_DEADLINE` if a writer remains or the check for writers fails,
+    /// and `GIT_COMMAND_DEADLINE` if no writer remains.
+    fn error_text(&self) -> io::Result<Vec<u8>> {
+        let duration = if matches!(self.child.output_writers_remain(), Ok(false)) {
+            GIT_COMMAND_DEADLINE
+        } else {
+            PIPE_EOF_DEADLINE
+        };
+        let deadline = self.child.output_deadline(duration);
+        match deadline.receive(&self.diagnostics) {
+            Err(error) if error.kind() == ErrorKind::TimedOut => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
     pub(super) fn merge(
         &mut self,
         trunk: &GitObjectId,
@@ -1144,10 +1162,7 @@ impl MergeTreeProcess {
                     .map_err(|error| self.child.git_error(error))?;
                 self.child.stop();
                 let diagnostics = self
-                    .diagnostics
-                    .recv()
-                    .map_err(io::Error::other)
-                    .flatten()
+                    .error_text()
                     .map_err(|error| self.child.git_error(error))?;
                 let stderr = String::from_utf8_lossy(&diagnostics);
                 let stderr = stderr.trim();
@@ -2257,6 +2272,36 @@ mod tests {
             };
             assert_eq!(error.to_string(), format!("{description} failed: {status}"));
         }
+        Ok(())
+    }
+
+    /// The holder ends when its folder is removed. If the merge waits for the holder, the holder
+    /// ends after 300 checks at intervals of 10 ms.
+    #[test]
+    fn a_holder_of_the_error_pipe_outside_the_group_cannot_hold_a_failed_merge() -> FixtureResult {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("hold"), "")?;
+        let child = command::spawn_with_piped_output(
+            Command::new("bash")
+                .args([
+                    "-c",
+                    "read -r request; set -m; (for ((check = 0; check < 300; check++)); do [ -e hold ] || exit; sleep 0.01; done; : > ended) </dev/null >/dev/null & exit 23",
+                ])
+                .current_dir(directory.path())
+                .stdin(Stdio::piped()),
+        )?;
+        let mut process = MergeTreeProcess::start(child, MergeTreeMessages::Omit)?;
+        let object = UNAVAILABLE_OBJECT_ID.parse()?;
+
+        let Err(GitError::CommandFailed { stderr, .. }) = process.merge(&object, &object) else {
+            return Err("the merge must report the failed command".into());
+        };
+
+        assert_eq!(stderr, ExitStatus::from_raw(23 << 8).to_string());
+        assert!(
+            !directory.path().join("ended").exists(),
+            "the merge waited for the end of the holder"
+        );
         Ok(())
     }
 

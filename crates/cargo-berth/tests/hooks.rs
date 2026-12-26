@@ -553,6 +553,59 @@ fn allow_with_notice_emits_the_engine_presentation_object() -> TestResult {
     Ok(())
 }
 
+/// Claude reads `additionalContext`, but it does not get the reason of an "allow" decision.
+#[test]
+fn an_unread_holder_alert_reaches_the_agent_one_time() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let (_holder_directory, holder) = add_worktree(&repository, "unread-holder")?;
+    let claimed = run_berth(
+        &holder,
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+    )?;
+    require_success(&claimed, "holder claim")?;
+    require_success(
+        &run_berth(repository.path(), &["board", "--json"])?,
+        "board pass",
+    )?;
+    fs::write(
+        repository.path().join(".git/worktrees/unread-holder/index"),
+        "not an index",
+    )?;
+    let edit = |path: &str| {
+        run_pre_tool_use(
+            repository.path(),
+            &edit_payload(repository.path(), path, Some("unread-holder-session")),
+        )
+    };
+
+    let first = edit("first.rs")?;
+    assert_eq!(first.status.code(), Some(0));
+    let notice: Value = serde_json::from_slice(&first.stdout)?;
+    let context = required_string(
+        &notice,
+        "/hookSpecificOutput/additionalContext",
+        "unread holder notice",
+    )?;
+    assert!(
+        context.contains("cargo-berth cannot read the worktree")
+            && context.contains("Send this alert to your showrunner."),
+        "{context}"
+    );
+
+    let second = edit("second.rs")?;
+    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(second.stdout, [] as [u8; 0]);
+
+    let refused = edit("held.rs")?;
+    assert_eq!(refused.status.code(), Some(2));
+    let refusal = String::from_utf8(refused.stderr)?;
+    assert!(
+        refusal.contains("cargo-berth did not permit this change"),
+        "{refusal}"
+    );
+    Ok(())
+}
+
 #[test]
 fn blocked_edit_emits_the_engine_refusal() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -4151,6 +4204,52 @@ fn no_command_states_a_mismatch_while_another_process_reads_the_earlier_claims()
         assert_eq!(answer["status"], "contention", "{answer}");
         assert!(!answer.to_string().contains("session_worktree_mismatch"));
     }
+    Ok(())
+}
+
+/// The read cannot start, so each command that needs the earlier claims stops at the same error
+/// until its cause is repaired.
+#[test]
+fn a_refusal_names_the_cause_that_stops_the_read_of_the_earlier_claims() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let root = named.repository.path();
+    named.make_index_older()?;
+    let lock_path = root.join(EARLIER_CLAIMS_LOCK_PATH);
+    fs::create_dir(&lock_path)?;
+    let error = File::options()
+        .write(true)
+        .open(&lock_path)
+        .err()
+        .ok_or("a folder is not a lock file")?;
+    let cause = format!(
+        "{EARLIER_CLAIMS_LOCK_PATH}: {error}. Repair the cause. Repeat the edit or the cargo-berth command."
+    );
+
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert_eq!(check["status"], "contention");
+    assert_eq!(check["exit_code"], 6);
+    let message = check["message"].as_str().ok_or("the message is a string")?;
+    assert!(message.ends_with(&cause), "{message}");
+    let edit = edit_payload(root, "later.rs", Some(QUIET_DRIFT_SESSION));
+    assert_refusal_states(
+        &run_pre_tool_use(root, &edit)?,
+        &cause,
+        "edit without a lock file",
+    )?;
+    // The session of this claim needs no earlier claims.
+    let id = named.reservation_ids[0].as_str();
+    let own = ["check", "--reservation", id, "--path", "first.rs", "--json"];
+    let own = run_berth_with_session(root, &own, PHASE_WORK_NAME)?;
+    require_success(&own, "check of an own claim during the blocked read")?;
+    assert!(lock_path.is_dir());
+    assert_ne!(named.index()?["earlier_claims"], "read");
+
+    fs::remove_dir(&lock_path)?;
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert_ne!(check["status"], "contention", "{check}");
+    assert_eq!(named.index()?["earlier_claims"], "read");
     Ok(())
 }
 
@@ -10927,6 +11026,17 @@ fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() ->
     let id = claim_peer_file(&repository, &holder)?;
     let own = claim_path(root, "seed.rs", "reader")?;
     let payload = begin_bash(root, "reader")?;
+    commit_fixture_file(&holder, "peer.rs")?;
+    let peer_commit = git_revision(&holder, "HEAD")?;
+    let holder_refs = || -> TestResult<Vec<u8>> {
+        let output = git_command(BERTH_EXECUTABLE)
+            .args(["for-each-ref", &format!("refs/cargo-berth/heads/{id}/")])
+            .current_dir(root)
+            .output()?;
+        require_success(&output, "read the refs of the holder")?;
+        Ok(output.stdout)
+    };
+    let before = holder_refs()?;
     fs::write(root.join(".git/worktrees/peer/HEAD"), [])?;
     dirty_source(root, "seed.rs")?;
 
@@ -10936,6 +11046,8 @@ fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() ->
     let drift =
         run_berth_with_session(root, &["drift", "--reservation", &own, "--json"], "reader")?;
     require_success(&drift, "read drift with an empty peer HEAD")?;
+    let refs = String::from_utf8(holder_refs()?)?;
+    assert!(!refs.contains(&peer_commit), "{refs}");
     let notice = retained_merge_protection_line(&json_output(&drift)?, &id)?;
     let path = holder.canonicalize()?;
     assert!(
@@ -10958,6 +11070,7 @@ fn an_empty_peer_head_keeps_the_holder_live_and_blocks_an_overlapping_claim() ->
     assert_eq!(claim.status.code(), Some(1), "{refusal}");
     assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
     assert_eq!(refusal["blocked_by"], serde_json::json!([id]), "{refusal}");
+    assert_eq!(holder_refs()?, before);
     Ok(())
 }
 

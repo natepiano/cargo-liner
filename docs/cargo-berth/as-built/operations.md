@@ -54,9 +54,36 @@ continue:
 | `operation_in_progress` | Finish or abort the rebase, merge, cherry-pick, or revert, then retry. |
 | `no_merge_base` | Ensure `HEAD` and the selected target branch resolve to commits with a shared ancestor, then retry. |
 | `git_failure` | Repair the Git command failure shown in the diagnostic, then retry. |
-| `unavailable` | Restore access to the registered worktree, or remove its stale registration through Git. |
+| `unavailable` | Restore access to the registered worktree, or remove its unused entry as described below. |
 | `reservation_limit_reached` | Retry `init` when a reservation ends. Exit code 1 indicates that the limit blocked enrollment. |
 | `record_too_large` | Reduce the work footprint before retrying; enrollment does not split a claim across journal records. |
+
+An unfinished worktree removal can leave an entry in `.git/worktrees` with a
+name such as `.removing-123-0123`. This name is not valid in a Git reference.
+While the entry exists, each command that reads the worktree list starts at least one
+more Git command. `init` reports the entry as `unavailable` and names its folder.
+`init` selects these entries only by their name, so it also reports a removal that
+is in progress. During a removal, the folder of the worktree can be absent for a
+short time only.
+
+To remove an unused worktree entry:
+
+1. Run `git worktree prune --dry-run --verbose`.
+2. Make sure that no worktree removal is in progress. `git worktree prune`
+   removes each entry that the dry run names.
+3. If it names only unused entries, run `git worktree prune`.
+4. If it names an entry in use, do not run `git worktree prune`. When two
+   entries have the same path, Git keeps only the entry whose name sorts first.
+   This can remove the entry of a new checkout.
+5. If it does not name the unused entry, `git worktree prune` cannot remove
+   that entry.
+6. In the cases of steps 4 and 5, examine the entries. The `.git` file of a
+   checkout names the entry in use. If it names a folder that does not exist, an
+   entry with the path of that checkout can hold its `HEAD` and index. Do not
+   remove that entry before you save the work of the checkout. Remove only the
+   unused entry folder.
+
+`release` gives the same advice when it cannot confirm that a holder is absent.
 
 Enrollment publishes a coordination-run marker in each enrolled worktree and
 leaves the invoking harness session mapping unchanged. An unmapped session

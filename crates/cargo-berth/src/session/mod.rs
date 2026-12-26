@@ -19,9 +19,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 pub(crate) use compaction_fold::SessionCompactionFold;
 use earlier_claim_reader::EarlierClaimReader;
+pub(crate) use earlier_claim_reader::EarlierClaimsNotRead;
+use earlier_claim_reader::EarlierClaimsRead;
 pub(crate) use rebind::PhaseDelegation;
 pub(crate) use rebind::RebindReceipt;
 pub(crate) use reservation_command::command_directory;
@@ -38,6 +41,7 @@ use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::ledger::ClaimSource;
+use crate::ledger::FileLock;
 use crate::ledger::FileOperationError;
 use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::JournalError;
@@ -551,16 +555,20 @@ enum SessionReplay {
 /// The claims of a session or its unit under another session name.
 enum OtherNameClaims {
     /// The index does not hold the claims from before the update yet.
-    NotRead,
+    NotRead(EarlierClaimsNotRead),
     Read(BTreeMap<ReservationId, CoordinationRunId>),
 }
 
 impl SessionIdentityStore {
     /// The reservations that other keys of the same unit claimed, for example the key of one
     /// phase, and those that this session claimed under any other name.
-    fn owned_under_other_names(&self, session: &HarnessSessionId) -> OtherNameClaims {
-        if !self.holds_earlier_claims() {
-            return OtherNameClaims::NotRead;
+    fn owned_under_other_names(
+        &self,
+        session: &HarnessSessionId,
+        earlier_claims_read: EarlierClaimsRead,
+    ) -> OtherNameClaims {
+        if let EarlierClaimsRead::Incomplete(not_read) = earlier_claims_read {
+            return OtherNameClaims::NotRead(not_read);
         }
         let unit = unit_part(session.as_str());
         let claims = self
@@ -762,7 +770,7 @@ pub(crate) enum LocalSessionClaim {
     Unique(SessionReservationIdentity),
     Unproved,
     /// The index does not hold every claim yet, so an absent claim proves nothing.
-    NotRead,
+    NotRead(EarlierClaimsNotRead),
 }
 
 /// The session index entries for selection across worktrees.
@@ -784,9 +792,11 @@ impl SessionClaims {
                 other_name_claims: OtherNameClaims::Read(BTreeMap::new()),
             });
         };
-        let mut store = SessionIdentityStore::read_with_earlier_claims(ledger_directory)?;
+        let (mut store, earlier_claims_read) =
+            SessionIdentityStore::read_with_earlier_claims(ledger_directory)?;
         Ok(Self {
-            other_name_claims: store.owned_under_other_names(&harness_session_id),
+            other_name_claims: store
+                .owned_under_other_names(&harness_session_id, earlier_claims_read),
             selected:          store.identities.remove(&harness_session_id).map_or(
                 SessionIdentityLookup::Unavailable,
                 SessionIdentityLookup::Mapped,
@@ -803,8 +813,8 @@ impl SessionClaims {
     /// A claim of the exact session key comes first. Without one, a claim of another key of the
     /// same unit counts, and so does a claim that this session made under any other name. Two
     /// claims in `owned`, or two in `other_name_claims`, give [`LocalSessionClaim::Unproved`].
-    /// While another process reads the earlier claims, only a claim of the exact session key gives
-    /// an answer.
+    /// While the index does not hold the earlier claims, only a claim of the exact session key
+    /// gives an answer. Their read can be unfinished, or an error can stop it.
     pub(crate) fn local_session_claim(
         &self,
         selected: SessionReservationIdentity,
@@ -829,7 +839,7 @@ impl SessionClaims {
             }
         };
         local_claim(&self.owned).unwrap_or_else(|| match &self.other_name_claims {
-            OtherNameClaims::NotRead => LocalSessionClaim::NotRead,
+            OtherNameClaims::NotRead(not_read) => LocalSessionClaim::NotRead(not_read.clone()),
             OtherNameClaims::Read(claims) => {
                 local_claim(claims).unwrap_or(LocalSessionClaim::Unproved)
             },
@@ -1503,26 +1513,35 @@ impl SessionIdentityStore {
     /// Read the index, and first read the claims from before an update when it does not hold them.
     ///
     /// Only one process reads them. Another process does not wait, and it gets the index without
-    /// them. See `Self::holds_earlier_claims`.
+    /// them. An error of the read stays in `EarlierClaimsRead`, because the command can have no
+    /// need for the claims. See `Self::holds_earlier_claims`.
     fn read_with_earlier_claims(
         ledger_directory: &Path,
-    ) -> Result<Self, SessionIdentityStoreError> {
+    ) -> Result<(Self, EarlierClaimsRead), SessionIdentityStoreError> {
         let store = Self::read_current(ledger_directory)?;
         if store.holds_earlier_claims() {
-            return Ok(store);
+            return Ok((store, EarlierClaimsRead::Complete));
         }
-        let Ok(reader) = SessionIndexPublication::open_lock(
+        let lock = SessionIndexPublication::take_free_lock(
+            "take the lock for the read of the earlier claims",
             &ledger_directory.join(EarlierClaimReader::LOCK_FILE_NAME),
-        ) else {
-            return Ok(store);
+        );
+        let _lock = match lock {
+            Ok(FileLock::Locked(lock)) => lock,
+            Ok(FileLock::Busy) => {
+                let not_read = EarlierClaimsNotRead::Unfinished;
+                return Ok((store, EarlierClaimsRead::Incomplete(not_read)));
+            },
+            Err(error) => {
+                let not_read = EarlierClaimsNotRead::blocked(&error);
+                return Ok((store, EarlierClaimsRead::Incomplete(not_read)));
+            },
         };
-        if reader.try_lock().is_err() {
-            return Ok(store);
-        }
         // Another process can have saved the claims before this lock.
         let mut store = Self::read_current(ledger_directory)?;
-        EarlierClaimReader::new(&store).read(&mut store, ledger_directory);
-        Ok(store)
+        let earlier_claims_read =
+            EarlierClaimReader::new(&store).read(&mut store, ledger_directory);
+        Ok((store, earlier_claims_read))
     }
 
     /// Record the claimant of each claim whose session still owns the reservation.
@@ -1568,7 +1587,9 @@ impl SessionIdentityStore {
     ///
     /// This does not wait for another writer. After a failure, the next reader tries again.
     fn save_caught_up(ledger_directory: &Path) {
-        let Some(publication) = SessionIndexPublication::try_lock(ledger_directory) else {
+        let Ok(SessionIndexLockAttempt::Acquired(publication)) =
+            SessionIndexPublication::try_lock(ledger_directory)
+        else {
             return;
         };
         let mapping_path = identity_mapping_path(ledger_directory);
@@ -1607,6 +1628,13 @@ struct SessionIndexPublication<'directory> {
     _lock:     File,
 }
 
+/// The result of an attempt to take the lock of the session index without a wait.
+enum SessionIndexLockAttempt<'directory> {
+    Acquired(SessionIndexPublication<'directory>),
+    /// Another writer holds the lock.
+    Busy,
+}
+
 impl<'directory> SessionIndexPublication<'directory> {
     const LOCK_FILE_NAME: &'static str = "session-identities.lock";
 
@@ -1627,13 +1655,30 @@ impl<'directory> SessionIndexPublication<'directory> {
     }
 
     /// Take the lock only if no other writer holds it.
-    fn try_lock(directory: &'directory Path) -> Option<Self> {
-        let lock = Self::open_lock(&directory.join(Self::LOCK_FILE_NAME)).ok()?;
-        lock.try_lock().ok()?;
-        Some(Self {
-            directory,
-            _lock: lock,
+    fn try_lock(
+        directory: &'directory Path,
+    ) -> Result<SessionIndexLockAttempt<'directory>, SessionIdentityStoreError> {
+        let lock = Self::take_free_lock(
+            "take the session identity mapping lock",
+            &directory.join(Self::LOCK_FILE_NAME),
+        )?;
+        Ok(match lock {
+            FileLock::Locked(lock) => SessionIndexLockAttempt::Acquired(Self {
+                directory,
+                _lock: lock,
+            }),
+            FileLock::Busy => SessionIndexLockAttempt::Busy,
         })
+    }
+
+    /// Open `lock_path`, and lock it without a wait.
+    fn take_free_lock(
+        operation: &'static str,
+        lock_path: &Path,
+    ) -> Result<FileLock, SessionIdentityStoreError> {
+        Self::open_lock(lock_path)
+            .and_then(|lock| ledger::lock_file_within(lock, Duration::ZERO))
+            .map_err(SessionIdentityStoreError::at(operation, lock_path))
     }
 
     fn open_lock(lock_path: &Path) -> std::io::Result<File> {
@@ -1731,6 +1776,8 @@ impl std::error::Error for InvalidHarnessSessionId {}
 mod mapping_error_tests {
     use super::SessionIdentityStore;
     use super::SessionIdentityStoreError;
+    use super::SessionIndexLockAttempt;
+    use super::SessionIndexPublication;
     use super::identity_mapping_path;
     use crate::ids::ReservationId;
 
@@ -1754,10 +1801,16 @@ mod mapping_error_tests {
     fn a_held_session_index_lock_is_busy_for_the_same_process()
     -> Result<(), Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
-        let held = super::SessionIndexPublication::lock(directory.path())?;
-        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_none());
+        let held = SessionIndexPublication::lock(directory.path())?;
+        assert!(matches!(
+            SessionIndexPublication::try_lock(directory.path())?,
+            SessionIndexLockAttempt::Busy
+        ));
         drop(held);
-        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_some());
+        assert!(matches!(
+            SessionIndexPublication::try_lock(directory.path())?,
+            SessionIndexLockAttempt::Acquired(_)
+        ));
         Ok(())
     }
 
@@ -1765,11 +1818,11 @@ mod mapping_error_tests {
     fn lock_and_journal_failures_name_the_file() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let directory = root.path().join("absent");
-        let lock_path = directory.join(super::SessionIndexPublication::LOCK_FILE_NAME);
+        let lock_path = directory.join(SessionIndexPublication::LOCK_FILE_NAME);
         let cause = std::fs::read(&lock_path)
             .err()
             .ok_or("expected absent lock")?;
-        let open = super::SessionIndexPublication::lock(&directory)
+        let open = SessionIndexPublication::lock(&directory)
             .err()
             .ok_or("expected lock failure")?;
         assert_eq!(
