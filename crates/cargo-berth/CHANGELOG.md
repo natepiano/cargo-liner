@@ -224,6 +224,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
 
+- `cargo-berth` now reads a full ref name such as `refs/heads/topic` only as that exact ref. Before, if the branch `topic` did not exist, a branch with the full name `refs/heads/refs/heads/topic` could supply its commit. Then the gate could permit a new branch that contains held work, and a read of the target could use the history of the wrong branch (List 6503).
+
 - When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
 
 - A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
@@ -598,8 +600,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incursion for that work. An amend or a rebase of the holder also opens none, if the reflog
   of the claim branch names the earlier commit (List 6533).
 - The first `cargo-berth drift --full` after a merge no longer reports a collision for a
-  file that the holder held before the merge. A holder that appears during the command still
-  gives a collision (List 6554).
+  file that the holder held before the merge. A new blocker usually causes a collision.
+  If another holder held the file at the first read, drift checks committed changes.
+  No collision occurs if all relevant commits predate the new claim (List 6554).
+- Drift now reports a collision when a commit from a known holder enters a new blocker's
+  scope after an earlier commit by the unit (List 6554).
 - A merge that keeps a held file as it is in the first parent opens no incursion for a holder
   that has the same version of the file (List 6554).
 - If `git diff-tree` fails for a merge at `HEAD`, drift keeps the incursion (List 6554).

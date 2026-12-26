@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use super::App;
 use crate::constants::GIT_DIR;
 use crate::project::AbsolutePath;
+use crate::project::DispatchFreshness;
 use crate::project::FileStamp;
 use crate::project::ManifestFingerprint;
 use crate::project::RootItem;
@@ -136,8 +137,14 @@ fn recreated_checkout_rejects_its_previous_lifetime_stamp() -> anyhow::Result<()
     let mut guard = store.lock().map_err(|error| anyhow::anyhow!("{error}"))?;
     let generation = guard.next_generation(&root);
     assert!(generation > old_generation);
-    assert!(!guard.is_current_generation(&root, old_generation));
-    assert!(guard.is_current_generation(&root, generation));
+    assert_eq!(
+        guard.dispatch_freshness(&root, old_generation),
+        DispatchFreshness::Stale
+    );
+    assert_eq!(
+        guard.dispatch_freshness(&root, generation),
+        DispatchFreshness::Current
+    );
     assert!(
         guard.get(&root).is_none(),
         "recreated checkout has no metadata yet"

@@ -136,7 +136,7 @@ pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 /// The `ssh` command line of Git.
 pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
 
-// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_NO_MERGE_BASE_EXIT_CODE`.
+// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE`.
 /// Git's documented result when `merge-tree` completes without conflicts.
 pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
 /// Git's documented result when `merge-tree` writes a tree containing conflicts.
@@ -145,6 +145,8 @@ pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
 pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
 /// Git's documented result when two commits have no merge base.
 pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
+/// Git returns this code when `show-ref --verify --quiet` finds no matching ref.
+pub(super) const GIT_SHOW_REF_VERIFY_MISSING_EXIT_CODE: i32 = 1;
 
 // File-mode bits: `EXECUTE_PERMISSION_BITS` through `GIT_FILE_TYPE_MASK`.
 /// Execute permission of the owner, the group and the other users.
@@ -305,6 +307,8 @@ pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Print a submodule change as its two commits.
 pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
+/// Make `show-ref` check the exact ref name.
+pub(super) const GIT_SHOW_REF_VERIFY_ARG: &str = "--verify";
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
@@ -392,6 +396,8 @@ pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
 pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
 /// The private namespace of commits that have no proof on their target after a reservation ended.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
+/// Git reads at most five names in a symbolic chain.
+pub(super) const MAX_REF_DEPTH: usize = 5;
 /// The private namespace of the protected tips of reservations.
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
 

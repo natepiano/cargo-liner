@@ -59,6 +59,14 @@ A file that a merge brought into the branch has the same cost: it stays in the r
 When a rewrite of the branch moved the start of the work, a second `git log` compares with the commit of the claim.
 `a_full_check_removes_every_restored_file_with_one_record_and_one_log` in `tests/drift.rs` counts the calls.
 
+### Attribution of committed changes
+
+Full drift reads the history of committed files with a foreign holder before it applies containment.
+This includes the first full drift after a merge when the lane already contains the holder's work.
+It also includes full drift in a target checkout that received files from a holder.
+With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
+Drift can also compare merges. The claim time check uses this history without another Git call.
+
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.

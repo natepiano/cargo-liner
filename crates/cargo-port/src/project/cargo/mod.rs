@@ -47,7 +47,9 @@ pub(crate) use workspace_metadata::PublishPolicy;
 pub(crate) use workspace_metadata::TargetRecord;
 pub(crate) use workspace_metadata::WorkspaceMetadata;
 pub(crate) use workspace_metadata_store::CheckoutMetadataCoverage;
+pub(crate) use workspace_metadata_store::DispatchFreshness;
 pub(crate) use workspace_metadata_store::PackageMetadataLookup;
+pub(crate) use workspace_metadata_store::TargetSizeUpdate;
 pub(crate) use workspace_metadata_store::WorkspaceMetadataStore;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
