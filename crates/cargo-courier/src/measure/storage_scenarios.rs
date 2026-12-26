@@ -4,6 +4,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -20,6 +21,7 @@ use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::ABSENT_PROCESS;
 use super::constants::BUILDER_NAME;
+use super::constants::CHECK_WAKE;
 use super::constants::CLAUDE_ON;
 use super::constants::DAY_BATCHES;
 use super::constants::DAY_HOURS;
@@ -33,7 +35,7 @@ use super::constants::FULL_ROUTINE_TEXT_BYTES;
 use super::constants::GROUP_TEXT_BYTES;
 use super::constants::HELD_PROMPT;
 use super::constants::HELD_PROMPTS;
-use super::constants::KILL_CALLER;
+use super::constants::KILLED_STATUS;
 use super::constants::LARGE_TEXT_BYTES;
 use super::constants::PAST;
 use super::constants::PLANNER;
@@ -51,6 +53,7 @@ use super::constants::SHORT_URGENT;
 use super::constants::SMALL_TEXT_BYTES;
 use super::constants::STAFF_INDEX_BUILD;
 use super::constants::STATUS;
+use super::constants::TENTHS_PER_WHOLE;
 use super::constants::TESTER_NAME;
 use super::constants::TRAFFIC_MAILBOXES;
 use super::constants::TRAFFIC_MESSAGES;
@@ -198,7 +201,8 @@ fn finish(attempt: &Attempt, mailbox: &str) -> Result<Run, StepError> {
 }
 
 /// Stores the largest number of messages that the settings permit for `planner`, and gives this
-/// number.
+/// number. The routine mail must also use almost all of its bytes. Urgent mail reaches its message
+/// limit before its byte limit.
 fn fill_mailbox(attempt: &Attempt, planner: &Recipient) -> Result<u64, StepError> {
     let limits = attempt.settings().mailbox;
     let fill = FILL.repeat(FULL_ROUTINE_TEXT_BYTES);
@@ -221,6 +225,15 @@ fn fill_mailbox(attempt: &Attempt, planner: &Recipient) -> Result<u64, StepError
         let output = attempt.run(SEND_URGENT, &words, b"")?;
         step::require_result(SEND_URGENT, &output, Outcome::Kept, DeliveryState::Saved)?;
     }
+    let schedule = read_json(&attempt.machine().mailbox(&planner.mailbox).join(SCHEDULE_FILE))?;
+    let bytes = &schedule["counts"]["routine"]["bytes"];
+    let limit = limits.routine.bytes;
+    let minimum = limit - limit / TENTHS_PER_WHOLE;
+    step::require(
+        bytes.as_u64().is_some_and(|used| used >= minimum),
+        "fill the mailbox",
+        format_args!("routine mail uses {bytes} bytes, but the minimum is {minimum}"),
+    )?;
     Ok(limits.routine.messages + limits.urgent.messages)
 }
 
@@ -234,7 +247,7 @@ fn direct_claim(attempt: &Attempt) -> Result<ClaimFile, StepError> {
     ClaimFile::read(attempt.machine())
 }
 
-/// The largest mailbox that the default limits permit, and one pass over it.
+/// One pass over a mailbox with the maximum number of routine and urgent messages.
 pub(super) fn mailbox_full(workspace: &Workspace) -> Result<Run, StepError> {
     let attempt = Attempt::new(workspace, "")?;
     // Another machine makes the claim, because the settings of the full mailbox are the defaults.
@@ -306,6 +319,21 @@ fn largest_file(folder: &Path) -> io::Result<PathBuf> {
     Ok(largest.1)
 }
 
+/// Check and signal the same process ID even if the parent changes during the check.
+fn stop_wake(program: &Path, words: &[&str]) -> io::Result<String> {
+    let path = program
+        .to_str()
+        .ok_or_else(|| io::Error::other("the program path is not UTF-8"))?;
+    let arguments = iter::once(path)
+        .chain(words.iter().copied())
+        .map(|word| format!("'{}'", word.replace('\'', "'\\''")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(format!(
+        "parent=$PPID\nset -- {arguments}\n{CHECK_WAKE}\nkill -KILL \"$parent\"\nexit 0\n"
+    ))
+}
+
 /// The removal of expired temporary files: a pass that a signal stops when it starts its next
 /// timer, the pass after it, and two passes with no interruption. One pass looks at fewer entries
 /// than the folder has.
@@ -316,10 +344,15 @@ pub(super) fn cleanup(workspace: &Workspace) -> Result<Run, StepError> {
     let left = |attempt: &Attempt| DiskUse::of(&temporary_folder(attempt)).map(|used| used.files);
 
     add_expired_files(&attempt)?;
-    peers::add_timer_programs(attempt.machine(), KILL_CALLER)?;
+    let wake = planner.wake();
+    peers::add_timer_programs(attempt.machine(), &stop_wake(&workspace.program, &wake)?)?;
     let name = "a cleanup with a stop";
-    let output = attempt.run(name, &planner.wake(), b"")?;
-    step::require(!output.status.success(), name, format_args!("{output:?}"))?;
+    let output = attempt.run(name, &wake, b"")?;
+    step::require(
+        output.status.code() == Some(KILLED_STATUS),
+        name,
+        format_args!("{output:?}"),
+    )?;
     let left_by_stop = left(&attempt)?;
     peers::add_timer_programs(attempt.machine(), "")?;
     let clean = |name: &str| -> Result<u64, StepError> {
@@ -575,8 +608,42 @@ pub(super) fn traffic_day(workspace: &Workspace) -> Result<Run, StepError> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
     use super::DIRECT_RECORDS;
+    use super::Machine;
+    use super::PLANNER;
+    use super::PLANNER_NAME;
+    use super::Recipient;
+    use super::THERE;
+    use super::peers;
+    use super::stop_wake;
+    use crate::constants::MEASURE_FILE;
     use crate::mailbox::DIRECT_CLAIMS;
+
+    #[test]
+    fn the_cleanup_timer_spares_a_parent_with_other_arguments() -> io::Result<()> {
+        let root = TempDir::new()?;
+        let shell = Path::new("/bin/sh");
+        let folders = peers::Folders {
+            root:    root.path().to_owned(),
+            runtime: root.path().to_owned(),
+        };
+        let machine = Machine::new(THERE, shell, folders)?;
+        let planner = Recipient::new(PLANNER_NAME, PLANNER);
+        peers::add_timer_programs(&machine, &stop_wake(shell, &planner.wake())?)?;
+        // The shell must stay alive to report the exit code of its child.
+        let output = machine
+            .command(&["-c", "systemctl; echo \"$?\""])
+            .env(MEASURE_FILE, root.path().join("count"))
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"0\n", "{output:?}");
+        Ok(())
+    }
 
     #[test]
     fn a_full_mailbox_has_all_direct_records() {

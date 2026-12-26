@@ -315,11 +315,11 @@ fn send_through(
     Ok((SendResult::read(&output)?, text))
 }
 
-/// Takes the one urgent slot of `machine`. The slot is free again when the file closes.
-fn take_slot(machine: &Machine) -> io::Result<File> {
+/// The file holds the slot until it closes.
+fn take_slot(machine: &Machine, name: &str) -> io::Result<File> {
     let slots = machine.state().join(SLOTS);
     fs::create_dir_all(&slots)?;
-    let slot = File::create(slots.join("urgent-1.lock"))?;
+    let slot = File::create(slots.join(name))?;
     slot.try_lock()?;
     Ok(slot)
 }
@@ -328,7 +328,7 @@ fn take_slot(machine: &Machine) -> io::Result<File> {
 /// was in use.
 fn machine_with_waiting_reader() -> io::Result<TemporaryMachine> {
     let machine = machine(ONE_SLOT)?;
-    let _slot = take_slot(&machine)?;
+    let _slot = take_slot(&machine, "urgent-1.lock")?;
     send(&machine, "reader", "first", &["--urgent"])?.assert(TRIED_AGAIN);
     assert_wakes(&machine, READER, 2)?;
     Ok(machine)
@@ -758,7 +758,7 @@ fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()
 #[test]
 fn a_stored_urgent_message_with_no_free_slot_leaves_one_wake() -> io::Result<()> {
     let machine = machine(ONE_SLOT)?;
-    let _slot = take_slot(&machine)?;
+    let _slot = take_slot(&machine, "urgent-1.lock")?;
     let output = urgent_from_codex(&machine, "text").output()?;
     SendResult::read(&output)?.assert(TRIED_AGAIN);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -787,6 +787,30 @@ fn a_stored_urgent_message_with_too_few_bytes_has_no_claim_and_starts_one_pass()
     assert_eq!(event.get("delivery"), None, "{event}");
     // The admission starts the first timer, and the refusal starts one pass.
     assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn urgent_mail_arrives_while_the_only_routine_slot_is_in_use() -> io::Result<()> {
+    let machine = machine(&format!("{CLAUDE_ON}courier.slots.routine=1\n"))?;
+    let slot = take_slot(&machine, "routine-1.lock")?;
+    let routine = send(&machine, "reader", "routine", &[])?;
+    assert_eq!(routine.outcome, "KEPT", "{routine:?}");
+    let wake = machine.run(&["wake", "--mailbox", READER], b"")?;
+    assert!(wake.status.success(), "{wake:?}");
+    let pending = only_message(&machine, READER)?;
+    assert_eq!(pending["id"].as_str(), routine.id.as_deref());
+    let waiting = read_json(&machine.state().join(SLOTS).join("waiting.json"))?;
+    assert_eq!(
+        waiting["entries"],
+        json!([{ "mailbox": READER, "priority": "routine" }])
+    );
+
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "urgent");
+    let (result, _) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+    drop(slot);
+    Ok(())
 }
 
 #[test]

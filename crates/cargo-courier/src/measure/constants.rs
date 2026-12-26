@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use rustix::process::Signal;
+
 use super::peers::BUILDER;
 use crate::cli::Command;
 use crate::cli::arguments::OptionForm;
@@ -122,6 +124,8 @@ pub(super) const PEAK_UNIT: u64 = if cfg!(target_os = "macos") {
 pub(super) const SELF_IO: &str = "/proc/self/io";
 #[cfg(target_os = "linux")]
 pub(super) const SELF_STATUS: &str = "/proc/self/status";
+/// The helper reports this code when the timer stops the wake.
+pub(super) const KILLED_STATUS: i32 = SIGNAL_STATUS_BASE + Signal::KILL.as_raw();
 /// The exit code that a shell gives for a signal is this number and the number of the signal.
 pub(super) const SIGNAL_STATUS_BASE: i32 = 128;
 /// The type of a file system that has its files in memory only.
@@ -136,8 +140,14 @@ pub(super) const ABSENT_PROCESS: u32 = 4_194_305;
 pub(super) const EXPIRED_AGE: Duration = Duration::from_secs(3_600);
 /// More entries than the default of `courier.wake.cleanup_entries`, which is 64.
 pub(super) const EXPIRED_ENTRIES: u32 = 69;
-/// The lines that stop the command which starts a timer program.
-pub(super) const KILL_CALLER: &str = "kill -KILL $PPID\n";
+/// The system can give the timer another parent before the script starts.
+/// Use the system search path because the fixture has only its own programs.
+#[cfg(target_os = "linux")]
+pub(super) const CHECK_WAKE: &str =
+    r#"printf '%s\000' "$@" | command -p cmp -s - "/proc/$parent/cmdline" || exit 0"#;
+#[cfg(target_os = "macos")]
+pub(super) const CHECK_WAKE: &str = r#"actual=$(command -p ps -ww -p "$parent" -o command=) || exit 0
+[ -n "$actual" ] && [ "$actual" = "$*" ] || exit 0"#;
 /// A time that is over.
 pub(super) const PAST: &str = "2026-01-01T00:00:00Z";
 
@@ -228,8 +238,9 @@ pub(super) const TRAFFIC_MESSAGES: u32 = 4;
 // text
 /// The text that fills a message to its size.
 pub(super) const FILL: &str = "a";
-/// The fill of a routine message in a full mailbox. With its other fields, 256 of these messages
-/// use almost the default of `courier.mailbox.routine_bytes`.
+/// A full mailbox has at most one tenth of its routine bytes free.
+pub(super) const TENTHS_PER_WHOLE: u64 = 10;
+/// The number of fill bytes in each routine message. The schedule also counts the other fields.
 pub(super) const FULL_ROUTINE_TEXT_BYTES: usize = 7_400;
 /// The two texts of a group. Together they have 30,720 bytes, which is below the default of
 /// `courier.batch.bytes`. The report gives the size of their notice, which also has the lines of
