@@ -11,6 +11,7 @@ use crate::constants::OTHER_PREFIXES;
 use crate::constants::PROGRAM;
 use crate::constants::STAFF_PREFIX;
 use crate::constants::USER;
+use crate::identity;
 use crate::identity::IdentityError;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
@@ -21,6 +22,7 @@ pub(crate) enum Address {
     /// A current or former name of a staff member.
     Name(String),
     Staff(StaffId),
+    /// A conversation. In an address, its ID is a UUID.
     Conversation(NativeId),
 }
 
@@ -44,10 +46,16 @@ impl TryFrom<&str> for Address {
             [CLAUDE_CONVERSATION, CODEX_CONVERSATION]
                 .into_iter()
                 .find(|family| family.eq_ignore_ascii_case(word))
-                .map(|family| format!("{family}{CONVERSATION_MARK}{id}"))
+                .map(|family| (family, id))
         });
         match conversation {
-            Some(text) => Ok(Self::Conversation(NativeId::try_from(text.as_str())?)),
+            Some((family, id)) => {
+                let text = format!("{family}{CONVERSATION_MARK}{id}");
+                if identity::canonical_uuid(id).is_none() {
+                    return Err(AddressError::NoConversation(text));
+                }
+                Ok(Self::Conversation(NativeId::try_from(text.as_str())?))
+            },
             None => Ok(Self::Name(text.to_owned())),
         }
     }
@@ -67,6 +75,9 @@ impl Display for Address {
 pub(crate) enum AddressError {
     #[error(transparent)]
     Identity(#[from] IdentityError),
+    /// A conversation address whose ID has another form, such as `undefined`.
+    #[error("no conversation has the ID {0}; the ID must be a lower-case UUID")]
+    NoConversation(String),
     #[error("{PROGRAM} does not deliver to `{0}`; use send.py")]
     NotDelivered(&'static str),
 }
@@ -86,6 +97,8 @@ mod tests {
     use super::AddressError;
     use crate::identity::NativeId;
     use crate::identity::StaffId;
+    use crate::shared_fixture::VERSION_4;
+    use crate::shared_fixture::VERSION_7;
 
     #[test]
     fn each_prefix_gives_its_form_in_upper_and_lower_case() {
@@ -97,15 +110,39 @@ mod tests {
             ("staff:s0a1b2c3d4e5", Address::Staff(staff_id.clone())),
             ("Staff:s0a1b2c3d4e5", Address::Staff(staff_id)),
             (
-                "session:A-1",
-                Address::Conversation(NativeId::Claude("A-1".to_owned())),
+                format!("session:{VERSION_4}").as_str(),
+                Address::Conversation(NativeId::Claude(VERSION_4.to_owned())),
             ),
             (
-                "CODEX:a-1",
-                Address::Conversation(NativeId::Codex("a-1".to_owned())),
+                format!("CODEX:{VERSION_4}").as_str(),
+                Address::Conversation(NativeId::Codex(VERSION_4.to_owned())),
             ),
         ] {
             assert_eq!(Address::try_from(text), Ok(address), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_a_uuid_is_the_id_of_a_conversation() {
+        for prefix in ["session:", "codex:"] {
+            for id in ["c232ab00-9414-11ec-b3c8-9f68deced846", VERSION_4, VERSION_7] {
+                let address = Address::try_from(format!("{prefix}{id}").as_str());
+                assert!(matches!(address, Ok(Address::Conversation(_))), "{id}");
+            }
+            for id in [
+                "undefined",
+                "",
+                "a b",
+                "a/b",
+                &VERSION_4.to_uppercase(),
+                &VERSION_4.replace('-', ""),
+            ] {
+                let text = format!("{prefix}{id}");
+                assert_eq!(
+                    Address::try_from(text.as_str()),
+                    Err(AddressError::NoConversation(text))
+                );
+            }
         }
     }
 
@@ -123,7 +160,7 @@ mod tests {
                 "{text}"
             );
         }
-        for text in ["staff:", "staff:builder", "session:", "codex:a/b"] {
+        for text in ["staff:", "staff:builder"] {
             assert!(
                 matches!(Address::try_from(text), Err(AddressError::Identity(_))),
                 "{text}"

@@ -22,6 +22,7 @@ use crate::call::Lint;
 use crate::call::LintMode;
 use crate::call::Scope;
 use crate::call::Test;
+use crate::constants::SETTINGS;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,7 @@ pub(super) fn keys(
             || name.starts_with("CARGO_")
             || name == "NEXTEST_CARGO_PROFILE")
             && name != "CARGO_MAKEFLAGS"
+            && name != SETTINGS
         {
             base.add("variable", name);
             base.add("value", value);

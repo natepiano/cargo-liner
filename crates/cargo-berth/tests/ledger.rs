@@ -2096,7 +2096,7 @@ fn assert_deferred_retention(output: &Output) {
         1,
         "{envelope}"
     );
-    assert!(message.contains("age:"), "{message}");
+    assert!(message.contains("(written: "), "{message}");
     assert_no_lock_holder(message);
 }
 
@@ -2198,8 +2198,8 @@ fn explicit_retention_deletion_reports_the_stale_lock_and_preserves_its_durable_
     fs::write(&lock, "").expect("stale packed refs lock writes");
     fs::File::open(&lock)
         .expect("lock opens for timestamp")
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
-        .expect("fixture ages lock");
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(120))
+        .expect("fixture sets the lock time");
     let output = repo.run(
         repo.root(),
         &[
@@ -2224,18 +2224,9 @@ fn explicit_retention_deletion_reports_the_stale_lock_and_preserves_its_durable_
         message.contains(lock.to_str().expect("lock path")),
         "{message}"
     );
-    let age = message
-        .split("age: ")
-        .nth(1)
-        .expect("age is reported")
-        .split_whitespace()
-        .next()
-        .expect("age value")
-        .parse::<f64>()
-        .expect("age is seconds");
     assert!(
-        age >= 120.0,
-        "mtime-derived age must be reported: {message}"
+        message.contains("(written: 1970-01-01T00:02:00.000Z; "),
+        "{message}"
     );
     assert_no_lock_holder(&message);
     assert_eq!(fs::read(lock).expect("lock remains"), b"");
@@ -2427,7 +2418,7 @@ fn explicit_retention_write_reports_its_lock_and_keeps_the_appended_checkpoint()
         message.contains(lock.to_str().expect("lock path")),
         "{message}"
     );
-    assert!(message.contains("age:"), "{message}");
+    assert!(message.contains("(written: "), "{message}");
     assert_no_lock_holder(&message);
     assert!(lock.exists());
     assert_eq!(

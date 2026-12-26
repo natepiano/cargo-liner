@@ -1,11 +1,15 @@
 //! Store a checked judgment or correct its verdict without replacing its evidence.
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
 
+use super::facts;
+use super::held;
+use super::held::VerdictBefore;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +58,23 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
 }
 
 fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
+    let before: Option<String> = db
+        .query_row(
+            r#"SELECT verdict FROM judgments WHERE rule=? AND path=? AND "commit"=? AND rule_blob=?
+               AND input_scope=? AND input_fingerprint=? AND ticket=? AND worker=?"#,
+            [
+                &row.rule,
+                &row.path,
+                &row.commit,
+                &row.blob,
+                &row.scope,
+                &row.fingerprint,
+                &row.ticket,
+                &row.worker,
+            ],
+            |stored| stored.get(0),
+        )
+        .optional()?;
     let mut sql = String::from(
         r#"INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
            verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation)
@@ -65,7 +86,8 @@ fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
     if row.verdict != "removed" {
         sql.push_str(",declared_scope=excluded.declared_scope,read_files=excluded.read_files");
     }
-    db.execute(
+    sql.push_str(" RETURNING id");
+    let judgment = db.query_row(
         &sql,
         params![
             row.rule,
@@ -83,16 +105,31 @@ fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
             row.reads,
             row.generation,
         ],
+        |stored| stored.get(0),
     )?;
-    Ok(())
+    held::follow_verdict(
+        db,
+        judgment,
+        &row.verdict,
+        VerdictBefore::of(before.as_deref()),
+        &row.recorded_at,
+    )
 }
 
+/// Change a clean judgment to held. The correction names the findings of the caller and the
+/// findings that open because the ticket now says held for the cell.
 fn correct(db: &Connection, row: &Correction) -> Result<(), WriteError> {
     if db.execute(
         "UPDATE judgments SET verdict='held' WHERE id=? AND ticket=? AND rule=? AND path=? AND verdict='clean'",
         params![row.judgment, row.ticket, row.rule, row.path],
     )? != 1 {
         return Err(WriteError::Refused("clean judgment changed".into()));
+    }
+    let mut identities: Vec<String> = serde_json::from_str(&row.identities)?;
+    for opened in held::open_held_cell(db, row.judgment, VerdictBefore::Other, &row.now)? {
+        if !identities.contains(&opened) {
+            identities.push(opened);
+        }
     }
     db.execute(
         "INSERT INTO held_cell_corrections
@@ -103,7 +140,7 @@ fn correct(db: &Connection, row: &Correction) -> Result<(), WriteError> {
             row.ticket,
             row.rule,
             row.path,
-            row.identities,
+            facts::spaced_python_json(&identities)?,
             row.now
         ],
     )?;

@@ -47,30 +47,12 @@ struct Direnv<'a> {
 
 impl Direnv<'_> {
     fn export(&self, envrc: &Path, resolved: &Path, trust: Trust) -> Result<Vec<u8>, DirenvError> {
-        if trust == Trust::Trusted && !self.allowed(resolved)? {
+        if trust == Trust::Trusted && !allowed(self.run(&["status", "--json"]), resolved)? {
             self.run(&["allow", &envrc.to_string_lossy()])
                 .map_err(|failure| failure.diagnostic(envrc, trust))?;
         }
         self.run(&["export", "json"])
             .map_err(|failure| failure.diagnostic(envrc, trust))
-    }
-
-    fn allowed(&self, resolved: &Path) -> Result<bool, DirenvError> {
-        let bytes = match self.run(&["status", "--json"]) {
-            Ok(bytes) => bytes,
-            Err(timeout @ DirenvError::Timeout(_)) => return Err(timeout),
-            Err(_) => return Ok(false),
-        };
-        let Ok(status) = serde_json::from_slice::<Value>(&bytes) else {
-            return Ok(false);
-        };
-        let found = &status["state"]["foundRC"];
-        Ok(found["allowed"].as_i64() == Some(0)
-            && found["path"].as_str().is_some_and(|file| {
-                Path::new(file)
-                    .canonicalize()
-                    .is_ok_and(|path| path == resolved)
-            }))
     }
 
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, DirenvError> {
@@ -87,7 +69,21 @@ impl Direnv<'_> {
                 .envs(self.base),
             self.limit,
         )
-        .map_err(|error| match error {
+        .map_err(|error| self.failure(error))?;
+        if result.status.success() {
+            return Ok(result.stdout);
+        }
+        let detail = String::from_utf8_lossy(&result.stderr);
+        let reason = if detail.trim().is_empty() {
+            format!("direnv exit {}", result.status.code().unwrap_or(1))
+        } else {
+            detail.trim().to_owned()
+        };
+        Err(DirenvError::Failed(reason))
+    }
+
+    fn failure(&self, error: ChildError) -> DirenvError {
+        match error {
             ChildError::Timeout(stderr) => self.timeout(&stderr),
             ChildError::Read(error) => DirenvError::Pipe(error),
             ChildError::Start(error) => DirenvError::Failed(match error.kind() {
@@ -99,17 +95,7 @@ impl Direnv<'_> {
                 },
                 _ => error.to_string(),
             }),
-        })?;
-        if result.status.success() {
-            return Ok(result.stdout);
         }
-        let detail = String::from_utf8_lossy(&result.stderr);
-        let reason = if detail.trim().is_empty() {
-            format!("direnv exit {}", result.status.code().unwrap_or(1))
-        } else {
-            detail.trim().to_owned()
-        };
-        Err(DirenvError::Failed(reason))
     }
 
     fn timeout(&self, stderr: &[u8]) -> DirenvError {
@@ -294,6 +280,24 @@ fn apply_export(env: &mut Environment, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn allowed(status: Result<Vec<u8>, DirenvError>, resolved: &Path) -> Result<bool, DirenvError> {
+    let bytes = match status {
+        Ok(bytes) => bytes,
+        Err(timeout @ DirenvError::Timeout(_)) => return Err(timeout),
+        Err(_) => return Ok(false),
+    };
+    let Ok(status) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(false);
+    };
+    let found = &status["state"]["foundRC"];
+    Ok(found["allowed"].as_i64() == Some(0)
+        && found["path"].as_str().is_some_and(|file| {
+            Path::new(file)
+                .canonicalize()
+                .is_ok_and(|path| path == resolved)
+        }))
+}
+
 fn shell_word(path: &Path) -> String {
     let text = path.to_string_lossy();
     if text
@@ -354,4 +358,47 @@ fn inherited(root: &Path, env: &Environment, limit: Duration) -> bool {
         required.retain(|file| file != path);
     }
     required.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use super::Direnv;
+    use super::DirenvError;
+    use super::Environment;
+    use super::Trust;
+    use crate::child_output::ChildError;
+
+    #[test]
+    fn timeout_gives_the_last_line_of_stderr() {
+        let direnv = Direnv {
+            folder: Path::new("/work"),
+            base:   &Environment::new(),
+            limit:  Duration::from_millis(300),
+        };
+        for (stderr, reason) in [
+            ("loading\nflake failed\n", "flake failed"),
+            ("", "direnv timed out after 0.3 s"),
+        ] {
+            let failure = direnv.failure(ChildError::Timeout(stderr.into()));
+            assert_eq!(
+                failure
+                    .diagnostic(Path::new("/work/.envrc"), Trust::Untrusted)
+                    .to_string(),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn timeout_of_the_status_is_an_error() {
+        let status = Err(DirenvError::Timeout("late".into()));
+        let allowed = super::allowed(status, Path::new("/work/.envrc"));
+        assert!(
+            matches!(&allowed, Err(DirenvError::Timeout(reason)) if reason == "late"),
+            "{allowed:?}"
+        );
+    }
 }

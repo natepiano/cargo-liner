@@ -86,7 +86,7 @@ pub(crate) enum ReservationHolderPresence {
 pub(crate) enum WorktreeHead {
     /// Git reported this full commit for the registered holder.
     Resolved(GitObjectId),
-    /// No validated registered holder commit is available.
+    /// No verified HEAD is available. Git can report zeros without a branch or detached marker.
     Unavailable,
 }
 
@@ -135,6 +135,7 @@ struct WorktreeRegistration {
 enum WorktreeBranchAttachment {
     Attached(FullRefName),
     Detached,
+    UnreadableHead,
     Unreported,
 }
 
@@ -255,7 +256,9 @@ impl WorktreeRegistration {
             },
             RegisteredWorktreeIdentity::Missing => {
                 let holder: &Path = reservation.worktree_root().as_ref();
-                if self.root == holder {
+                if matches!(self.attachment, WorktreeBranchAttachment::UnreadableHead) {
+                    "no cargo-berth identity, and its HEAD cannot be read".to_owned()
+                } else if self.root == holder {
                     "no cargo-berth identity at the recorded holder path".to_owned()
                 } else if let (
                     ClaimHeadSnapshot::Branch { full_ref, .. },
@@ -422,10 +425,14 @@ impl WorktreeRegistry {
                 registration,
             )
         };
-        // A lock changes liveness but preserves the verified HEAD and relocation.
+        // A lock changes liveness but preserves the verified HEAD and relocation. It says nothing
+        // about the holder when the checkout has a readable identity that is not validated.
         let apply_lock = |registration: &WorktreeRegistration,
                           mut validated: WorktreeLivenessObservation| {
-            if matches!(registration.state, WorktreeRegistrationState::Locked) {
+            if matches!(registration.state, WorktreeRegistrationState::Locked)
+                && (matches!(validated.liveness, WorktreeLiveness::Live)
+                    || registration.resolved_identity().is_none())
+            {
                 validated.liveness = WorktreeLiveness::Unavailable;
             }
             validated
@@ -627,6 +634,7 @@ impl WorktreeRegistry {
                     state = WorktreeRegistrationState::Prunable;
                 }
             }
+            let head = registered_head(head, &mut attachment);
             registrations.push(WorktreeRegistration {
                 root,
                 state,
@@ -637,6 +645,18 @@ impl WorktreeRegistry {
         }
         Ok(Self { registrations })
     }
+}
+
+fn registered_head(head: WorktreeHead, attachment: &mut WorktreeBranchAttachment) -> WorktreeHead {
+    // An unborn branch has a name. A bare worktree has no HEAD field.
+    if matches!(attachment, WorktreeBranchAttachment::Unreported)
+        && let WorktreeHead::Resolved(id) = &head
+        && id.to_string().bytes().all(|byte| byte == b'0')
+    {
+        *attachment = WorktreeBranchAttachment::UnreadableHead;
+        return WorktreeHead::Unavailable;
+    }
+    head
 }
 
 fn registered_worktree_location(
@@ -758,6 +778,7 @@ mod tests {
     use tempfile::tempdir;
 
     use super::RegisteredWorktreeLocation;
+    use super::WorktreeBranchAttachment;
     use super::WorktreeHead;
     use super::WorktreeLiveness;
     use super::WorktreeLivenessObservation;
@@ -855,13 +876,36 @@ mod tests {
         );
     }
 
+    /// A lock on the replacement does not make the replacement the holder.
     #[test]
     fn a_replaced_holder_is_unknown_when_no_checkout_has_its_identity() {
         let parent = tempdir().expect("create the checkout parent");
         let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            state: "locked\0",
+            ..REPLACEMENT
+        };
+        for replacement in [REPLACEMENT, locked] {
+            assert_eq!(
+                classify_holder(&root, &[replacement]),
+                observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+            );
+        }
+    }
+
+    /// Nothing shows that this checkout is not the holder, so its lock counts.
+    #[test]
+    fn a_locked_checkout_without_a_valid_identity_at_the_recorded_root_is_unavailable() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            identity: "invalid",
+            state: "locked\0",
+            ..REPLACEMENT
+        };
         assert_eq!(
-            classify_holder(&root, &[REPLACEMENT]),
-            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+            classify_holder(&root, &[locked]),
+            observation(WorktreeLiveness::Unavailable, WorktreeHead::Unavailable)
         );
     }
 
@@ -952,6 +996,55 @@ mod tests {
             WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),
             "the worktree registry observer stopped unexpectedly in /recorded/repository",
         );
+    }
+
+    #[test]
+    fn the_registry_distinguishes_an_empty_linked_head_from_an_unborn_branch() {
+        let directory = tempdir().expect("create the repository directory");
+        let root = directory.path().canonicalize().expect("resolve the root");
+        run_git(&root, &["init", "--quiet", "--initial-branch=main"]);
+        run_git(
+            &root,
+            &[
+                "-c",
+                "user.name=Berth",
+                "-c",
+                "user.email=berth@example.invalid",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ],
+        );
+        run_git(&root, &["worktree", "add", "--detach", "peer"]);
+        run_git(&root, &["checkout", "--orphan", "unborn"]);
+        fs::write(root.join(".git/worktrees/peer/HEAD"), []).expect("empty the linked HEAD");
+        let list = cargo_berth_test_support::fixture_git_command()
+            .args(["worktree", "list", "--porcelain", "-z"])
+            .current_dir(&root)
+            .bounded_output()
+            .expect("list the worktrees");
+        assert!(list.status.success(), "{list:?}");
+
+        let registry = WorktreeRegistry::parse(&root, &list.stdout).expect("parse the Git list");
+        let [main, peer]: &[_; 2] = registry
+            .registrations
+            .as_slice()
+            .try_into()
+            .expect("Git must retain both registrations");
+        assert_eq!(main.root, root);
+        assert!(matches!(
+            main.attachment,
+            WorktreeBranchAttachment::Attached(_)
+        ));
+        assert!(matches!(main.head, WorktreeHead::Resolved(_)), "{list:?}");
+        assert_eq!(peer.root, root.join("peer"));
+        assert!(
+            matches!(peer.attachment, WorktreeBranchAttachment::UnreadableHead),
+            "{list:?}"
+        );
+        assert_eq!(peer.head, WorktreeHead::Unavailable, "{list:?}");
     }
 
     #[test]

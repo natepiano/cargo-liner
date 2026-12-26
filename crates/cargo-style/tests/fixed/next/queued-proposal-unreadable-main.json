@@ -1,0 +1,8 @@
+[
+  {
+    "expectation": "sync_wait",
+    "name": "queued-proposal-unreadable-main",
+    "reason_prefix": "proposal crates/alpha: touched set unknown: cannot read selected footprint at main: ",
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

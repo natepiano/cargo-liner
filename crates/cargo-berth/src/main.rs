@@ -34,6 +34,7 @@ mod gate_timing;
 mod git;
 mod hook;
 mod ids;
+mod kept_work;
 mod ledger;
 mod output;
 #[cfg(test)]
@@ -48,6 +49,7 @@ mod target_upstreams;
 #[cfg(test)]
 mod test_work;
 mod told_incursion;
+mod unconfirmed_merge;
 mod verb;
 mod worktree;
 

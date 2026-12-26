@@ -8,27 +8,45 @@ use std::time::Duration;
 
 use rustix::time;
 use rustix::time::ClockId;
+use serde::Deserialize;
+use serde::Serialize;
 
+use super::agenda;
 use super::agenda::Agenda;
+use super::agenda::Undone;
+use super::agenda::Wait;
 use super::agenda::Work;
-use super::batch;
 use super::constants::MAILBOX_OPTION;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::WAKE_COMMAND;
 use super::constants::WAKE_OPTIONS;
+use super::notices;
+use super::notices::DelayNotices;
+use super::notices::FindSender;
+use super::notices::MailboxNotices;
+use super::notices::NoticeProgress;
+use super::notifier;
+use super::notifier::FindOwner;
+use super::notifier::Notifier;
+use super::repair;
 use super::slots::SlotError;
 use super::slots::Slots;
+use super::state_file::StateError;
 use super::timer;
+use super::timer::ArmedWake;
 use super::timer::TimerError;
 use super::timer::Timers;
+use super::timer::WakeState;
 use crate::address::Address;
 use crate::budget::Budget;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
+use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants::HomeError;
-use crate::constants::PROGRAM;
+use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::IdentityError;
 use crate::identity::MailboxId;
 use crate::identity::Priority;
@@ -36,34 +54,87 @@ use crate::mailbox;
 use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
+use crate::mailbox::arming::PreparedWake;
+use crate::mailbox::cleanup;
+use crate::mailbox::cleanup::CleanupError;
+use crate::mailbox::cleanup::CleanupStep;
+use crate::mailbox::delay::DeliveryEvidence;
+use crate::mailbox::delay::PassMail;
+use crate::mailbox::delay::SeenRecipient;
 use crate::mailbox::delivery;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
 use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::IndexBuild;
+use crate::mailbox::delivery::Mail;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
-use crate::mailbox::delivery::Selection;
 use crate::mailbox::delivery::SlotUse;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
+use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::settlement::Books;
+use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::Terms;
+use crate::message::Hold;
 use crate::message::Timestamp;
 use crate::routing;
+use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
+use crate::send::failure_alert::AlertTime;
+use crate::send::failure_alert::ConditionChange;
+use crate::send::failure_alert::FailureAlerts;
 use crate::transport;
 use crate::transport::RouteError;
 use crate::transport::Transport;
 
+/// Why the options of `wake`, `repair` or `restore` are not usable.
 #[derive(Debug, thiserror::Error)]
-enum OptionError {
+pub(super) enum OptionError {
     #[error(transparent)]
     Argument(#[from] ArgumentError),
     #[error(transparent)]
-    Mailbox(#[from] IdentityError),
+    Identity(#[from] IdentityError),
     #[error("`{0}` is not a version of a schedule")]
     Version(String),
+    #[error("`{0}` is not `<owner>:<mailbox>:<version>`")]
+    Instance(String),
+}
+
+/// The version of the schedule that names the timer of a pass. The file form is a number or `null`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum WakeVersion {
+    Known(u64),
+    /// A person or a repair wake started the command.
+    Unknown,
+}
+
+impl WakeVersion {
+    /// Reads the option `--version`, which can be absent.
+    pub(super) fn from_option(read: &ReadArguments) -> Result<Self, OptionError> {
+        read.filled(SCHEDULE_VERSION_OPTION)?
+            .map_or(Ok(Self::Unknown), Self::try_from)
+    }
+
+    /// The timer of `mailbox` of this machine that this version names. A machine with no alias
+    /// has no timer.
+    pub(super) fn unit(self, mailbox: &MailboxId, settings: &Settings) -> Option<String> {
+        match (self, &settings.machines.this) {
+            (Self::Known(version), Some(owner)) => Some(timer::unit_name(owner, mailbox, version)),
+            (Self::Unknown, _) | (_, None) => None,
+        }
+    }
+}
+
+impl TryFrom<&str> for WakeVersion {
+    type Error = OptionError;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        text.parse()
+            .map(Self::Known)
+            .map_err(|_| OptionError::Version(text.to_owned()))
+    }
 }
 
 /// Why a pass did not do all of its work.
@@ -83,7 +154,15 @@ pub(super) enum PassError {
     Slot(#[from] SlotError),
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
+    #[error(transparent)]
+    Cleanup(#[from] CleanupError),
+    #[error("the repair request cannot be removed")]
+    Request(#[from] StateError),
 }
+
+/// Finds the route of an agent family.
+pub(super) type FindRoute<'a> =
+    dyn Fn(Family, &Settings) -> Result<Box<dyn Transport + '_>, RouteError> + 'a;
 
 /// The route of a pass.
 #[derive(Clone, Copy)]
@@ -91,6 +170,9 @@ pub(super) enum PassRoute<'a> {
     /// The settings keep the route off.
     Off,
     On(&'a dyn Transport),
+    /// The staff record does not have the recipient, so its family is not known. Only a claim names
+    /// a route, which looks for the proof of its submission. All other mail waits.
+    OfClaims(&'a FindRoute<'a>),
 }
 
 /// What a part of the pass did.
@@ -100,8 +182,12 @@ enum Progress {
     Moved,
     /// The work has a new time, or another process has it.
     Waits,
+    /// The route takes the work from this time.
+    WaitsUntil(Timestamp),
     /// No route or no slot takes the work now.
     Blocked,
+    /// The mailbox has no files and no work.
+    Emptied,
 }
 
 /// Whether a pass gave any work a new state.
@@ -111,6 +197,17 @@ enum PassAdvance {
     Moved,
 }
 
+/// How the work of a pass ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassEnd {
+    /// The pass came to the end of its due work.
+    Complete,
+    /// The processor time ended after some work moved. The next pass continues at once.
+    Stopped,
+    /// The processor time ended and no work moved.
+    Stalled,
+}
+
 /// One pass of a mailbox at one time.
 pub(super) struct Pass<'a> {
     /// The folder of the mailboxes.
@@ -118,6 +215,10 @@ pub(super) struct Pass<'a> {
     pub(super) mailbox:        &'a Mailbox,
     pub(super) route:          PassRoute<'a>,
     pub(super) read_recipient: &'a ReadRecipient<'a>,
+    pub(super) find_owner:     &'a FindOwner<'a>,
+    pub(super) find_sender:    &'a FindSender<'a>,
+    /// The alerts about deliveries that stop before their write.
+    pub(super) failure_alerts: &'a FailureAlerts<'a>,
     pub(super) slots:          &'a Slots,
     pub(super) timers:         &'a Timers,
     /// The timer that started this pass.
@@ -127,22 +228,41 @@ pub(super) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Does the due work for a recipient that had the facts `recipient` at the start. After an
-    /// error the other work continues, and the first error is the result.
+    /// Does the due work for a recipient that had the facts `recipient` at the start. A mailbox
+    /// that another pass emptied during this one has no work, so the errors from that are no
+    /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
+        self.do_due_work(recipient).or_else(|error| {
+            match self
+                .mailbox
+                .stored_schedule(&mut attempt_budget(self.settings))
+            {
+                Ok(StoredSchedule::Absent) => Ok(()),
+                _ => Err(error),
+            }
+        })
+    }
+
+    /// After an error the other work continues, and the first error is the result.
+    fn do_due_work(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
         let budget = &mut attempt_budget(self.settings);
-        let limit = usize::try_from(self.settings.wake.cleanup_entries).unwrap_or(usize::MAX);
+        let limit = self.entry_limit();
         let step = recovery::recover(self.mailbox, self.terms(recipient), limit, budget)?;
         if step == RecoveryStep::More {
+            // The repair can use its budget up, and the wake is necessary after it.
+            let budget = &mut attempt_budget(self.settings);
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
             return Ok(());
         }
-        let mut due = self.due_work(recipient, &mut attempt_budget(self.settings))?;
+        let (mut due, claims_before) =
+            self.due_work(recipient, &mut attempt_budget(self.settings))?;
         let mut undone = Vec::new();
+        let mut evidence = DeliveryEvidence::default();
         let mut advance = PassAdvance::Stuck;
+        let mut end = PassEnd::Complete;
         let mut result = Ok(());
         while let Some(work) = due.pop_front() {
-            match self.perform(work, recipient) {
+            match self.perform(work, recipient, &mut evidence) {
                 Ok(Progress::Moved) => {
                     advance = PassAdvance::Moved;
                     if work == Work::Deliver(Priority::Urgent) {
@@ -150,24 +270,89 @@ impl Pass<'_> {
                     }
                 },
                 Ok(Progress::Waits) => {},
-                Ok(Progress::Blocked) => undone.push(work),
+                Ok(Progress::WaitsUntil(free)) => undone.push(Undone {
+                    work,
+                    wait: Wait::Until(free),
+                }),
+                Ok(Progress::Blocked) => undone.push(Undone {
+                    work,
+                    wait: Wait::RepairInterval,
+                }),
+                Ok(Progress::Emptied) => return Ok(()),
                 Err(error) => {
-                    undone.push(work);
+                    undone.push(Undone {
+                        work,
+                        wait: Wait::RepairInterval,
+                    });
                     result = result.and(Err(error));
                 },
             }
-            if processor_time() > self.settings.wake.cpu_time {
-                if advance == PassAdvance::Stuck {
-                    // A pass at once would stop at the same work. Limit: when this work never moves
-                    // and always uses the whole time, the work after it never runs.
-                    undone.extend(due);
-                }
+            // The notices have a time limit of their own, so they do not wait.
+            if processor_time() > self.settings.wake.cpu_time
+                && due.iter().any(|work| *work != Work::Notify)
+            {
+                end = match advance {
+                    PassAdvance::Moved => PassEnd::Stopped,
+                    PassAdvance::Stuck => PassEnd::Stalled,
+                };
                 break;
             }
         }
+        let untried_priorities: Vec<_> = due
+            .iter()
+            .filter_map(|work| match work {
+                Work::Deliver(priority) => Some(*priority),
+                _ => None,
+            })
+            .collect();
+        if end == PassEnd::Stalled {
+            // A pass at once would stop at the same work. When this work never moves and always
+            // uses the whole time, the work after it never runs. This is the condition
+            // `MailboxCondition::Stalled`, and its notice tells the owner.
+            if due
+                .iter()
+                .any(|work| matches!(work, Work::Deliver(_) | Work::Retry { .. }))
+            {
+                evidence.add_untried();
+            }
+            let delayed = due.into_iter().filter(|work| *work != Work::Notify);
+            undone.extend(delayed.map(|work| Undone {
+                work,
+                wait: Wait::RepairInterval,
+            }));
+            if let Err(error) = self.report_stall(recipient, &evidence) {
+                undone.push(Undone {
+                    work: Work::Notify,
+                    wait: Wait::RepairInterval,
+                });
+                result = result.and_then(|()| Err(error.into()));
+            }
+        }
         // The wake is necessary also after an error.
-        let wake_left = self.leave_wake(recipient, &undone);
+        let mail = PassMail {
+            evidence:           &evidence,
+            claims_before:      &claims_before,
+            untried_priorities: &untried_priorities,
+        };
+        let wake_left = self.leave_wake(recipient, &undone, mail, end);
         result.and(wake_left)
+    }
+
+    /// Asks for the notice about a stall and sends each due notice one time.
+    fn report_stall(
+        &self,
+        recipient: &RecipientFacts,
+        evidence: &DeliveryEvidence,
+    ) -> Result<(), MailboxError> {
+        let notices = self.notices(recipient, evidence);
+        notices.request_stall_notice()?;
+        notices.send()?;
+        Ok(())
+    }
+
+    /// The entries that one repair or one cleanup can inspect.
+    fn entry_limit(&self) -> usize {
+        usize::try_from(self.settings.wake.cleanup_entries).unwrap_or(usize::MAX)
     }
 
     fn terms(&self, recipient: &RecipientFacts) -> Terms<'_> {
@@ -178,54 +363,65 @@ impl Pass<'_> {
         }
     }
 
+    /// The due work, and the times of the claims before it.
     fn due_work(
         &self,
         recipient: &RecipientFacts,
         budget: &mut Budget,
-    ) -> Result<VecDeque<Work>, MailboxError> {
+    ) -> Result<(VecDeque<Work>, Vec<ClaimTime>), MailboxError> {
         let lock = self.mailbox.lock(budget)?;
-        let books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
-        let claim_times = books.claim_times(budget)?;
-        let agenda = Agenda {
-            books:       &books,
-            claim_times: &claim_times,
-            hold:        recipient.hold,
-        };
-        Ok(agenda.due().into())
+        let terms = self.terms(recipient);
+        agenda::read(
+            self.mailbox,
+            &lock,
+            terms,
+            recipient.hold,
+            budget,
+            |agenda| (agenda.due().into(), agenda.claim_times.to_vec()),
+        )
     }
 
-    /// Does one part of the work with its own budget.
-    fn perform(&self, work: Work, recipient: &RecipientFacts) -> Result<Progress, PassError> {
+    /// Does one part of the work with its own budget. A delivery adds its result to `evidence`.
+    fn perform(
+        &self,
+        work: Work,
+        recipient: &RecipientFacts,
+        evidence: &mut DeliveryEvidence,
+    ) -> Result<Progress, PassError> {
+        match work {
+            Work::Deliver(priority) => self.deliver(priority, evidence, |context, budget| {
+                delivery::deliver(context, Mail::Oldest(priority), budget)
+            }),
+            Work::Check(delivery) => self.check(delivery),
+            Work::Retry { delivery, priority } => {
+                self.deliver(priority, evidence, |context, budget| {
+                    delivery::retry(context, delivery, budget)
+                })
+            },
+            Work::Clean => self.clean(recipient),
+            Work::Notify => Ok(match self.notices(recipient, evidence).send()? {
+                NoticeProgress::Sent => Progress::Moved,
+                NoticeProgress::Nothing => Progress::Waits,
+            }),
+        }
+    }
+
+    /// Makes one `attempt` with the route of the recipient, and gives its slot to a waiting
+    /// mailbox.
+    fn deliver(
+        &self,
+        priority: Priority,
+        evidence: &mut DeliveryEvidence,
+        attempt: impl FnOnce(&DeliveryContext<'_>, &mut Budget) -> Result<Delivered, DeliveryError>,
+    ) -> Result<Progress, PassError> {
         let PassRoute::On(transport) = self.route else {
             return Ok(Progress::Blocked);
         };
         let slot_use = Cell::default();
-        let context = DeliveryContext {
-            mailbox: self.mailbox,
-            transport,
-            read_recipient: self.read_recipient,
-            slots: self.slots,
-            slot_use: &slot_use,
-            settings: self.settings,
-            now: self.now,
-        };
-        let budget = &mut attempt_budget(self.settings);
-        let (delivered, priority) = match work {
-            Work::Check(delivery) => return progress(delivery::check(&context, delivery)),
-            Work::Retry { delivery, priority } => {
-                (delivery::retry(&context, delivery, budget), priority)
-            },
-            Work::Deliver(priority) => {
-                // The delivery reads the records again under its own lock, so this read is not a
-                // part of its budget.
-                let selected =
-                    self.select(priority, recipient, &mut attempt_budget(self.settings))?;
-                let Some(selection) = selected else {
-                    return Ok(Progress::Waits);
-                };
-                (delivery::deliver(&context, &selection, budget), priority)
-            },
-        };
+        let delivered = attempt(
+            &self.context(transport, &slot_use),
+            &mut attempt_budget(self.settings),
+        );
         if slot_use.get() == SlotUse::Held {
             wake_waiting(
                 self.root,
@@ -237,30 +433,134 @@ impl Pass<'_> {
                 &mut attempt_budget(self.settings),
             );
         }
+        evidence.add(&delivered);
+        self.tell_owner(transport, &delivered);
         progress(delivered)
     }
 
-    fn select(
+    /// Looks for the proof of a submission. With no known recipient, the claim names the route.
+    fn check(&self, delivery: DeliveryId) -> Result<Progress, PassError> {
+        let claim_route;
+        let transport = match self.route {
+            PassRoute::Off => return Ok(Progress::Blocked),
+            PassRoute::On(transport) => transport,
+            PassRoute::OfClaims(find_route) => {
+                let budget = &mut attempt_budget(self.settings);
+                let family = match delivery::submitted_family(self.mailbox, delivery, budget) {
+                    Err(error) if error.is_done_elsewhere() => return Ok(Progress::Waits),
+                    family => family?,
+                };
+                claim_route = match find_route(family, self.settings) {
+                    Err(RouteError::Off(_)) => return Ok(Progress::Blocked),
+                    route => route?,
+                };
+                claim_route.as_ref()
+            },
+        };
+        let slot_use = Cell::default();
+        let checked = delivery::check(&self.context(transport, &slot_use), delivery);
+        self.tell_owner(transport, &checked);
+        progress(checked)
+    }
+
+    /// Opens and ends the alerts to the owner after a delivery or its check. An error here is no
+    /// failure of the pass, and the next delivery tries again.
+    fn tell_owner(&self, transport: &dyn Transport, delivered: &Result<Delivered, DeliveryError>) {
+        self.failure_alerts.tell_owner(
+            WAKE_COMMAND,
+            transport.take_session_records(),
+            ConditionChange::after_stored(self.mailbox.id(), delivered),
+        );
+    }
+
+    fn context<'c>(
+        &'c self,
+        transport: &'c dyn Transport,
+        slot_use: &'c Cell<SlotUse>,
+    ) -> DeliveryContext<'c> {
+        DeliveryContext {
+            mailbox: self.mailbox,
+            transport,
+            read_recipient: self.read_recipient,
+            slots: self.slots,
+            slot_use,
+            settings: self.settings,
+            now: self.now,
+        }
+    }
+
+    /// The notices of the mailbox after deliveries that gave `evidence`. With the route off, no
+    /// sender expects a delivery.
+    fn notices(
         &self,
-        priority: Priority,
         recipient: &RecipientFacts,
-        budget: &mut Budget,
-    ) -> Result<Option<Selection>, MailboxError> {
-        let lock = self.mailbox.lock(budget)?;
-        let books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
-        Ok(batch::select(
-            &books.index,
-            priority,
-            recipient.quiet,
-            self.settings,
-        ))
+        evidence: &DeliveryEvidence,
+    ) -> MailboxNotices<'_> {
+        MailboxNotices {
+            mailbox:       self.mailbox,
+            terms:         self.terms(recipient),
+            delay_notices: match (self.seen(recipient), evidence) {
+                (SeenRecipient::Excused, _) | (_, DeliveryEvidence::Reached) => {
+                    DelayNotices::Withheld
+                },
+                (SeenRecipient::Listed | SeenRecipient::Missing, _) => DelayNotices::Sent,
+            },
+            notifier:      Notifier {
+                mailboxes:  self.root,
+                timers:     self.timers,
+                find_owner: self.find_owner,
+                settings:   self.settings,
+                now:        self.now,
+            },
+            find_sender:   self.find_sender,
+        }
+    }
+
+    /// What `recipient` and the route say about the delivery of its mail.
+    fn seen(&self, recipient: &RecipientFacts) -> SeenRecipient {
+        if matches!(self.route, PassRoute::Off) || recipient.hold != Hold::Active {
+            return SeenRecipient::Excused;
+        }
+        match recipient.destination {
+            CurrentDestination::Known(_) => SeenRecipient::Listed,
+            CurrentDestination::None => SeenRecipient::Missing,
+        }
+    }
+
+    /// Removes what expired. A mailbox that is empty after this has no use for its wake.
+    fn clean(&self, recipient: &RecipientFacts) -> Result<Progress, PassError> {
+        let budget = &mut attempt_budget(self.settings);
+        let limit = self.entry_limit();
+        let wake = arming::stored_wake(self.mailbox, budget)?;
+        let step = cleanup::clean(self.mailbox, self.terms(recipient), limit, budget)?;
+        // The marks of the failure alerts are not of this mailbox, so an error stops no pass.
+        let budget = &mut attempt_budget(self.settings);
+        if let Err(error) = self.failure_alerts.expire_marks(limit, budget) {
+            cli::print_command_error(WAKE_COMMAND, error);
+        }
+        match step {
+            CleanupStep::Done | CleanupStep::More => Ok(Progress::Moved),
+            CleanupStep::Emptied => {
+                let unused = wake.filter(|wake| self.used_unit != Some(wake.unit.as_str()));
+                arming::retire(unused, self.timers, &attempt_budget(self.settings));
+                Ok(Progress::Emptied)
+            },
+        }
     }
 
     /// Leaves one wake for the first work that remains, also for work that came during the pass.
     /// The hold can change during the pass, so the facts about the recipient are read again under
     /// the lock. After an error there, the facts `start` remain and the stored wake stays. Each
     /// read of the recipient has its own budget, so it leaves the time and the bytes for the wake.
-    fn leave_wake(&self, start: &RecipientFacts, undone: &[Work]) -> Result<(), PassError> {
+    /// The same change stores what the pass learned about a delay from `mail`, and the end of a
+    /// stall.
+    fn leave_wake(
+        &self,
+        start: &RecipientFacts,
+        undone: &[Undone],
+        mail: PassMail<'_>,
+        end: PassEnd,
+    ) -> Result<(), PassError> {
         // This read can build the staff index, so it is before the lock. The facts can change until
         // the lock, so only the second read decides.
         let _ = (self.read_recipient)(IndexBuild::Allowed, &mut attempt_budget(self.settings));
@@ -274,7 +574,13 @@ impl Pass<'_> {
         books
             .schedule
             .restore_delivery(&books.index, books.terms.quiet);
-        let claim_times = books.set_claim_deadlines(budget)?;
+        let claim_times = books.set_claim_deadlines(budget.deadline)?;
+        if let Ok(recipient) = &present {
+            books.record_delay(self.seen(recipient), mail, &claim_times);
+        }
+        if end == PassEnd::Complete {
+            books.end_stall();
+        }
         // This pass used the wake. The clock can show a time before the time of its timer.
         books.schedule.wake.take_if(|wake| {
             wake.armed_for <= self.now || self.used_unit == Some(wake.unit.as_str())
@@ -287,30 +593,28 @@ impl Pass<'_> {
         .next_wake(undone);
 
         let wake = &mut books.schedule.wake;
-        let uncovered = next.filter(|at| wake.as_ref().is_none_or(|stored| stored.armed_for > *at));
+        // The timer of a wake that is not confirmed can fail to start, so it covers no work.
+        let covers = |stored: &ArmedWake, at: Timestamp| {
+            stored.state == WakeState::Confirmed && stored.armed_for <= at
+        };
+        let uncovered = next.filter(|at| wake.as_ref().is_none_or(|stored| !covers(stored, *at)));
         let unused = if next.is_none() && present.is_ok() {
             wake.take()
         } else {
             None
         };
-        if uncovered.is_none() {
+        let prepared = uncovered
+            .map(|at| PreparedWake::store_in(&mut books.schedule, self.mailbox, at, self.settings))
+            .transpose()?;
+        if prepared.is_none() {
             books.keep_wake()?;
         }
-        let version = if uncovered.is_some() || books.schedule != before {
-            books.commit_schedule(budget)?.version
-        } else {
-            books.schedule.version
-        };
+        if books.schedule != before {
+            books.commit_schedule(budget)?;
+        }
         drop(lock);
-        if let Some(at) = uncovered {
-            arming::start_wake(
-                self.mailbox,
-                version,
-                at,
-                self.timers,
-                self.settings,
-                budget,
-            )?;
+        if let Some(prepared) = prepared {
+            prepared.start(self.mailbox, self.timers, self.settings, budget)?;
         }
         arming::retire(unused, self.timers, budget);
         present?;
@@ -323,65 +627,101 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
         Ok(options) => options,
         Err(error) => return arguments.usage_error(error),
     };
-    match wake(&mailbox, version, settings) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => arguments.failure(format!("{:#}", anyhow::Error::from(error))),
+    let now = Timestamp::now();
+    let result = wake(&mailbox, version, now, settings)
+        .and_then(|()| Ok(repair::end_request(&mailbox, settings)?));
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let text = format!("{:#}", anyhow::Error::from(error));
+    if let Err(error) = repair::record_failure(&mailbox, version, &text, now, settings) {
+        cli::print_command_error(WAKE_COMMAND, error);
     }
+    // The service manager starts a wake with a version again.
+    if version == WakeVersion::Unknown
+        && let Err(error) = repair::repair_after_pass(&mailbox, now, settings)
+    {
+        cli::print_command_error(WAKE_COMMAND, error);
+    }
+    arguments.failure(text)
 }
 
 /// Reads the mailbox and the version. The version only names the timer that started the pass, and a
 /// person can start a pass with no version. The due work comes from the stored state.
-fn read_options(arguments: &Arguments) -> Result<(MailboxId, Option<u64>), OptionError> {
+fn read_options(arguments: &Arguments) -> Result<(MailboxId, WakeVersion), OptionError> {
     let read = arguments.read(&WAKE_OPTIONS)?;
     read.no_words()?;
-    let version = read
-        .filled(SCHEDULE_VERSION_OPTION)?
-        .map(|version| {
-            version
-                .parse()
-                .map_err(|_| OptionError::Version(version.to_owned()))
-        })
-        .transpose()?;
+    let version = WakeVersion::from_option(&read)?;
     let mailbox = MailboxId::try_from(read.required(MAILBOX_OPTION)?)?;
     Ok((mailbox, version))
 }
 
 /// Does one pass of the mailbox `id` of this machine. The timer of `version` started it.
-fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(), PassError> {
-    let now = Timestamp::now();
+fn wake(
+    id: &MailboxId,
+    version: WakeVersion,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), PassError> {
     let budget = &mut attempt_budget(settings);
     let root = mailbox::root()?;
-    let Some(mailbox) = Mailbox::existing(&root, id, settings, budget)? else {
+    let Some(mailbox) = Mailbox::existing(&root, id, budget)? else {
         return Ok(());
     };
     let timers = Timers::from_path(settings.machines.timer_place())?;
     let address = Address::from(id);
-    let recipient = routing::resolve_here(&address, settings, budget)?;
     let transport;
-    let route = match transport::for_family(recipient.family, settings) {
-        Ok(enabled) => {
-            transport = enabled;
-            PassRoute::On(transport.as_ref())
+    let (route, recipient) = match routing::resolve_here(&address, settings, budget) {
+        Err(RoutingError::Unknown(_)) => (
+            PassRoute::OfClaims(&transport::for_family),
+            RecipientFacts::removed(),
+        ),
+        recipient => {
+            let recipient = recipient?;
+            let route = match transport::for_family(recipient.family, settings) {
+                Ok(enabled) => {
+                    transport = enabled;
+                    PassRoute::On(transport.as_ref())
+                },
+                Err(RouteError::Off(_)) => PassRoute::Off,
+                Err(error) => return Err(error.into()),
+            };
+            (route, recipient.into())
         },
-        Err(RouteError::Off(_)) => PassRoute::Off,
-        Err(error) => return Err(error.into()),
     };
     Pass {
         root: &root,
         mailbox: &mailbox,
         route,
         read_recipient: &|index_build, budget| {
-            RecipientFacts::read(&address, index_build, settings, budget)
+            listed_or_removed(RecipientFacts::read(
+                &address,
+                index_build,
+                settings,
+                budget,
+            ))
         },
+        find_owner: &notifier::alert_holder,
+        find_sender: &notices::original_sender,
+        failure_alerts: &FailureAlerts::of_this_machine(settings, now, AlertTime::Each)?,
         slots: &Slots::open()?,
         timers: &timers,
-        used_unit: version
-            .map(|version| timer::unit_name(id, version))
-            .as_deref(),
+        used_unit: version.unit(id, settings).as_deref(),
         settings,
         now,
     }
-    .run(&recipient.into())
+    .run(&recipient)
+}
+
+/// Gives the facts about a removed member for a recipient that is not in the staff record. Its mail
+/// stays, so this is no error of the pass.
+pub(super) fn listed_or_removed(
+    recipient: Result<RecipientFacts, RoutingError>,
+) -> Result<RecipientFacts, RoutingError> {
+    match recipient {
+        Err(RoutingError::Unknown(_)) => Ok(RecipientFacts::removed()),
+        recipient => recipient,
+    }
 }
 
 /// Gives the slot of a delivery that ended to the mailbox that waits longest. That mailbox also has
@@ -398,13 +738,13 @@ pub(crate) fn wake_waiting(
     let Ok(Some(id)) = slots.oldest_waiting(priority, budget) else {
         return;
     };
-    if let Ok(Some(mailbox)) = Mailbox::existing(root, &id, settings, budget) {
+    if let Ok(Some(mailbox)) = Mailbox::existing(root, &id, budget) {
         let _ = arming::wake_again(&mailbox, now, timers, settings, budget);
     }
 }
 
 /// The limits of one delivery. The records of a pass have the same limits.
-fn attempt_budget(settings: &Settings) -> Budget {
+pub(super) fn attempt_budget(settings: &Settings) -> Budget {
     Budget::for_attempt(settings, settings.new_attempt(settings.delivery.timeout))
 }
 
@@ -414,17 +754,16 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
     match delivered {
         Ok(
             Delivered::Confirmed
+            | Delivered::ConfirmedOpen
             | Delivered::Submitted
             | Delivered::Rejected
             | Delivered::Lost
             | Delivered::Uncertain,
         ) => Ok(Progress::Moved),
         Ok(Delivered::Postponed) => Ok(Progress::Waits),
+        Ok(Delivered::Later(at)) => Ok(Progress::WaitsUntil(at)),
         Ok(Delivered::RouteRefused(error)) => {
-            cli::print_error(format_args!(
-                "{PROGRAM} {WAKE_COMMAND}: {:#}",
-                anyhow::Error::from(error)
-            ));
+            cli::print_command_error(WAKE_COMMAND, error);
             Ok(Progress::Blocked)
         },
         Ok(Delivered::SlotBusy) => Ok(Progress::Blocked),

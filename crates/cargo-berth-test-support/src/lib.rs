@@ -54,7 +54,9 @@ pub use constants::BLOCKED_BY_ORDERING_EXIT_CODE;
 pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use constants::CONFIGURATION_PATH;
 pub use constants::FIRST_RUN;
+use constants::GIT_COMMAND_DEADLINE;
 pub use constants::MAIN_COORDINATION_RUN_ID;
+pub use constants::PENDING_PREFIX;
 pub use constants::RESERVATION_OPEN_EXIT_CODE;
 pub use constants::RESERVATION_UNJUDGED_EXIT_CODE;
 pub use constants::SECOND_RUN;
@@ -89,6 +91,8 @@ pub use integration_repository::deferring_run_path;
 pub use integration_repository::deferring_run_scope;
 pub use integration_repository::journal_events;
 pub use integration_repository::json;
+pub use integration_repository::lock_reference;
+pub use integration_repository::pending_markers;
 pub use integration_repository::read_journal;
 pub use integration_repository::reservation_row;
 pub use integration_repository::worktree_identity_and_marker_run;
@@ -118,7 +122,7 @@ pub use test_process_group::TestProcessGroup;
 /// # Errors
 /// Returns a named timeout, spawn error, or pipe error.
 pub fn command_output(command: &mut Command) -> std::io::Result<Output> {
-    child_process::command_output(command, child_process::GIT_COMMAND_DEADLINE)
+    child_process::command_output(command, GIT_COMMAND_DEADLINE)
 }
 
 /// Capture a fixture whose full setup needs a caller-selected deadline.

@@ -1,0 +1,238 @@
+[
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "67018146e42ac0ea066cba65efd9bd195afcc0e7"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [],
+      "status": "listed"
+    },
+    "ledger": "empty prefilter.sqlite",
+    "name": "empty universe",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "c2d33e5f4a9d731cb1927d8d7383c3a31d78f858"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/Cargo.toml",
+          "line": 4,
+          "site_id": "7456ff809c8634f656cbf239e12d5dab6d05f4b7f097021ec6126b831ccfdaff",
+          "text": "dep = \"1\" # anchor: caf\u00e9"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 1,
+          "site_id": "b110d280b2b6cfe635e508b132bece175edc1a4b879f1bd21eda88e769b541f8",
+          "text": "// anchor: ASCII"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 2,
+          "site_id": "7c8e06e2dd36fff7f55dc06f95ce8853b98c0c9b5fd385db5629902abc204242",
+          "text": "  // anchor:\u00a0\u00c9lan  "
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 4,
+          "site_id": "a1b7e20b9ce6ae9542e0e0159d0882056a8464792fbce4c1619279476ec01e99",
+          "text": "\t// anchor:\u2003\u6771\u4eac\t"
+        },
+        {
+          "file": "crates/beta/src/lib.rs",
+          "line": 1,
+          "site_id": "9622f8c29d30a060c0a331a00f3da90c13e79a1924b9fcacd07e36899dac0ab5",
+          "text": "// anchor: outside"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "fresh prefilter.sqlite",
+    "name": "committed Rust and tier D generator paths with Python line and regex semantics",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "c2d33e5f4a9d731cb1927d8d7383c3a31d78f858"
+      },
+      "rule": "local:docs/focus/style/prefilter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/Cargo.toml",
+          "line": 4,
+          "site_id": "032b7eded81d1767dd8d1be730c2941fbe28a2419623491c60f11bb9825b8e8c",
+          "text": "dep = \"1\" # anchor: caf\u00e9"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 1,
+          "site_id": "065b135e332502cbe874b1ffd461cdb105b9442d3d81c5e228fbc2dd1e0dba69",
+          "text": "// anchor: ASCII"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 2,
+          "site_id": "bb69236bd802eb1fbc86d5f0a9734692a712899be3d4fa723a08d94c1bb54e09",
+          "text": "  // anchor:\u00a0\u00c9lan  "
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 4,
+          "site_id": "b4de919bd045bb0ae590c061a642268c3b74597cddd0081f172601a8436e5dbd",
+          "text": "\t// anchor:\u2003\u6771\u4eac\t"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "fresh prefilter.sqlite",
+    "name": "member reach excludes another member's Rust file",
+    "rule": "local:docs/focus/style/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "052b77eff465a40241a5da2834c2bc6d18b7defa",
+        "tip": "c2d33e5f4a9d731cb1927d8d7383c3a31d78f858"
+      },
+      "rule": "local:docs/style/both.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/helpers.rs",
+          "line": 1,
+          "site_id": "76bd816258d1983d8c01b5fe62f73d41cfc838d74a4245ed115329d0e88de0bb",
+          "text": "anti-pattern module name `helpers.rs`"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "fresh prefilter.sqlite",
+    "name": "candidates take precedence over an invalid pre_filter",
+    "rule": "local:docs/style/both.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "c2d33e5f4a9d731cb1927d8d7383c3a31d78f858"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 3,
+          "site_id": "19c18fad7a6a2cbc4c2fdcbd82b2bde42cbd84acbb242a535d4c804fe03ef2c4",
+          "text": "saved row A"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 3,
+          "site_id": "21a24a3708d403932606d2bd77459c04b52c6402a0e47caabba953b22a8f0a41",
+          "text": "saved row B"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "legacy schema 51.sqlite",
+    "name": "schema 51 WAL keeps saved rows with duplicate coordinates",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "c2d33e5f4a9d731cb1927d8d7383c3a31d78f858"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 3,
+          "site_id": "19c18fad7a6a2cbc4c2fdcbd82b2bde42cbd84acbb242a535d4c804fe03ef2c4",
+          "text": "saved row A"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 3,
+          "site_id": "21a24a3708d403932606d2bd77459c04b52c6402a0e47caabba953b22a8f0a41",
+          "text": "saved row B"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "legacy schema 47.sqlite",
+    "name": "schema 47 keeps saved rows with duplicate coordinates",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "02a43811db5edc5b039389b7674bce9b92b9e69c",
+        "tip": "8ed62814cb28d7a9155287fe7b129b9b36a481fa"
+      },
+      "rule": "global:rust/prefilter.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 1,
+          "site_id": "b110d280b2b6cfe635e508b132bece175edc1a4b879f1bd21eda88e769b541f8",
+          "text": "// anchor: ASCII"
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 2,
+          "site_id": "7c8e06e2dd36fff7f55dc06f95ce8853b98c0c9b5fd385db5629902abc204242",
+          "text": "  // anchor:\u00a0\u00c9lan  "
+        },
+        {
+          "file": "crates/alpha/src/lib.rs",
+          "line": 4,
+          "site_id": "a1b7e20b9ce6ae9542e0e0159d0882056a8464792fbce4c1619279476ec01e99",
+          "text": "\t// anchor:\u2003\u6771\u4eac\t"
+        },
+        {
+          "file": "crates/beta/src/lib.rs",
+          "line": 1,
+          "site_id": "9622f8c29d30a060c0a331a00f3da90c13e79a1924b9fcacd07e36899dac0ab5",
+          "text": "// anchor: outside"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "changed membership.sqlite",
+    "name": "membership changes with the workspace manifest",
+    "rule": "global:rust/prefilter.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "global:rust/prefilter.md: pre_filter source is not UTF-8: \"crates/alpha/src/unreadable.rs\""
+      ]
+    },
+    "ledger": "unreadable prefilter.sqlite",
+    "name": "non-UTF-8 universe blob",
+    "rule": "global:rust/prefilter.md"
+  }
+]

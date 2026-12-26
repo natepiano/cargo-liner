@@ -558,9 +558,13 @@ pub(crate) struct IssuingWorktreeRun {
 /// The work of the issuing checkout, read for a refused check after a Bash call.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) enum IssuingWorktreeWork {
-    /// The command did not read the work, or Git could not answer.
+    /// The command did not read the work.
     #[default]
-    Unknown,
+    NotRead,
+    /// Berth could not read the changed files, or could not compare them with the claims.
+    UncheckedFiles,
+    /// No file is dirty, but Berth could not find where the commits of `HEAD` are recorded.
+    UncheckedCommits,
     /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
     Nothing,
     /// A file is dirty, or `HEAD` has a commit that is in no such place.
@@ -614,17 +618,38 @@ impl SessionWorktreeMismatchRejection {
         self
     }
 
-    /// Whether the refused check had something to protect. Unknown work counts as work.
+    /// Whether the refused check had something to protect. Work that Berth did not check counts
+    /// as work.
     pub(crate) const fn leaves_work_unchecked(&self) -> bool {
         !matches!(self.issuing_work, IssuingWorktreeWork::Nothing)
     }
 
-    /// Write one line, so that the hook states it again only when the files change.
-    fn fmt_unclaimed_files(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let IssuingWorktreeWork::Present { unclaimed_files } = &self.issuing_work else {
-            return Ok(());
-        };
-        let noun = match unclaimed_files.as_slice() {
+    /// Write one line, so that the hook states it again only when the work changes.
+    fn fmt_issuing_work(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match &self.issuing_work {
+            IssuingWorktreeWork::NotRead | IssuingWorktreeWork::Nothing => Ok(()),
+            IssuingWorktreeWork::UncheckedFiles => write!(
+                formatter,
+                "\nBerth could not check the changed files in {}. They can be files that no active claim covers.",
+                self.issuing_root
+            ),
+            IssuingWorktreeWork::UncheckedCommits => write!(
+                formatter,
+                "\nBerth could not check the commits in {}. They can be work that no checkpoint records.",
+                self.issuing_root
+            ),
+            IssuingWorktreeWork::Present { unclaimed_files } => {
+                self.fmt_unclaimed_files(unclaimed_files, formatter)
+            },
+        }
+    }
+
+    fn fmt_unclaimed_files(
+        &self,
+        unclaimed_files: &[ReservationScopePath],
+        formatter: &mut Formatter<'_>,
+    ) -> fmt::Result {
+        let noun = match unclaimed_files {
             [] => return Ok(()),
             [_] => "this changed file",
             _ => "these changed files",
@@ -930,7 +955,7 @@ impl Display for SessionWorktreeMismatchRejection {
             },
         }?;
         formatter.write_str("No state changed.")?;
-        self.fmt_unclaimed_files(formatter)
+        self.fmt_issuing_work(formatter)
     }
 }
 
@@ -1150,7 +1175,7 @@ fn validate_session_mapping(
                     retained_reservation_set,
                     coordination_identity_recovery_commands,
                 ),
-                issuing_work: IssuingWorktreeWork::Unknown,
+                issuing_work: IssuingWorktreeWork::NotRead,
             },
         )),
     ))
@@ -1280,7 +1305,6 @@ mod tests {
 
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
-    use super::CoordinationIdentityRejection;
     use super::EarlierClaimsNotRead;
     use super::IssuingWorktreeWork;
     use super::MAXIMUM_NAMED_UNCLAIMED_FILES;
@@ -1602,6 +1626,30 @@ mod tests {
     }
 
     #[test]
+    fn a_mismatch_names_the_check_that_failed() {
+        let root = current_root();
+        for (issuing_work, ending) in [
+            (IssuingWorktreeWork::NotRead, "No state changed.".to_owned()),
+            (
+                IssuingWorktreeWork::UncheckedFiles,
+                format!(
+                    "\nBerth could not check the changed files in {root}. They can be files that no active claim covers."
+                ),
+            ),
+            (
+                IssuingWorktreeWork::UncheckedCommits,
+                format!(
+                    "\nBerth could not check the commits in {root}. They can be work that no checkpoint records."
+                ),
+            ),
+        ] {
+            let rejection = mismatch_rejection(root.clone(), Vec::new(), issuing_work);
+            assert!(rejection.leaves_work_unchecked(), "{rejection}");
+            assert!(rejection.to_string().ends_with(&ending), "{rejection}");
+        }
+    }
+
+    #[test]
     fn non_text_process_arguments_omit_the_rerun_action() {
         let command = RecoveryCommandLine::try_from(vec![
             OsString::from("cargo-berth"),
@@ -1616,13 +1664,8 @@ mod tests {
             recovery_actions,
             [] as [SessionWorktreeMismatchRecoveryAction; 0]
         );
-        let coordination_identity_rejection =
-            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(mismatch_rejection(
-                cwd,
-                recovery_actions,
-                IssuingWorktreeWork::Unknown,
-            )));
-        let diagnostic = coordination_identity_rejection.to_string();
+        let diagnostic =
+            mismatch_rejection(cwd, recovery_actions, IssuingWorktreeWork::NotRead).to_string();
         assert!(diagnostic.contains("run the original command in the holding folder"));
         assert!(diagnostic.contains("phase_reservation.py claim"));
         assert!(!diagnostic.contains("clear-session"));

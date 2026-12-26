@@ -15,6 +15,7 @@ use std::thread::ScopedJoinHandle;
 
 use super::command;
 use super::command::GitCommandOutputAvailability;
+use super::command::GitReply;
 use super::conflict;
 use super::conflict::ScopedMergeConflictCoverage;
 use super::constants::GIT_ANCESTOR_RANGE_INFIX;
@@ -25,6 +26,7 @@ use super::constants::GIT_EQUIVALENT_COMMIT_MARK;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ANCESTOR_INFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
+use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
 use super::constants::GIT_LEFT_RIGHT_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
@@ -40,17 +42,22 @@ use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_MERGE_BASE_EXIT_CODE;
 use super::constants::GIT_NO_MERGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
+use super::constants::GIT_NO_SHOW_SIGNATURE_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_RIGHT_COMMIT_MARK;
 use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
+use super::constants::GIT_STRATEGY_OPTION_OURS_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::constants::GIT_WRITE_TREE_ARG;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::error::GitText;
+use super::path_patches::PathPatch;
+use super::path_patches::PathPatches;
 use super::reachability::PhaseStartTargetFirstParentHistories;
+use super::target_introductions::TargetIntroductions;
 use crate::ids::GitObjectId;
 use crate::ledger::ReservationScopeSet;
 
@@ -219,23 +226,59 @@ enum TargetScopedChangePosition {
     Unproven,
 }
 
+/// The search for target commits that match the complete protected change.
+enum CompleteChangeSearch {
+    Located(TargetScopedChangePosition),
+    /// The target changed the protected paths, but no commits of it match the complete change.
+    ///
+    /// Each path can still match on its own. The reply is the log that
+    /// `parse_first_parent_commits` reads, so a path needs no new log.
+    Unresolved(GitReply),
+}
+
 enum TargetPhaseIntegrationCommits {
     Identified(Vec<GitObjectId>),
     Unresolved,
+}
+
+/// A first-parent target commit with the paths that it changed.
+struct FirstParentCommit<'log> {
+    id:      GitObjectId,
+    parents: Vec<GitObjectId>,
+    paths:   Vec<&'log [u8]>,
 }
 
 struct TargetFirstParentHistory {
     commits:        Vec<GitObjectId>,
     scoped_commits: Vec<GitObjectId>,
     /// The subset of `scoped_commits` that joined another line of history into the target.
-    scoped_merges:  Vec<FirstParentMerge>,
+    scoped_merges:  Vec<GitObjectId>,
 }
 
-/// A first-parent target commit with more than one parent.
-struct FirstParentMerge {
-    commit:         GitObjectId,
-    first_parent:   GitObjectId,
-    merged_parents: Vec<GitObjectId>,
+impl TargetFirstParentHistory {
+    /// Select the commits of `first_parent_commits` that changed one of `affected_paths`.
+    fn of_paths(first_parent_commits: &[FirstParentCommit<'_>], affected_paths: &[String]) -> Self {
+        let mut history = Self {
+            commits:        Vec::new(),
+            scoped_commits: Vec::new(),
+            scoped_merges:  Vec::new(),
+        };
+        for FirstParentCommit { id, parents, paths } in first_parent_commits {
+            history.commits.push(id.clone());
+            let is_scoped = paths.iter().any(|path| {
+                affected_paths
+                    .iter()
+                    .any(|affected_path| *path == affected_path.as_bytes())
+            });
+            if is_scoped {
+                history.scoped_commits.push(id.clone());
+                if parents.len() > 1 {
+                    history.scoped_merges.push(id.clone());
+                }
+            }
+        }
+        history
+    }
 }
 
 /// Whether the protected tip carries a scoped commit with no equivalent on the target.
@@ -244,11 +287,68 @@ enum ProtectedUnmatchedCommit {
     Absent,
 }
 
-struct ScopedSymmetricDifference {
+/// The commits without an equivalent in the other history.
+struct UnmatchedCommits {
     protected_unmatched_commit: ProtectedUnmatchedCommit,
     target_unmatched_commits:   HashSet<GitObjectId>,
+}
+
+impl UnmatchedCommits {
+    /// Compare the patches of one path. `target_history` selects the commits that changed `path`.
+    ///
+    /// A target commit has an equivalent when it brought a patch of the protected history, or when
+    /// the protected tip contains it. A protected commit has an equivalent when a commit of
+    /// `target_history` brought its patch.
+    fn of_path(
+        path: &str,
+        path_patches: &PathPatches,
+        target_history: &TargetFirstParentHistory,
+        introductions: &TargetIntroductions,
+    ) -> Self {
+        let protected_patches = path_patches
+            .protected
+            .iter()
+            .filter(|commit_path_patch| commit_path_patch.changes(path))
+            .map(|commit_path_patch| &commit_path_patch.patch)
+            .collect::<Vec<_>>();
+        let mut brought_patches = HashSet::new();
+        let mut target_unmatched_commits = target_history
+            .scoped_commits
+            .iter()
+            .filter(|commit| introductions.brought_by(commit).is_some())
+            .cloned()
+            .collect::<HashSet<_>>();
+        for commit_path_patch in &path_patches.target {
+            if commit_path_patch.changes(path)
+                && let Some(commit) = introductions.brought_by(&commit_path_patch.commit)
+                && target_history.scoped_commits.contains(commit)
+                && let PathPatch::Identified(patch_id) = &commit_path_patch.patch
+                && protected_patches.iter().any(|protected| {
+                    matches!(protected, PathPatch::Identified(protected) if protected == patch_id)
+                })
+            {
+                brought_patches.insert(patch_id);
+                target_unmatched_commits.remove(commit);
+            }
+        }
+        let every_protected_patch_is_brought = protected_patches.iter().all(|protected| {
+            matches!(protected, PathPatch::Identified(patch_id) if brought_patches.contains(patch_id))
+        });
+        Self {
+            protected_unmatched_commit: if every_protected_patch_is_brought {
+                ProtectedUnmatchedCommit::Absent
+            } else {
+                ProtectedUnmatchedCommit::Present
+            },
+            target_unmatched_commits,
+        }
+    }
+}
+
+struct ScopedSymmetricDifference {
+    unmatched:          UnmatchedCommits,
     /// Commits on either side whose scoped patch has an equivalent on the other.
-    equivalent_commits:         HashSet<GitObjectId>,
+    equivalent_commits: HashSet<GitObjectId>,
 }
 
 impl ScopedSymmetricDifference {
@@ -260,45 +360,16 @@ impl ScopedSymmetricDifference {
     /// own line of history first contains it.
     fn match_merges_carrying_equivalents(
         &mut self,
-        repository_root: &Path,
-        phase_start_head: &GitObjectId,
-        scoped_merges: &[FirstParentMerge],
-    ) -> Result<(), ScopedPatchComparisonError> {
-        if self.equivalent_commits.is_empty() {
-            return Ok(());
-        }
-        for first_parent_merge in scoped_merges {
-            let mut arguments = vec![GIT_REV_LIST_COMMAND.to_owned()];
-            arguments.extend(
-                first_parent_merge
-                    .merged_parents
-                    .iter()
-                    .map(ToString::to_string),
-            );
-            arguments.extend([
-                format!(
-                    "{GIT_EXCLUDE_REVISION_PREFIX}{}",
-                    first_parent_merge.first_parent
-                ),
-                format!("{GIT_EXCLUDE_REVISION_PREFIX}{phase_start_head}"),
-            ]);
-            let GitText {
-                source: description,
-                text: merged_commits,
-            } = rev_list(repository_root, &arguments)?;
-            let source = GitOutputSource::Child(&description);
-            let carries_equivalent = merged_commits
-                .lines()
-                .map(|id| source.object_id(id))
-                .collect::<Result<Vec<_>, _>>()?
-                .iter()
-                .any(|merged_commit| self.equivalent_commits.contains(merged_commit));
-            if carries_equivalent {
-                self.target_unmatched_commits
-                    .remove(&first_parent_merge.commit);
+        scoped_merges: &[GitObjectId],
+        introductions: &TargetIntroductions,
+    ) {
+        for commit in &self.equivalent_commits {
+            if let Some(merge) = introductions.brought_by(commit)
+                && scoped_merges.contains(merge)
+            {
+                self.unmatched.target_unmatched_commits.remove(merge);
             }
         }
-        Ok(())
     }
 }
 
@@ -545,11 +616,11 @@ fn compare_scoped_patch(
 
     let locate_target_scoped_commits = || {
         if let ScopedPatchTargetHistory::MappedDestinations { commits } = target_history {
-            return Ok(if commits.is_empty() {
+            return Ok(CompleteChangeSearch::Located(if commits.is_empty() {
                 TargetScopedChangePosition::Unproven
             } else {
                 TargetScopedChangePosition::Contiguous
-            });
+            }));
         }
         target_scoped_change_position(
             repository_root,
@@ -559,61 +630,80 @@ fn compare_scoped_patch(
             &affected_paths,
         )
     };
-    let (target_scoped_change_position, protected_scoped_change) =
-        match (scoped_replay_rename_detection, protected_scoped_replay) {
-            (
-                ScopedReplayRenameDetection::DisabledWithoutProtectedRename,
-                ProtectedScopedReplayState::EvaluatedAssumingNoRename(protected_scoped_change),
-            ) => (locate_target_scoped_commits(), protected_scoped_change),
-            (
-                ScopedReplayRenameDetection::RequiredForProtectedRename,
-                ProtectedScopedReplayState::EvaluatedAssumingNoRename(_),
-            ) => concurrent_scoped_patch_reads(
-                repository_root,
-                locate_target_scoped_commits,
-                "locate target scoped commits",
-                || {
-                    target_contains_protected_scoped_change(
-                        repository_root,
-                        phase_start_head,
-                        protected_tip,
-                        target,
-                        scopes,
-                        ScopedReplayRenameDetection::RequiredForProtectedRename,
-                    )
-                },
-                "replay the protected scoped change with renames",
-            ),
-            (
-                scoped_replay_rename_detection,
-                ProtectedScopedReplayState::RequiredAfterRenameClassification,
-            ) => concurrent_scoped_patch_reads(
-                repository_root,
-                locate_target_scoped_commits,
-                "locate target scoped commits",
-                || {
-                    target_contains_protected_scoped_change(
-                        repository_root,
-                        phase_start_head,
-                        protected_tip,
-                        target,
-                        scopes,
-                        scoped_replay_rename_detection,
-                    )
-                },
-                "replay the protected scoped change",
-            ),
-        };
-    match target_scoped_change_position? {
-        TargetScopedChangePosition::Contiguous => {},
+    let (complete_change_search, protected_scoped_change) = match (
+        scoped_replay_rename_detection,
+        protected_scoped_replay,
+    ) {
+        (
+            ScopedReplayRenameDetection::DisabledWithoutProtectedRename,
+            ProtectedScopedReplayState::EvaluatedAssumingNoRename(protected_scoped_change),
+        ) => (locate_target_scoped_commits(), protected_scoped_change),
+        (
+            scoped_replay_rename_detection
+            @ ScopedReplayRenameDetection::RequiredForProtectedRename,
+            ProtectedScopedReplayState::EvaluatedAssumingNoRename(_),
+        )
+        | (
+            scoped_replay_rename_detection,
+            ProtectedScopedReplayState::RequiredAfterRenameClassification,
+        ) => concurrent_scoped_patch_reads(
+            repository_root,
+            locate_target_scoped_commits,
+            "locate target scoped commits",
+            || {
+                target_contains_protected_scoped_change(
+                    repository_root,
+                    phase_start_head,
+                    protected_tip,
+                    target,
+                    scopes,
+                    scoped_replay_rename_detection,
+                )
+            },
+            "replay the protected scoped change",
+        ),
+    };
+    require_contiguous_position(complete_change_search?, protected_scoped_change, |log| {
+        separate_paths_position(
+            repository_root,
+            phase_start_head,
+            protected_tip,
+            target,
+            &affected_paths,
+            log,
+        )
+    })
+}
+
+/// Return `protected_scoped_change` only when contiguous target commits brought the change.
+///
+/// `locate_separate_paths` starts Git, so it runs only when the target has the complete change.
+fn require_contiguous_position(
+    search: CompleteChangeSearch,
+    protected_scoped_change: Result<ScopedPatchComparison, ScopedPatchComparisonError>,
+    locate_separate_paths: impl FnOnce(
+        &GitReply,
+    )
+        -> Result<TargetScopedChangePosition, ScopedPatchComparisonError>,
+) -> Result<ScopedPatchComparison, ScopedPatchComparisonError> {
+    let position = match search {
+        CompleteChangeSearch::Located(position) => position,
+        CompleteChangeSearch::Unresolved(log)
+            if matches!(
+                protected_scoped_change,
+                Ok(ScopedPatchComparison::Equivalent)
+            ) =>
+        {
+            locate_separate_paths(&log)?
+        },
+        CompleteChangeSearch::Unresolved(_) => TargetScopedChangePosition::Unproven,
+    };
+    match position {
+        TargetScopedChangePosition::Contiguous => protected_scoped_change,
         TargetScopedChangePosition::Absent
         | TargetScopedChangePosition::Separated
-        | TargetScopedChangePosition::Unproven => {
-            return Ok(ScopedPatchComparison::Different);
-        },
+        | TargetScopedChangePosition::Unproven => Ok(ScopedPatchComparison::Different),
     }
-
-    protected_scoped_change
 }
 
 fn initial_scoped_patch_evidence(
@@ -722,6 +812,7 @@ fn target_contains_protected_scoped_change(
         target,
         scopes,
         scoped_replay_rename_detection,
+        ScopedReplayConflicts::Reported,
     )?;
     Ok(match replay {
         ProtectedChangeReplay::Contained => ScopedPatchComparison::Equivalent,
@@ -744,6 +835,15 @@ pub(super) enum ProtectedChangeReplay {
     Unavailable,
 }
 
+/// What a replay does with lines that the protected change and the target both changed.
+#[derive(Clone, Copy)]
+pub(super) enum ScopedReplayConflicts {
+    /// The replay gives `ProtectedChangeReplay::Conflict`.
+    Reported,
+    /// The replay keeps the lines of the target. A file that one side removed is still a conflict.
+    KeepTargetLines,
+}
+
 pub(super) fn replay_protected_change(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
@@ -751,6 +851,7 @@ pub(super) fn replay_protected_change(
     target: &GitObjectId,
     scopes: &ReservationScopeSet,
     scoped_replay_rename_detection: ScopedReplayRenameDetection,
+    scoped_replay_conflicts: ScopedReplayConflicts,
 ) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
     let mut replay_arguments = vec![
         GIT_MERGE_TREE_COMMAND.to_owned(),
@@ -762,6 +863,12 @@ pub(super) fn replay_protected_change(
             replay_arguments.push(GIT_STRATEGY_OPTION_NO_RENAMES_ARG.to_owned());
         },
         ScopedReplayRenameDetection::RequiredForProtectedRename => {},
+    }
+    match scoped_replay_conflicts {
+        ScopedReplayConflicts::KeepTargetLines => {
+            replay_arguments.push(GIT_STRATEGY_OPTION_OURS_ARG.to_owned());
+        },
+        ScopedReplayConflicts::Reported => {},
     }
     replay_arguments.extend([
         format!("{GIT_MERGE_BASE_ARG_PREFIX}{phase_start_head}"),
@@ -824,6 +931,7 @@ pub(super) fn scoped_name_diff(
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         left.to_string(),
         right.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -838,10 +946,10 @@ fn target_scoped_change_position(
     protected_tip: &GitObjectId,
     target: &GitObjectId,
     affected_paths: &[String],
-) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
-    let (target_history, symmetric_difference) = concurrent_scoped_patch_reads(
+) -> Result<CompleteChangeSearch, ScopedPatchComparisonError> {
+    let (log, symmetric_difference) = concurrent_scoped_patch_reads(
         repository_root,
-        || target_first_parent_history(repository_root, phase_start_head, target, affected_paths),
+        || target_first_parent_log(repository_root, phase_start_head, target),
         "walk target first-parent history",
         || {
             scoped_symmetric_difference(
@@ -854,20 +962,137 @@ fn target_scoped_change_position(
         },
         "compare protected and target scoped commits",
     );
-    let target_history = target_history?;
-    let mut symmetric_difference = symmetric_difference?;
-    symmetric_difference.match_merges_carrying_equivalents(
-        repository_root,
-        phase_start_head,
-        &target_history.scoped_merges,
+    let log = log?;
+    let target_history = parse_target_first_parent_history(
+        GitOutputSource::Child(&log.source),
+        &log.output.stdout,
+        affected_paths,
     )?;
-    let target_phase_integration_commits =
-        classify_target_phase_integration_commits(&target_history, &symmetric_difference);
-    let TargetPhaseIntegrationCommits::Identified(scoped_commits) =
-        target_phase_integration_commits
-    else {
+    let mut symmetric_difference = symmetric_difference?;
+    if !symmetric_difference.equivalent_commits.is_empty()
+        && !target_history.scoped_merges.is_empty()
+    {
+        let introductions = TargetIntroductions::read(
+            repository_root,
+            phase_start_head,
+            protected_tip,
+            target,
+            &target_history.commits,
+        )?;
+        symmetric_difference
+            .match_merges_carrying_equivalents(&target_history.scoped_merges, &introductions);
+    }
+    Ok(
+        match classify_target_phase_integration_commits(
+            &target_history,
+            &symmetric_difference.unmatched,
+        ) {
+            TargetPhaseIntegrationCommits::Identified(scoped_commits) => {
+                CompleteChangeSearch::Located(scoped_commits_position(
+                    repository_root,
+                    &target_history,
+                    &scoped_commits,
+                )?)
+            },
+            TargetPhaseIntegrationCommits::Unresolved => CompleteChangeSearch::Unresolved(log),
+        },
+    )
+}
+
+/// Find the position when different target commits brought the paths of one change. For example,
+/// one protected commit changed two files, and each file landed in its own commit.
+///
+/// Call it only when the replay shows that the target has the complete change. A path with one
+/// target commit then needs no comparison, because no other commit can have brought its change.
+/// The other paths need two Git processes, for any number of paths and merges. All the identified
+/// commits together must be contiguous, as for a change that matches as a whole.
+fn separate_paths_position(
+    repository_root: &Path,
+    phase_start_head: &GitObjectId,
+    protected_tip: &GitObjectId,
+    target: &GitObjectId,
+    affected_paths: &[String],
+    log: &GitReply,
+) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
+    if let [_] = affected_paths {
         return Ok(TargetScopedChangePosition::Unproven);
-    };
+    }
+    let first_parent_commits =
+        parse_first_parent_commits(GitOutputSource::Child(&log.source), &log.output.stdout)?;
+    let mut identified_commits = HashSet::new();
+    let mut repeated_paths = Vec::new();
+    for path in affected_paths {
+        let path_history =
+            TargetFirstParentHistory::of_paths(&first_parent_commits, std::slice::from_ref(path));
+        match path_history.scoped_commits.as_slice() {
+            [] => return Ok(TargetScopedChangePosition::Unproven),
+            [commit] => {
+                identified_commits.insert(commit.clone());
+            },
+            _ => repeated_paths.push((path.as_str(), path_history)),
+        }
+    }
+    let target_history = TargetFirstParentHistory::of_paths(&first_parent_commits, affected_paths);
+    if !repeated_paths.is_empty() {
+        let paths = repeated_paths
+            .iter()
+            .map(|(path, _)| *path)
+            .collect::<Vec<_>>();
+        let (path_patches, introductions) = concurrent_scoped_patch_reads(
+            repository_root,
+            || {
+                PathPatches::read(
+                    repository_root,
+                    phase_start_head,
+                    protected_tip,
+                    target,
+                    &paths,
+                )
+                .map_err(ScopedPatchComparisonError::from)
+            },
+            "compare the patches of each path",
+            || {
+                TargetIntroductions::read(
+                    repository_root,
+                    phase_start_head,
+                    protected_tip,
+                    target,
+                    &target_history.commits,
+                )
+                .map_err(ScopedPatchComparisonError::from)
+            },
+            "find the target commits that brought the merged commits",
+        );
+        let (path_patches, introductions) = (path_patches?, introductions?);
+        for (path, path_history) in &repeated_paths {
+            let unmatched =
+                UnmatchedCommits::of_path(path, &path_patches, path_history, &introductions);
+            match classify_target_phase_integration_commits(path_history, &unmatched) {
+                TargetPhaseIntegrationCommits::Identified(commits) => {
+                    identified_commits.extend(commits);
+                },
+                TargetPhaseIntegrationCommits::Unresolved => {
+                    return Ok(TargetScopedChangePosition::Unproven);
+                },
+            }
+        }
+    }
+    let scoped_commits = target_history
+        .scoped_commits
+        .iter()
+        .filter(|commit| identified_commits.contains(*commit))
+        .cloned()
+        .collect::<Vec<_>>();
+    scoped_commits_position(repository_root, &target_history, &scoped_commits)
+}
+
+/// Return `Contiguous` when no other scoped commit of the target is between `scoped_commits`, and
+/// `Absent` when `scoped_commits` is empty.
+fn scoped_commits_position(
+    repository_root: &Path,
+    target_history: &TargetFirstParentHistory,
+    scoped_commits: &[GitObjectId],
+) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
     if scoped_commits.is_empty() {
         return Ok(TargetScopedChangePosition::Absent);
     }
@@ -893,7 +1118,7 @@ fn target_scoped_change_position(
 
 fn classify_target_phase_integration_commits(
     target_history: &TargetFirstParentHistory,
-    symmetric_difference: &ScopedSymmetricDifference,
+    unmatched: &UnmatchedCommits,
 ) -> TargetPhaseIntegrationCommits {
     if target_history.scoped_commits.is_empty() {
         return TargetPhaseIntegrationCommits::Identified(Vec::new());
@@ -902,16 +1127,12 @@ fn classify_target_phase_integration_commits(
     let mut identified_target_commits = target_history
         .scoped_commits
         .iter()
-        .filter(|target_commit| {
-            !symmetric_difference
-                .target_unmatched_commits
-                .contains(target_commit)
-        })
+        .filter(|target_commit| !unmatched.target_unmatched_commits.contains(target_commit))
         .cloned()
         .collect::<Vec<_>>();
 
     if matches!(
-        symmetric_difference.protected_unmatched_commit,
+        unmatched.protected_unmatched_commit,
         ProtectedUnmatchedCommit::Absent
     ) && !identified_target_commits.is_empty()
     {
@@ -986,37 +1207,33 @@ fn scoped_symmetric_difference(
         }
     }
     Ok(ScopedSymmetricDifference {
-        protected_unmatched_commit,
-        target_unmatched_commits,
+        unmatched: UnmatchedCommits {
+            protected_unmatched_commit,
+            target_unmatched_commits,
+        },
         equivalent_commits,
     })
 }
 
-fn target_first_parent_history(
+fn target_first_parent_log(
     repository_root: &Path,
     excluded_ancestor: &GitObjectId,
     tip: &GitObjectId,
-    affected_paths: &[String],
-) -> Result<TargetFirstParentHistory, ScopedPatchComparisonError> {
+) -> Result<GitReply, ScopedPatchComparisonError> {
     let record_format = format!("--format=%x00{TARGET_FIRST_PARENT_RECORD_MARKER}%x00%H %P");
     let arguments = [
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
         GIT_FIRST_PARENT_ARG.to_owned(),
         record_format,
         tip.to_string(),
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{excluded_ancestor}"),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
     ];
-    let reply = command::query(repository_root, arguments)?.success()?;
-    let output = reply.output;
-    parse_target_first_parent_history(
-        GitOutputSource::Child(&reply.source),
-        &output.stdout,
-        affected_paths,
-    )
+    Ok(command::query(repository_root, arguments)?.success()?)
 }
 
 fn parse_target_first_parent_history(
@@ -1024,10 +1241,16 @@ fn parse_target_first_parent_history(
     output: &[u8],
     affected_paths: &[String],
 ) -> Result<TargetFirstParentHistory, ScopedPatchComparisonError> {
+    parse_first_parent_commits(source, output)
+        .map(|commits| TargetFirstParentHistory::of_paths(&commits, affected_paths))
+}
+
+fn parse_first_parent_commits<'log>(
+    source: GitOutputSource<'_>,
+    output: &'log [u8],
+) -> Result<Vec<FirstParentCommit<'log>>, ScopedPatchComparisonError> {
     let fields = output.split(|byte| *byte == b'\0').collect::<Vec<_>>();
     let mut commits = Vec::new();
-    let mut scoped_commits = Vec::new();
-    let mut scoped_merges = Vec::new();
     let mut index = 0;
     while index < fields.len() {
         while fields.get(index).is_some_and(|field| field.is_empty()) {
@@ -1054,13 +1277,12 @@ fn parse_target_first_parent_history(
             .map(|id| source.object_id(id))
             .collect::<Result<Vec<_>, _>>()?
             .into_iter();
-        let Some(commit) = commit_and_parents.next() else {
+        let Some(id) = commit_and_parents.next() else {
             return Err(source
                 .invalid_record("target history record named no commit".to_owned())
                 .into());
         };
-        let parents = commit_and_parents.collect::<Vec<_>>();
-        let mut affects_scope = false;
+        let mut paths = Vec::new();
         while index < fields.len() {
             if fields[index].is_empty() {
                 index += 1;
@@ -1072,31 +1294,16 @@ fn parse_target_first_parent_history(
                 }
                 continue;
             }
-            let path = fields[index].strip_prefix(b"\n").unwrap_or(fields[index]);
-            affects_scope |= affected_paths
-                .iter()
-                .any(|affected_path| path == affected_path.as_bytes());
+            paths.push(fields[index].strip_prefix(b"\n").unwrap_or(fields[index]));
             index += 1;
         }
-        if affects_scope {
-            scoped_commits.push(commit.clone());
-            if let [first_parent, merged_parents @ ..] = parents.as_slice()
-                && !merged_parents.is_empty()
-            {
-                scoped_merges.push(FirstParentMerge {
-                    commit:         commit.clone(),
-                    first_parent:   first_parent.clone(),
-                    merged_parents: merged_parents.to_vec(),
-                });
-            }
-        }
-        commits.push(commit);
+        commits.push(FirstParentCommit {
+            id,
+            parents: commit_and_parents.collect(),
+            paths,
+        });
     }
-    Ok(TargetFirstParentHistory {
-        commits,
-        scoped_commits,
-        scoped_merges,
-    })
+    Ok(commits)
 }
 
 const TARGET_FIRST_PARENT_RECORD_MARKER: &str = "cargo-berth-target-first-parent";
@@ -1133,6 +1340,7 @@ fn protected_scoped_changes(
         GIT_DIFF_COMMAND.to_owned(),
         GIT_NAME_STATUS_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         phase_start_head.to_string(),
         protected_tip.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -2613,6 +2821,27 @@ mod tests {
         Ok(())
     }
 
+    /// The Git configuration hides the submodule change, and the target does not have it.
+    #[test]
+    fn a_hidden_submodule_change_is_not_equivalent() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let submodule = format!("160000,{},module", fixture.phase_start_head);
+        fixture.git(&["update-index", "--add", "--cacheinfo", &submodule])?;
+        fixture.git(&["commit", "--quiet", "-m", "submodule"])?;
+        fixture.git(&["config", "diff.ignoreSubmodules", "all"])?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&["module"])?,
+                &protected_tip,
+                &fixture.phase_start_head
+            )?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
     #[test]
     fn file_scope_does_not_cover_directory_replacing_the_file() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
@@ -2814,6 +3043,138 @@ mod tests {
                 &separated,
             )?,
             ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    /// One protected commit changes two files. The target proves it only when it has the complete
+    /// change of each file. An edit of a protected file between the two landings also stops the
+    /// proof.
+    #[test]
+    fn each_file_of_one_commit_can_land_in_its_own_target_commit() -> FixtureResult {
+        let primary_change = (PRIMARY_PATH, "protected\nsecond\nthird\n");
+        let secondary_change = (SECONDARY_PATH, "protected secondary\n");
+        let fixture = PatchEquivalenceFixture::new()?;
+        for (path, contents) in [primary_change, secondary_change] {
+            fixture.write(path, contents)?;
+        }
+        let protected_tip = fixture.commit("protected change of two files")?;
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
+        for (landings, expected) in [
+            (
+                &[primary_change, secondary_change][..],
+                ScopedPatchComparison::Equivalent,
+            ),
+            (&[primary_change], ScopedPatchComparison::Different),
+            (
+                &[primary_change, (SECONDARY_PATH, "a part of the change\n")],
+                ScopedPatchComparison::Different,
+            ),
+            (
+                &[
+                    primary_change,
+                    (PRIMARY_PATH, "protected\nsecond\nlater edit\n"),
+                    secondary_change,
+                ],
+                ScopedPatchComparison::Different,
+            ),
+        ] {
+            fixture.reset_to_phase_start()?;
+            for (path, contents) in landings {
+                fixture.write(path, contents)?;
+                fixture.commit("target change of one file")?;
+            }
+            let target = refs::head_object_id(fixture.root())?;
+            assert_eq!(
+                fixture.equivalence(&scopes, &protected_tip, &target)?,
+                expected,
+                "{landings:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Several target commits change the primary file. Only the commit that brought the complete
+    /// protected change of the file counts.
+    #[test]
+    fn a_file_with_several_target_commits_is_matched_by_its_change() -> FixtureResult {
+        let fixture = mapped_fixture()?;
+        let landed = MAPPED_BASE.replace("two\n", "two phase\nmore phase\n");
+        let part = MAPPED_BASE.replace("two\n", "two phase\n");
+        let edited = landed.replace("eleven\n", "eleven later\n");
+        let secondary_change = (SECONDARY_PATH, "protected secondary\n");
+        let primary_change = (PRIMARY_PATH, landed.as_str());
+        let later_edit = (PRIMARY_PATH, edited.as_str());
+        for (path, contents) in [primary_change, secondary_change] {
+            fixture.write(path, contents)?;
+        }
+        let protected_tip = fixture.commit("protected change of two files")?;
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
+        for (landings, expected) in [
+            (
+                [primary_change, secondary_change, later_edit],
+                ScopedPatchComparison::Equivalent,
+            ),
+            (
+                [primary_change, later_edit, secondary_change],
+                ScopedPatchComparison::Different,
+            ),
+            (
+                [
+                    (PRIMARY_PATH, part.as_str()),
+                    primary_change,
+                    secondary_change,
+                ],
+                ScopedPatchComparison::Different,
+            ),
+        ] {
+            fixture.reset_to_phase_start()?;
+            for (path, contents) in landings {
+                fixture.write(path, contents)?;
+                fixture.commit("target change of one file")?;
+            }
+            let target = refs::head_object_id(fixture.root())?;
+            assert_eq!(
+                fixture.equivalence(&scopes, &protected_tip, &target)?,
+                expected,
+                "{landings:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// The merge brought the protected change of the primary file, and a later commit edits it.
+    #[test]
+    fn a_file_that_a_merge_brought_is_matched_by_its_merged_commit() -> FixtureResult {
+        let fixture = mapped_fixture()?;
+        let landed = MAPPED_BASE.replace("two\n", "two phase\n");
+        fixture.write(PRIMARY_PATH, &landed)?;
+        fixture.write(SECONDARY_PATH, "protected secondary\n")?;
+        let protected_tip = fixture.commit("protected change of two files")?;
+        fixture.reset_to_phase_start()?;
+        fixture.write(PRIMARY_PATH, &landed)?;
+        fixture.commit("landing of the primary file")?;
+        fixture.git(&["branch", "primary-landing"])?;
+        fixture.reset_to_phase_start()?;
+        fixture.git(&[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "primary-landing",
+            "-m",
+            "merge the primary file",
+        ])?;
+        fixture.write(SECONDARY_PATH, "protected secondary\n")?;
+        fixture.commit("landing of the secondary file")?;
+        fixture.write(PRIMARY_PATH, &landed.replace("eleven\n", "eleven later\n"))?;
+        let target = fixture.commit("later edit of the primary file")?;
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?,
+                &protected_tip,
+                &target,
+            )?,
+            ScopedPatchComparison::Equivalent
         );
         Ok(())
     }

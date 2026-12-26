@@ -1,4 +1,4 @@
-//! Fill one proposal ticket from buildable decisions, as Python `fill_decision_batch`.
+//! Fill one proposal ticket from buildable decisions.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -166,7 +166,7 @@ impl DecisionSelection<'_, '_> {
         })
     }
 
-    /// Source lengths at the synced tip, as Python `source_line_counts`.
+    /// Source lengths at the synced tip.
     fn line_counts(
         &mut self,
         paths: &BTreeSet<String>,

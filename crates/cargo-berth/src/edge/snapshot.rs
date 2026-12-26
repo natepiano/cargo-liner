@@ -48,8 +48,8 @@ impl JudgedTargetTip {
 pub(crate) enum EdgeJudgingTarget {
     /// A resolved recorded branch, or the trunk replacing a missing branch.
     Branch(IntegrationTarget),
-    /// The recorded branch could not be classified.
-    Unavailable,
+    /// Git could not read this recorded branch.
+    Unreadable(IntegrationTarget),
 }
 
 /// The branch an ordering edge requires, with its relationship to the repository trunk.
@@ -61,6 +61,9 @@ pub(crate) enum EdgeOrderingTarget {
         predecessor: IntegrationTarget,
         trunk:       IntegrationTarget,
     },
+    /// Git could not read this branch, which orders the edge.
+    Unreadable(IntegrationTarget),
+    /// The value after deserialization, because the wire does not carry this field.
     #[default]
     Unavailable,
 }
@@ -68,7 +71,9 @@ pub(crate) enum EdgeOrderingTarget {
 impl EdgeOrderingTarget {
     pub(crate) fn branch_name(&self) -> &str {
         match self {
-            Self::RepositoryTrunk(target) | Self::SharedTarget(target) => target.short_name(),
+            Self::RepositoryTrunk(target)
+            | Self::SharedTarget(target)
+            | Self::Unreadable(target) => target.short_name(),
             Self::CrossTarget { trunk, .. } => trunk.short_name(),
             Self::Unavailable => "ordering target",
         }
@@ -77,24 +82,46 @@ impl EdgeOrderingTarget {
     pub(crate) fn wait_name(&self) -> &str {
         match self {
             Self::RepositoryTrunk(_) | Self::CrossTarget { .. } => "trunk",
-            Self::SharedTarget(integration_target) => integration_target.short_name(),
+            Self::SharedTarget(integration_target) | Self::Unreadable(integration_target) => {
+                integration_target.short_name()
+            },
             Self::Unavailable => "ordering target",
         }
     }
+
+    /// The step that ends a hold after the trunk got the target of the predecessor as new commits.
+    ///
+    /// The merge of the target of the successor lets that target fast-forward to the `HEAD`.
+    pub(crate) fn new_commits_step(&self, predecessor: &str, successor: &str) -> Option<String> {
+        let Self::CrossTarget {
+            predecessor: target,
+            trunk,
+        } = self
+        else {
+            return None;
+        };
+        let target = target.short_name();
+        let trunk = trunk.short_name();
+        Some(format!(
+            "If {trunk} gets {target} only as new commits, such as a squash or a rebase, this hold can stay. After {predecessor} lands on {target}, merge {target} and the target of {successor} into the worktree of {successor}. Then land its `HEAD`. This also lands the newer commits of {target}"
+        ))
+    }
 }
 
-/// Whether a protected predecessor or its integration proof has reached the repository trunk.
+/// Whether a protected predecessor or its integration proof has reached the target tip.
+///
+/// The target tip is the repository trunk, or the proposed tip in `ProposedLanding`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CrossTargetPredecessorReachability {
-    /// The predecessor's work is reachable at this observed trunk commit.
-    OnTrunk(GitObjectId),
-    /// Neither protected evidence commit is reachable from the trunk.
-    NotOnTrunk,
-    /// A required commit or the trunk observation could not be classified.
+    /// The predecessor's work is reachable from this target tip.
+    Reached(GitObjectId),
+    /// No commit that holds the predecessor's work is reachable from the target tip.
+    NotReached,
+    /// A required commit or the target tip could not be classified.
     ObjectUnknown,
 }
 
-/// Trunk-level evidence for graph predecessors, keyed by reservation identity.
+/// Evidence for graph predecessors at one target tip, keyed by reservation identity.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CrossTargetPredecessorEvidence(
     HashMap<ReservationId, CrossTargetPredecessorReachability>,
@@ -201,8 +228,17 @@ pub(crate) enum SuccessorIncorporationEvidence {
     ScopedPatchEquivalent,
     /// Neither ancestry nor scoped content proves incorporation.
     NotIncorporated,
-    /// A required object or comparison result was unavailable.
-    ObjectUnknown,
+    /// The predecessor's protected tip does not resolve, so no head can be compared with it.
+    PredecessorUnknown,
+    /// The head of the successor's worktree does not resolve.
+    SuccessorUnknown,
+    /// Git lists no worktree that holds the successor, so there is no head.
+    SuccessorWorktreeMissing,
+    /// Git lists a worktree at the successor's recorded root, but nothing proves that it is the
+    /// holder, so there is no head.
+    SuccessorWorktreeUnverified,
+    /// Git could not complete the comparison with the successor head.
+    ComparisonFailed,
 }
 
 /// Successor-incorporation results for one protected graph predecessor.
@@ -216,6 +252,71 @@ pub(crate) enum PredecessorSuccessorIncorporation {
     QueryFailed,
 }
 
+/// What a `ProposedLanding` does to one cross-target edge.
+pub(super) enum ProposedOrder {
+    /// The proposed tip contains the predecessor, or nothing shows that it lands the successor
+    /// without the predecessor.
+    Kept,
+    /// The proposed tip lands the successor without the predecessor.
+    PredecessorMissing,
+    /// The proposed tip lands the successor, and Git cannot find out if it has the predecessor.
+    PredecessorUnknown,
+    /// Git cannot find out if the proposed tip has the successor or the predecessor.
+    ComparisonFailed,
+}
+
+/// Whether a proposed branch tip would land the recorded work of one successor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum SuccessorLanding {
+    /// The proposed history contains a recorded tip of the successor.
+    Proved,
+    /// No recorded tip is proved to be in the proposed history, and Git could not judge one of
+    /// them.
+    Unknown,
+}
+
+/// The reservations whose recorded work a proposed branch tip would land.
+///
+/// A snapshot without a proposed tip has no `successors`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProposedLanding {
+    /// Successors of cross-target edges. A successor that does not land has no entry.
+    pub(crate) successors:   HashMap<ReservationId, SuccessorLanding>,
+    /// Which predecessors the proposed history contains. `Reached` names the proposed tip.
+    pub(crate) predecessors: CrossTargetPredecessorEvidence,
+}
+
+impl ProposedLanding {
+    fn order(
+        &self,
+        predecessor: ReservationId,
+        successor: ReservationId,
+    ) -> Result<ProposedOrder, MissingReadinessFact> {
+        let Some(landing) = self.successors.get(&successor) else {
+            return Ok(ProposedOrder::Kept);
+        };
+        Ok(
+            match (landing, self.predecessors.for_predecessor(predecessor)?) {
+                // Git can remove a replaced tip. With an answer for the predecessor, the query did
+                // not fail, so an unknown tip of the successor is no reason to hold.
+                (_, CrossTargetPredecessorReachability::Reached(_))
+                | (SuccessorLanding::Unknown, CrossTargetPredecessorReachability::NotReached) => {
+                    ProposedOrder::Kept
+                },
+                (SuccessorLanding::Proved, CrossTargetPredecessorReachability::NotReached) => {
+                    ProposedOrder::PredecessorMissing
+                },
+                (SuccessorLanding::Proved, CrossTargetPredecessorReachability::ObjectUnknown) => {
+                    ProposedOrder::PredecessorUnknown
+                },
+                (SuccessorLanding::Unknown, CrossTargetPredecessorReachability::ObjectUnknown) => {
+                    ProposedOrder::ComparisonFailed
+                },
+            },
+        )
+    }
+}
+
 /// One complete repository observation used for every edge-readiness decision.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct RepositorySnapshot {
@@ -227,6 +328,7 @@ pub(crate) struct RepositorySnapshot {
     reservations:                 HashMap<ReservationId, RepositoryReservationSnapshot>,
     successor_incorporation:      HashMap<ReservationId, PredecessorSuccessorIncorporation>,
     cross_target_predecessors:    CrossTargetPredecessorEvidence,
+    proposed_landing:             ProposedLanding,
 }
 
 impl RepositorySnapshot {
@@ -269,7 +371,23 @@ impl RepositorySnapshot {
                 .collect(),
             successor_incorporation: successor_incorporation.into_iter().collect(),
             cross_target_predecessors,
+            proposed_landing: ProposedLanding::default(),
         }
+    }
+
+    /// Add what the proposed branch tip would land.
+    pub(crate) fn with_proposed_landing(mut self, proposed_landing: ProposedLanding) -> Self {
+        self.proposed_landing = proposed_landing;
+        self
+    }
+
+    /// Read what the proposed branch tip does to the edge between two reservations.
+    pub(super) fn proposed_order(
+        &self,
+        predecessor: ReservationId,
+        successor: ReservationId,
+    ) -> Result<ProposedOrder, MissingReadinessFact> {
+        self.proposed_landing.order(predecessor, successor)
     }
 
     pub(crate) fn reservation(
@@ -298,6 +416,24 @@ impl RepositorySnapshot {
             .unwrap_or(&self.repository_trunk)
     }
 
+    /// Whether one readable branch judges both reservations.
+    pub(crate) fn shares_judging_target(
+        &self,
+        predecessor: ReservationId,
+        successor: ReservationId,
+    ) -> bool {
+        matches!(
+            (
+                self.judging_target(predecessor),
+                self.judging_target(successor),
+            ),
+            (
+                EdgeJudgingTarget::Branch(before),
+                EdgeJudgingTarget::Branch(after)
+            ) if before == after
+        )
+    }
+
     /// Borrow the observation at which this reservation is judged.
     pub(crate) fn target_for(&self, reservation_id: ReservationId) -> &JudgedTargetTip {
         let integration_target = self.recorded_target(reservation_id);
@@ -321,7 +457,9 @@ impl RepositorySnapshot {
             Some(TargetObservation::Missing) => {
                 EdgeJudgingTarget::Branch(self.repository_trunk.clone())
             },
-            Some(TargetObservation::ObjectUnknown) | None => EdgeJudgingTarget::Unavailable,
+            Some(TargetObservation::ObjectUnknown) | None => {
+                EdgeJudgingTarget::Unreadable(integration_target.clone())
+            },
         }
     }
 
@@ -362,7 +500,17 @@ impl RepositorySnapshot {
     ) -> Result<SuccessorIncorporationEvidence, MissingReadinessFact> {
         let successor = self.reservation(successor)?;
         let WorktreeHead::Resolved(successor_head) = &successor.worktree_head else {
-            return Ok(SuccessorIncorporationEvidence::ObjectUnknown);
+            return Ok(match successor.worktree_liveness {
+                WorktreeLiveness::Orphaned => {
+                    SuccessorIncorporationEvidence::SuccessorWorktreeMissing
+                },
+                WorktreeLiveness::Unknown => {
+                    SuccessorIncorporationEvidence::SuccessorWorktreeUnverified
+                },
+                WorktreeLiveness::Live
+                | WorktreeLiveness::OrphanCandidate
+                | WorktreeLiveness::Unavailable => SuccessorIncorporationEvidence::SuccessorUnknown,
+            });
         };
         let predecessor_successor_incorporation = self
             .successor_incorporation
@@ -376,9 +524,11 @@ impl RepositorySnapshot {
                     predecessor,
                     successor: successor.reservation_id,
                 }),
-            PredecessorSuccessorIncorporation::PredecessorObjectUnknown
-            | PredecessorSuccessorIncorporation::QueryFailed => {
-                Ok(SuccessorIncorporationEvidence::ObjectUnknown)
+            PredecessorSuccessorIncorporation::PredecessorObjectUnknown => {
+                Ok(SuccessorIncorporationEvidence::PredecessorUnknown)
+            },
+            PredecessorSuccessorIncorporation::QueryFailed => {
+                Ok(SuccessorIncorporationEvidence::ComparisonFailed)
             },
         }
     }
@@ -546,7 +696,7 @@ mod tests {
                 (first_id, first.clone()),
                 (second_id, second.clone()),
                 (missing_id, missing),
-                (unknown_id, unknown),
+                (unknown_id, unknown.clone()),
             ]),
             Vec::new(),
             Vec::new(),
@@ -562,7 +712,7 @@ mod tests {
         );
         assert_eq!(
             snapshot.judging_target(unknown_id),
-            EdgeJudgingTarget::Unavailable
+            EdgeJudgingTarget::Unreadable(unknown)
         );
         assert_eq!(
             snapshot.judging_target(first_id),

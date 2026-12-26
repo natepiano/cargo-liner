@@ -3,8 +3,7 @@
 //! It reads one JSON request on stdin: `{"repository": <path>, "commits": [<full ids>], "facts":
 //! [<kinds>]}`. It writes one JSON line on stdout for each blob and fact kind, in blob id order:
 //! `{"blob": <id>, "fact": <kind>, "value": <value>}`, or `"unreadable": "not_utf8"` in place of
-//! the value. Each fact matches the Python reader in `scripts/style` that it ports.
-//! `RAYON_NUM_THREADS` sets the thread count; the default is one thread for each CPU.
+//! the value. `RAYON_NUM_THREADS` sets the thread count; the default is one thread for each CPU.
 
 mod applied_tickets;
 mod binding;
@@ -57,6 +56,7 @@ mod sqlite_read;
 mod stage_times;
 mod stage_times_constants;
 mod state_directory;
+mod support;
 #[cfg(test)]
 mod test_process;
 #[cfg(test)]

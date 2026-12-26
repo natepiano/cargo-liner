@@ -5,55 +5,57 @@ use std::fmt::Write as _;
 
 use super::recovery_command::ClaimRecoveryCommand;
 use crate::answer::DeferAnswerRequest;
+use crate::answer::OrderingReplacement;
 use crate::answer::PermissiveOverlapAnswer;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
+use crate::answer::RecordedOrdering;
+use crate::answer::RecordedOrderings;
+use crate::answer::SuggestedOrdering;
 use crate::coordination_identity;
 use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
-use crate::ledger::OrderingDirection;
 use crate::reservation::ReservationConflict;
 
 /// The overlap decision one holder receives in the retry command.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy)]
 enum ClaimAnswerFlag {
-    Before,
-    After,
+    Ordering(SuggestedOrdering),
     Defer,
     Override,
-    ChooseOrdering,
 }
 
 impl ClaimAnswerFlag {
     const fn argument(self) -> &'static str {
         match self {
-            Self::Before => "--before",
-            Self::After => "--after",
+            Self::Ordering(suggested_ordering) => suggested_ordering.argument(),
             Self::Defer => "--defer",
             Self::Override => "--override",
-            Self::ChooseOrdering => "--<before|after>",
         }
     }
 }
 
 /// An explicit answer whose named holders differ from the locked conflict set.
 pub(super) enum IncompleteClaimAnswer {
-    Permissive(PermissiveOverlapAuthorizationRequest),
+    Permissive {
+        request:            PermissiveOverlapAuthorizationRequest,
+        /// The orders between the claimant's worktree and the holders in the journal state that
+        /// refused the answer.
+        recorded_orderings: RecordedOrderings,
+    },
+    /// A deferral gives no direction, and one claim cannot mix `--defer` with an order.
     Defer(DeferAnswerRequest),
 }
 
 impl IncompleteClaimAnswer {
     fn flags(&self) -> Vec<(ReservationId, ClaimAnswerFlag)> {
         let mut flags = match self {
-            Self::Permissive(request) => match &request.answer {
+            Self::Permissive { request, .. } => match &request.answer {
                 PermissiveOverlapAnswer::Sequence { blockers, .. } => blockers
                     .iter()
                     .map(|holder| {
                         (
                             holder.blocker,
-                            match holder.direction {
-                                OrderingDirection::RequesterBeforeHolder => ClaimAnswerFlag::Before,
-                                OrderingDirection::HolderBeforeRequester => ClaimAnswerFlag::After,
-                            },
+                            ClaimAnswerFlag::Ordering(holder.direction.into()),
                         )
                     })
                     .collect(),
@@ -71,9 +73,49 @@ impl IncompleteClaimAnswer {
         flags
     }
 
+    /// The flag for a `holder` that the answer does not name.
+    ///
+    /// Only a recorded answer gives an order. The caller gave the order of the named holders for
+    /// those holders alone, so a holder without a recorded answer gets a choice. A
+    /// [`PermissiveOverlapAnswer::Override`] answer has no order, so that holder gets its
+    /// `--override`. A [`Self::Defer`] answer gives `--defer` also when an order is recorded,
+    /// because one claim cannot mix the two.
+    fn unnamed_flag(&self, holder: ReservationId) -> ClaimAnswerFlag {
+        let Self::Permissive {
+            request,
+            recorded_orderings,
+        } = self
+        else {
+            return ClaimAnswerFlag::Defer;
+        };
+        match (recorded_orderings.ordering(holder), &request.answer) {
+            (RecordedOrdering::Unanswered, PermissiveOverlapAnswer::Override { .. }) => {
+                ClaimAnswerFlag::Override
+            },
+            (recorded_ordering, _) => ClaimAnswerFlag::Ordering(recorded_ordering.into()),
+        }
+    }
+
+    /// Whether one of `flags` contradicts a recorded order, so that `--replace` has an edge to
+    /// retire.
+    fn contradicts_recorded_ordering(&self, flags: &[(ReservationId, ClaimAnswerFlag)]) -> bool {
+        let Self::Permissive {
+            recorded_orderings, ..
+        } = self
+        else {
+            return false;
+        };
+        flags.iter().any(|(holder, flag)| match flag {
+            ClaimAnswerFlag::Ordering(suggested_ordering) => recorded_orderings
+                .ordering(*holder)
+                .is_contradicted_by(*suggested_ordering),
+            ClaimAnswerFlag::Defer | ClaimAnswerFlag::Override => false,
+        })
+    }
+
     fn reason(&self) -> String {
         match self {
-            Self::Permissive(request) => request.reason.to_string(),
+            Self::Permissive { request, .. } => request.reason.to_string(),
             Self::Defer(request) => request.reason.to_string(),
         }
     }
@@ -147,10 +189,13 @@ impl IncompleteClaimAnswerRejection {
         }
         if matches!(
             &self.answer,
-            IncompleteClaimAnswer::Permissive(PermissiveOverlapAuthorizationRequest {
-                answer: PermissiveOverlapAnswer::Override { .. },
+            IncompleteClaimAnswer::Permissive {
+                request: PermissiveOverlapAuthorizationRequest {
+                    answer: PermissiveOverlapAnswer::Override { .. },
+                    ..
+                },
                 ..
-            })
+            }
         ) && self
             .conflicts
             .iter()
@@ -168,24 +213,31 @@ impl IncompleteClaimAnswerRejection {
 
     fn complete_command(&self, recovery: &ClaimRecoveryCommand) -> String {
         let mut command = recovery.leading_arguments();
-        let flags = self.answer.flags();
-        let missing_flag = match flags.first() {
-            Some((_, first)) if flags.iter().all(|(_, flag)| flag == first) => *first,
-            _ => ClaimAnswerFlag::ChooseOrdering,
-        };
-        for (id, flag) in &flags {
-            if !self.no_longer_conflicting.as_slice().contains(id) {
-                command.extend([flag.argument().to_owned(), id.to_string()]);
-            }
-        }
-        for id in self.unnamed.as_slice() {
-            command.extend([missing_flag.argument().to_owned(), id.to_string()]);
+        let holder_flags = self
+            .answer
+            .flags()
+            .into_iter()
+            .filter(|(id, _)| !self.no_longer_conflicting.as_slice().contains(id))
+            .chain(
+                self.unnamed
+                    .as_slice()
+                    .iter()
+                    .map(|id| (*id, self.answer.unnamed_flag(*id))),
+            )
+            .collect::<Vec<_>>();
+        for (id, flag) in &holder_flags {
+            command.extend([flag.argument().to_owned(), id.to_string()]);
         }
         command.push(format!(
             "--overlap-why={}",
             coordination_identity::shell_quote(&self.answer.reason())
         ));
-        recovery.finish_arguments(&mut command);
+        let replacement = if self.answer.contradicts_recorded_ordering(&holder_flags) {
+            recovery.replacement
+        } else {
+            OrderingReplacement::Keep
+        };
+        recovery.finish_arguments(&mut command, replacement);
         command.join(" ")
     }
 }

@@ -1,0 +1,21 @@
+[
+  {
+    "exit_code": 0,
+    "name": "checkpoint-owned-edits",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "97cd3b0f1a6db8b70e1ad0528f76b93092be273d",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "97cd3b0f1a6db8b70e1ad0528f76b93092be273d",
+        "unit_tip": "97cd3b0f1a6db8b70e1ad0528f76b93092be273d"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  }
+]

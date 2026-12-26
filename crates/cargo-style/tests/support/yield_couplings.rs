@@ -4,9 +4,9 @@ use std::fs;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
-use rusqlite::Connection;
 use serde_json::json;
 
+use super::fixture_ledger;
 use super::git_command;
 use super::process;
 use super::process::TestResult;
@@ -79,8 +79,8 @@ fn check(
     )?;
     let commit = git_command::git_input(repo, &["rev-parse", "HEAD"], b"")?;
     let database = repo.join("ledger.sqlite");
-    let db = Connection::open(&database)?;
-    db.execute_batch(
+    let db = fixture_ledger(
+        &database,
         "CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY,path TEXT,kind TEXT,after TEXT)",
     )?;
     for (id, (path, kind, after)) in [("kept", kept), ("freed", freed)] {

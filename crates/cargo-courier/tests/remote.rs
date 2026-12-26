@@ -4,9 +4,17 @@
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/recorders.rs"]
+mod recorders;
 #[path = "support/request.rs"]
 mod request;
+#[path = "support/request_replies.rs"]
+mod request_replies;
 mod support;
+#[path = "support/temporary_machine.rs"]
+mod temporary_machine;
+#[path = "support/tree.rs"]
+mod tree;
 #[path = "support/two_machines.rs"]
 mod two_machines;
 
@@ -155,6 +163,22 @@ fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()
     ] {
         request.assert_reply(&machines.there, "refused")?;
     }
+    assert!(!machines.there.state().exists());
+    Ok(())
+}
+
+#[test]
+fn a_conversation_with_no_uuid_is_refused() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    let reply = Request::new("text")
+        .with("/message/to", json!("session:undefined"))
+        .with("/message/address_type", json!("session"))
+        .send(&machines.there)?;
+    assert_eq!(reply["result"], "refused", "{reply}");
+    assert_eq!(
+        reply["detail"],
+        "no conversation has the ID session:undefined; the ID must be a lower-case UUID"
+    );
     assert!(!machines.there.state().exists());
     Ok(())
 }
@@ -421,12 +445,25 @@ fn a_damaged_mailbox_proves_nothing_about_a_message() -> io::Result<()> {
 #[test]
 fn status_refuses_an_address_that_has_no_mailbox() -> io::Result<()> {
     let id = Uuid::now_v7().to_string();
-    for (address, form) in [("User", "user"), ("worker:a", "worker:")] {
+    for (address, reason) in [
+        (
+            "User",
+            "cargo-courier does not deliver to `user`; use send.py",
+        ),
+        (
+            "worker:a",
+            "cargo-courier does not deliver to `worker:`; use send.py",
+        ),
+        (
+            "codex:undefined",
+            "no conversation has the ID codex:undefined; the ID must be a lower-case UUID",
+        ),
+    ] {
         let output = courier(&["status", "--id", &id, "--to", address], b"")?;
         assert_eq!(output.status.code(), Some(2), "{address}: {output:?}");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            format!("REFUSED: cargo-courier does not deliver to `{form}`; use send.py\n")
+            format!("REFUSED: {reason}\n")
         );
     }
     Ok(())

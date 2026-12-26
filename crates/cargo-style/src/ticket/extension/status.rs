@@ -12,7 +12,7 @@ use serde_json::json;
 
 use super::schema::has_table;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +65,6 @@ enum SharedRead {
     UnitOpen(String),
     Assigned(String),
     Files(String),
-    LastIssued(String),
     Proposals,
     Origin(String),
     Issues(String),
@@ -119,13 +118,6 @@ pub(super) fn read(db: &Connection, request: &str) -> Result<Value, WriteError> 
                 [unit],
             )?;
             Ok(json!(files))
-        },
-        SharedRead::LastIssued(unit) => {
-            let kind = db.query_row("SELECT kind FROM tickets WHERE unit=?1 AND branch!='' AND id NOT IN (
-                SELECT p.predecessor FROM ticket_predecessors p JOIN tickets s ON s.id=p.ticket
-                WHERE s.unit=?1 AND s.branch!='') ORDER BY updated_at DESC, CAST(id AS INTEGER) DESC LIMIT 1",
-                [unit], |row| row.get::<_,String>(0)).optional()?;
-            Ok(json!(kind))
         },
         SharedRead::Origin(id) => origin(db, &id),
         SharedRead::Issues(id) => Ok(json!(issues(db, &id)?)),

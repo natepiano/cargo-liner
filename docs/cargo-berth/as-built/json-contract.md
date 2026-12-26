@@ -399,7 +399,11 @@ The sections mean:
   `predecessor_object_unknown`, or `successor_must_incorporate_predecessor`.
   The actions respectively tell the user to wait for a checkpoint, wait for the
   checkpoint to reach the edge's ordering branch, record rewritten evidence with the supplied
-  `resolve_flag`, restore the missing Git object, or incorporate the predecessor.
+  `resolve_flag`, make a failed check possible, or incorporate the predecessor.
+  `predecessor_object_unknown` covers each failed check. Its `instruction` names
+  the failed one: the predecessor object, the `HEAD` of the successor's worktree,
+  a successor worktree that is missing or that Berth cannot verify, a comparison
+  that Git did not complete, or the branch that Git cannot read (List 6282).
   Edge readiness keeps the wire reason `predecessor_not_on_trunk` with
   `evidence = not_integrated | trunk_rewritten | object_unknown`. It means the
   predecessor has not reached the edge's ordering target: the shared branch
@@ -538,7 +542,9 @@ branch of a merged reservation:
 
 A `check` or `claim` that an overlap blocks adds one line for each blocking
 reservation whose merge is only in the local target branch, and for each one
-whose upstream has no local copy.
+whose upstream has no local copy. It adds no line for a reservation when a
+requested file that the reservation blocks has an uncommitted or untracked change
+in the holder's worktree, or when the holder has no commit after its claim.
 
 These lines come before the automatic release lines. The `presentation` adds one
 block for each, with the summary
@@ -609,7 +615,8 @@ blocks, those alerts and also alerts no live worktree holds (every holder is `un
 by the reservation that entered the paths (`AlertRouting::delivery`): the worktree that
 holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
 that worktree is live, and when no live worktree holds it each opening session gets a notice without
-`STOP`. After its notice blocks it states an
+`STOP`. The notice says that the worktree that holds the reservation is locked when that is its
+state, and otherwise that no live worktree holds the reservation. After its notice blocks it states an
 overview of the integration-order sections. A `board --json` response read by hand
 states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
@@ -717,11 +724,14 @@ When a new claim records only answers, its message says that this worktree may
 edit those paths. The message gives the command form that acquires a reservation.
 
 ```text
-cargo-berth claim --head <phase start> --after <holder-id> --overlap-why "<reason>" --path <file> ... --json
+cargo-berth claim --head <phase start> --before-or-after <holder-id> --overlap-why "<reason>" --path <file> ... --json
 ```
 
-The message fills in one `--after` argument for each holder ID.
-Use `--before` for each holder this work must precede.
+The message fills in one order argument for each holder ID.
+The argument is `--before` or `--after` when this work already has that order with the holder.
+In each other case the message prints `--before-or-after`. This includes a holder with recorded orders in both directions.
+`--before-or-after` is a place for a choice, and `cargo-berth` refuses it as an unknown flag.
+Replace it with `--before` if this work must precede the holder, or `--after` if it must follow.
 Supply the phase-start commit, the overlap reason, and the paths.
 
 ## Initialization enrollment report
@@ -764,10 +774,12 @@ tagged by `status`:
   "bytes" } }`. `operation` is the `op` value of the records. The operation with the
   most bytes is first, and the sums of the entries are `removed` and `remaining`.
 
-An automatic compaction has no response. It stores its counts in
-`journal-operations.json` in the ledger directory
-([operations.md](operations.md)). If another file replaced the journal that it
-read, it stores no counts.
+An automatic compaction has no response. It stores its counts, and the kept
+records and bytes of each cause, in `journal-operations.json` in the ledger
+directory ([operations.md](operations.md)). Each entry of
+`kept_history.largest_roots` in that file is `{ "cause", "reservation_id",
+"direct": { "records", "bytes" }, "chained": { "records", "bytes" } }`. If another
+file replaced the journal that it read, it stores no counts.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
@@ -785,9 +797,8 @@ While the first read of the earlier claims after an update is not complete, thes
 commands return `status = "contention"` and `exit_code = 6` in place of
 `session_worktree_mismatch`, with no rejection object. Repeat the command.
 If an error stops this read, `message` and `presentation` name the file and the
-error. Repair that cause first, then repeat the command. The error can be a lock
-file that does not open, a journal that cannot be read, or a session index that
-cannot be saved. No other field carries the cause.
+error. Repair that cause first, then repeat the command. For example, the lock
+file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
 The rejection object is one of these tagged alternatives:
@@ -1086,6 +1097,8 @@ Exactly one such claim lets drift use that reservation without changing the sess
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
 The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
+When Berth cannot read or compare the changed files, the line is `Berth could not check the changed files in <folder>. They can be files that no active claim covers.`
+When no file is dirty and Berth cannot find where the commits of `HEAD` are recorded, the line is `Berth could not check the commits in <folder>. They can be work that no checkpoint records.`
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
 When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
 A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.
@@ -1234,8 +1247,14 @@ A completed `release` response carries `payload.kind = "release"`.
 - `target_unread`: the target must confirm the merge, but no read of its
   upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
   `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
-- `evidence_revalidated`: the evidence changed without settling and no
-  pending paths are known. It carries `evidence` and `marker`.
+- `evidence_revalidated`: the evidence changed without settling, and the
+  merge extent names no pending path. It carries `evidence` and `marker`. When
+  the reservation is open and `evidence` is `not_integrated`, it also carries
+  `pending_paths`: the files of the reservation, reserved or accepted, that the
+  target does not have or can lack. An accepted file is a file of the checkpoint
+  that the reservation did not hold at that time. The payload omits `pending_paths` for each other
+  `evidence`, and when Git cannot compare the files. The `message` gives the
+  reason and the same files.
 - `already_settled`: the reservation already carried its disposition. It
   carries `disposition` and `evidence`. `evidence` is absent when Git cannot
   verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
@@ -1567,7 +1586,14 @@ These operation fields use the following tagged values:
   `phase_start_head`. An absent
   `phase_start_head` keeps the reservation's existing baseline; a present one
   replaces it when reconciliation re-anchors a rewritten phase. The optional
-  `accepted_files` names new files, as in a `checkpoint` record.
+  `accepted_files` names new files, as in a `checkpoint` record. A rewrite
+  record names each file of the rewritten commits that the reservation does not
+  hold and that is not from the target. This includes a later commit that a rebase
+  put below the released commit. A commit that only other open reservations of the
+  worktree protect is not included. If an included later commit has a file
+  for this list, `phase_start_head` is the first parent of the oldest one. A root
+  commit has no parent, so it does not move the start. A commit from before the old
+  phase start is not included.
   A resnapshot can update only an active claim snapshot or an outstanding
   protected tip and baseline. A resnapshot of a released reservation makes the journal
   unreadable.

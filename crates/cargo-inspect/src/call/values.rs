@@ -52,6 +52,36 @@ impl TryFrom<&str> for ListItem {
     }
 }
 
+/// The number of a run that waits in the queue, as the start message of the run shows it.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct WaitingRunNumber(String);
+
+impl TryFrom<&str> for WaitingRunNumber {
+    type Error = ValueError;
+
+    /// Read `<date>T<time>-<pid>-<hex>`. A worker's number has `@<staff ID>` after it.
+    fn try_from(word: &str) -> Result<Self, ValueError> {
+        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let number = word.split_once('@').map_or(word, |(number, _)| number);
+        match number.split('-').collect::<Vec<_>>().as_slice() {
+            [start, pid, suffix]
+                if !word.contains('\n')
+                    && start.split_once('T').is_some_and(|(date, time)| {
+                        date.len() == 8 && time.len() == 6 && digits(date) && digits(time)
+                    })
+                    && digits(pid)
+                    && suffix.len() == 4
+                    && suffix
+                        .bytes()
+                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+            {
+                Ok(Self(number.into()))
+            },
+            _ => Err(ValueError::RunNumber(word.into())),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TreeWord(String);
 

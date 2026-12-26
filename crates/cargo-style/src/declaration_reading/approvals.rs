@@ -17,7 +17,6 @@ use serde::Serialize;
 use serde::de::MapAccess;
 use serde::de::Visitor;
 
-use super::refill;
 use crate::outside_reads;
 use crate::tip_view;
 
@@ -134,7 +133,6 @@ impl ApprovalSnapshot {
         let Some(&answer) = self.decisions.get(&path) else {
             return Err(Unobserved(path));
         };
-        refill::approval(&path, answer == Answer::Approved);
         read.answers.insert(path, answer);
         Ok(answer == Answer::Approved)
     }

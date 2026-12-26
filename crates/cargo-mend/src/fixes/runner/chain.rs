@@ -282,7 +282,7 @@ impl MendRunner<'_> {
         let mut applied = rewritten.applied;
         let mut extension = ChainExtension::OriginalPass;
         loop {
-            let sources = ParsedSources::from(&files);
+            let sources = planned.sources.with_proposed_text(&files);
             let generated = chains.next_report(&planned.report, &sources)?;
             let report = self.chain_validation.planning_report(&generated);
             if report.findings.is_empty() {

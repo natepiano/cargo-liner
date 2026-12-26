@@ -9,13 +9,13 @@ use workspace::FilePattern;
 use workspace::Manifest;
 
 use super::WriteError;
-use crate::paths::under;
+use crate::paths;
 
 const CONFIG: [&str; 3] = [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
 
 pub(crate) fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
     dirs.iter()
-        .find(|d| under(path, d))
+        .find(|d| paths::under(path, d))
         .map_or(".", String::as_str)
 }
 
@@ -79,10 +79,6 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
             paths.sort();
             Ok(json!(paths))
         },
-        "decide-rule-tree-ignored" => {
-            let (path, patterns): (String, Vec<String>) = serde_json::from_str(request)?;
-            Ok(json!(Ignore::new(patterns)?.matches(&path)))
-        },
         "decide-rule-tree-members" => {
             let (paths, tables): (Vec<String>, HashMap<String, Value>) =
                 serde_json::from_str(request)?;
@@ -100,9 +96,9 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-pub(crate) struct Ignore(Vec<(String, FilePattern)>);
+struct Ignore(Vec<(String, FilePattern)>);
 impl Ignore {
-    pub(crate) fn new(patterns: Vec<String>) -> Result<Self, WriteError> {
+    fn new(patterns: Vec<String>) -> Result<Self, WriteError> {
         let mut rules = Vec::new();
         for pattern in patterns {
             let compile =
@@ -115,13 +111,13 @@ impl Ignore {
         }
         Ok(Self(rules))
     }
-    pub(crate) fn matches(&self, path: &str) -> bool {
+    fn matches(&self, path: &str) -> bool {
         path.rsplit_once('/')
             .is_some_and(|(dir, _)| dir.split('/').any(|part| part == "vendor"))
             || self
                 .0
                 .iter()
-                .any(|(dir, pattern)| under(path, dir) || pattern.matches(path))
+                .any(|(dir, pattern)| paths::under(path, dir) || pattern.matches(path))
     }
 }
 

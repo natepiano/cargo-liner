@@ -151,11 +151,7 @@ fn function_docs(scan: &BindingScan, declaration: usize) -> Option<Range<usize>>
         .into_iter()
         .find_map(|(start, owner)| (owner == function).then_some(start))
         .unwrap_or(function);
-    let openings: BTreeMap<_, _> = scan
-        .ends
-        .iter()
-        .map(|(&open, &close)| (close, open))
-        .collect();
+    let openers = scan.openers();
     while let Some(previous) = prefix.checked_sub(1) {
         if matches!(
             scan.word(previous),
@@ -163,7 +159,7 @@ fn function_docs(scan: &BindingScan, declaration: usize) -> Option<Range<usize>>
         ) {
             prefix = previous;
         } else if scan.word(previous) == ")"
-            && let Some(&open) = openings.get(&previous)
+            && let Some(&open) = openers.get(&previous)
             && open > 0
             && scan.word(open - 1) == "pub"
         {

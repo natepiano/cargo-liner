@@ -1,0 +1,3023 @@
+{
+  "cases": [
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000039",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_nested_trait_crate",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/nested_trait_crate/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/nested_trait_crate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_nested_trait_crate",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "nested_trait_crate"
+    },
+    {
+      "answer": {
+        "id": "ffffffffffffffff",
+        "status": "unknown_finding"
+      },
+      "name": "unknown finding"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000038",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_duplicate_trait_child",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 10,
+            "path": "crates/duplicate_trait_child/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/duplicate_trait_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_trait_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "duplicate_trait_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000037",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "source site deleted"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/missing_trait_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_trait_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "missing_trait_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000036",
+        "line": 8,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_duplicate_trait_home",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 5,
+            "path": "crates/duplicate_trait_home/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/duplicate_trait_home/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_trait_home",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "duplicate_trait_home"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000035",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_missing_trait_home",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/missing_trait_home/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/missing_trait_home/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_trait_home",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "missing_trait_home"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000034",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_renamed_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 5,
+          "path": "crates/renamed_trait/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "trait",
+                "name": "NewContract",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/renamed_trait/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/renamed_trait/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_renamed_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "renamed_trait"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000033",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_duplicate_child",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "NewOwner"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 10,
+            "path": "crates/duplicate_child/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/duplicate_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_duplicate_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "duplicate_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000032",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "source site deleted"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/missing_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_missing_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "missing_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000031",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "fresh",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewOwner"
+            }
+          },
+          "line": 5,
+          "path": "crates/renamed_child/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "fresh",
+                "owner": {
+                  "kind": "impl_or_trait_item",
+                  "name": "NewOwner"
+                }
+              },
+              "line": 5,
+              "path": "crates/renamed_child/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/renamed_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_renamed_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "renamed_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000030",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_kept_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "NewOwner"
+            }
+          },
+          "line": 5,
+          "path": "crates/kept_child/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "NewOwner",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/kept_child/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/kept_child/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_kept_child",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "OldOwner"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "kept_child"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002f",
+        "line": 3,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_changed_closure",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 3,
+            "path": "crates/changed_closure/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/changed_closure/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_changed_closure",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "changed_closure"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002e",
+        "line": 3,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_stable_closure",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/stable_closure/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_stable_closure",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 3,
+              "path": "crates/stable_closure/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/stable_closure/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_stable_closure",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "stable_closure"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002d",
+        "line": 3,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_changed_block",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 3,
+            "path": "crates/changed_block/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/changed_block/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_changed_block",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "changed_block"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002c",
+        "line": 3,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_stable_block",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/stable_block/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_stable_block",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 3,
+              "path": "crates/stable_block/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/stable_block/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_stable_block",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "stable_block"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002b",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_retained_parameter",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/retained_parameter/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_retained_parameter",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/retained_parameter/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/retained_parameter/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_retained_parameter",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "retained_parameter"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000002a",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "struct",
+              "name": "new_field_position",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 3,
+            "path": "crates/field_position/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/field_position/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "old_field_position",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "field_position"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000029",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "new_field_python_whitespace",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/field_python_whitespace/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "new_field_python_whitespace",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/field_python_whitespace/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/field_python_whitespace/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "old_field_python_whitespace",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "field_python_whitespace"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000028",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "new_retained_field",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 2,
+          "path": "crates/retained_field/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "struct",
+                "name": "new_retained_field",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 2,
+              "path": "crates/retained_field/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/retained_field/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "struct",
+            "name": "old_retained_field",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "retained_field"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000027",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_repeated_statement",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 3,
+            "path": "crates/repeated_statement/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/repeated_statement/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_repeated_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "repeated_statement"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000026",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_unique_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/unique_statement/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_unique_statement",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 3,
+              "path": "crates/unique_statement/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/unique_statement/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unique_statement",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "unique_statement"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000025",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs",
+                  "declaration not gained",
+                  "body check failed"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_combined_checks",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 3,
+                "old_nonblank_count": 1,
+                "path": "crates/combined_checks/src/b.rs",
+                "unchanged": 0
+              },
+              {
+                "checks": [
+                  "owner differs",
+                  "body check failed"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "changed",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/combined_checks/src/c.rs",
+                "unchanged": 0
+              },
+              {
+                "checks": [
+                  "body unreadable or empty"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "empty",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/combined_checks/src/z.rs",
+                "unchanged": 0
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/combined_checks/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs",
+            "declaration not gained",
+            "body check failed",
+            "body unreadable or empty"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/combined_checks/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_combined_checks",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "combined_checks"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000024",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "trait identity uncertain"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_unresolved_trait",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 7,
+                "old_nonblank_count": 1,
+                "path": "crates/unresolved_trait/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 5,
+            "path": "crates/unresolved_trait/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "trait identity uncertain"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/unresolved_trait/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unresolved_trait",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "unresolved_trait"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000023",
+        "line": 4,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_ambiguous_argument",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 4,
+                "old_nonblank_count": 1,
+                "path": "crates/ambiguous_argument/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_ambiguous_argument",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 4,
+            "path": "crates/ambiguous_argument/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/ambiguous_argument/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_ambiguous_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "ambiguous_argument"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000022",
+        "line": 4,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_raw_cfg_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 4,
+          "path": "crates/raw_cfg_argument/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_raw_cfg_argument",
+                "owner": {
+                  "kind": "impl_or_trait_item",
+                  "name": "Holder"
+                }
+              },
+              "line": 4,
+              "path": "crates/raw_cfg_argument/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/raw_cfg_argument/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_raw_cfg_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "raw_cfg_argument"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000021",
+        "line": 4,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_conditional_argument",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 4,
+                "old_nonblank_count": 1,
+                "path": "crates/conditional_argument/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_conditional_argument",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 4,
+            "path": "crates/conditional_argument/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/conditional_argument/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_conditional_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "conditional_argument"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000020",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_new_root_extern",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/new_root_extern/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_new_root_extern",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/new_root_extern/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/new_root_extern/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_new_root_extern",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "new_root_extern"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001f",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_old_root_extern",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/old_root_extern/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_old_root_extern",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/old_root_extern/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/old_root_extern/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_old_root_extern",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "old_root_extern"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001e",
+        "line": 5,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_resolved_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "line": 4,
+          "path": "crates/resolved_argument/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_resolved_argument",
+                "owner": {
+                  "kind": "impl_or_trait_item",
+                  "name": "Holder"
+                }
+              },
+              "line": 4,
+              "path": "crates/resolved_argument/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/resolved_argument/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_resolved_argument",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "resolved_argument"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001d",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_owner_arguments",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/owner_arguments/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_owner_arguments",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/owner_arguments/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/owner_arguments/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_owner_arguments",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "owner_arguments"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001c",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "owner differs"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_owner_path",
+                  "owner": {
+                    "kind": "impl_or_trait_item",
+                    "name": "Holder"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/owner_path/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_owner_path",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/owner_path/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "owner differs"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/owner_path/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_owner_path",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "owner_path"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001b",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_repeated_lines",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 3,
+          "path": "crates/repeated_lines/src/b.rs",
+          "proof": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_repeated_lines",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "gained_file_proof",
+            "path": "crates/repeated_lines/src/b.rs"
+          },
+          "status": "proven"
+        },
+        "path": "crates/repeated_lines/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_repeated_lines",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "repeated_lines"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000001a",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_map_to_other_item",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/map_to_other_item/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "const",
+              "name": "PEER",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/map_to_other_item/src/a.rs"
+          },
+          "reasons": [
+            "mapped site not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/map_to_other_item/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_map_to_other_item",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "map_to_other_item"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000019",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_shared_boundary",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/shared_boundary/src/a.rs",
+                "unchanged": 1
+              },
+              {
+                "checks": [
+                  "body unreadable or empty"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "peer",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/shared_boundary/src/a.rs",
+                "unchanged": 0
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "several declarations own mapped site"
+          },
+          "reasons": [
+            "mapped site not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/shared_boundary/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_shared_boundary",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "shared_boundary"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000018",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_out_of_range",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/out_of_range/src/a[0].rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "mapped site outside destination"
+          },
+          "reasons": [
+            "mapped site not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/out_of_range/src/a[0].rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_out_of_range",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "out_of_range"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000017",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_no_hunks",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/no_hunks/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "source mapping unreadable"
+          },
+          "reasons": [
+            "mapped site not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/no_hunks/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_no_hunks",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "no_hunks"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000016",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "unmapped_site",
+            "reason": "source site deleted"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/deleted_source/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_deleted_source",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "deleted_source"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000015",
+        "line": 3,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_shorter_hunk",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/shorter_hunk/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_shorter_hunk",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/shorter_hunk/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/shorter_hunk/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_shorter_hunk",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "shorter_hunk"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000014",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "status": "not_applicable"
+        },
+        "path": "crates/open_build/src/a.rs",
+        "same_declaration": {
+          "reason": "open ticket build-assigned builds it",
+          "status": "open_build",
+          "ticket": "build-assigned"
+        },
+        "status": "anchored"
+      },
+      "name": "open_build"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000013",
+        "line": 1,
+        "original_site": {
+          "anchor": {
+            "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+            "line": 1,
+            "path": "crates/in_place/src/a.rs"
+          },
+          "site": {
+            "line": 2,
+            "path": "crates/in_place/src/a.rs"
+          },
+          "status": "unchanged"
+        },
+        "outside_rename": {
+          "status": "not_applicable"
+        },
+        "path": "crates/in_place/src/a.rs",
+        "same_declaration": {
+          "basis": "matching_item",
+          "status": "in_place"
+        },
+        "status": "anchored"
+      },
+      "name": "in_place"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000012",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_cross_crate_conflict",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/cross_crate_conflict/src/a.rs"
+          },
+          "reasons": [
+            "mapped site not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/cross_crate_conflict/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_cross_crate_conflict",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "path": "crates/other/src/cross_crate_conflict.rs",
+          "reason": "declared in another crate: crates/other/src/cross_crate_conflict.rs",
+          "status": "another_crate"
+        },
+        "status": "anchored"
+      },
+      "name": "cross_crate_conflict"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000011",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_same_name_conflict",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/same_name_conflict/src/a.rs"
+          },
+          "reasons": [
+            "old name still declared in crate"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/same_name_conflict/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_same_name_conflict",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "paths": [
+            "crates/same_name_conflict/src/b.rs",
+            "crates/same_name_conflict/src/c.rs"
+          ],
+          "reason": "declared in crates/same_name_conflict/src/b.rs, crates/same_name_conflict/src/c.rs",
+          "status": "several_destinations"
+        },
+        "status": "anchored"
+      },
+      "name": "same_name_conflict"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000010",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_several_items",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 4,
+                "old_nonblank_count": 1,
+                "path": "crates/several_items/src/b.rs",
+                "unchanged": 1
+              },
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "zebra",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/several_items/src/b.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/several_items/src/a.rs"
+          },
+          "reasons": [
+            "ambiguous destination items"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/several_items/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_several_items",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "several_items"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000f",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_several_paths",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/several_paths/src/b.rs",
+                "unchanged": 1
+              },
+              {
+                "checks": [],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_several_paths",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/several_paths/src/z.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/several_paths/src/a.rs"
+          },
+          "reasons": [
+            "several passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/several_paths/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_several_paths",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "several_paths"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000e",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "declaration not gained"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_prior_target",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 2,
+                "old_nonblank_count": 1,
+                "path": "crates/prior_target/src/b.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/prior_target/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "declaration not gained"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/prior_target/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_prior_target",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "prior_target"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000d",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/no_candidate/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/no_candidate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_no_candidate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "no_candidate"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000c",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/unchanged_path/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/unchanged_path/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unchanged_path",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "unchanged_path"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000b",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/other_crate/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/other_crate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_other_crate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "other_crate"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "000000000000000a",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "kind": "mapped_no_declaration",
+            "line": 1,
+            "path": "crates/ignored_path/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/ignored_path/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_ignored_path",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "ignored_path"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000009",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_old_elsewhere",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/old_elsewhere/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_old_elsewhere",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/old_elsewhere/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/old_elsewhere/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_old_elsewhere",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "old_elsewhere"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000008",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_old_in_crate",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/old_in_crate/src/a.rs"
+          },
+          "reasons": [
+            "old name still declared in crate"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/old_in_crate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_old_in_crate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "old_in_crate"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000007",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "body unreadable or empty"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_unreadable_body",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/unreadable_body/src/a.rs",
+                "unchanged": 0
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_unreadable_body",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/unreadable_body/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "body unreadable or empty"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/unreadable_body/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_unreadable_body",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "unreadable_body"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000006",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "body unreadable or empty"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_empty_body",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 1,
+                "path": "crates/empty_body/src/a.rs",
+                "unchanged": 0
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_empty_body",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/empty_body/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "body unreadable or empty"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/empty_body/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_empty_body",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "empty_body"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000005",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "items": [
+              {
+                "checks": [
+                  "body check failed"
+                ],
+                "declaration": {
+                  "keyword": "fn",
+                  "name": "new_below_half",
+                  "owner": {
+                    "kind": "module_item"
+                  }
+                },
+                "line": 1,
+                "old_nonblank_count": 4,
+                "path": "crates/below_half/src/a.rs",
+                "unchanged": 1
+              }
+            ],
+            "kind": "examined_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_below_half",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 1,
+            "path": "crates/below_half/src/a.rs"
+          },
+          "reasons": [
+            "zero passing files",
+            "body check failed"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/below_half/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_below_half",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "below_half"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000004",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_exact_half",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/exact_half/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_exact_half",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/exact_half/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/exact_half/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_exact_half",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "exact_half"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000003",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_gained",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/gained/src/b.rs",
+          "proof": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_gained",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "gained_file_proof",
+            "path": "crates/gained/src/b.rs"
+          },
+          "status": "proven"
+        },
+        "path": "crates/gained/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_gained",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "gained"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000002",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_recursive",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/recursive/src/a.rs",
+          "proof": {
+            "kind": "mapped_site_proof",
+            "site": {
+              "declaration": {
+                "keyword": "fn",
+                "name": "new_recursive",
+                "owner": {
+                  "kind": "module_item"
+                }
+              },
+              "line": 1,
+              "path": "crates/recursive/src/a.rs"
+            }
+          },
+          "status": "proven"
+        },
+        "path": "crates/recursive/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_recursive",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "recursive"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000001",
+        "line": 1,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "new_missing_candidate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "line": 1,
+          "path": "crates/missing_candidate/src/b.rs",
+          "proof": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "new_missing_candidate",
+              "owner": {
+                "kind": "module_item"
+              }
+            },
+            "kind": "gained_file_proof",
+            "path": "crates/missing_candidate/src/b.rs"
+          },
+          "status": "proven"
+        },
+        "path": "crates/missing_candidate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "old_missing_candidate",
+            "owner": {
+              "kind": "module_item"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "missing_candidate"
+    },
+    {
+      "answer": {
+        "commit": "bd9b48a93915ac2a540bdd31fefd7410273bd570",
+        "id": "0000000000000039",
+        "line": 2,
+        "original_site": {
+          "reason": "unchanged source site not proved",
+          "status": "needs_judgment"
+        },
+        "outside_rename": {
+          "candidates": {
+            "kind": "no_candidates"
+          },
+          "mapped": {
+            "declaration": {
+              "keyword": "fn",
+              "name": "kept_nested_trait_crate",
+              "owner": {
+                "kind": "impl_or_trait_item",
+                "name": "Holder"
+              }
+            },
+            "kind": "mapped_declaration",
+            "line": 2,
+            "path": "crates/nested_trait_crate/src/a.rs"
+          },
+          "reasons": [
+            "child binding or scope not proved"
+          ],
+          "status": "not_proven"
+        },
+        "path": "crates/nested_trait_crate/src/a.rs",
+        "same_declaration": {
+          "declaration": {
+            "keyword": "fn",
+            "name": "kept_nested_trait_crate",
+            "owner": {
+              "kind": "impl_or_trait_item",
+              "name": "Holder"
+            }
+          },
+          "status": "no_destination"
+        },
+        "status": "anchored"
+      },
+      "name": "nested_trait_crate"
+    }
+  ],
+  "missing_source": {
+    "blob": "a8c9a2f8c4f5b53b4553229a306054c410ae1c33",
+    "id": "0000000000000001",
+    "path": "crates/missing_candidate/src/b.rs",
+    "read": "bd9b48a93915ac2a540bdd31fefd7410273bd570"
+  },
+  "synced_tip": "ae6f9926564095a5a1bb62edd02d2f36fa632970"
+}

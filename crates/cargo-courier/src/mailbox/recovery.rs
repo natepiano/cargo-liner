@@ -9,21 +9,32 @@ use super::claim::ClaimContent;
 use super::claim::NextAttempt;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
+use super::damaged;
+use super::damaged::ItemPlace;
 use super::index::EntryState;
 use super::index::Index;
+use super::log;
+use super::log::LogCommand;
+use super::log::LogEvent;
+use super::log::LogOutcome;
+use super::log::LogSubject;
+use super::log::LossCause;
 use super::pending;
+use super::receipts;
 use super::repeat;
 use super::schedule;
-use super::schedule::NoticeCondition;
+use super::schedule::DeliveryCondition;
 use super::schedule::Schedule;
 use super::schedule::Usage;
 use super::settlement::Books;
 use super::settlement::PublishedFile;
 use super::settlement::Terms;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::cli;
 use crate::constants::PROGRAM;
 use crate::identity::DeliveryId;
+use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::process::Liveness;
 
@@ -78,11 +89,12 @@ pub(crate) fn recover(
         });
     }
     let index_is_newer = index.version > schedule.index_version;
-    let before = schedule.deadlines.clone();
+    let before = schedule.clone();
     let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
     if index_is_newer {
-        books.adopt_index(budget)?;
+        books.adopt_index(budget.deadline)?;
     }
+    books.schedule.forget_removed_items(&mailbox.folder)?;
     let mut repairs = Repairs { done: 0, limit };
     let mut step = books.repair_reservations(&mut repairs, budget)?;
     if step == RecoveryStep::Clean {
@@ -90,10 +102,11 @@ pub(crate) fn recover(
     }
     if repairs.done > 0 || index_is_newer {
         books.recount(budget)?;
+        books.set_claim_deadlines(budget.deadline)?;
         books.commit(budget)?;
     } else {
-        books.set_claim_deadlines(budget)?;
-        if books.schedule.deadlines != before {
+        books.set_claim_deadlines(budget.deadline)?;
+        if books.schedule != before {
             books.commit_schedule(budget)?;
         }
     }
@@ -103,7 +116,7 @@ pub(crate) fn recover(
 impl Books<'_> {
     /// Takes the index of a change that stopped before its schedule. The index is complete, because
     /// a reader never sees a part of a file.
-    fn adopt_index(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+    fn adopt_index(&mut self, deadline: Deadline) -> Result<(), MailboxError> {
         for entry in &self.index.entries {
             self.schedule.take_reservation(entry.id);
         }
@@ -124,16 +137,16 @@ impl Books<'_> {
         }
         self.schedule
             .restore_delivery(&self.index, self.terms.quiet);
-        self.adopt_receipts(budget)
+        self.adopt_receipts(deadline)
     }
 
     /// A delivery that removed its entries had its receipts. When the stop was before the schedule,
     /// their count and their deadline are absent.
-    fn adopt_receipts(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+    fn adopt_receipts(&mut self, deadline: Deadline) -> Result<(), MailboxError> {
         let mut receipts = 0_u64;
         for delivery in claim::list(&self.mailbox.folder)? {
             if let ClaimContent::Readable(claim) =
-                StoredClaim::read_content(self.mailbox, delivery, budget)?
+                StoredClaim::read_content(self.mailbox, delivery, deadline)?
                 && let StoredClaim::Confirmed(claim) = *claim
             {
                 let messages = &claim.facts.messages;
@@ -171,8 +184,11 @@ impl Books<'_> {
         repairs: &mut Repairs,
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
-        for reservation in self.schedule.reservations.clone() {
-            let published = pending::is_published(&self.mailbox.folder, reservation.id)?;
+        let folder = &self.mailbox.folder;
+        let reservations: Vec<_> = self.schedule.open_reservations().cloned().collect();
+        for reservation in reservations {
+            let id = reservation.id;
+            let published = pending::is_published(folder, id)?;
             if !published && reservation.writer.liveness(budget)? == Liveness::Alive {
                 continue;
             }
@@ -180,22 +196,57 @@ impl Books<'_> {
                 return Ok(RecoveryStep::More);
             }
             if published {
-                match self.complete_publication(reservation.id, budget)? {
+                match self.complete_publication(id, budget)? {
                     PublishedFile::Complete => continue,
                     PublishedFile::Lost(cause) => {
+                        let subject = LogSubject::lost(self.mailbox, id);
+                        let place = damaged::keep(self.lock, id)?;
+                        let event = LogEvent {
+                            at: self.terms.now,
+                            command: LogCommand::Recovery,
+                            mailbox: self.mailbox.id.clone(),
+                            subject,
+                            outcome: LogOutcome::Lost {
+                                cause: LossCause::from(&cause),
+                                place,
+                            },
+                        };
+                        log::append(self.mailbox.state_root(), &event, self.terms.settings);
                         cli::print_error(format_args!("{PROGRAM}: {}", cause.into_loss_text()));
+                        self.settle_damaged(id, place)?;
                     },
                 }
             } else {
-                self.schedule
-                    .release_reservation(reservation.id, &self.index, self.terms.quiet);
+                if ItemPlace::Damaged.has_item(folder, id)? {
+                    // An earlier repair stopped after it moved the item.
+                    self.settle_damaged(id, ItemPlace::Damaged)?;
+                } else {
+                    self.schedule
+                        .release_reservation(id, &self.index, self.terms.quiet);
+                }
                 // The writer can have left a temporary file.
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
             // The message did not enter, so it is no copy of its text.
-            repeat::take_back(self.lock, reservation.id, self.terms.settings);
+            repeat::take_back(self.lock, id, self.terms.settings);
         }
         Ok(RecoveryStep::Clean)
+    }
+
+    /// Asks for one notice about a message whose item is at `place`. The message leaves the
+    /// mailbox, but an item in `pending/` keeps its reservation.
+    fn settle_damaged(&mut self, message: MessageId, place: ItemPlace) -> Result<(), MailboxError> {
+        let Terms { now, quiet, .. } = self.terms;
+        self.schedule
+            .request_damaged_notice(self.lock.folder(), (message, place), now)?;
+        match place {
+            ItemPlace::Damaged | ItemPlace::Absent => {
+                self.schedule
+                    .release_reservation(message, &self.index, quiet);
+            },
+            ItemPlace::Pending => self.schedule.restore_delivery(&self.index, quiet),
+        }
+        Ok(())
     }
 
     fn repair_claims(
@@ -204,7 +255,7 @@ impl Books<'_> {
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
         for delivery in claim::list(&self.mailbox.folder)? {
-            let content = StoredClaim::read_content(self.mailbox, delivery, budget)?;
+            let content = StoredClaim::read_content(self.mailbox, delivery, budget.deadline)?;
             if self.claim_change(delivery, &content, budget)? == ClaimChange::Finished {
                 continue;
             }
@@ -212,16 +263,18 @@ impl Books<'_> {
                 return Ok(RecoveryStep::More);
             }
             match content {
-                ClaimContent::Damaged => {
-                    self.schedule
-                        .request_notice(NoticeCondition::Uncertain { delivery }, self.terms.now);
-                },
-                ClaimContent::Readable(claim) => match *claim {
-                    StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
-                    StoredClaim::Rejected(claim) => self.settle_rejection(&claim, budget)?,
-                    StoredClaim::Uncertain(claim) => self.doubt(claim)?,
-                    StoredClaim::Confirmed(claim) => self.complete(claim.facts, budget)?,
-                    StoredClaim::Submitting(_) => {},
+                ClaimContent::Damaged => self.settle_doubt(delivery),
+                ClaimContent::Readable(claim) => {
+                    // The pages of one claim must not use the bytes of the next one.
+                    let messages = claim.facts().messages.len();
+                    let pages = &mut receipts::claim_budget(messages, budget.deadline);
+                    match *claim {
+                        StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                        StoredClaim::Rejected(claim) => self.settle_rejection(&claim, pages)?,
+                        StoredClaim::Uncertain(claim) => self.settle_doubt(claim.facts.delivery),
+                        StoredClaim::Confirmed(claim) => self.complete(&claim, pages)?,
+                        StoredClaim::Submitting(_) => {},
+                    }
                 },
             }
         }
@@ -239,10 +292,10 @@ impl Books<'_> {
     ) -> Result<ClaimChange, MailboxError> {
         let doubted = self
             .schedule
-            .has_notice(NoticeCondition::Uncertain { delivery });
+            .has_notice(DeliveryCondition::Uncertain { delivery });
         let failed = self
             .schedule
-            .has_notice(NoticeCondition::Failed { delivery });
+            .has_notice(DeliveryCondition::Failed { delivery });
         let stopped = match content {
             ClaimContent::Damaged => !doubted,
             ClaimContent::Readable(claim) => match claim.as_ref() {

@@ -1,6 +1,5 @@
 //! Read the item renames that findings name, and the endpoints of each built rename.
 
-use super::refill;
 use crate::constants::ITEM_HEAD_KEYWORDS;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::DeclarationSource;
@@ -132,7 +131,7 @@ fn read_built(
         } => (
             commit.clone(),
             from_path.clone(),
-            // A line before the first line reads as line 0, as Python's position reading does.
+            // A line before the first line reads as line 0.
             usize::try_from(*from_line).unwrap_or(0),
             first_named(history.previous_site_commit(), &judged),
         ),
@@ -193,7 +192,6 @@ fn judged_commit<'a>(
     source: &mut FindingSource<'_>,
 ) -> Result<JudgedCommit, FindingSourceFailure> {
     for commit in judging {
-        refill::revision(commit);
         if let CommitResolution::Resolved(resolved) = source.resolve_commit(commit)? {
             return Ok(JudgedCommit::Resolved(resolved.clone()));
         }
@@ -288,7 +286,7 @@ pub(super) fn last_segment(text: &str) -> &str {
         .unwrap_or_default()
 }
 
-/// Match `(keyword)\s+(identifier)(.*)` against the whole text, as Python's item-head pattern does.
+/// Match `(keyword)\s+(identifier)(.*)` against the whole text. The `.` also matches a line end.
 pub(super) fn item_head(text: &str) -> ItemHead<'_> {
     for keyword in ITEM_HEAD_KEYWORDS {
         let Some(after) = text.strip_prefix(keyword) else {

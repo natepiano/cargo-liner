@@ -6,9 +6,11 @@ use rusqlite::params;
 use serde::Deserialize;
 
 use super::assignment;
+use super::held;
+use super::held::VerdictBefore;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,18 +183,41 @@ pub(super) fn restamp(
     now: &str,
 ) -> Result<(), WriteError> {
     for row in rows {
-        db.execute(
-            r#"INSERT INTO main.judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
-               verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation)
-               SELECT rule,rule_blob,?,?,path,?,verdict,verdict_detail,ticket,worker,?,declared_scope,
-               read_files,generation FROM main.active_judgments WHERE id=?
-               ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker)
-               DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,
-               recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,
-               read_files=excluded.read_files,generation=excluded.generation
-               WHERE judgments.generation!=excluded.generation"#,
-            params![row.scope,row.fingerprint,commit,now,row.judgment_id],
-        )?;
+        let before: Option<String> = db
+            .query_row(
+                r#"SELECT t.verdict FROM main.active_judgments s JOIN main.judgments t
+                   ON t.rule=s.rule AND t.path=s.path AND t.rule_blob=s.rule_blob
+                   AND t.ticket=s.ticket AND t.worker=s.worker
+                   WHERE s.id=? AND t.input_scope=? AND t.input_fingerprint=? AND t."commit"=?"#,
+                params![row.judgment_id, row.scope, row.fingerprint, commit],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let stored = db
+            .query_row(
+                r#"INSERT INTO main.judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
+                   verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation)
+                   SELECT rule,rule_blob,?,?,path,?,verdict,verdict_detail,ticket,worker,?,declared_scope,
+                   read_files,generation FROM main.active_judgments WHERE id=?
+                   ON CONFLICT(rule,path,"commit",rule_blob,input_scope,input_fingerprint,ticket,worker)
+                   DO UPDATE SET verdict=excluded.verdict,verdict_detail=excluded.verdict_detail,
+                   recorded_at=excluded.recorded_at,declared_scope=excluded.declared_scope,
+                   read_files=excluded.read_files,generation=excluded.generation
+                   WHERE judgments.generation!=excluded.generation
+                   RETURNING id,verdict"#,
+                params![row.scope, row.fingerprint, commit, now, row.judgment_id],
+                |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        if let Some((judgment, verdict)) = stored {
+            held::follow_verdict(
+                db,
+                judgment,
+                &verdict,
+                VerdictBefore::of(before.as_deref()),
+                now,
+            )?;
+        }
     }
     Ok(())
 }
@@ -265,6 +290,10 @@ fn restore(db: &Connection, request: &Restore) -> Result<Reply, WriteError> {
         db.execute(
             "UPDATE main.held_findings SET state='filed',build_ticket=?,updated_at=? WHERE finding_id=?",
             [id,&request.recorded_at,&identity],
+        )?;
+        db.execute(
+            "DELETE FROM main.rule_body_withdrawals WHERE finding_id=?",
+            [&identity],
         )?;
     }
     db.execute(

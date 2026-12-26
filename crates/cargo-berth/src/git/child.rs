@@ -28,26 +28,19 @@ use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
 use rustix::process::Signal;
-use rustix::process::WaitId;
 
+use super::constants::CHILD_EXIT;
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_BINARY;
+#[cfg(test)]
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIR_PREFIX;
+use super::constants::OUTPUT_END;
 use super::constants::OUTPUT_READ_BUFFER_SIZE;
-
-/// Repository history walks and hooks may need seconds on a loaded host.
-pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
-/// Adopted fixture children may have pipe writers outside a group we own.
-pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
-/// Git removes its lock files on SIGTERM, so a late command gets this time before SIGKILL.
-const TERMINATION_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup is bounded independently of the operation that failed.
-const REAP_DEADLINE: Duration = Duration::from_millis(250);
-/// SIGKILL cleanup checks exit without allocating descriptors or workers.
-const REAP_CHECK_INTERVAL: Duration = Duration::from_millis(1);
-/// The pending work that a late output pipe names in its error.
-const OUTPUT_END: &str =
-    "the end of the child output; a process outside the child's group can hold the pipe open";
+use super::constants::PIPE_EOF_DEADLINE;
+use super::constants::REAP_CHECK_INTERVAL;
+use super::constants::REAP_DEADLINE;
+use super::constants::TERMINATION_DEADLINE;
 use super::with_spawn_lock;
 
 #[cfg(test)]
@@ -376,23 +369,12 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         }
         let _ = self.child.kill();
         self.group.stop_descendants(self.child.id());
-        let deadline = Instant::now() + REAP_DEADLINE;
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => {
-                    self.cleanup = GroupCleanup::Completed;
-                    #[cfg(test)]
-                    for continued in DRAINS_AFTER_CLEANUP.take() {
-                        let _ = continued.send(());
-                    }
-                    return;
-                },
-                Ok(None) if Instant::now() < deadline => {
-                    thread::sleep(
-                        REAP_CHECK_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                },
-                _ => return,
+        let end = Instant::now() + REAP_DEADLINE;
+        if matches!(check_exit_until(&mut self.child, end), Ok(Some(_))) {
+            self.cleanup = GroupCleanup::Completed;
+            #[cfg(test)]
+            for continued in DRAINS_AFTER_CLEANUP.take() {
+                let _ = continued.send(());
             }
         }
     }
@@ -650,9 +632,17 @@ pub(super) fn wait_for_exit(
     if let Some(status) = child.try_wait()? {
         return Ok(status);
     }
-    let deadline = ChildDeadline::new(command, "child exit", duration);
-    let notification = ExitNotification::new(child.id())?;
-    notification.wait_for_child(child, &deadline)
+    let deadline = ChildDeadline::new(command, CHILD_EXIT, duration);
+    #[cfg(target_os = "linux")]
+    match rustix::process::pidfd_open(
+        rustix::process::Pid::from_child(child),
+        rustix::process::PidfdFlags::empty(),
+    ) {
+        Ok(process) => return wait_with_descriptor(child, &process, &deadline),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {},
+        Err(error) => return Err(error.into()),
+    }
+    wait_with_checks(child, &deadline)
 }
 
 /// A completed pipe task uses the same collection path without a worker.
@@ -662,96 +652,153 @@ fn completed<T>(value: T) -> Receiver<io::Result<T>> {
     receiver
 }
 
-/// An exit event leaves the child available for its owner's final wait.
-enum ExitNotification {
-    #[cfg(target_os = "linux")]
-    ProcessDescriptor(OwnedFd),
-    Waiter(Receiver<io::Result<()>>),
+/// Wait on a process descriptor, which becomes readable only when the process ends.
+///
+/// # Errors
+/// Returns a named timeout or an operating system error.
+#[cfg(target_os = "linux")]
+fn wait_with_descriptor(
+    child: &mut Child,
+    process: &OwnedFd,
+    deadline: &ChildDeadline,
+) -> io::Result<ExitStatus> {
+    let mut descriptors = [PollFd::new(process, PollFlags::IN)];
+    loop {
+        let remaining = deadline.end.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
+        match rustix::event::poll(&mut descriptors, Some(&timeout)) {
+            // The child can end before its descriptor reports the end, so check it also at
+            // the deadline.
+            Ok(_) => return wait_with_checks(child, deadline),
+            Err(rustix::io::Errno::INTR) => {},
+            Err(error) => return child.try_wait()?.ok_or_else(|| error.into()),
+        }
+    }
 }
 
-impl ExitNotification {
-    fn wait_for_child(
-        &self,
-        child: &mut Child,
-        deadline: &ChildDeadline,
-    ) -> io::Result<ExitStatus> {
-        match self.receive(deadline) {
-            Ok(()) => child.wait(),
-            // The child can exit before its notification worker reports the exit.
-            Err(error) => child.try_wait()?.ok_or(error),
-        }
-    }
+/// Wait with checks at short intervals. On macOS, `waitid` with `WEXITED` also returns for a
+/// child that only stopped, so only `Child::try_wait` shows the end.
+///
+/// # Errors
+/// Returns a named timeout or an operating system wait error.
+fn wait_with_checks(child: &mut Child, deadline: &ChildDeadline) -> io::Result<ExitStatus> {
+    check_exit_until(child, deadline.end)?.ok_or_else(|| deadline.timeout())
+}
 
-    fn new(child_id: u32) -> io::Result<Self> {
-        let child_id = i32::try_from(child_id).map_err(io::Error::other)?;
-        let child_id = rustix::process::Pid::from_raw(child_id)
-            .ok_or_else(|| io::Error::other("child process identifier must be positive"))?;
-        #[cfg(target_os = "linux")]
-        match rustix::process::pidfd_open(child_id, rustix::process::PidfdFlags::empty()) {
-            Ok(descriptor) => return Ok(Self::ProcessDescriptor(descriptor)),
-            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {},
-            Err(error) => return Err(error.into()),
+/// Check for the end of a child until `end`. The last check is never before `end`.
+///
+/// # Errors
+/// Returns an operating system wait error.
+fn check_exit_until(child: &mut Child, end: Instant) -> io::Result<Option<ExitStatus>> {
+    loop {
+        let remaining = end.saturating_duration_since(Instant::now());
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
         }
-        // WNOWAIT retains the exit status for std::process::Child.
-        let notification = worker(move || {
-            loop {
-                match rustix::process::waitid(
-                    WaitId::Pid(child_id),
-                    rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
-                ) {
-                    Ok(_) => return Ok(()),
-                    Err(rustix::io::Errno::INTR) => {},
-                    Err(error) => return Err(error.into()),
-                }
-            }
-        })?;
-        Ok(Self::Waiter(notification))
-    }
-
-    fn receive(&self, deadline: &ChildDeadline) -> io::Result<()> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::ProcessDescriptor(descriptor) => {
-                let mut descriptors = [PollFd::new(descriptor, PollFlags::IN)];
-                loop {
-                    let remaining = deadline.end.saturating_duration_since(Instant::now());
-                    let timeout = Timespec::try_from(remaining).map_err(io::Error::other)?;
-                    match rustix::event::poll(&mut descriptors, Some(&timeout)) {
-                        Ok(0) => return Err(deadline.timeout()),
-                        Ok(_) => return Ok(()),
-                        Err(rustix::io::Errno::INTR) => {},
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-            },
-            Self::Waiter(receiver) => deadline.receive(receiver),
+        if remaining.is_zero() {
+            return Ok(None);
         }
+        thread::sleep(remaining.min(REAP_CHECK_INTERVAL));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::io;
     use std::io::ErrorKind;
     use std::io::Read as _;
+    use std::process::Child;
     use std::process::Command;
+    use std::process::ExitStatus;
     use std::process::Stdio;
     use std::sync::mpsc;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::thread;
     use std::time::Duration;
 
     use rustix::process;
     use rustix::process::Pid;
+    use rustix::process::Signal;
+    use rustix::process::WaitId;
     use rustix::process::WaitIdOptions;
 
+    use super::CHILD_EXIT;
     use super::ChildDeadline;
     use super::ChildProcess;
     use super::DRAINS_AFTER_CLEANUP;
     use super::DrainScheduling;
-    use super::ExitNotification;
     use super::GIT_COMMAND_DEADLINE;
     use super::NEXT_DRAIN;
-    use super::WaitId;
     use super::with_spawn_lock;
+
+    type ExitWait = fn(&mut Child, Duration) -> io::Result<ExitStatus>;
+
+    /// The wait that the platform selects, then the wait without a process descriptor.
+    const EXIT_WAITS: [ExitWait; 2] = [
+        |child, duration| super::wait_for_exit(child, "test child", duration),
+        |child, duration| {
+            let deadline = ChildDeadline::new("test child", CHILD_EXIT, duration);
+            super::wait_with_checks(child, &deadline)
+        },
+    ];
+    /// A wait that is still open after this time has lost its deadline.
+    const KILL_LIMIT: Duration = Duration::from_secs(5);
+    const STOPPED_CHILD_DEADLINE: Duration = Duration::from_millis(50);
+
+    fn spawn_script(script: &str) -> io::Result<ChildProcess> {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        with_spawn_lock(|| ChildProcess::spawn(&mut command))?
+    }
+
+    /// Kill the child if `wait` does not return, so that a fault fails the test and does not
+    /// hang it. The drop of `ChildProcess` ends and reaps a child that is still there.
+    fn with_kill_limit(
+        process: &mut ChildProcess,
+        wait: impl FnOnce(&mut Child) -> io::Result<ExitStatus>,
+    ) -> io::Result<ExitStatus> {
+        let group = process.child.id();
+        let (finished, receiver) = mpsc::channel::<()>();
+        let guard = thread::spawn(move || {
+            if matches!(
+                receiver.recv_timeout(KILL_LIMIT),
+                Err(RecvTimeoutError::Timeout)
+            ) {
+                super::signal_group(group, Signal::KILL);
+            }
+        });
+        let result = wait(&mut process.child);
+        drop(finished);
+        let _ = guard.join();
+        result
+    }
+
+    /// Give `wait_with_descriptor` a descriptor that never becomes readable, because its writer
+    /// stays open.
+    #[cfg(target_os = "linux")]
+    fn wait_with_delayed_notification(
+        child: &mut Child,
+        deadline: &ChildDeadline,
+    ) -> io::Result<ExitStatus> {
+        let (reader, writer) = io::pipe()?;
+        let result = super::wait_with_descriptor(child, &reader.into(), deadline);
+        drop(writer);
+        result
+    }
+
+    /// Only Linux has `wait_with_descriptor`. The other systems use `wait_with_checks`.
+    #[cfg(not(target_os = "linux"))]
+    fn wait_with_delayed_notification(
+        child: &mut Child,
+        deadline: &ChildDeadline,
+    ) -> io::Result<ExitStatus> {
+        super::wait_with_checks(child, deadline)
+    }
 
     #[derive(Clone, Copy)]
     enum OutputWorkload {
@@ -804,7 +851,7 @@ mod tests {
             .arg(format!("{}/private", super::GIT_DIR_PREFIX))
             .args(["log", "A..B", "--", "private"]);
         let description = super::description(&command);
-        let deadline = ChildDeadline::new(&description, "child exit", Duration::ZERO);
+        let deadline = ChildDeadline::new(&description, CHILD_EXIT, Duration::ZERO);
         let error = super::process_error(&description, deadline.timeout());
         assert_eq!(
             error.to_string(),
@@ -934,6 +981,42 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_child_keeps_its_deadline() -> Result<(), Box<dyn Error>> {
+        for wait in EXIT_WAITS {
+            let mut child = spawn_script("kill -STOP $$; exit 7")?;
+            let pid = Pid::from_child(&child.child);
+            let result = with_kill_limit(&mut child, |child| {
+                let status = process::waitid(
+                    WaitId::Pid(pid),
+                    WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+                )?
+                .ok_or_else(|| io::Error::other("the child must have a status"))?;
+                if !status.stopped() {
+                    return Err(io::Error::other("the child must stop before the wait"));
+                }
+                wait(child, STOPPED_CHILD_DEADLINE)
+            });
+
+            let Err(error) = result else {
+                return Err("a stopped child must keep its deadline".into());
+            };
+            assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
+            assert!(error.to_string().contains(CHILD_EXIT), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_child_that_ends_during_the_wait_gives_its_status() -> Result<(), Box<dyn Error>> {
+        for wait in EXIT_WAITS {
+            let mut child = spawn_script("sleep 0.02; exit 7")?;
+            let status = with_kill_limit(&mut child, |child| wait(child, GIT_COMMAND_DEADLINE))?;
+            assert_eq!(status.code(), Some(7));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn child_exit_deadline_checks_the_process_when_its_notification_is_delayed()
     -> Result<(), Box<dyn Error>> {
         for exited in [true, false] {
@@ -954,12 +1037,8 @@ mod tests {
                 .ok_or("the child must have an exit status")?;
                 assert_eq!(status.exit_status(), Some(7));
             }
-            // Keep the notification pending after the child has a known exit status.
-            let (sender, receiver) = mpsc::channel();
-            let notification = ExitNotification::Waiter(receiver);
-            let deadline = ChildDeadline::new(child.command(), "child exit", Duration::ZERO);
-            let result = notification.wait_for_child(&mut child.child, &deadline);
-            drop(sender);
+            let deadline = ChildDeadline::new(child.command(), CHILD_EXIT, Duration::ZERO);
+            let result = wait_with_delayed_notification(&mut child.child, &deadline);
             if exited {
                 assert_eq!(result?.code(), Some(7));
             } else {
@@ -967,7 +1046,7 @@ mod tests {
                     return Err("a running child must keep its deadline".into());
                 };
                 assert_eq!(error.kind(), ErrorKind::TimedOut);
-                assert!(error.to_string().contains("child exit"));
+                assert!(error.to_string().contains(CHILD_EXIT));
             }
         }
         Ok(())

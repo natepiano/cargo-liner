@@ -11,9 +11,10 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::assignment;
+use super::held;
 use super::store::Reply;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 use crate::facts;
 
 #[derive(Deserialize)]
@@ -38,7 +39,7 @@ enum Edit {
     },
     Refuse {
         entries:        Vec<Refusal>,
-        decision_rules: Option<BTreeMap<String, String>>,
+        decision_rules: BTreeMap<String, String>,
     },
     Widen(Widening),
 }
@@ -144,9 +145,7 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
             if released.is_empty() {
                 return Ok(Reply::Matching);
             }
-            if let Some(rules) = decision_rules {
-                check_decisions(db, id, &kept, &released, &rules)?;
-            }
+            check_decisions(db, id, &kept, &released, &decision_rules)?;
         },
         ("widen", Edit::Widen(change))
             if proposal && (assigned || state == "checkpointed" || state == "queued") =>
@@ -247,19 +246,26 @@ fn yield_path(
     {
         return Err(Refused(format!("{id}: path outside ticket")));
     }
-    db.execute(
-        "DELETE FROM main.judgments WHERE ticket=? AND path=?",
-        [id, path],
-    )?;
-    db.execute(
-        "DELETE FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled'",
-        [id, path],
-    )?;
+    remove_judgments(db, id, now, path)?;
     db.execute(
         "INSERT INTO main.ticket_yields VALUES(?,?,?)",
         [id, path, now],
     )?;
     Ok(Some(released))
+}
+
+/// Remove the judgments of the ticket at this path, so the path is read again.
+/// The findings stay, and each finding that such a judgment withdrew opens first.
+fn remove_judgments(db: &Connection, id: &str, now: &str, path: &str) -> Result<(), WriteError> {
+    let judgments = db
+        .prepare("SELECT id FROM main.judgments WHERE ticket=? AND path=?")?
+        .query_map([id, path], |row| row.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    for judgment in judgments {
+        held::open_withdrawn_by(db, judgment, now)?;
+        db.execute("DELETE FROM main.judgments WHERE id=?", [judgment])?;
+    }
+    Ok(())
 }
 
 fn yield_findings(
@@ -336,8 +342,9 @@ fn release_members(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
         params![facts::spaced_python_json(&remaining)?, now, id],
     )?;
-    if action == "yield-findings" {
-        trim(db, id, kept)?;
+    trim_decisions(db, id, kept)?;
+    if action != "refuse" {
+        trim_rules(db, id, kept)?;
     }
     Ok(())
 }
@@ -407,22 +414,17 @@ pub(super) fn closure<'a>(
     Ok(result)
 }
 
-fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
+/// Keep only the decisions with a filed finding, and select a new primary decision when necessary.
+fn trim_decisions(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     let issues: BTreeSet<_> = kept
         .iter()
         .filter(|m| m.state == "filed")
         .map(|m| &m.proposal)
         .collect();
-    let rules: BTreeSet<_> = kept.iter().map(|m| &m.rule).collect();
-    let (names, pins, primary): (String, String, String) = db.query_row(
-        "SELECT rules,rule_blobs,proposal FROM main.tickets WHERE id=?",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let mut names: Vec<String> = serde_json::from_str(&names)?;
-    let mut pins: BTreeMap<String, String> = serde_json::from_str(&pins)?;
-    names.retain(|rule| rules.contains(rule));
-    pins.retain(|rule, _| rules.contains(rule));
+    let primary: String =
+        db.query_row("SELECT proposal FROM main.tickets WHERE id=?", [id], |r| {
+            r.get(0)
+        })?;
     db.execute("DELETE FROM main.ticket_proposals WHERE ticket=? AND proposal NOT IN (SELECT value FROM json_each(?))",params![id,serde_json::to_string(&issues)?])?;
     if !issues.contains(&primary) {
         let issue = issues
@@ -433,6 +435,21 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
             [issue.as_str(), id],
         )?;
     }
+    Ok(())
+}
+
+/// Keep only the rules that a remaining finding has.
+fn trim_rules(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
+    let rules: BTreeSet<_> = kept.iter().map(|m| &m.rule).collect();
+    let (names, pins): (String, String) = db.query_row(
+        "SELECT rules,rule_blobs FROM main.tickets WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let mut names: Vec<String> = serde_json::from_str(&names)?;
+    let mut pins: BTreeMap<String, String> = serde_json::from_str(&pins)?;
+    names.retain(|rule| rules.contains(rule));
+    pins.retain(|rule, _| rules.contains(rule));
     db.execute(
         "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
         params![

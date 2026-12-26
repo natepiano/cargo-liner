@@ -1,4 +1,7 @@
+use std::borrow::Cow;
 use std::iter;
+
+use syn::Ident;
 
 use crate::rust_syntax::PathAnchor;
 
@@ -51,29 +54,53 @@ pub(in crate::fixes) fn absolute_use_path(
 /// (`child::Item`), one level up through a shared ancestor as `super::Item`,
 /// and anything further as `crate::…`. These are the spellings the
 /// `shorten_local_crate_import` and `replace_deep_super_import` checks accept,
-/// so a rewritten path never raises a follow-up finding.
+/// so a rewritten path never raises a follow-up finding. In a block, the caller of `import_path`
+/// writes `crate_path` when a binding of the block can hide the `child_name`. The
+/// `shorten_local_crate_import` check accepts that spelling there.
 pub(super) fn import_path(
     current_module_path: &[String],
     target_path: &[String],
     rename: Option<&str>,
 ) -> String {
-    let segments: Vec<&str> = match ImportPathRelation::for_paths(current_module_path, target_path)
-    {
-        ImportPathRelation::CurrentModule => vec!["self"],
-        ImportPathRelation::Descendant { suffix } => suffix.iter().map(String::as_str).collect(),
-        ImportPathRelation::SharedParent { suffix } => iter::once("super")
-            .chain(suffix.iter().map(String::as_str))
-            .collect(),
-        ImportPathRelation::CrateRooted { target } => iter::once("crate")
-            .chain(target.iter().map(String::as_str))
-            .collect(),
-    };
-    let mut path = segments.join("::");
-    if let Some(rename) = rename {
-        path.push_str(" as ");
-        path.push_str(rename);
+    ImportPathRelation::for_paths(current_module_path, target_path).render(rename)
+}
+
+/// The crate-relative `target_path` from the crate root, which no binding of a block can hide.
+pub(super) fn crate_path(target_path: &[String], rename: Option<&str>) -> String {
+    ImportPathRelation::CrateRooted {
+        target: target_path,
     }
-    path
+    .render(rename)
+}
+
+/// The name in `current_module_path` that `import_path` writes first for a target inside the
+/// subtree of the current module.
+///
+/// `None` means that `import_path` starts with `self`, `super` or `crate`.
+pub(super) fn child_name<'a>(
+    current_module_path: &[String],
+    target_path: &'a [String],
+) -> Option<&'a str> {
+    match ImportPathRelation::for_paths(current_module_path, target_path) {
+        ImportPathRelation::Descendant { suffix } => suffix.first().map(String::as_str),
+        ImportPathRelation::CurrentModule
+        | ImportPathRelation::SharedParent { .. }
+        | ImportPathRelation::CrateRooted { .. } => None,
+    }
+}
+
+/// The path of `segments` in source code.
+pub(super) fn source_path<'a>(segments: impl Iterator<Item = &'a str>) -> String {
+    segments.map(source_segment).collect::<Vec<_>>().join("::")
+}
+
+/// `segment` in source code, where a name that is a keyword starts with `r#`.
+fn source_segment(segment: &str) -> Cow<'_, str> {
+    if PathAnchor::from(segment) == PathAnchor::Name && syn::parse_str::<Ident>(segment).is_err() {
+        Cow::Owned(format!("r#{segment}"))
+    } else {
+        Cow::Borrowed(segment)
+    }
 }
 
 /// The relationship that determines an import's accepted spelling.
@@ -98,6 +125,24 @@ impl<'a> ImportPathRelation<'a> {
             },
             _ => Self::CrateRooted { target },
         }
+    }
+
+    fn render(&self, rename: Option<&str>) -> String {
+        let mut path = match self {
+            Self::CurrentModule => "self".to_owned(),
+            Self::Descendant { suffix } => source_path(suffix.iter().map(String::as_str)),
+            Self::SharedParent { suffix } => {
+                source_path(iter::once("super").chain(suffix.iter().map(String::as_str)))
+            },
+            Self::CrateRooted { target } => {
+                source_path(iter::once("crate").chain(target.iter().map(String::as_str)))
+            },
+        };
+        if let Some(rename) = rename {
+            path.push_str(" as ");
+            path.push_str(rename);
+        }
+        path
     }
 }
 

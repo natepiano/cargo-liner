@@ -1,60 +1,32 @@
 //! Read footprint inputs and publish proofs on the caller's ledger connection.
 
 use std::collections::BTreeSet;
-use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
-use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::cells;
-use super::cells::Publication;
-use super::paths::FootprintPaths;
-use super::store::WriteError;
+use super::footprint_paths::FootprintPaths;
+use super::refill_rows;
+use super::refill_rows::Publication;
+use super::write_error::WriteError;
 
-#[derive(Deserialize)]
-struct FindingSources {
-    finding:       String,
-    ticket:        String,
-    rule_blob:     String,
-    build_tickets: Vec<String>,
-    rule:          String,
-    built:         bool,
-}
+const FOOTPRINT_VIEW_PREFIX: &str = "footprint:";
 
 fn edges(request: &str) -> Result<Value, WriteError> {
-    let (sources, searches): (Vec<FindingSources>, BTreeSet<[String; 2]>) =
-        serde_json::from_str(request)?;
-    let mut rows = Vec::new();
-    for source in sources {
-        rows.push(("held_findings", source.finding, ""));
-        rows.push(("tickets", source.ticket, ""));
-        rows.push(("rule_texts", source.rule_blob, ""));
-        for ticket in source.build_tickets {
-            rows.push(("tickets", ticket, ""));
-        }
-        if !source.built {
-            let base = source
-                .rule
-                .strip_suffix("#uncovered")
-                .unwrap_or(&source.rule)
-                .to_owned();
-            rows.push(("judgment_rule", source.rule, ""));
-            rows.push(("judgment_rule", base, ""));
-            rows.push(("built_membership", "built".to_owned(), ""));
-        }
+    let (sources, searches): (Vec<Value>, BTreeSet<[String; 2]>) = serde_json::from_str(request)?;
+    if !sources.is_empty() {
+        return Err(WriteError::Refused(
+            "footprint sources must be empty".into(),
+        ));
     }
-    let mut seen = HashSet::new();
-    rows.retain(|row| seen.insert(row.clone()));
-    let mut result = json!(rows);
-    if let Value::Array(items) = &mut result {
-        for [group, commit] in searches {
-            items.push(json!(["search_domain", group, commit]));
-        }
-    }
-    Ok(result)
+    Ok(Value::Array(
+        searches
+            .into_iter()
+            .map(|[group, commit]| json!(["search_domain", group, commit]))
+            .collect(),
+    ))
 }
 
 #[path = "../next/follow_rows.rs"]
@@ -215,23 +187,19 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [catalog]: [String; 1] = serde_json::from_str(request)?;
             let mut query = db.prepare(
                 "SELECT DISTINCT objects.value FROM refill_findings f,json_each(f.objects) objects
-                WHERE f.catalog=? AND f.view LIKE 'footprint:%'",
+                WHERE f.catalog=? AND f.view LIKE ?",
             )?;
-            let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
+            let pattern = format!("{FOOTPRINT_VIEW_PREFIX}%");
+            let objects = query.query_map([catalog, pattern], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
-            lookup_footprint(db, action, request)
-        },
+        "lookup-footprint" => lookup_footprint(db, request),
         _ => Err(WriteError::Refused("unknown footprint lookup".into())),
     }
 }
 
 pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     let (mut publication, encoded): (Publication, String) = serde_json::from_str(request)?;
-    if cells::versions(db)? != publication.versions {
-        return Ok(());
-    }
     let field = |name: &str| {
         publication
             .values
@@ -240,6 +208,14 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
             .map(str::to_owned)
             .ok_or_else(|| WriteError::Refused(format!("missing footprint {name}")))
     };
+    if !field("view")?.starts_with(FOOTPRINT_VIEW_PREFIX) {
+        return Err(WriteError::Refused(format!(
+            "footprint view must start with {FOOTPRINT_VIEW_PREFIX}"
+        )));
+    }
+    if refill_rows::versions(db)? != publication.versions {
+        return Ok(());
+    }
     let key = field("consumer_key")?;
     let digest = field("result")?;
     let finding = field("finding_id")?;
@@ -258,7 +234,7 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
         "INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)",
         [&digest, &encoded],
     )?;
-    cells::replace(db, "refill_findings", &publication)?;
+    refill_rows::replace(db, "refill_findings", &publication)?;
     if let Some(old) = previous.filter(|old| *old != digest) {
         db.execute(
             "DELETE FROM refill_finding_results WHERE digest=?1
@@ -324,24 +300,13 @@ fn footprint_paths(db: &Connection, request: &str) -> Result<Value, WriteError> 
     Ok(json!(files.paths))
 }
 
-fn lookup_footprint(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+fn lookup_footprint(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let key: [String; 2] = serde_json::from_str(request)?;
-    // The stored proofs use the original Python type names.
-    let projection = if action == "lookup-footprint-follow-outcome" {
-        "CASE json_extract(r.result,'$.tuple[0].type')
-                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
-                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
-                 ELSE json_extract(r.result,'$.tuple[0]') END"
-    } else {
-        "r.result"
-    };
     let proof = db
         .query_row(
-            &format!(
-                "SELECT {projection},f.objects,f.approvals FROM refill_findings f
+            "SELECT r.result,f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"
-            ),
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
             key,
             |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
         )

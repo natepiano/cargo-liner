@@ -17,8 +17,12 @@ pub(super) const OTHERWISE_OPTION: &str = "--otherwise";
 pub(super) const SESSION_OPTION: &str = "--session";
 
 // connection
-/// The largest reply that is read.
-pub(super) const REPLY_BYTES: usize = 65_536;
+/// The bytes that the wait for the close of a connection reads at most.
+pub(super) const CLOSE_BYTES: usize = 1_024;
+/// The longest wait for the close after a complete write. Claude closes its side when it has the
+/// message, so the first receipt check usually finds a record. The slot of the delivery stays in
+/// use during this wait.
+pub(super) const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// The bytes of one write. A socket takes a write of this size in one step, so an error of the
 /// first write proves that no byte left.
 pub(super) const WRITE_BYTES: usize = 4_096;
@@ -94,7 +98,7 @@ pub(super) const HOOK_EVENT: &str = "PreToolUse";
 /// The bytes of the hook input besides the message.
 const HOOK_FIELD_BYTES: usize = 32_768;
 /// The largest hook input that is read.
-pub(super) const HOOK_INPUT_BYTES: usize =
+pub(crate) const HOOK_INPUT_BYTES: usize =
     HOOK_MESSAGE_COPIES * ESCAPED_BYTES * HOOK_MESSAGE_BYTES + HOOK_FIELD_BYTES;
 pub(super) const HOOK_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  HOOK_INPUT_BYTES,
@@ -155,10 +159,44 @@ pub(super) const VERIFY_LIMITS: ShapeLimits = ShapeLimits {
     values: 8,
 };
 
+// send limit
+/// The time between two messages that Claude Code 2.1.358 takes from one sender when it has no free
+/// place for that sender.
+const CLAUDE_INTERVAL: Duration = Duration::from_secs(2);
+/// The messages of one sender that a session of Claude Code 2.1.358 takes at once. It drops each
+/// further one. The session also drops a message when it has 50 messages of all senders that it did
+/// not read. All senders share that limit, so the Courier cannot count it.
+const CLAUDE_PLACES: u32 = 30;
+/// The time after which one place of a message is free again.
+pub(super) const PLACE_INTERVAL: Duration = Duration::from_secs(3);
+/// The time after which each place is free again when all places are in use.
+pub(super) const PLACES_WINDOW: Duration = PLACE_INTERVAL.saturating_mul(SEND_PLACES);
+/// The folder of the send limit in the state root.
+pub(crate) const SEND_LIMIT_FOLDER: &str = "send_limit";
+pub(super) const SEND_LIMIT_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  4_096,
+    depth:  1,
+    values: 8,
+};
+/// The version of a file of the send limit.
+pub(super) const SEND_LIMIT_VERSION: u64 = 1;
+/// The messages that the Courier can send at once to one recipient.
+pub(crate) const SEND_PLACES: u32 = 24;
+
+/// The Courier always stays below the limit of Claude Code.
+const _: () =
+    assert!(SEND_PLACES < CLAUDE_PLACES && PLACE_INTERVAL.as_secs() > CLAUDE_INTERVAL.as_secs());
+
 // session records
 /// The records that one search reads. Records of processes that ended can stay, so this is much
 /// more than the number of live conversations.
 pub(super) const MAX_RECORDS: usize = 256;
+/// The bytes of session records that one search accepts. A search reads at most one byte more,
+/// which shows that the records are larger.
+pub(super) const MAX_SEARCH_BYTES: u64 = 131_072;
+/// A search that reads more bytes than this opens an alert to the owner. An alert to a Claude agent
+/// cannot arrive above `MAX_SEARCH_BYTES`, so it opens at 3/4 of that limit.
+pub(super) const NEAR_LIMIT_BYTES: u64 = MAX_SEARCH_BYTES / 4 * 3;
 /// The parent processes that can have the session record of a command.
 pub(super) const PARENT_STEPS: usize = 32;
 pub(super) const RECORD_EXTENSION: &str = "json";

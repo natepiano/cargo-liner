@@ -25,8 +25,11 @@ use serde_json::Value;
 
 use crate::alert::Alert;
 use crate::alert::AlertRouting;
+use crate::answer;
 use crate::answer::ContradictedOrdering;
 use crate::answer::OverlapApprover;
+use crate::answer::RecordedOrderings;
+use crate::answer::SuggestedOrdering;
 use crate::board;
 use crate::board::BoardModel;
 use crate::board::BoardReportRendering;
@@ -37,9 +40,10 @@ use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
+use crate::constants::KEEP_HEAD_STEP;
+use crate::constants::KEPT_WORK_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
-use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
 use crate::constants::REVIEW_JOURNAL;
 use crate::constants::REVIEW_ORDER;
 use crate::coordination_identity;
@@ -125,6 +129,7 @@ use crate::reconcile::StaleUnlandedReservation;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
+use crate::reservation::IntegrationProofState;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
 use crate::reservation::ProtectedReservationTip;
@@ -2065,6 +2070,11 @@ enum ReleasePayload {
         reservation_id: ReservationId,
         /// What the reservation's integration target proves.
         evidence:       IntegrationEvidenceStatus,
+        /// The files of the reservation, reserved or accepted, that the target does not have or
+        /// can lack. Absent when the reservation ended, when the evidence is not `not_integrated`,
+        /// and when Git cannot compare the files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_paths:  Option<Vec<ReservationScopePath>>,
         /// What happened to the worktree coordination-run marker.
         marker:         CoordinationRunMarkerRetirement,
     },
@@ -3068,16 +3078,17 @@ impl OutputEnvelope {
     pub(crate) fn answered(
         reservation_id: Option<ReservationId>,
         blockers: WireOrderedReservationIds,
+        recorded_orderings: &RecordedOrderings,
         scopes: ReservationScopeSet,
         answer_policy: ClaimAnswerPolicy,
     ) -> Self {
         let scope_count = scopes.as_slice().len();
-        let blocker_ids = blockers
+        let blocker_list = blockers
             .as_slice()
             .iter()
             .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        let blocker_list = blocker_ids.join(", ");
+            .collect::<Vec<_>>()
+            .join(", ");
         let (mut message, summary) = match answer_policy {
             ClaimAnswerPolicy::CallerRequest(()) => {
                 let message = reservation_id.map_or_else(
@@ -3101,13 +3112,7 @@ impl OutputEnvelope {
                 )
             },
         };
-        message.push_str(
-            " Use `--before` in place of `--after` for each holder this work must precede. To acquire a reservation, run `cargo-berth claim --head <phase start>",
-        );
-        for id in blocker_ids {
-            let _ = write!(message, " --after {id}");
-        }
-        message.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
+        message.push_str(&acquiring_claim_instruction(&blockers, recorded_orderings));
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -3547,7 +3552,8 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts, approver.as_ref());
+        let message =
+            with_waiting_proofs(blocked_message(&conflicts, approver.as_ref()), &conflicts);
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3574,6 +3580,7 @@ impl OutputEnvelope {
         approver: Option<OverlapApprover>,
         message: String,
     ) -> Self {
+        let message = with_waiting_proofs(message, &conflicts);
         let detail = format!(
             "{message}\n\n{}\n\n{}",
             claim_holder_facts(&conflicts),
@@ -4021,14 +4028,30 @@ impl OutputEnvelope {
         )
     }
 
-    /// Name the accepted files that the target does not have or can lack, and the commands that end
-    /// the reservation. Without such a file, the response stays the same.
+    /// Name the `files` that the target does not have or can lack, and the commands that end the
+    /// reservation. Without such a file, the message stays the same.
+    ///
+    /// The `pending_paths` of `not_integrated` evidence come from the same `files`, so the message
+    /// and the payload agree.
     pub(crate) fn with_unlanded_accepted_files(
-        self,
+        mut self,
         reservation_id: ReservationId,
         files: &UnlandedAcceptedFiles,
     ) -> Self {
-        let UnlandedAcceptedFiles { missing, unproved } = files;
+        if let OutputFacts::Release(ReleasePayload::EvidenceRevalidated {
+            evidence: IntegrationEvidenceStatus::NotIntegrated,
+            pending_paths,
+            ..
+        }) = &mut self.payload.facts
+        {
+            *pending_paths = files.pending_paths();
+        }
+        let (missing, unproved) = match files {
+            UnlandedAcceptedFiles::Compared { missing, unproved } => {
+                (missing.as_slice(), unproved.as_slice())
+            },
+            UnlandedAcceptedFiles::NotCompared(scopes) => ([].as_slice(), scopes.as_slice()),
+        };
         let mut sentences = Vec::new();
         if !missing.is_empty() {
             sentences.push(format!(
@@ -4050,7 +4073,7 @@ impl OutputEnvelope {
             sentences.push(unproved_work_exits(reservation_id));
         }
         self.with_notices(
-            "The reservation protects files that it does not hold.",
+            "The integration target can lack files of the reservation.",
             vec![sentences.join(" ")],
         )
     }
@@ -4266,6 +4289,7 @@ impl OutputEnvelope {
             ReleasePayload::EvidenceRevalidated {
                 reservation_id,
                 evidence,
+                pending_paths: None,
                 marker,
             },
             finished_release,
@@ -4293,6 +4317,7 @@ impl OutputEnvelope {
                 ReleasePayload::EvidenceRevalidated {
                     reservation_id,
                     evidence,
+                    pending_paths: None,
                     marker,
                 },
                 ReleaseReservationState::AlreadyEnded,
@@ -4305,6 +4330,7 @@ impl OutputEnvelope {
                 ReleasePayload::EvidenceRevalidated {
                     reservation_id,
                     evidence,
+                    pending_paths: None,
                     marker,
                 },
                 FinishedRelease::AlreadyEnded,
@@ -4745,6 +4771,11 @@ impl OutputEnvelope {
         )
     }
 
+    /// State the commits of ended reservations that only a cargo-berth ref keeps.
+    pub(crate) fn with_kept_work(self, messages: Vec<String>) -> Self {
+        self.with_notices(KEPT_WORK_SUMMARY, messages)
+    }
+
     /// State each target branch that the command could not read or compared only locally.
     pub(crate) fn with_target_upstreams(self, target_upstreams: &TargetUpstreams) -> Self {
         self.with_target_notices(target_upstreams.notices())
@@ -4752,10 +4783,12 @@ impl OutputEnvelope {
 
     /// State each merge that blocks this request only because the remote did not confirm it.
     pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
-        if !matches!(self.status, OutputStatus::BlockedByOverlap) {
+        let (OutputFacts::Check(CheckPayload::Blocked { conflicts, .. })
+        | OutputFacts::Claim(ClaimPayload::Blocked { conflicts, .. })) = &self.payload.facts
+        else {
             return self;
-        }
-        let notices = report.unconfirmed_merges(&self.blocked_by);
+        };
+        let notices = report.unconfirmed_merges(conflicts);
         self.with_target_notices(notices)
     }
 
@@ -4809,7 +4842,7 @@ impl OutputEnvelope {
         let mut blocks = self.rendered_blocks();
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
             blocks.push(presentation::engine_message_block(
-                RETENTION_MAINTENANCE_DEFERRED_SUMMARY,
+                lock.summary(),
                 &lock.maintenance_notice(),
             ));
         }
@@ -5016,7 +5049,11 @@ impl OutputEnvelope {
 
     fn with_maintenance_rendering(&self, rendering: PostToolUseRendering) -> PostToolUseRendering {
         let mut notices = self.automatic_release_notices.clone();
+        let mut summary = "cargo-berth released a reservation automatically.";
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
+            if notices.is_empty() {
+                summary = lock.summary();
+            }
             notices.push(lock.maintenance_notice());
         }
         if notices.is_empty() {
@@ -5025,11 +5062,7 @@ impl OutputEnvelope {
         let notice = notices.join("\n");
         match rendering {
             PostToolUseRendering::NoFeedback => PostToolUseRendering::Feedback {
-                summary: if self.automatic_release_notices.is_empty() {
-                    RETENTION_MAINTENANCE_DEFERRED_SUMMARY.to_owned()
-                } else {
-                    "cargo-berth released a reservation automatically.".to_owned()
-                },
+                summary: summary.to_owned(),
                 detail:  notice,
                 effect:  FeedbackEffect::Notice,
             },
@@ -5593,6 +5626,45 @@ const fn default_answer_preface(default_answer: DefaultAnswer) -> &'static str {
     }
 }
 
+/// The end of an answer's message: the claim that acquires a reservation with every holder.
+///
+/// The answer itself records no direction. Thus a holder without an earlier recorded order
+/// leaves the choice to the caller.
+fn acquiring_claim_instruction(
+    blockers: &WireOrderedReservationIds,
+    recorded_orderings: &RecordedOrderings,
+) -> String {
+    let holder_orderings = blockers
+        .as_slice()
+        .iter()
+        .map(|id| {
+            (
+                id,
+                SuggestedOrdering::from(recorded_orderings.ordering(*id)),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut instruction = String::new();
+    if holder_orderings
+        .iter()
+        .any(|(_, suggested_ordering)| *suggested_ordering == SuggestedOrdering::Choose)
+    {
+        let _ = write!(
+            instruction,
+            " For each `{}`, use `{}` if this work must precede that holder, or `{}` if it must follow.",
+            SuggestedOrdering::Choose.argument(),
+            SuggestedOrdering::Before.argument(),
+            SuggestedOrdering::After.argument(),
+        );
+    }
+    instruction.push_str(" To acquire a reservation, run `cargo-berth claim --head <phase start>");
+    for (id, suggested_ordering) in holder_orderings {
+        let _ = write!(instruction, " {} {id}", suggested_ordering.argument());
+    }
+    instruction.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
+    instruction
+}
+
 fn blocked_message(
     conflicts: &[ReservationConflict],
     approver: Option<&OverlapApprover>,
@@ -5604,6 +5676,10 @@ fn blocked_message(
             message.push(' ');
             message.push_str(&disposition);
         },
+    }
+    for release in accepted_file_releases(conflicts) {
+        message.push(' ');
+        message.push_str(&release);
     }
     let _ = write!(
         message,
@@ -5904,8 +5980,29 @@ fn blocked_claim_refusal_detail(
     let mut sections = vec![claim_holder_facts(conflicts)];
     sections.push(blocked_edit_answer_guidance(conflicts, approver));
     append_first_touch_holder_recovery_guidance(&mut sections, conflicts);
+    sections.extend(accepted_file_releases(conflicts));
     append_several_holders_guidance(&mut sections, conflicts);
-    sections.join("\n\n")
+    with_waiting_proofs(sections.join("\n\n"), conflicts)
+}
+
+/// Add to `message` the command that gives the proof of each holder whose saved work waits.
+///
+/// The reconciliation of this claim did not end the holder, so the reader must run that command
+/// after the landing.
+fn with_waiting_proofs(mut message: String, conflicts: &[ReservationConflict]) -> String {
+    for conflict in conflicts {
+        match conflict.integration_proof {
+            IntegrationProofState::NotNeeded => {},
+            IntegrationProofState::Waits => {
+                let reservation_id = conflict.reservation_id;
+                let _ = write!(
+                    message,
+                    "\n\nThe proof of reservation {reservation_id} waits. When the integration target has its work, run `cargo-berth release {reservation_id}`. That command ends the reservation, or it tells why the reservation stays open."
+                );
+            },
+        }
+    }
+    message
 }
 
 fn blocked_edit_refusal_detail(
@@ -5916,8 +6013,24 @@ fn blocked_edit_refusal_detail(
     let mut sections = vec![blocked_edit_holder_facts(requested_scopes, conflicts)];
     sections.push(blocked_edit_answer_guidance(conflicts, approver));
     append_first_touch_holder_recovery_guidance(&mut sections, conflicts);
+    sections.extend(accepted_file_releases(conflicts));
     append_several_holders_guidance(&mut sections, conflicts);
     sections.join("\n\n")
+}
+
+/// For each holder that only accepted a requested file, name the command that frees the file.
+fn accepted_file_releases(conflicts: &[ReservationConflict]) -> Vec<String> {
+    conflicts
+        .iter()
+        .filter(|conflict| !conflict.accepted_files.is_empty())
+        .map(|conflict| {
+            let reservation_id = conflict.reservation_id;
+            format!(
+                "Reservation {reservation_id} did not reserve these files, but its saved commits changed them: {}. When the integration target has them, run `cargo-berth release {reservation_id}` to free them.",
+                joined_paths(&conflict.accepted_files)
+            )
+        })
+        .collect()
 }
 
 /// Answers 1-3 name every holder by repeating their flag, answers 1 and 2 mix, and an override
@@ -6808,6 +6921,98 @@ fn integration_blocked_message(
     message
 }
 
+/// State the action that ends the hold of one ordering edge.
+fn ordering_edge_recovery(
+    subject: ReservationId,
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+    readiness: EdgeReadiness,
+) -> String {
+    let hold = match readiness {
+        EdgeReadiness::Holding { hold } => hold,
+        EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
+            return "rerun the gate because this edge is no longer holding".to_owned();
+        },
+    };
+    match hold {
+        EdgeHold::AwaitingPredecessorCheckpoint => {
+            format!("run cargo-berth release {predecessor} after checkpointing it")
+        },
+        EdgeHold::PredecessorNotOnOrderingTarget { evidence } => {
+            unintegrated_predecessor_recovery(subject, predecessor, ordering_target, evidence)
+        },
+        EdgeHold::AwaitingSuccessorIncorporation => format!(
+            "{KEEP_HEAD_STEP} Then rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
+            ordering_target.branch_name()
+        ),
+    }
+}
+
+fn unintegrated_predecessor_recovery(
+    subject: ReservationId,
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+    evidence: UnintegratedPredecessorEvidence,
+) -> String {
+    let landing = predecessor_landing_step(predecessor, ordering_target);
+    let branch = ordering_target.branch_name();
+    match evidence {
+        UnintegratedPredecessorEvidence::NotIntegrated => match ordering_target.new_commits_step(
+            &format!("reservation {predecessor}"),
+            &format!("reservation {subject}"),
+        ) {
+            Some(step) => format!(
+                "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`. {step}"
+            ),
+            None => landing,
+        },
+        UnintegratedPredecessorEvidence::TrunkRewritten => format!(
+            "re-record verified evidence with cargo-berth resolve {predecessor} --integrated-as <target-oid>"
+        ),
+        UnintegratedPredecessorEvidence::PredecessorUnknown => format!(
+            "Berth cannot verify reservation {predecessor} against {branch}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorUnknown => format!(
+            "Berth cannot compare reservation {predecessor} with the `HEAD` of the worktree that holds reservation {subject}. Make sure that `git log -1` works in that worktree. Then run `cargo-berth integrate {subject}`"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorWorktreeMissing => format!(
+            "Berth finds no worktree that holds reservation {subject}. First, {landing}. Then make a worktree for the branch of reservation {subject}, and run `cargo-berth resolve {subject} --recovered` in it. Then run `cargo-berth integrate {subject}` there"
+        ),
+        UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified => format!(
+            "Git lists a worktree at the recorded folder of reservation {subject}, but Berth cannot verify that it holds the reservation. First, restore access to that folder. Then run `cargo-berth integrate {subject}` in it. If a different worktree uses that folder, {landing}. Then run `cargo-berth resolve {subject} --recovered` in a worktree for the branch of reservation {subject}"
+        ),
+        UnintegratedPredecessorEvidence::ComparisonFailed => format!(
+            "Git could not compare reservation {predecessor} with the work of reservation {subject}. Run `cargo-berth integrate {subject}` again. If the comparison fails again, {landing}"
+        ),
+        UnintegratedPredecessorEvidence::TargetUnknown => format!(
+            "Berth cannot read branch {branch}, which orders these reservations. Run `git log -1 refs/heads/{branch}` to read the cause. Repair that branch, then run `cargo-berth integrate {subject}`"
+        ),
+    }
+}
+
+/// State how the predecessor reaches the branch that orders its edge.
+fn predecessor_landing_step(
+    predecessor: ReservationId,
+    ordering_target: &EdgeOrderingTarget,
+) -> String {
+    match ordering_target {
+        EdgeOrderingTarget::CrossTarget {
+            predecessor: branch,
+            trunk,
+        } => format!("land {} on {}", branch.short_name(), trunk.short_name()),
+        EdgeOrderingTarget::RepositoryTrunk(_) => {
+            format!("run cargo-berth integrate {predecessor}")
+        },
+        EdgeOrderingTarget::SharedTarget(target) => format!(
+            "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
+            target.short_name()
+        ),
+        EdgeOrderingTarget::Unreadable(_) | EdgeOrderingTarget::Unavailable => format!(
+            "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
+        ),
+    }
+}
+
 fn integration_hold_message(
     subject: ReservationId,
     hold: &IntegrationHold,
@@ -6823,59 +7028,8 @@ fn integration_hold_message(
             readiness,
             ..
         } => {
-            let recovery = match readiness {
-                EdgeReadiness::Holding {
-                    hold: EdgeHold::AwaitingPredecessorCheckpoint,
-                } => format!("run cargo-berth release {predecessor} after checkpointing it"),
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::NotIntegrated,
-                        },
-                } => match ordering_target {
-                    EdgeOrderingTarget::CrossTarget { predecessor, trunk } => format!(
-                        "land {} on {} before integrating this reservation. Run `cargo-berth integrate {subject}`",
-                        predecessor.short_name(),
-                        trunk.short_name()
-                    ),
-                    EdgeOrderingTarget::RepositoryTrunk(_) => {
-                        format!("run cargo-berth integrate {predecessor}")
-                    },
-                    EdgeOrderingTarget::SharedTarget(target) => format!(
-                        "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
-                        target.short_name()
-                    ),
-                    EdgeOrderingTarget::Unavailable => format!(
-                        "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
-                    ),
-                },
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::TrunkRewritten,
-                        },
-                } => format!(
-                    "re-record verified evidence with cargo-berth resolve {predecessor} --integrated-as <target-oid>"
-                ),
-                EdgeReadiness::Holding {
-                    hold:
-                        EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
-                        },
-                } => format!(
-                    "Berth cannot verify reservation {predecessor} against {}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`",
-                    ordering_target.branch_name()
-                ),
-                EdgeReadiness::Holding {
-                    hold: EdgeHold::AwaitingSuccessorIncorporation,
-                } => format!(
-                    "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
-                    ordering_target.branch_name()
-                ),
-                EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
-                    "rerun the gate because this edge is no longer holding".to_owned()
-                },
-            };
+            let recovery =
+                ordering_edge_recovery(subject, *predecessor, ordering_target, *readiness);
             format!(
                 "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: {}; recorded reason: {reason}; recovery: {recovery}.",
                 path_listing.render(scopes),
@@ -6894,9 +7048,13 @@ fn integration_hold_message(
                 *deferred
             };
             format!(
-                "Unresolved deferral with reservation {counterpart}; covered paths: {}; recorded reason: {reason}; recovery: cargo-berth sequence {counterpart} {subject} --why \"{}\".",
+                "Unresolved deferral with reservation {counterpart}; covered paths: {}; recorded reason: {reason}; recovery: cargo-berth {}.",
                 path_listing.render(scopes),
-                shell_double_quoted(&reason.to_string()),
+                answer::unordered_sequence_instruction(
+                    counterpart,
+                    subject,
+                    &format!("\"{}\"", shell_double_quoted(&reason.to_string())),
+                ),
             )
         },
     }
@@ -7558,7 +7716,7 @@ mod tests {
     fn unlanded_files_name_each_way_out_one_time() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
         let marker = super::CoordinationRunMarkerRetirement::AlreadyAbsent;
-        let files = super::UnlandedAcceptedFiles {
+        let files = super::UnlandedAcceptedFiles::Compared {
             missing:  vec!["missing.rs".parse()?],
             unproved: vec!["changed.rs".parse()?],
         };
@@ -7897,7 +8055,7 @@ mod tests {
             reason: "predecessor first".parse::<OrderingReason>()?,
             readiness: EdgeReadiness::Holding {
                 hold: EdgeHold::PredecessorNotOnOrderingTarget {
-                    evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
+                    evidence: UnintegratedPredecessorEvidence::PredecessorUnknown,
                 },
             },
         };
@@ -7914,6 +8072,90 @@ mod tests {
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         assert!(!rendered.contains("missing Git objects"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_that_rebases_first_keeps_a_branch() -> Result<(), Box<dyn std::error::Error>> {
+        let successor = ReservationId::new();
+        let trunk =
+            EdgeOrderingTarget::RepositoryTrunk(IntegrationTarget::from_branch_argument("main")?);
+        assert_eq!(
+            super::ordering_edge_recovery(
+                successor,
+                ReservationId::new(),
+                &trunk,
+                EdgeReadiness::Holding {
+                    hold: EdgeHold::AwaitingSuccessorIncorporation,
+                },
+            ),
+            format!(
+                "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then rebase this worktree onto current main so it incorporates the predecessor. Run `cargo-berth integrate {successor}`"
+            )
+        );
+        Ok(())
+    }
+
+    /// `cargo-berth release` reads only the predecessor, so it cannot state these causes.
+    #[test]
+    fn ordering_edge_recovery_names_the_failed_check() -> Result<(), Box<dyn std::error::Error>> {
+        let predecessor = ReservationId::new();
+        let successor = ReservationId::new();
+        let trunk = IntegrationTarget::from_branch_argument("main")?;
+        let cross_target = EdgeOrderingTarget::CrossTarget {
+            predecessor: IntegrationTarget::from_branch_argument("integration")?,
+            trunk:       trunk.clone(),
+        };
+        let unreadable = EdgeOrderingTarget::Unreadable(trunk);
+        for (evidence, ordering_target, expected) in [
+            (
+                UnintegratedPredecessorEvidence::SuccessorUnknown,
+                &cross_target,
+                format!(
+                    "Berth cannot compare reservation {predecessor} with the `HEAD` of the worktree that holds reservation {successor}. Make sure that `git log -1` works in that worktree. Then run `cargo-berth integrate {successor}`"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+                &cross_target,
+                format!(
+                    "Berth finds no worktree that holds reservation {successor}. First, land integration on main. Then make a worktree for the branch of reservation {successor}, and run `cargo-berth resolve {successor} --recovered` in it. Then run `cargo-berth integrate {successor}` there"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+                &cross_target,
+                format!(
+                    "Git lists a worktree at the recorded folder of reservation {successor}, but Berth cannot verify that it holds the reservation. First, restore access to that folder. Then run `cargo-berth integrate {successor}` in it. If a different worktree uses that folder, land integration on main. Then run `cargo-berth resolve {successor} --recovered` in a worktree for the branch of reservation {successor}"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::ComparisonFailed,
+                &cross_target,
+                format!(
+                    "Git could not compare reservation {predecessor} with the work of reservation {successor}. Run `cargo-berth integrate {successor}` again. If the comparison fails again, land integration on main"
+                ),
+            ),
+            (
+                UnintegratedPredecessorEvidence::TargetUnknown,
+                &unreadable,
+                format!(
+                    "Berth cannot read branch main, which orders these reservations. Run `git log -1 refs/heads/main` to read the cause. Repair that branch, then run `cargo-berth integrate {successor}`"
+                ),
+            ),
+        ] {
+            assert_eq!(
+                super::ordering_edge_recovery(
+                    successor,
+                    predecessor,
+                    ordering_target,
+                    EdgeReadiness::Holding {
+                        hold: EdgeHold::PredecessorNotOnOrderingTarget { evidence },
+                    },
+                ),
+                expected
+            );
+        }
         Ok(())
     }
 

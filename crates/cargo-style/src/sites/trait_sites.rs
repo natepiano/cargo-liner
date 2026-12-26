@@ -118,7 +118,7 @@ fn project_count(blobs: &[TraitBlob<'_>], name: &str) -> usize {
 fn count_matches(words: &[&str], name: &str) -> usize {
     let mut remaining = words.iter().copied();
     let mut count = 0;
-    // Python finds non-overlapping matches within each clause.
+    // Count the matches that do not overlap within each clause.
     while remaining.any(|word| word == "impl")
         && remaining.any(|word| word == name)
         && remaining.any(|word| word == "for")

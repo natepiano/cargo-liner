@@ -20,6 +20,7 @@ use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::json as json_output;
+use cargo_berth_test_support::pending_markers;
 use cargo_berth_test_support::reservation_row;
 use serde::Deserialize;
 use serde::Serialize;
@@ -40,7 +41,6 @@ const GIT: GitDriver = GitDriver {
     optional_locks:      OptionalLocks::Taken,
     cleared_environment: &[],
 };
-pub(super) const PENDING_PREFIX: &str = "cargo-berth-pending-bypass-";
 const HUNK_SEPARATOR: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
 pub(super) const STATE_PATH: &str = ".git/rewrite-fixture.json";
 
@@ -72,7 +72,7 @@ pub(super) const SPLIT_OUTSTANDING_PHASE: LedgerTemplate = LedgerTemplate {
     ..TWO_REBASE_HISTORY
 };
 
-/// The reservation and original tip shared by both split workflows.
+/// The reservation of a recorded phase and the tip of its holder checkout before a rewrite.
 #[derive(Serialize, Deserialize)]
 pub(super) struct SplitPhaseState {
     pub(super) id:      String,
@@ -111,6 +111,142 @@ pub(super) const ONE_HUNK_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     },
     ..TWO_REBASE_HISTORY
 };
+
+/// The same checkpoint after an amend that added `new.txt`. The `post-commit` hook moved the
+/// checkpoint to the new commit.
+pub(super) const CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-amended-with-unreserved-file",
+        build: |root| build_amended_checkpoint(root, "new.txt"),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// The same checkpoint after an amend that added a file with a name that no reservation can hold.
+/// The rewrite marker is pending.
+pub(super) const CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-amended-with-unholdable-file",
+        build: |root| build_amended_checkpoint(root, r"bad\name.txt"),
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn build_amended_checkpoint(root: &Path, unreserved_file: &str) {
+    ONE_HUNK_CHECKPOINT.restore_into(root);
+    amend_with_unreserved_file(&RewriteRepository::at_root(root).holder, unreserved_file);
+}
+
+fn amend_with_unreserved_file(worktree: &Path, unreserved_file: &str) {
+    stage_unreserved_file(worktree, unreserved_file);
+    GIT.run(worktree, ["commit", "--amend", "--quiet", "--no-edit"]);
+}
+
+/// Write `file`, which no reservation holds, and add it to the index of `worktree`.
+fn stage_unreserved_file(worktree: &Path, file: &str) {
+    fs::write(worktree.join(file), "work without a reservation\n")
+        .expect("unreserved file should write");
+    GIT.run(worktree, ["--literal-pathspecs", "add", file]);
+}
+
+/// Two checkpoints in two worktrees. An amend added a file with a backslash in its name to the
+/// checkpoint of the holder, and the rewrite marker is pending.
+pub(super) const UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "unholdable-rewrite-beside-other-checkpoint",
+        build: |root| {
+            restore_two_checkpoints(root);
+            let holder = RewriteRepository::at_root(root).holder;
+            amend_with_unreserved_file(&holder, r"bad\name.txt");
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// Two checkpoints in two worktrees, each with its own pending rewrite marker. Each amend added a
+/// file that no reservation holds.
+pub(super) const TWO_CHECKPOINTS_WITH_PENDING_AMENDS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "two-checkpoints-with-pending-amends",
+        build: |root| {
+            restore_two_checkpoints(root);
+            let journal = root.join(JOURNAL_PATH);
+            // The hooks cannot write to the journal, so each marker stays.
+            let permissions = make_read_only(&journal);
+            let holder = RewriteRepository::at_root(root).holder;
+            amend_with_unreserved_file(&holder, "holder-new.txt");
+            amend_with_unreserved_file(&other_reservation_worktree(root), "other-new.txt");
+            fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+            assert_eq!(pending_markers(root).len(), 2);
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// Restore [`CHECKPOINT_BEFORE_OTHER_REBASE`], and release the other reservation too.
+fn restore_two_checkpoints(root: &Path) {
+    CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root);
+    let OtherReservationState { other_id, .. } = read_state(root);
+    let release = run_berth(
+        &other_reservation_worktree(root),
+        &["release", &other_id, "--json"],
+    );
+    assert_reservation_open(&release);
+}
+
+/// The worktree of the other reservation in [`CHECKPOINT_BEFORE_OTHER_REBASE`].
+pub(super) fn other_reservation_worktree(root: &Path) -> PathBuf {
+    root.join(".git/fixture-worktrees/other-reservation")
+}
+
+/// The same checkpoint after a rebase that put a later commit of `new.txt` below the released
+/// commit. The rewrite marker is pending.
+pub(super) const CHECKPOINT_ABOVE_LATER_COMMIT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "checkpoint-above-later-commit",
+        build: build_checkpoint_above_later_commit,
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+fn build_checkpoint_above_later_commit(root: &Path) {
+    ONE_HUNK_CHECKPOINT.restore_into(root);
+    let fixture = RewriteRepository::at_root(root);
+    stage_unreserved_file(&fixture.holder, "new.txt");
+    GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+    let editor_directory = cargo_berth_test_support::fixture_tempdir("reverse-editor-");
+    let editor = editor_directory.path().join("sequence-editor");
+    DirectorySnapshot::write_shared_shell_script(
+        &editor,
+        r#"#!/bin/sh
+{
+    IFS= read -r first
+    IFS= read -r second
+} < "$1"
+printf '%s\n' "$second" "$first" > "$1"
+"#,
+    );
+    let rebased = git_command(BERTH_EXECUTABLE)
+        .args(["rebase", "--quiet", "-i", "main"])
+        .env("GIT_SEQUENCE_EDITOR", &editor)
+        .current_dir(&fixture.holder)
+        .bounded_output()
+        .expect("rebase should run");
+    assert!(
+        rebased.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rebased.stderr)
+    );
+    assert_eq!(
+        GIT.stdout(&fixture.holder, ["diff", "--name-only", "HEAD~2", "HEAD~1"]),
+        "new.txt"
+    );
+}
 
 /// Two holder commits and conflicting trunk work before a live rebase starts.
 pub(super) const ABORTABLE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
@@ -273,9 +409,9 @@ fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
     REWRITE_MAIN.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
     let trunk = GIT.stdout(root, ["rev-parse", "main"]);
-    let parent = root.join(".git/fixture-worktrees");
-    fs::create_dir_all(&parent).expect("worktree parent should exist");
-    let other = parent.join("other-reservation");
+    let other = other_reservation_worktree(root);
+    fs::create_dir_all(other.parent().expect("the worktree has a parent"))
+        .expect("worktree parent should exist");
     GIT.add_worktree_without_hooks(root, &other, "other-reservation", "HEAD");
     let other_claim = claim(&other, "file:other.txt", SECOND_RUN);
     assert!(
@@ -756,7 +892,7 @@ pub(super) fn board(root: &Path) -> Value {
     json_output(&output)
 }
 
-pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
+pub(super) fn traced_board(root: &Path) -> (Output, String) {
     let traces = tempdir().expect("git trace directory should exist");
     let trace_path = traces.path().join("git.trace");
     let output = berth_command(BERTH_EXECUTABLE)
@@ -768,6 +904,12 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
         .env_remove("CARGO_BERTH_BYPASS")
         .bounded_output()
         .expect("traced board should run");
+    let trace = fs::read_to_string(trace_path).expect("git trace should read");
+    (output, trace)
+}
+
+pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
+    let (output, trace) = traced_board(root);
     assert!(
         output.status.success(),
         "{} {}",
@@ -775,7 +917,6 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     let trunk = loose_refs::read_loose_ref(root, "refs/heads/main");
-    let trace = fs::read_to_string(trace_path).expect("git trace should read");
     let mapped_comparisons = trace
         .lines()
         .filter_map(|line| {
@@ -796,21 +937,6 @@ pub(super) fn board_with_rewrite_trace(root: &Path) -> Value {
 
 pub(super) fn snapshot<'board>(board: &'board Value, id: &str) -> &'board Value {
     reservation_row(board, id)
-}
-
-pub(super) fn pending_markers(root: &Path) -> Vec<PathBuf> {
-    fs::read_dir(root.join(".git"))
-        .expect("common git directory should read")
-        .map(|entry| {
-            entry
-                .expect("common git directory entry should read")
-                .path()
-        })
-        .filter(|path| {
-            path.file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
-        })
-        .collect()
 }
 
 pub(super) fn assert_latest_anchors(fixture: &RewriteRepository, id: &str, tip: &str) {
@@ -928,11 +1054,11 @@ fn run_berth(root: &Path, arguments: &[&str]) -> Output {
         .expect("cargo-berth should run")
 }
 
-fn claim(root: &Path, scope: &str, run: &str) -> Output {
+pub(super) fn claim(root: &Path, scope: &str, run: &str) -> Output {
     run_berth(root, &["claim", scope, "--run", run, "--json"])
 }
 
-fn reservation_id(output: &Output) -> String {
+pub(super) fn reservation_id(output: &Output) -> String {
     json_output(output)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("claim should name its reservation")

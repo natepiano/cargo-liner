@@ -1326,6 +1326,7 @@ mod tests {
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
     use crate::git::command;
+    use crate::git::constants::GIT_COMMAND_DEADLINE;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1515,7 +1516,6 @@ mod tests {
             "read worktree HEAD",
             "read worktree branch",
             "read worktree changes",
-            "read worktree registration name",
             "read worktree registry",
             "resolve main worktree",
             "resolve relative worktree path",
@@ -2176,7 +2176,7 @@ mod tests {
                     git.arg("--version");
                     command::spawn_with_piped_output(&mut git)?.output(
                         Vec::new(),
-                        super::super::child::GIT_COMMAND_DEADLINE,
+                        GIT_COMMAND_DEADLINE,
                         |_| {},
                     )
                 })

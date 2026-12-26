@@ -5,6 +5,8 @@ use std::time::Duration;
 // file names
 pub(super) const COORDINATION_RUN_MARKER_FILE_NAME: &str = "cargo-berth-run-id";
 pub(super) const COORDINATION_RUN_MARKER_RETIREMENT_SUFFIX: &str = "retiring";
+/// An empty file that exists after `git::keep_commits_of_earlier_ends` was complete.
+pub(super) const EARLIER_ENDS_CHECK_FILE_NAME: &str = "earlier-ends-checked";
 pub(crate) const GATE_TARGETS_FILE_NAME: &str = "gate-targets";
 pub(super) const GATE_TARGETS_TEMPORARY_FILE_NAME: &str = "gate-targets.tmp";
 pub(super) const HISTORY_COMPACTION_CHECK_FILE_NAME: &str = "history-compaction-checked";
@@ -59,12 +61,16 @@ pub(super) const WRITE_TEMPORARY_PROJECTION: &str = "write the temporary project
 pub(super) const DELETE_CONTROL_BYTE: u8 = 0x7f;
 
 // journal compaction
+/// The version of the compaction plan. Increase it when a plan writes new facts or removes other
+/// records, so that the saved result of an older plan does not hold back the first new plan.
+pub(super) const COMPACTION_PLAN_VERSION: u32 = 1;
 /// How long an automatic compaction with a verified rewrite waits for the mutation lock. The wait
 /// is short because a command waits for the compaction.
 pub(super) const COMPACTION_PUBLICATION_LOCK_WAIT: Duration = Duration::from_millis(250);
-/// How long automatic compaction waits after a verified rewrite of a journal file that it did not
-/// publish. Each try makes a complete rewrite while a command waits, so this permits at most six
-/// of these rewrites in one hour. The removable bytes only stay on the disk for longer.
+/// How long automatic compaction of a journal file waits after the start of an attempt that was
+/// killed or could not publish its rewrite. Each try can make a complete rewrite while a command
+/// waits, so this permits about six tries in one hour. The removable bytes only stay on the disk
+/// for longer.
 pub(super) const COMPACTION_PUBLICATION_RETRY_INTERVAL: Duration = Duration::from_mins(10);
 /// Start at most one maintenance check per interval. A check removes abandoned temporary files and
 /// counts expired history toward a due compaction.
@@ -76,6 +82,8 @@ pub(super) const JOURNAL_COMPACTION_TEMPORARY_GRACE: Duration = Duration::from_h
 /// removable bytes grow by this many. After a refusal, retry when the journal grows by this many
 /// bytes.
 pub(super) const JOURNAL_COMPACTION_THRESHOLD_BYTES: u64 = 16 * 1_024 * 1_024;
+/// How many roots `journal-operations.json` names, the root that keeps the most bytes first.
+pub(super) const LARGEST_HISTORY_ROOTS: usize = 10;
 
 // journal limits
 /// Maximum encoded caller-input bytes, excluding the evidence accompanying a declaration.

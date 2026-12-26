@@ -134,6 +134,48 @@ pub(crate) fn map_phase_interval(
     })
 }
 
+/// A commit that the rewrite created.
+pub(crate) struct RewrittenCommit {
+    /// The commit after the rewrite.
+    pub(crate) commit:  GitObjectId,
+    /// The commits before the rewrite whose work this commit has.
+    pub(crate) sources: Vec<GitObjectId>,
+}
+
+/// List the created commits from `tip` down to the base of the rewrite, newest first.
+///
+/// Git records only the last commit of a split. An unrecorded commit thus has the sources of the
+/// recorded commit above it. `new_history` is oldest first.
+pub(crate) fn rewritten_commits(
+    pairs: &[RewriteMapPair],
+    tip: &GitObjectId,
+    new_history: &[GitObjectId],
+    created: &RewriteCreatedCommits,
+) -> Vec<RewrittenCommit> {
+    let mut commits = Vec::<RewrittenCommit>::new();
+    for commit in new_history
+        .iter()
+        .rev()
+        .skip_while(|commit| *commit != tip)
+        .take_while(|commit| created.contains(commit))
+    {
+        let recorded = pairs
+            .iter()
+            .filter(|rewrite_map_pair| &rewrite_map_pair.new == commit)
+            .map(|rewrite_map_pair| rewrite_map_pair.old.clone())
+            .collect::<Vec<_>>();
+        let sources = match commits.last() {
+            Some(above) if recorded.is_empty() => above.sources.clone(),
+            _ => recorded,
+        };
+        commits.push(RewrittenCommit {
+            commit: commit.clone(),
+            sources,
+        });
+    }
+    commits
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -143,6 +185,7 @@ mod tests {
     use super::RewriteCreatedCommits;
     use super::RewriteMapPair;
     use super::map_phase_interval;
+    use super::rewritten_commits;
     use crate::ids::GitObjectId;
 
     #[test]
@@ -275,6 +318,51 @@ mod tests {
         Ok(())
     }
 
+    /// Commit 7 is an unrecorded split commit, and commit 3 is the base of the rewrite.
+    #[test]
+    fn an_unrecorded_split_commit_has_the_sources_of_the_recorded_commit_above_it()
+    -> Result<(), Box<dyn Error>> {
+        let rewritten = rewritten_commits(
+            &pairs(&[(1, 9), (2, 8), (4, 8), (5, 6)])?,
+            &oid(8)?,
+            &commits(&[3, 6, 7, 8, 9])?,
+            &RewriteCreatedCommits::from_commits(commits(&[6, 7, 8, 9])?),
+        );
+        let actual = rewritten
+            .into_iter()
+            .map(|rewritten| (rewritten.commit, rewritten.sources))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                (oid(8)?, commits(&[2, 4])?),
+                (oid(7)?, commits(&[2, 4])?),
+                (oid(6)?, commits(&[5])?),
+            ]
+        );
+        Ok(())
+    }
+
+    fn oid(number: u8) -> Result<GitObjectId, Box<dyn Error>> {
+        Ok(format!("{number:040x}").parse()?)
+    }
+
+    fn commits(numbers: &[u8]) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
+        numbers.iter().copied().map(oid).collect()
+    }
+
+    fn pairs(numbers: &[(u8, u8)]) -> Result<Vec<RewriteMapPair>, Box<dyn Error>> {
+        numbers
+            .iter()
+            .map(|&(old, new)| {
+                Ok(RewriteMapPair {
+                    old: oid(old)?,
+                    new: oid(new)?,
+                })
+            })
+            .collect()
+    }
+
     fn assert_phase_interval(
         name: &str,
         pairs: &[(u8, u8)],
@@ -283,25 +371,8 @@ mod tests {
         created: &[u8],
         expected: &[u8],
     ) -> Result<(), Box<dyn Error>> {
-        let oid = |number: u8| format!("{number:040x}").parse::<GitObjectId>();
-        let commits = |numbers: &[u8]| {
-            numbers
-                .iter()
-                .copied()
-                .map(oid)
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let pairs = pairs
-            .iter()
-            .map(|&(old, new)| {
-                Ok(RewriteMapPair {
-                    old: oid(old)?,
-                    new: oid(new)?,
-                })
-            })
-            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
         let actual_phase_rewrite_mapping = map_phase_interval(
-            &pairs,
+            &self::pairs(pairs)?,
             &commits(old)?,
             &commits(new)?,
             &RewriteCreatedCommits::from_commits(commits(created)?),

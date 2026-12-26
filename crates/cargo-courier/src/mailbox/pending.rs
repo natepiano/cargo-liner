@@ -1,7 +1,6 @@
 //! The files of the messages that wait for a receipt. A published file is never changed.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -15,6 +14,7 @@ use super::durable::DurableError;
 use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
+use super::support;
 use crate::budget::Budget;
 use crate::identity::Checksum;
 use crate::identity::MessageId;
@@ -25,8 +25,10 @@ use crate::message::StoredMessage;
 #[derive(Debug)]
 #[must_use = "publish the message"]
 pub(super) struct TemporaryMessage {
-    id:   MessageId,
-    path: PathBuf,
+    id:     MessageId,
+    /// The folder of the mailbox.
+    folder: PathBuf,
+    path:   PathBuf,
 }
 
 /// Why a message file was not written or not read.
@@ -57,16 +59,20 @@ impl PendingError {
         }
     }
 
-    /// The text about a message that is lost for this cause. A `JsonError` can quote the text of
-    /// the message, so its own text is not here.
-    pub(super) fn into_loss_text(self) -> String {
-        let cause = match self {
+    /// The text of this error and of each error below it. A `JsonError` can quote the text of the
+    /// message, so its own text is not here.
+    pub(super) fn cause_text(&self) -> String {
+        match self {
             Self::Record(_, RecordError::Json(_)) => {
                 format!("{self}: the file holds no valid message")
             },
-            cause => format!("{:#}", anyhow::Error::from(cause)),
-        };
-        format!("a stored message is lost: {cause}")
+            cause => support::text_with_causes(cause),
+        }
+    }
+
+    /// The text about a message that is lost for this cause.
+    pub(super) fn into_loss_text(self) -> String {
+        format!("a stored message is lost: {}", self.cause_text())
     }
 }
 
@@ -84,8 +90,8 @@ impl TemporaryMessage {
 
 impl Drop for TemporaryMessage {
     fn drop(&mut self) {
-        // A published file has no temporary name. The cleanup removes a file that stays.
-        let _ = fs::remove_file(&self.path);
+        // A published file has no temporary name.
+        durable::remove_temporary(&self.folder, &self.path);
     }
 }
 
@@ -108,9 +114,10 @@ pub(super) fn write_temporary(
 ) -> Result<TemporaryMessage, PendingError> {
     let temporary = TemporaryMessage {
         id,
+        folder: folder.to_owned(),
         path: durable::temporary_path(folder, OsStr::new(&id.to_string())),
     };
-    durable::write_flushed(&temporary.path, bytes)?;
+    durable::write_flushed(folder, &temporary.path, bytes)?;
     Ok(temporary)
 }
 

@@ -18,6 +18,7 @@ use crate::project::AbsolutePath;
 use crate::project::Cargo;
 use crate::project::ManifestFingerprint;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
 use crate::project::PublishPolicy;
 use crate::project::RootItem;
@@ -212,7 +213,7 @@ fn package_record_with_binaries(
 fn package(path: &Path, record: &PackageRecord) -> Package {
     let mut package = Package {
         path: AbsolutePath::from(path),
-        name: Some(record.name.clone()),
+        name: PackageDeclaredName::Named(record.name.clone()),
         ..Package::default()
     };
     package.cargo = Cargo::from(record);

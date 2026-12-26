@@ -18,26 +18,6 @@ pub(super) enum ImportCondition {
     Not(Box<Self>),
 }
 
-impl From<CfgPredicate> for ImportCondition {
-    fn from(predicate: CfgPredicate) -> Self {
-        match predicate {
-            CfgPredicate::Always => Self::Always,
-            CfgPredicate::Never => Self::Never,
-            CfgPredicate::NameValue { name, value } => Self::Atom(format!("{name} = {value:?}")),
-            CfgPredicate::Name(text)
-            | CfgPredicate::Function(text)
-            | CfgPredicate::Opaque(text) => Self::Atom(text),
-            CfgPredicate::All(operands) => {
-                Self::All(operands.into_iter().map(Self::from).collect())
-            },
-            CfgPredicate::Any(operands) => {
-                Self::Any(operands.into_iter().map(Self::from).collect())
-            },
-            CfgPredicate::Not(operand) => Self::Not(Box::new(Self::from(*operand))),
-        }
-    }
-}
-
 impl ImportCondition {
     pub(super) fn from_attributes(attributes: &[Attribute]) -> Self {
         Self::All(
@@ -193,6 +173,26 @@ impl ImportCondition {
                 values.remove(atom);
                 false
             },
+        }
+    }
+}
+
+impl From<CfgPredicate> for ImportCondition {
+    fn from(predicate: CfgPredicate) -> Self {
+        match predicate {
+            CfgPredicate::Always => Self::Always,
+            CfgPredicate::Never => Self::Never,
+            CfgPredicate::NameValue { name, value } => Self::Atom(format!("{name} = {value:?}")),
+            CfgPredicate::Name(text)
+            | CfgPredicate::Function(text)
+            | CfgPredicate::Opaque(text) => Self::Atom(text),
+            CfgPredicate::All(operands) => {
+                Self::All(operands.into_iter().map(Self::from).collect())
+            },
+            CfgPredicate::Any(operands) => {
+                Self::Any(operands.into_iter().map(Self::from).collect())
+            },
+            CfgPredicate::Not(operand) => Self::Not(Box::new(Self::from(*operand))),
         }
     }
 }

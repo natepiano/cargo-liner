@@ -228,7 +228,7 @@ impl<'request> PendingRequest<'request> {
     ) -> Result<Self, RequestError> {
         let program = Program::current()?;
         let folder = SendFolder::new(run_root, submission.delivery);
-        let held = HeldFolder::take(&folder.0, &REQUEST_FILES)?;
+        let held = HeldFolder::take(run_root, &folder.0, &REQUEST_FILES)?;
         let calls = stream::listen(&folder.request_socket())?;
         let deliveries = stream::listen(&folder.deliver_socket())?;
         Ok(Self {

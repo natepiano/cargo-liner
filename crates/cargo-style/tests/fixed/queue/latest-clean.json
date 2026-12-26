@@ -1,0 +1,36 @@
+[
+  {
+    "exit_code": 0,
+    "name": "latest-clean",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "6cb8d07c9823c1486a0a781fa0000442826ad56b",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "6cb8d07c9823c1486a0a781fa0000442826ad56b",
+        "unit_tip": "6cb8d07c9823c1486a0a781fa0000442826ad56b"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

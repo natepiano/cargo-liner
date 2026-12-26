@@ -2018,7 +2018,7 @@ fn every_reachable_edge_readiness_has_its_own_action_or_settlement() {
     assert_waiting_reason(
         &board_data(fixture.repository.path()),
         "successor_must_incorporate_predecessor",
-        "reader's own rebase",
+        "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then rebase this worktree onto current main; only the reader's own rebase clears this hold",
     );
     let fixture = ordered_fixture_from(board_templates::INCORPORATED_PREDECESSOR);
     let fulfilled = board_data(fixture.repository.path());
@@ -2048,6 +2048,18 @@ fn every_reachable_edge_readiness_has_its_own_action_or_settlement() {
     assert_eq!(
         cancelled["settled_ordering_constraints"]["entries"][0]["settlement"],
         "cancelled_constraint_ended"
+    );
+}
+
+/// A squash of the target of the predecessor can keep the hold, so the line names the step that
+/// then works.
+#[test]
+fn a_hold_between_two_targets_names_the_step_after_a_squash() {
+    let pair = IntegrationRepository::cross_target_pair(CROSS_TARGET_AFTER_PAIR);
+    assert_waiting_reason(
+        &board_data(pair.repository.root()),
+        "predecessor_not_integrated",
+        "wait for the predecessor to reach trunk. If main gets integration only as new commits, such as a squash or a rebase, this hold can stay. After the predecessor lands on integration, merge integration and the target of the successor into the worktree of the successor. Then land its `HEAD`. This also lands the newer commits of integration",
     );
 }
 
