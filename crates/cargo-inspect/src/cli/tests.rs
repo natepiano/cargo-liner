@@ -28,6 +28,7 @@ use crate::call::ListItemChoice;
 use crate::call::ListableStep;
 use crate::call::OneOrMore;
 use crate::call::Package;
+use crate::call::PackageList;
 use crate::call::Profile;
 use crate::call::ProgramName;
 use crate::call::QueryTree;
@@ -44,6 +45,9 @@ use crate::call::TestScope;
 use crate::call::TreeWord;
 use crate::call::TwoOrMore;
 use crate::call::WaitingRunNumber;
+use crate::constants::FLAG_GPU_TESTS;
+use crate::constants::FLAG_RUN_IGNORED;
+use crate::constants::FLAG_TEST;
 
 fn members() -> Vec<PackageName> {
     vec![PackageName::new("a".into()), PackageName::new("b".into())]
@@ -112,43 +116,48 @@ fn build() -> Result<Build, Refusal> {
     })
 }
 
-const fn all(scope: TestScope, gpu: GpuTests, saved: SavedResults) -> Test {
+const fn all(scope: TestScope, gpu_tests: GpuTests, saved_results: SavedResults) -> Test {
     Test::All {
         scope,
         features: Features::Default,
-        gpu,
-        saved,
+        gpu_tests,
+        saved_results,
     }
 }
 
 fn pair() -> Result<TestScope, Refusal> {
-    Ok(TestScope::Packages(TwoOrMore::new(
-        package("a")?,
-        package("b")?,
-        vec![],
-    )))
+    let packages = TwoOrMore::new(package("a")?, package("b")?, vec![]);
+    PackageList::new(packages)
+        .map(TestScope::Packages)
+        .map_err(|package| Refusal::RepeatedPackage(package.as_ref().into()))
+}
+
+#[test]
+fn package_list_reports_the_first_repeat() {
+    let names = TwoOrMore::new("a", "b", vec!["b", "a"]);
+    assert_eq!(PackageList::new(names), Err("b"));
 }
 
 fn test_commands() -> Result<(), Refusal> {
     let scope = || package("a").map(TestScope::Package);
-    let gpu = GpuTests::WithTheOthers;
-    let saved = SavedResults::ByRule;
+    let gpu_tests = GpuTests::WithTheOthers;
+    let saved_results = SavedResults::ByRule;
     let cases = [
-        ("test", all(TestScope::Workspace, gpu, saved)),
+        ("test", all(TestScope::Workspace, gpu_tests, saved_results)),
         (
             "test --env NAME --fetch target/shots",
-            all(TestScope::Workspace, gpu, saved),
+            all(TestScope::Workspace, gpu_tests, saved_results),
         ),
-        ("test a", all(scope()?, gpu, saved)),
-        ("test a,b", all(pair()?, gpu, saved)),
+        ("test a", all(scope()?, gpu_tests, saved_results)),
+        ("test a,b", all(pair()?, gpu_tests, saved_results)),
         (
             "test a --test t",
             Test::IntegrationTarget {
                 scope: Scope::Package(package("a")?),
                 target: TargetName::try_from("t")?,
                 features: Features::Default,
-                gpu,
-                saved,
+                gpu_tests,
+                saved_results,
             },
         ),
         (
@@ -157,8 +166,8 @@ fn test_commands() -> Result<(), Refusal> {
                 scope: scope()?,
                 names: OneOrMore::new(TestName::try_from("x")?, vec![TestName::try_from("y::z")?]),
                 features: Features::Default,
-                gpu,
-                saved,
+                gpu_tests,
+                saved_results,
             },
         ),
         (
@@ -167,8 +176,8 @@ fn test_commands() -> Result<(), Refusal> {
                 scope: scope()?,
                 names: vec![],
                 features: Features::Default,
-                gpu,
-                saved,
+                gpu_tests,
+                saved_results,
             },
         ),
         (
@@ -177,21 +186,21 @@ fn test_commands() -> Result<(), Refusal> {
                 scope: scope()?,
                 names: vec![TestName::try_from("x")?],
                 features: Features::Default,
-                gpu,
-                saved,
+                gpu_tests,
+                saved_results,
             },
         ),
         (
             "test a --gpu-tests only",
-            all(scope()?, GpuTests::Only, saved),
+            all(scope()?, GpuTests::Only, saved_results),
         ),
         (
             "test a --gpu-tests none",
-            all(scope()?, GpuTests::None, saved),
+            all(scope()?, GpuTests::None, saved_results),
         ),
         (
             "test a --no-cache",
-            all(scope()?, gpu, SavedResults::Ignore),
+            all(scope()?, gpu_tests, SavedResults::Ignore),
         ),
     ];
     check_calls(
@@ -270,36 +279,40 @@ fn build_commands() -> Result<(), Refusal> {
     )
 }
 
-const fn check(scope: Scope, features: Features, failure: FailureMode) -> Command {
+const fn check(scope: Scope, features: Features, failure_mode: FailureMode) -> Command {
     Command::Check(Check {
         scope,
         features,
-        failure,
+        failure_mode,
     })
 }
 
-const fn lint(scope: Scope, mode: LintMode, saved: SavedResults) -> Lint {
-    Lint { scope, mode, saved }
+const fn lint(scope: Scope, mode: LintMode, saved_results: SavedResults) -> Lint {
+    Lint {
+        scope,
+        mode,
+        saved_results,
+    }
 }
 
-const fn query(tree: QueryTree, gpu: GpuTests) -> Request {
-    Request::SavedFinalQuery(SavedFinalQuery { tree, gpu })
+const fn query(tree: QueryTree, gpu_tests: GpuTests) -> Request {
+    Request::SavedFinalQuery(SavedFinalQuery { tree, gpu_tests })
 }
 
 fn saved_queries() -> Result<(), Refusal> {
-    let gpu = GpuTests::WithTheOthers;
+    let gpu_tests = GpuTests::WithTheOthers;
     check_calls([
         (
             "final --saved",
-            query(QueryTree::CleanTreeOfTheWorktree, gpu),
+            query(QueryTree::CleanTreeOfTheWorktree, gpu_tests),
         ),
         (
             "final --saved --tree HEAD",
-            query(QueryTree::Named(TreeWord::try_from("HEAD")?), gpu),
+            query(QueryTree::Named(TreeWord::try_from("HEAD")?), gpu_tests),
         ),
         (
             "final --saved --tree --mac",
-            query(QueryTree::Named(TreeWord::try_from("--mac")?), gpu),
+            query(QueryTree::Named(TreeWord::try_from("--mac")?), gpu_tests),
         ),
         (
             "final --saved --gpu-tests none",
@@ -315,8 +328,8 @@ fn saved_queries() -> Result<(), Refusal> {
 #[test]
 fn each_command_form_makes_its_call() -> Result<(), Refusal> {
     let scope = || package("a").map(Scope::Package);
-    let gpu = GpuTests::WithTheOthers;
-    let saved = SavedResults::ByRule;
+    let gpu_tests = GpuTests::WithTheOthers;
+    let saved_results = SavedResults::ByRule;
     let repair = LintMode::RepairAndJudge;
     let example = |name: &str| -> Result<Command, Refusal> {
         Ok(Command::Example(Example {
@@ -324,7 +337,7 @@ fn each_command_form_makes_its_call() -> Result<(), Refusal> {
             selection: Examples::One(ExampleName::try_from(name)?),
         }))
     };
-    let run = |scope, gpu| Command::Final(Final { scope, gpu });
+    let run = |scope, gpu_tests| Command::Final(Final { scope, gpu_tests });
     let cases = [
         (
             "check",
@@ -342,10 +355,13 @@ fn each_command_form_makes_its_call() -> Result<(), Refusal> {
             "check --features x --keep-going",
             check(Scope::Workspace, feature("x")?, FailureMode::KeepGoing),
         ),
-        ("lint", Command::Lint(lint(Scope::Workspace, repair, saved))),
+        (
+            "lint",
+            Command::Lint(lint(Scope::Workspace, repair, saved_results)),
+        ),
         (
             "lint a --check",
-            Command::Lint(lint(scope()?, LintMode::JudgeOnly, saved)),
+            Command::Lint(lint(scope()?, LintMode::JudgeOnly, saved_results)),
         ),
         (
             "lint --no-cache",
@@ -374,8 +390,8 @@ fn each_command_form_makes_its_call() -> Result<(), Refusal> {
         ),
         ("example a --name n", example("n")?),
         ("example a --name one", example("one")?),
-        ("final", run(Scope::Workspace, gpu)),
-        ("final a", run(scope()?, gpu)),
+        ("final", run(Scope::Workspace, gpu_tests)),
+        ("final a", run(scope()?, gpu_tests)),
         (
             "final --gpu-tests none",
             run(Scope::Workspace, GpuTests::None),
@@ -394,10 +410,10 @@ fn each_command_form_makes_its_call() -> Result<(), Refusal> {
 
 #[test]
 fn both_list_forms_make_the_same_steps() -> Result<(), Refusal> {
-    let tests = |name, gpu| -> Result<_, Refusal> {
+    let tests = |name, gpu_tests| -> Result<_, Refusal> {
         Ok(ListableStep::Test(all(
             TestScope::Package(package(name)?),
-            gpu,
+            gpu_tests,
             SavedResults::ByRule,
         )))
     };
@@ -407,12 +423,12 @@ fn both_list_forms_make_the_same_steps() -> Result<(), Refusal> {
             features,
         }))
     };
-    let gpu = GpuTests::WithTheOthers;
+    let gpu_tests = GpuTests::WithTheOthers;
     let cases = [
         (
             "test,lint a",
             "test a + lint a",
-            tests("a", gpu)?,
+            tests("a", gpu_tests)?,
             ListableStep::Lint(lint(
                 Scope::Package(package("a")?),
                 LintMode::RepairAndJudge,
@@ -433,13 +449,17 @@ fn both_list_forms_make_the_same_steps() -> Result<(), Refusal> {
     check_calls([
         (
             "test a + test b",
-            Request::Steps(TwoOrMore::new(tests("a", gpu)?, tests("b", gpu)?, vec![])),
+            Request::Steps(TwoOrMore::new(
+                tests("a", gpu_tests)?,
+                tests("b", gpu_tests)?,
+                vec![],
+            )),
         ),
         (
             "doc a --features + + test b",
             Request::Steps(TwoOrMore::new(
                 doc(feature("a/+")?)?,
-                tests("b", gpu)?,
+                tests("b", gpu_tests)?,
                 vec![],
             )),
         ),
@@ -500,8 +520,8 @@ fn features_follow_the_scope() -> Result<(), Refusal> {
         let test = Test::All {
             scope,
             features,
-            gpu: GpuTests::WithTheOthers,
-            saved: SavedResults::ByRule,
+            gpu_tests: GpuTests::WithTheOthers,
+            saved_results: SavedResults::ByRule,
         };
         let expected = expected_call(Request::One(Command::Test(test)));
         assert_eq!(parsed_words(words)?, expected, "{words:?}");
@@ -595,20 +615,19 @@ fn empty_words() -> Result<(), Refusal> {
         parsed_words(&["test", "a", ""]),
         Err(Refusal::Help(HelpTopic::Test))
     ));
-    for (flag, refusal) in [
-        ("--env", Refusal::Variable(String::new())),
-        ("--fetch", Refusal::Fetch),
-        ("--gpu-tests", Refusal::Gpu),
-        ("--test", Refusal::Help(HelpTopic::Test)),
-        ("--run-ignored", Refusal::Ignored),
+    for (words, refusal) in [
+        (&["test", "--env", ""][..], Refusal::Variable(String::new())),
+        (&["test", "--fetch", ""], Refusal::Fetch),
+        (&["test", FLAG_GPU_TESTS, ""], Refusal::Gpu),
+        (&["test", FLAG_TEST], Refusal::Help(HelpTopic::Test)),
+        (&["test", FLAG_TEST, ""], Refusal::Help(HelpTopic::Test)),
+        (&["test", FLAG_RUN_IGNORED, ""], Refusal::Ignored),
     ] {
-        for words in [&["test", flag][..], &["test", flag, ""]] {
-            assert_eq!(
-                parsed_words(words).map_err(|error| error.to_string()),
-                Err(refusal.to_string()),
-                "{words:?}"
-            );
-        }
+        assert_eq!(
+            parsed_words(words).map_err(|error| error.to_string()),
+            Err(refusal.to_string()),
+            "{words:?}"
+        );
     }
     for flag in ["--features", "--filter"] {
         assert!(

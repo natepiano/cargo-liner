@@ -1,11 +1,15 @@
 use cargo_metadata::Metadata;
 
 #[cfg(test)]
+use super::UnknownPackage;
+#[cfg(test)]
 use super::manifest;
 #[cfg(test)]
 use super::manifest::ExampleError;
 #[cfg(test)]
 use crate::call::Command;
+#[cfg(test)]
+use crate::call::Package;
 #[cfg(test)]
 use crate::call::Test;
 #[cfg(test)]
@@ -20,6 +24,18 @@ impl From<Metadata> for WorkspaceFacts {
 
 impl WorkspaceFacts {
     pub(crate) const fn metadata(&self) -> &Metadata { &self.0 }
+
+    #[cfg(test)]
+    pub(crate) fn member(
+        &self,
+        package: &Package,
+    ) -> Result<&cargo_metadata::Package, UnknownPackage> {
+        self.0
+            .workspace_packages()
+            .into_iter()
+            .find(|member| member.name == *package.name())
+            .ok_or_else(|| UnknownPackage(package.as_ref().into()))
+    }
 
     #[cfg(test)]
     pub(crate) fn check_examples(&self, command: &Command) -> Result<(), ExampleError> {

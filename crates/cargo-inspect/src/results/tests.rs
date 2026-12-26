@@ -81,19 +81,23 @@ const VARIABLES: SessionVariables<'static> = SessionVariables {
     results:  &["UNIT_RUN_DIR", "UNIT_SESSION_DIR"],
     activity: "UNIT_SESSION_DIR",
 };
-const LINT_TOOLS: [LintTool; 4] = [
-    LintTool::Mend,
-    LintTool::Taplo,
-    LintTool::Rustfmt,
-    LintTool::Clippy,
+const LINT_TOOLS: [(LintTool, &str); 4] = [
+    (LintTool::Mend, "cargo mend"),
+    (LintTool::Taplo, TAPLO),
+    (LintTool::Rustfmt, "rustfmt"),
+    (LintTool::Clippy, "clippy"),
 ];
 
 type ResultOf<T> = Result<T, Box<dyn Error>>;
 
+pub(super) fn search_path() -> ResultOf<String> {
+    std::env::var("PATH").map_err(|error| format!("cannot read PATH: {error}").into())
+}
+
 pub(super) fn git(root: &Path, args: &[&str]) -> ResultOf<()> {
     let result = Command::new(GIT)
         .env_clear()
-        .env("PATH", env!("PATH"))
+        .env("PATH", search_path()?)
         .env("HOME", root)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .current_dir(root)
@@ -231,7 +235,8 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$0.d/version"
     )?;
     fs::create_dir(folder.join("cargo.d"))?;
     fs::create_dir(folder.join("taplo.d"))?;
-    for FakeVersion { file, text } in LINT_TOOLS.map(FakeVersion::from) {
+    for (tool, _) in LINT_TOOLS {
+        let FakeVersion { file, text } = FakeVersion::from(tool);
         fs::write(folder.join(file), text)?;
     }
     Ok(())
@@ -253,7 +258,10 @@ impl Project {
         let bin = root.join("ignored");
         fake_tools(&bin)?;
         let env = Environment::from([
-            ("PATH".into(), format!("{}:{}", bin.display(), env!("PATH"))),
+            (
+                "PATH".into(),
+                format!("{}:{}", bin.display(), search_path()?),
+            ),
             ("HOME".into(), root.display().to_string()),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             (
@@ -1115,17 +1123,19 @@ fn tool_processes_give_all_versions() -> ResultOf<()> {
 }
 
 #[test]
-fn tool_output_without_an_identity() {
+fn tool_output_without_an_identity() -> ResultOf<()> {
     let success = ExitStatus::default();
     let failure = ExitStatus::from_raw(1 << 8);
-    for tool in LINT_TOOLS {
+    for (tool, name) in LINT_TOOLS {
         let text = FakeVersion::from(tool).text;
         for (status, stdout) in [(success, ""), (success, " \n"), (failure, text)] {
             let versions = versions_with(tool, status, stdout.as_bytes());
-            assert!(
-                matches!(versions, LintVersions::Unknown(ToolError::NoVersion { tool: found }) if found == tool),
-                "{versions:?}"
-            );
+            let LintVersions::Unknown(error @ ToolError::NoVersion { tool: found }) = versions
+            else {
+                return Err(format!("{versions:?}").into());
+            };
+            assert_eq!(found, tool);
+            assert_eq!(error.to_string(), format!("{name}: no version"));
         }
         for stdout in [b"\xff\n".as_slice(), b"a\0b\n"] {
             let versions = versions_with(tool, success, stdout);
@@ -1152,6 +1162,7 @@ fn tool_output_without_an_identity() {
             "{identity}"
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -1581,9 +1592,7 @@ fn commit_during_status_uses_the_new_head() -> ResultOf<()> {
     let mut project = Project::new()?;
     let root = project.dir.path();
     let wrapper = root.join("ignored").join(GIT);
-    project
-        .env
-        .insert("ORIGINAL_PATH".into(), env!("PATH").into());
+    project.env.insert("ORIGINAL_PATH".into(), search_path()?);
     executable(
         &wrapper,
         &format!(

@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use cargo_metadata::Package;
+use cargo_metadata::Package as CargoPackage;
 use cargo_metadata::TargetKind;
 
 use super::CargoCommand;
@@ -17,10 +17,26 @@ use crate::call::FailureMode;
 use crate::call::Features;
 use crate::call::Final;
 use crate::call::GpuTests;
-use crate::call::Scope;
+use crate::call::Package;
 use crate::call::Test;
+use crate::constants::FLAG_BENCH;
+use crate::constants::FLAG_BIN;
+use crate::constants::FLAG_BINS;
+use crate::constants::FLAG_FILTER_EXPRESSION;
+use crate::constants::FLAG_LIB;
+use crate::constants::FLAG_MANIFEST_PATH;
+use crate::constants::FLAG_MESSAGE_FORMAT_JSON_RENDER_DIAGNOSTICS;
+use crate::constants::FLAG_NO_FAIL_FAST;
+use crate::constants::FLAG_NO_TESTS_WARN;
+use crate::constants::FLAG_PACKAGE;
+use crate::constants::FLAG_RELEASE;
+use crate::constants::FLAG_RUN_IGNORED;
+use crate::constants::FLAG_TARGET;
+use crate::constants::FLAG_TEST;
+use crate::constants::FLAG_TESTS;
+use crate::constants::FLAG_WORKSPACE;
 
-fn has_library(package: &Package) -> bool {
+fn has_library(package: &CargoPackage) -> bool {
     package.targets.iter().any(|target| {
         matches!(
             target.kind.first(),
@@ -36,7 +52,7 @@ fn has_library(package: &Package) -> bool {
     })
 }
 
-fn enabled<'a>(package: &'a Package, names: &'a [String]) -> HashSet<&'a str> {
+fn enabled<'a>(package: &'a CargoPackage, names: &'a [String]) -> HashSet<&'a str> {
     let prefix = format!("{}/", package.name);
     let mut pending: Vec<_> = package
         .features
@@ -58,33 +74,30 @@ fn enabled<'a>(package: &'a Package, names: &'a [String]) -> HashSet<&'a str> {
 }
 
 fn package_targets<'a>(
-    members: &[&'a Package],
-    name: &str,
+    facts: &'a WorkspaceFacts,
+    members: &[&'a CargoPackage],
+    selected: &Package,
     names: &[String],
 ) -> Result<Vec<Vec<&'a str>>, CommandError> {
-    let package = members
-        .iter()
-        .copied()
-        .find(|p| p.name.as_str() == name)
-        .ok_or_else(|| CommandError::Package(name.into()))?;
+    let package = facts.member(selected)?;
     let enabled = enabled(package, names);
     let shared: HashSet<_> = members
         .iter()
-        .filter(|p| p.name.as_str() != name)
+        .filter(|p| p.name != package.name)
         .flat_map(|p| &p.targets)
         .map(|t| (t.kind.first(), t.name.as_str()))
         .collect();
     let mut flags = Vec::new();
     if has_library(package) {
-        flags.push(vec!["--lib"]);
+        flags.push(vec![FLAG_LIB]);
     }
     let library = flags.len();
     for target in &package.targets {
         let kind = target.kind.first();
         let flag = match kind {
-            Some(TargetKind::Bin) => "--bin",
-            Some(TargetKind::Test) if target.test => "--test",
-            Some(TargetKind::Bench) if target.test => "--bench",
+            Some(TargetKind::Bin) => FLAG_BIN,
+            Some(TargetKind::Test) if target.test => FLAG_TEST,
+            Some(TargetKind::Bench) if target.test => FLAG_BENCH,
             _ => continue,
         };
         if shared.contains(&(kind, target.name.as_str()))
@@ -94,13 +107,13 @@ fn package_targets<'a>(
                 .any(|f| !enabled.contains(f.as_str()))
         {
             flags.truncate(library);
-            flags.extend([vec!["--bins"], vec!["--tests"]]);
+            flags.extend([vec![FLAG_BINS], vec![FLAG_TESTS]]);
             break;
         }
         flags.push(vec![flag, target.name.as_str()]);
     }
     if flags.is_empty() {
-        flags.extend([vec!["--bins"], vec!["--tests"]]);
+        flags.extend([vec![FLAG_BINS], vec![FLAG_TESTS]]);
     }
     Ok(flags)
 }
@@ -108,19 +121,19 @@ fn package_targets<'a>(
 fn add_targets(
     command: &mut CargoCommand,
     facts: &WorkspaceFacts,
-    packages: &[&str],
+    packages: &[&Package],
     names: &[String],
 ) -> Result<(), CommandError> {
     let members = facts.metadata().workspace_packages();
     if packages.is_empty() {
         if members.iter().any(|p| has_library(p)) {
-            command.args.push("--lib".into());
+            command.args.push(FLAG_LIB.into());
         }
-        command.add(&["--bins", "--tests"]);
+        command.add(&[FLAG_BINS, FLAG_TESTS]);
     } else {
         let mut flags = Vec::new();
         for package in packages {
-            flags.extend(package_targets(&members, package, names)?);
+            flags.extend(package_targets(facts, &members, package, names)?);
         }
         let mut seen = HashSet::new();
         for flag in &flags {
@@ -134,19 +147,19 @@ fn add_targets(
 
 fn add_filter(
     command: &mut CargoCommand,
-    packages: &[&str],
+    packages: &[&Package],
     tests: &[&str],
-    gpu: GpuTests,
+    gpu_tests: GpuTests,
     inputs: &TestOptions<'_>,
 ) {
     let mut parts = Vec::new();
     match packages {
         [] => {},
-        [name] => parts.push(format!("package({name})")),
+        [name] => parts.push(format!("package({})", name.as_ref())),
         many => parts.push(format!(
             "({})",
             many.iter()
-                .map(|name| format!("package(={name})"))
+                .map(|name| format!("package(={})", name.as_ref()))
                 .collect::<Vec<_>>()
                 .join(" | ")
         )),
@@ -162,13 +175,13 @@ fn add_filter(
                 .join(" | ")
         )),
     }
-    match gpu {
+    match gpu_tests {
         GpuTests::WithTheOthers => {},
         GpuTests::Only => parts.push(format!("({})", inputs.gpu_filter)),
         GpuTests::None => parts.push(format!("not ({})", inputs.gpu_filter)),
     }
     if !parts.is_empty() {
-        command.add(&["-E", &parts.join(" & ")]);
+        command.add(&[FLAG_FILTER_EXPRESSION, &parts.join(" & ")]);
     }
 }
 
@@ -191,14 +204,14 @@ fn prebuilds(
                 facts,
                 &[
                     "build",
-                    "--release",
-                    "--manifest-path",
+                    FLAG_RELEASE,
+                    FLAG_MANIFEST_PATH,
                     manifest.as_str(),
-                    "-p",
+                    FLAG_PACKAGE,
                     build.package(),
-                    "--target",
+                    FLAG_TARGET,
                     build.target(),
-                    "--message-format=json-render-diagnostics",
+                    FLAG_MESSAGE_FORMAT_JSON_RENDER_DIAGNOSTICS,
                 ],
             );
             command
@@ -215,66 +228,68 @@ pub(super) fn test(
     dev: &DevTable,
     inputs: &TestOptions<'_>,
 ) -> Result<Vec<CargoCommand>, CommandError> {
-    let mut command =
-        CargoCommand::cargo(facts, &["nextest", "run", "--no-fail-fast", "--workspace"]);
-    let (packages, tests, requested, gpu) = match step {
+    let mut command = CargoCommand::cargo(
+        facts,
+        &["nextest", "run", FLAG_NO_FAIL_FAST, FLAG_WORKSPACE],
+    );
+    let (packages, tests, requested, gpu_tests) = match step {
         Test::All {
             scope,
             features,
-            gpu,
+            gpu_tests,
             ..
-        } => (scope.packages(), Vec::new(), features, *gpu),
+        } => (scope.packages(), Vec::new(), features, *gpu_tests),
         Test::IntegrationTarget {
             scope,
             target,
             features,
-            gpu,
+            gpu_tests,
             ..
         } => {
-            command.add(&["--test", target.as_ref()]);
-            (single_package(scope), Vec::new(), features, *gpu)
+            command.add(&[FLAG_TEST, target.as_ref()]);
+            (scope.packages(), Vec::new(), features, *gpu_tests)
         },
         Test::Names {
             scope,
             names,
             features,
-            gpu,
+            gpu_tests,
             ..
         } => (
             scope.packages(),
             names.iter().map(AsRef::as_ref).collect(),
             features,
-            *gpu,
+            *gpu_tests,
         ),
         Test::Ignored {
             scope,
             names,
             features,
-            gpu,
+            gpu_tests,
             ..
         } => (
             scope.packages(),
             names.iter().map(AsRef::as_ref).collect(),
             features,
-            *gpu,
+            *gpu_tests,
         ),
     };
     let scope = match packages.as_slice() {
-        [single] => FeatureScope::Package(single),
+        [single] => FeatureScope::Package(single.name()),
         _ => FeatureScope::Unchanged,
     };
     let names = FeatureSelection::new(scope, requested, Vec::new(), &dev.features);
     if !matches!(step, Test::IntegrationTarget { .. }) {
         add_targets(&mut command, facts, &packages, names.with_dev())?;
     }
-    add_filter(&mut command, &packages, &tests, gpu, inputs);
+    add_filter(&mut command, &packages, &tests, gpu_tests, inputs);
     command.features(match inputs.dev_features {
         DevFeatureUse::CommandAndTargets => names.with_dev(),
         DevFeatureUse::TargetsOnly => names.without_dev(),
     });
     match step {
-        Test::All { .. } => command.args.push("--no-tests=warn".into()),
-        Test::Ignored { .. } => command.add(&["--run-ignored", "only"]),
+        Test::All { .. } => command.args.push(FLAG_NO_TESTS_WARN.into()),
+        Test::Ignored { .. } => command.add(&[FLAG_RUN_IGNORED, "only"]),
         _ => {},
     }
     let mut commands = prebuilds(facts, dev, inputs);
@@ -296,20 +311,13 @@ pub(super) fn final_step(
     );
     let mut commands = vec![command::check(facts, FailureMode::Stop, names.with_dev())];
     commands.extend(prebuilds(facts, dev, inputs));
-    let mut command = CargoCommand::cargo(facts, &["nextest", "run", "--workspace", "--tests"]);
-    let packages = single_package(&step.scope);
-    add_filter(&mut command, &packages, &[], step.gpu, inputs);
+    let mut command = CargoCommand::cargo(facts, &["nextest", "run", FLAG_WORKSPACE, FLAG_TESTS]);
+    let packages = step.scope.packages();
+    add_filter(&mut command, &packages, &[], step.gpu_tests, inputs);
     command.features(names.with_dev());
-    if step.gpu != GpuTests::WithTheOthers {
-        command.args.push("--no-tests=warn".into());
+    if step.gpu_tests != GpuTests::WithTheOthers {
+        command.args.push(FLAG_NO_TESTS_WARN.into());
     }
     commands.push(command);
     commands
-}
-
-fn single_package(scope: &Scope) -> Vec<&str> {
-    match scope {
-        Scope::Workspace => Vec::new(),
-        Scope::Package(name) => vec![name.as_ref()],
-    }
 }

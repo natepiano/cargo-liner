@@ -402,6 +402,15 @@ fn test_targets() -> TestResult {
             ),
         ],
     )?;
+    let mut metadata = facts.metadata().clone();
+    metadata.workspace_members.retain(|id| id.repr != "b");
+    let remaining = WorkspaceFacts::from(metadata);
+    let dev = DevTable::parse("", DevUse::Tests)?;
+    let result = commands(&tests::command("test a,b")?, &remaining, &dev, &options);
+    assert_eq!(
+        result.err().map(|error| error.to_string()).as_deref(),
+        Some("verify.sh: package b not found in workspace")
+    );
     let gated = workspace(
         &json!([
             {"name":"client","kind":["bin"],"src_path":"src/main.rs","required-features":["net"]}
