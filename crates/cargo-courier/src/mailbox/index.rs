@@ -157,6 +157,13 @@ impl Index {
         self.unclaimed(priority).next()
     }
 
+    /// The messages that `delivery` has, in arrival order.
+    pub(super) fn claimed(&self, delivery: DeliveryId) -> impl Iterator<Item = &IndexEntry> {
+        self.entries
+            .iter()
+            .filter(move |entry| entry.state == EntryState::Claimed(delivery))
+    }
+
     /// The messages of `priority` that no delivery has, in arrival order.
     pub(super) fn unclaimed(&self, priority: Priority) -> impl Iterator<Item = &IndexEntry> {
         self.entries

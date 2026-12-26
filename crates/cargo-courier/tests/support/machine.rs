@@ -137,7 +137,11 @@ impl Machine {
             // macOS checks a new program at its first start. With many tests, the check can take
             // longer than the time that a command gives the program.
             let status = Command::new(path).arg(FIRST_START).status()?;
-            assert!(status.success(), "{status}");
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "the first start of {name} failed: {status}"
+                )));
+            }
         }
         Ok(())
     }

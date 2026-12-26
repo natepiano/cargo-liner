@@ -555,7 +555,8 @@ fn arm(
 }
 
 /// Whether a message that did not enter left its reservation.
-enum Withdrawn {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Withdrawn {
     Removed,
     /// The message has its final file, so its reservation stays for the repair.
     Published,
@@ -563,7 +564,7 @@ enum Withdrawn {
 
 /// Removes a message that did not enter from the copies of its text, and then its reservation. The
 /// records of another writer keep the reservation, and the message is no copy there too.
-fn withdraw(
+pub(super) fn withdraw(
     mailbox: &Mailbox,
     place: &Place,
     request: &AdmitRequest,

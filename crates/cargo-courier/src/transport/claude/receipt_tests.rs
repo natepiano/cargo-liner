@@ -91,6 +91,11 @@ fn check(cursor: &mut Cursor, budget: &mut Budget) -> ReceiptCheck {
     receipt::check(cursor, SESSION, &receipt::expected_text(TEXT), budget)
 }
 
+/// Whether `record` alone proves that the conversation read the input.
+fn proves_read(record: &str) -> bool {
+    receipt::proves_read(record.as_bytes(), SESSION, &receipt::expected_text(TEXT))
+}
+
 /// The last record of `records`, with its line end.
 fn last_record(records: &str) -> &str { records.split_inclusive('\n').next_back().unwrap() }
 
@@ -127,8 +132,10 @@ fn an_input_in_the_queue_is_queued_until_the_conversation_reads_it() {
         fixture.append(queue.as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::Queued);
+        assert!(!queue.lines().any(proves_read));
 
         fixture.append(last_record(records).as_bytes());
+        assert!(proves_read(last_record(records)));
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::Confirmed);
     }
@@ -162,6 +169,7 @@ fn only_a_peer_input_of_the_conversation_is_a_receipt() {
         fixture.append(format!("{record}\n").as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::NotFound, "{changes}");
+        assert!(!proves_read(&record.to_string()), "{changes}");
     }
 }
 

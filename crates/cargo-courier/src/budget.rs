@@ -151,6 +151,16 @@ impl Deadline {
         }
     }
 
+    /// The deadline of the work after the result of the attempt. It ends `time` after now, or
+    /// `time` after this deadline when that is earlier. No settlement of this work ends later.
+    pub(crate) fn after_result(self, time: Duration) -> Self {
+        let end = self.within(Duration::ZERO).end + time;
+        Self {
+            end,
+            settlement_end: SettlementEnd::At(end),
+        }
+    }
+
     /// The time left without `SHUTDOWN_HEADROOM`.
     pub(crate) fn remaining(&self) -> Result<Duration, DeadlineError> {
         self.end
@@ -216,6 +226,7 @@ impl From<&Budget> for RemainingBudget {
 )]
 pub(crate) mod tests {
     use std::time::Duration;
+    use std::time::Instant;
 
     use tempfile::TempDir;
 
@@ -235,6 +246,9 @@ pub(crate) mod tests {
             deadline: Deadline::after(Duration::from_secs(60)),
         }
     }
+
+    /// The end of a deadline, so that a test can compare it with no measured time.
+    pub(crate) const fn end(deadline: Deadline) -> Instant { deadline.end }
 
     #[test]
     fn a_reservation_returns_its_unused_bytes() {

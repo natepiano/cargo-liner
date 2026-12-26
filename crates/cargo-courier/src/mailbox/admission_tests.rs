@@ -24,6 +24,7 @@ use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::admission::Reserved;
 use super::admission::StoreProgress;
+use super::admission::Withdrawn;
 use super::arming::PreparedWake;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::INDEX_FILE;
@@ -31,7 +32,6 @@ use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
-use super::constants::SETTLEMENT_TIME;
 use super::constants::TEMPORARY_FOLDER;
 use super::damaged;
 use super::damaged::ItemPlace;
@@ -378,42 +378,32 @@ fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
 }
 
 #[test]
-fn a_mailbox_in_use_makes_a_refusal_of_a_waiting_caller_no_later() {
-    let scene = Scene::with_systemd_run(&format!(
-        ": > \"$0.started\"\nwhile [ ! -e \"$0.held\" ]; do sleep 0.01; done\n{FAILS}"
-    ));
-    let [started, held] =
-        ["started", "held"].map(|end| scene.programs.path().join(format!("systemd-run.{end}")));
+fn a_withdrawal_gets_no_time_after_the_end_of_its_caller() {
+    let scene = Scene::new();
     let request = batched(fixture::message("body"));
     let settings = &scene.fixture.settings;
-    let start_of_call = Instant::now();
-    let refusal = thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let budget = &mut Budget {
-                deadline: Deadline::after(Duration::from_secs(1)).settled_within(Duration::ZERO),
-                ..fixture::budget()
-            };
-            admission::admit(
-                &scene.mailbox,
-                &request,
-                start(),
-                &scene.timers,
-                settings,
-                budget,
-            )
-        });
-        while !started.exists() {
-            assert!(!writer.is_finished());
-            thread::sleep(Duration::from_millis(1));
+    let reserve = || {
+        let budget = &mut fixture::budget();
+        match admission::reserve(
+            &scene.mailbox,
+            &request,
+            start(),
+            &scene.timers,
+            settings,
+            budget,
+        ) {
+            Ok(Reserved::Place(place)) => place,
+            Ok(Reserved::AlreadyStored(result)) => panic!("{result:?}"),
+            Err(refusal) => panic!("{refusal}"),
         }
-        // The caller cannot take the lock again, so it cannot remove its reservation.
-        let _lock = scene.mailbox.lock(&fixture::budget()).unwrap();
-        fs::write(held, "").unwrap();
-        writer.join().unwrap().unwrap_err()
-    });
-    // Without the common end, the caller waits almost the full `SETTLEMENT_TIME` for the lock.
-    assert!(start_of_call.elapsed() < SETTLEMENT_TIME / 2);
-    assert!(matches!(refusal, AdmitRefusal::WakeFailed(_)), "{refusal}");
+    };
+    let withdraw =
+        |deadline| admission::withdraw(&scene.mailbox, &reserve(), &request, settings, deadline);
+    let over = Deadline::after(Duration::ZERO);
+    assert_eq!(withdraw(over).unwrap(), Withdrawn::Removed);
+    scene.assert_empty();
+
+    withdraw(over.settled_within(Duration::ZERO)).unwrap_err();
     let (schedule, index) = scene.state();
     assert_eq!(schedule.reservations.len(), 1);
     assert_eq!(index.entries, []);
@@ -422,7 +412,6 @@ fn a_mailbox_in_use_makes_a_refusal_of_a_waiting_caller_no_later() {
     scene.change(|schedule| {
         schedule.reservations[0].writer.start = delivery_tests::other_start();
     });
-    fixture::write_programs(scene.programs.path(), STARTS);
     scene.admit(&request, start()).unwrap();
     let (schedule, index) = scene.state();
     assert_eq!(schedule.reservations, []);

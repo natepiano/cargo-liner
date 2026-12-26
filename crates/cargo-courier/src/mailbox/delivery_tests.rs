@@ -835,7 +835,7 @@ impl<'a> StaffIndex<'a> {
     }
 }
 
-fn destination(native_id: &str) -> Destination {
+pub(super) fn destination(native_id: &str) -> Destination {
     serde_json::from_value(json!({ "native_id": native_id, "owner": { "kind": "unlisted" } }))
         .unwrap()
 }

@@ -1294,9 +1294,17 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     let peers = peers(&machine)?;
     set_duties(&machine, &[("courier", &[]), ("reader", &[OWNER_DUTY])])?;
     machine.add_recorder(SYSTEMD_RUN, "kill -STOP $$\n")?;
+    // The timer program gets a part of this limit, so the test does not wait long for its end.
+    let settings = machine.settings().join("send.conf");
+    let lines = fs::read_to_string(&settings)?;
+    let limit = Duration::from_secs(1);
+    fs::write(
+        &settings,
+        format!("{lines}courier.urgent.total_seconds={}\n", limit.as_secs()),
+    )?;
     let start = Instant::now();
     let late = urgent(&machine, "a").output()?;
-    assert!(start.elapsed() < CALLER_WAIT);
+    assert!(start.elapsed() < limit + CALLER_WAIT);
     let causes = String::from_utf8_lossy(&late.stderr);
     assert!(
         causes.contains("the alert to the owner is not stored"),
@@ -1306,6 +1314,7 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
 
     // The next failure stores the alert, and the caller gets the same result.
+    fs::write(&settings, lines)?;
     machine.add_recorder(SYSTEMD_RUN, "")?;
     let first_start = start_timer_programs(&machine)?;
     let start = Instant::now();

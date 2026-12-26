@@ -7,7 +7,9 @@ use rustix::fs::OFlags;
 
 use super::record;
 use crate::bounded::json_shape::ShapeLimits;
+use crate::cli::arguments::OptionForm;
 use crate::process;
+use crate::wake::constants::MAILBOX_OPTION;
 
 // cleanup
 /// The first part of a position in the reservations. The rest is the ID of a message.
@@ -170,6 +172,19 @@ pub(crate) const NOTICE_MESSAGES: usize = 20;
 pub(super) const NO_TIME_CAUSE: &str = "the wake used its processor time before this delivery";
 /// The cause of a delay when the send limit permits no more mail to the recipient now.
 pub(super) const SEND_LIMIT_CAUSE: &str = "the send limit of the recipient is reached";
+
+// review
+pub(super) const ACTION_OPTION: &str = "--action";
+pub(super) const DELIVERY_OPTION: &str = "--delivery";
+pub(super) const EVIDENCE_OPTION: &str = "--evidence";
+/// The action that gives the messages of a failed delivery to a new one.
+pub(super) const RETRY_ACTION: &str = "retry";
+pub(super) const REVIEW_OPTIONS: [(&str, OptionForm); 4] = [
+    (ACTION_OPTION, OptionForm::Value),
+    (DELIVERY_OPTION, OptionForm::Value),
+    (EVIDENCE_OPTION, OptionForm::Value),
+    (MAILBOX_OPTION, OptionForm::Value),
+];
 
 // schedule
 /// The first bytes of the schedule. They hold its first `SCHEDULE_HEAD_FIELDS` fields.

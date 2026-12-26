@@ -114,6 +114,18 @@ impl Destination {
         };
         Self { native_id, owner }
     }
+
+    /// Whether `record`, one native record of an agent program, proves that this conversation read
+    /// `text`.
+    pub(crate) fn proves_read(&self, record: &[u8], text: &str) -> bool {
+        match &self.native_id {
+            NativeId::Claude(session) => {
+                claude::proves_read(record, session, &claude::expected_text(text))
+            },
+            // No check knows the records of this family.
+            NativeId::Codex(_) => false,
+        }
+    }
 }
 
 /// A route that `Transport::prove` accepted. A claim stores it for each later check.

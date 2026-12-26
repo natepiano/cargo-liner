@@ -39,6 +39,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "restore",
         "hook-check",
         "listen",
+        "review",
         "measure",
     ];
     for command in COMMANDS

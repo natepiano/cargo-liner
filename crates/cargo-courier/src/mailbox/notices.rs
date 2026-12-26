@@ -179,7 +179,7 @@ impl Books<'_> {
                 // The index names the mail of each delivery, but no message of direct mail.
                 if matches!(stored.condition, DeliveryCondition::Uncertain { .. })
                     && matches!(claim, ClaimContent::Damaged)
-                    && self.claimed(delivery).next().is_none()
+                    && self.index.claimed(delivery).next().is_none()
                 {
                     return Ok(Some(NoticeFacts::DamagedClaim {
                         delivery,
@@ -191,6 +191,7 @@ impl Books<'_> {
                     end: delivery_end(stored.condition, claim),
                     state: stored.state.clone(),
                     mail: self
+                        .index
                         .claimed(delivery)
                         .map(|entry| self.noticed_mail(entry, budget))
                         .collect::<Result<_, _>>()?,
@@ -249,14 +250,6 @@ impl Books<'_> {
         })
     }
 
-    /// The messages that `delivery` has.
-    fn claimed(&self, delivery: DeliveryId) -> impl Iterator<Item = &IndexEntry> {
-        self.index
-            .entries
-            .iter()
-            .filter(move |entry| entry.state == EntryState::Claimed(delivery))
-    }
-
     /// Asks for the notice about `condition`. No notice follows the notices of the
     /// delivery service, so a delivery with only these gets none. The messages do not wait for the
     /// recipient after this, so other mail of the same sender then shows that the sender knows
@@ -264,9 +257,12 @@ impl Books<'_> {
     pub(super) fn request_delivery_notice(&mut self, condition: DeliveryCondition) {
         let delivery = condition.delivery();
         let service = SenderKey::from(&Sender::delivery_service());
-        let messages: Vec<_> = self.claimed(delivery).map(|entry| entry.id).collect();
-        let only_notices =
-            !messages.is_empty() && self.claimed(delivery).all(|entry| entry.sender == service);
+        let messages: Vec<_> = self.index.claimed(delivery).map(|entry| entry.id).collect();
+        let only_notices = !messages.is_empty()
+            && self
+                .index
+                .claimed(delivery)
+                .all(|entry| entry.sender == service);
         self.leave_markers(delivery, &messages);
         if only_notices {
             self.schedule.add_sent_notice(condition, self.terms.now);
