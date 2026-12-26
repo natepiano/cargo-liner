@@ -78,6 +78,8 @@ pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
 pub(crate) use history::RewritePhaseRange;
+pub(crate) use history::kept_holder_paths;
+pub(crate) use history::merge_details;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
 pub(crate) use patch::ScopedPatchComparison;
@@ -118,6 +120,7 @@ pub(crate) use reachability::CommitCandidateReachability;
 pub(crate) use reachability::CommitTargetReachability;
 pub(crate) use reachability::CommitTargetReachabilityObservation;
 pub(crate) use reachability::EnrollmentMerges;
+pub(crate) use reachability::FirstParentChain;
 pub(crate) use reachability::HeadCommitRecord;
 pub(crate) use reachability::PhaseMergeHistory;
 pub(crate) use reachability::PhaseStartTargetFirstParentHistories;

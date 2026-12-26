@@ -6528,7 +6528,9 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
                 short_object_id(&commit.commit),
                 commit.subject,
                 match commit.origin {
-                    IncursionCommitOrigin::PhaseAuthored => "this phase authored it",
+                    IncursionCommitOrigin::PhaseAuthored =>
+                        "on this phase's own line, not on the first-parent line of a named holder",
+                    IncursionCommitOrigin::NotOnTarget => "not on the integration target",
                     IncursionCommitOrigin::AlreadyOnTrunk =>
                         "already on the integration target, so this phase received it",
                     IncursionCommitOrigin::Unknown => "origin undetermined",
@@ -6558,7 +6560,7 @@ fn drift_message(report: &DriftReport) -> String {
     }
     if !report.unreserved_files.is_empty() {
         statements.push(format!(
-            "Earlier commits changed files that no reservation holds: {}.",
+            "Committed changes are in files that no reservation holds: {}.",
             joined_paths(&report.unreserved_files)
         ));
     }

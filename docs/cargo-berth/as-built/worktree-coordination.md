@@ -1036,7 +1036,28 @@ A resolve reports what it accomplished rather than that it ran: `recorded_now` w
 
 ### Drift
 
-`drift/` answers whether a worktree edited outside its recorded scope. Two comparison modes exist behind `DriftComparisonChoice`: a cheap fingerprint delta costing two git calls, and a full phase-start comparison whose committed history is one batched read however many reservations report. The outcomes are silent (nothing moved), auto-widen (the path is free and joins the scope), incursion (someone else held the path when it was written), and collision (two reservations both touched it). A working-tree path was written just now, so its holders are the ledger's present ones; a path that arrived only through a commit is judged against the holders in force when that commit was made. `DriftPathAttributionOutcome` names all six results including the wire tags `first_touch_claimed` and `post_write_incursion`. `PostWriteFreePathProtection` covers the case where a write landed on a path nobody had claimed. `DriftEffect` is what the run actually applied.
+`drift/` checks whether a worktree changed a file outside its scope. `DriftComparisonChoice` selects
+a cheap fingerprint comparison or a full comparison from the phase start. The cheap comparison uses
+two Git calls. The full comparison reads committed history in one batch for all reporting
+reservations.
+
+Full drift reads foreign protection before it applies containment. For committed files, it also
+checks active claims that the merge extent does not yet include. It reads the history of those files
+before it takes the lock. Under the lock, drift checks current protection with containment. A holder
+from the first read can block the file after reconciliation updates its extent. The first read keeps
+every reservation that contributes to the foreign worktree's protection. A different reservation can
+represent the same worktree under the lock without causing a collision. Drift checks the evidence
+for each blocker. A new blocker causes no collision if every change is older than its claim or is
+already on the integration target. If a write enters a holder's scope, drift reports an incursion
+for a holder from the first read. For a new blocker, drift reports a collision even if another
+worktree already held the file.
+
+Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
+blocker can prevent widening and cause a collision. Drift checks current holders for working tree
+edits. For committed changes alone, it checks holders at the time of the commit.
+`DriftPathAttributionOutcome` names six results, including `first_touch_claimed` and
+`post_write_incursion`. `PostWriteFreePathProtection` describes a write to an unclaimed path.
+`DriftEffect` records the result.
 
 Drift selects only `Active` reservations. An `Outstanding` reservation is past the point where widening its scope is meaningful.
 
@@ -1067,9 +1088,86 @@ The removal changes only the reservation. The protection against another worktre
 
 **Committed incursion classification uses commit origin.** The pre-lock pass reads history for every committed path with a present foreign holder, including a path that is also dirty. Within each reservation's phase range, commits already reachable from its integration target or that target's locally available upstream are excluded from authorship. A committed-only path whose commits are all excluded raises no incursion. A dirty path still represents a present write, even when its committed history came entirely from the target. Upstream lookup never fetches; an unconfigured upstream or missing upstream objects falls back to the local target alone. This origin basis filters authorship only. Release, settlement and integration read the target's proof commit (`IntegrationProofRef`, described under Lifecycle and git evidence).
 
-**Received commits are not writes.** Before classification, `CommittedWriteSelection` (`drift/selection.rs`, built in `drift/writes.rs`) keeps only committed paths from commits outside the history of every recorded integration target, local tip and available upstream. When every integration tip precedes every phase start, the phase-start graph already read proves nothing was received, with no further Git process. `phase_commit_origin` classifies each phase commit from the first-parent ancestry reconciliation already reads, as `PhaseCommitOrigin::{UnitWritten, ReceivedFromMergeBranch, Unclassified}`; write selection and incursion provenance both use it. Paths that only the other side of an earlier merge brought in are received, even from a branch never recorded as a target. Work that enters with the merge at `HEAD` is a unit write, except finished work. A conflict resolution written in a merge commit is a unit write. **Finished work** is each commit from the phase start to the protected tip of an `Outstanding` reservation, and it raises no incursion when that merge receives the protected tip itself. `record_received_finished_work` reads the tips from the replayed reservations and the commits from the parent graph already read, with no further Git process. These commits stay unit writes: a commit after the checkpoint, a part of the finished work without its tip, a commit that the unit already had, and the work of an `Active` or reopened reservation that the unit merges directly. When the finished work itself contains work of an `Active` reservation, the incursion belongs to the unit that merged that work before its checkpoint, not to the unit that receives the checkpoint. The order of the finished work still applies: the trunk gate finds the protected tip in the unit's branch (`gate/decision.rs`, `entering_reservations`), and refuses the landing in `enforce` or warns in `observe`. A second release or a rebase can replace the protected tip. The gate also finds each replaced tip of an open reservation (`Reservation::replaced_protected_tips`). When a second release keeps the protected tip (`LaterCheckpoint::Stays`), it adds no replaced tip. A replaced tip counts only for an order whose predecessor is not yet on the ordering target. It never proves that the reservation landed, and `integrate` of that reservation ignores it. A replaced tip that is equal to the phase start holds no work of the reservation and does not count. The refusal and the `observe` warning name the replaced tip. A landing of a replaced tip uses up a forced permit of its reservation, so the current tip then needs a new permit. A release of the reservation removes its replaced tips. In a merge of two commits, `writes::written_paths` drops each file that is equal to Git's own merge of the two parents. A hand change in the merge stays a write, also in a file without a conflict. The check costs one `git merge-tree` for each merge commit that lists files different from both parents. If that command fails, every listed file counts. Unknown ancestry keeps the observed paths. Staged, unstaged and untracked paths stay unit writes.
+**Received commits are not writes.** `drift/writes.rs` builds `CommittedWriteSelection` from `drift/selection.rs`. It excludes commits that a recorded integration target, its local tip or its upstream already carries. If all integration tips precede all phase starts, the phase graph proves this without another Git process. Write selection and incursion classification share `phase_commit_origin`. It uses the first-parent history from reconciliation. The values of `PhaseCommitOrigin` are `UnitWritten`, `ReceivedFromMergeBranch` and `Unclassified`. A phase receives the other side of an earlier merge, even from a branch outside the recorded targets.
 
-**An incursion names only its entering commits.** `DriftEffect::Incursion` carries an `IncursionCommit` per entering commit, with its subject, paths, and `IncursionCommitOrigin` (`phase_authored` or `unknown` when origin cannot be established). Target-reachable commits are filtered before classification and report naming. Working-tree-only incursions carry no commits. The message also drops commits older than the earliest `claimed_at` among the named holders. `name_incursion_commits` reuses the pre-lock batch without another Git read.
+By default, work that enters with the merge at `HEAD` counts as a unit write. Git can omit a commit when the merge drops its change. Git considers all files in one log together. A second file can thus keep that commit in the log. An omitted commit causes no new incursion. Earlier incidents stay open. A commit that the unit already had still counts if the log includes it, even within finished work.
+
+The merge itself can cause an incursion. Drift checks for a dropped change only at a merge at
+`HEAD`. If drift does not run at that merge, a later run misses the dropped change.
+A single `git merge -X ours` or `git merge -s ours` command starts no post-commit hook.
+No automatic full drift then sees that merge at `HEAD`. If the unit rejects a holder's change,
+drift names the merge. If the file matches the phase start again, drift sees no committed change
+to that file. If the unit renamed the held file, Git can merge the holder's change into the new
+name. Drift does not detect when the merge drops that change at the new name.
+
+A two-parent merge at `HEAD` can keep the first parent's version of a held file. Drift excludes
+that merge for a holder only when the file also matches the live head on the claim branch.
+Drift compares the object ID and mode at all three commits. Three absent entries also agree.
+The live first-parent chain must be known. For an outstanding holder, the protected tip must be
+the phase start, the live head or a commit on that chain. The protected tip alone never proves
+that the merge kept the file. A failed read or a different version keeps the stop. Drift checks
+other holders and earlier writes separately.
+
+Drift checks each holder separately. It follows first parents from the worktree head only when that
+head equals the current tip of the claim branch. A different or unreadable head, a missing or
+unreadable branch, or a detached claim leaves this chain unavailable. A holder that leaves its
+branch at a different commit thus keeps the stop. For example, a holder can create a branch after
+the claim and commit there. For an outstanding reservation, drift also checks the chain from the
+protected tip. Both walks stop at the phase start and exclude it. A commit on either holder chain
+can count as received work, including a commit after a checkpoint. Except at a merge with more than
+two parents, drift accepts either of two proofs. The receiving phase's known first-parent line
+excludes the commit, or the merge at `HEAD` introduced it. The first proof still applies after
+another commit or merge in the target checkout. If drift cannot prove the phase line, only the merge
+at `HEAD` can prove receipt. A second run in the same worktree counts as the holder because the
+worktree identifies the holder. A cover uses its own integration check. Without proof from either
+chain, the incursion stays.
+
+Drift checks the claim branch's reflog in process only for a commit outside the receiving phase's
+proven first-parent chain. It skips this check if the current holder chain contains the commit. The
+holder must still use the claim branch. Its head must match the branch tip even when drift cannot
+prove the current chain. An amend or rebase can identify a former tip. Its first-parent chain must
+reach the original claim head, even if a hook moved the phase start. Drift counts only commits after
+that head. A missing or unreadable reflog supplies no proof.
+
+The reflog can attribute another unit's commit to the holder. A fast-forward or reset can put that
+commit on the claim branch before an amend or rebase removes it. A branch rename can also transfer
+another branch's reflog to the claim branch.
+
+Drift uses the observed graph and reads missing intervals before the lock. For a committed file with a holder, drift reads holder history in the process even without a merge at `HEAD`. A third unit's commit can still enter a holder that received it through a merge. If the holder fast-forwards, rebases or resets its claim branch onto that commit, its first-parent chain includes the commit. A later merge then causes no incursion against that holder. If the receiving unit fast-forwards instead, both units can have the commit on their first-parent chains. The incursion then stays.
+
+**Finished work** includes the commits after the phase start through the protected tip of an outstanding reservation. When the merge receives that tip, `record_received_finished_work` excludes the complete range of received work for all holders. It uses the observed graph. A partial range without the tip has no such exemption. A reopened reservation has no finished-work exemption. A unit can merge third-party work that enters an active holder's file before the unit checkpoints. The incursion belongs to that unit. A later unit that receives the checkpoint incurs no incident for that work.
+
+The trunk gate still checks the order of the finished work. In `gate/decision.rs`, `entering_reservations` finds the protected tip in the branch. The gate refuses an early landing in `enforce` mode and warns in `observe` mode. A second release or a rebase can replace the protected tip. The gate also checks `Reservation::replaced_protected_tips` for open reservations. A second release that keeps the protected tip (`LaterCheckpoint::Stays`) adds no replaced tip. A replaced tip counts only when the ordering target lacks the predecessor. It never proves a landing. The reservation's `integrate` command ignores it. A tip equal to the phase start carries no work. Both the refusal and the warning name the replaced tip. A landing of a replaced tip consumes a forced permit. The current tip then needs a new permit. Release removes the replaced tips.
+
+For a two-parent merge, `writes::written_paths` excludes files that match Git's automatic merge. A
+manual edit can count even without a conflict. Drift checks merges that list files different from
+both parents. At `HEAD`, drift also checks a two-parent merge when the combined diff omits a queried
+file or the entire merge. Both write selection and incursion attribution use
+`writes::include_head_resolution`. They share the saved `git merge-tree` answer. If a manual change
+concerns an omitted file, one `git diff-tree` compares the merge with its second parent. A file that
+matches the second parent adds no merge write. If `git diff-tree` fails, drift counts each remaining
+omitted path as a merge write. It uses the log or reads the merge time and subject in process.
+Without those details, drift keeps the stop without naming the merge. If the automatic merge fails,
+drift keeps listed paths and checks omitted paths against the second parent. Unknown ancestry keeps
+the observed paths. Staged, unstaged and untracked paths stay unit writes.
+
+An octopus merge has more than two parents. It keeps the stop for a holder's commit even when the
+merge drops no change. A finished commit of an outstanding holder is the exception: it gives no
+stop, also when the merge drops its change. Drift checks only the merge at `HEAD` for dropped changes. A third branch can
+drop the holder's change in a merge. If the unit then merges that branch cleanly, drift gives the
+unit no stop. A later merge can lose the holder's change without a conflict.
+
+**An incursion names only its entering commits.** `name_incursion_commits` uses the history from
+before the lock. It lists a commit only if it entered at least one named holder during that holder's
+claim. It omits commits that the target already carried. Working-tree edits alone have no commit.
+Each `IncursionCommit` gives the subject, paths and origin. For `phase_authored`, the phase's
+first-parent chain must include the commit. This can include a manual edit at the merge tip. Drift
+must also prove that every chain of every named holder excludes the commit. An unreadable chain or a
+cover prevents that proof. Without proof, a commit outside the integration target has origin
+`not_on_target`. In a target checkout, drift reports `phase_authored` with the same proof and
+`unknown` otherwise. If drift cannot determine target membership, it reports `unknown`. The text for
+`phase_authored` states only “on this phase's own line, not on the first-parent line of a named
+holder”.
 
 **A committed-only path is judged against the holders in force when an entering commit wrote it.** `classification::blocking_coverage` drops holders whose `claimed_at` follows the latest entering commit's committer time. Target-reachable commits cannot make a later holder appear to have been entered. A staged, unstaged, or untracked path is judged against present holders. `RecordedAt::follows` compares at whole seconds, matching `%ct`, so a claim and commit in the same second retain the holder. A holder's claim time also stands in for scopes widened later, conservatively retaining it. A holder arriving between the pre-lock pass and lock is judged against the present because its path had no pre-lock attribution candidate.
 
@@ -1302,7 +1400,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | Cheap drift comparison | 2 git calls |
 | Full drift comparison | 3 git calls, batched: one `diff-tree` over every phase start and the target, one ancestry walk, one working-tree status |
 | Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked; 5 seconds for all reads of one command; none with `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` or `--abandon` |
-| Incursion attribution | 3 further git calls for one target, batched and run before the lock, only when a committed path has a present foreign holder: one path log carrying `%ct`, one origin walk per target plus a local upstream lookup; the range graph is read in process |
+| Incursion attribution | Before the lock, a committed file with a present foreign holder requires a path log with `%ct`. Each target adds an origin walk and a local upstream lookup. Drift reads the range graph and one claim reference per holder in process in ordinary repositories. It reads missing holder intervals in process and accepts only a first-parent line to the phase start. If history requires Git, each missing interval uses one `rev-list --first-parent --parents` process. The merge checks above can add a merge comparison and a second-parent diff. |
 | `DELETE_CONTROL_BYTE` | `0x7f`, rejected in ref names |
 | `SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 2 trunk targets |
 | `SUCCESSOR_SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 512 successor heads |

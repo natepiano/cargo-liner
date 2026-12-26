@@ -7301,23 +7301,14 @@ fn post_tool_use_defers_a_cherry_pick_stopped_on_a_real_conflict() -> TestResult
 }
 
 #[test]
-fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> TestResult {
-    let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
-    let subject_id = trial.claim_subject()?;
-    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
-    assert_quiet_post_tool_use(&trial.check()?)?;
-    let before = read_journal(trial.repository.path());
-    begin_bash(&trial.subject_root, INCURSION_SESSION)?;
-    trial.start_trial_merge()?;
-    trial.assert_silent_without_edit_records(&before)?;
-
-    // Git removes MERGE_HEAD before invoking the installed post-commit hook.
-    let observed = git_command(BERTH_EXECUTABLE)
-        .args(["commit", "--quiet", "-m", "complete peer merge"])
-        .current_dir(&trial.subject_root)
-        .output()?;
-
-    require_success(&observed, "completed merge hook")?;
+fn post_commit_reports_only_the_manual_merge_edit_after_a_cached_clean_check() -> TestResult {
+    let (trial, subject_id) = PendingPeerOperation::merge_after_cached_clean_check()?;
+    fs::write(
+        trial.subject_root.join("peer.rs"),
+        "// subject merge edit\n",
+    )?;
+    run_git(&trial.subject_root, &["add", "peer.rs"])?;
+    let observed = trial.commit_merge()?;
     let warning = String::from_utf8_lossy(&observed.stderr);
     assert!(
         warning.contains("Incursion") && warning.contains(&subject_id),
@@ -7332,10 +7323,31 @@ fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> Tes
         .iter()
         .find(|entered| entered["path"] == "peer.rs")
         .ok_or_else(|| failure(format!("peer's held path must be entered: {incident}")))?;
-    assert_eq!(entered["coverage"]["kind"], "known_entering_commits");
+    assert_eq!(
+        entered["coverage"]["kind"], "known_entering_commits",
+        "{incident}"
+    );
+    let merge_tip = git_revision(&trial.subject_root, "HEAD")?;
     assert_eq!(
         entered["coverage"]["commits"],
-        serde_json::json!([trial.peer_tip])
+        serde_json::json!([merge_tip]),
+        "only the manual merge edit entered peer.rs: {incident}"
+    );
+    Ok(())
+}
+
+#[test]
+fn post_commit_accepts_unedited_peer_work_after_a_cached_clean_check() -> TestResult {
+    let (trial, subject_id) = PendingPeerOperation::merge_after_cached_clean_check()?;
+    let observed = trial.commit_merge()?;
+    let warning = String::from_utf8_lossy(&observed.stderr);
+    assert!(!warning.contains("Incursion"), "{observed:?}");
+    let incursions = journal_events(trial.repository.path(), "incursion");
+    assert!(
+        !incursions
+            .iter()
+            .any(|event| event["reservation_id"] == subject_id),
+        "the peer's own work must not open an incident for {subject_id}: {incursions:?}"
     );
     Ok(())
 }
@@ -7434,6 +7446,28 @@ impl PendingPeerOperation {
         )?;
         require_success(&claimed, "operation subject claim")?;
         claimed_reservation_id(&claimed)
+    }
+
+    fn merge_after_cached_clean_check() -> TestResult<(Self, String)> {
+        let trial = Self::new(&PeerOperationSetup::Merge)?;
+        let subject_id = trial.claim_subject()?;
+        begin_bash(&trial.subject_root, INCURSION_SESSION)?;
+        assert_quiet_post_tool_use(&trial.check()?)?;
+        let before = read_journal(trial.repository.path());
+        begin_bash(&trial.subject_root, INCURSION_SESSION)?;
+        trial.start_trial_merge()?;
+        trial.assert_silent_without_edit_records(&before)?;
+        Ok((trial, subject_id))
+    }
+
+    fn commit_merge(&self) -> TestResult<Output> {
+        // Git removes MERGE_HEAD before it calls the post-commit hook.
+        let observed = git_command(BERTH_EXECUTABLE)
+            .args(["commit", "--quiet", "-m", "complete peer merge"])
+            .current_dir(&self.subject_root)
+            .output()?;
+        require_success(&observed, "completed merge hook")?;
+        Ok(observed)
     }
 
     fn start_trial_merge(&self) -> TestResult {

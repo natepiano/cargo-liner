@@ -1447,6 +1447,10 @@ pub(crate) fn phase_committed_path_diffs(
     command::query_with_input(repository_root, &arguments, input.as_bytes())
 }
 
+pub(super) fn incursion_record_format() -> String {
+    format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s")
+}
+
 /// Read every selected path's commits for later per-anchor membership filtering.
 ///
 /// Each record carries the commit, its committer time in whole seconds, and its subject,
@@ -1461,8 +1465,6 @@ pub(crate) fn incursion_path_log(
     boundary: &[GitObjectId],
     reservation_scope_paths: &[ReservationScopePath],
 ) -> Result<GitReply, GitError> {
-    let record_format =
-        format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
     let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 9);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
@@ -1471,7 +1473,7 @@ pub(crate) fn incursion_path_log(
         GIT_NO_RENAMES_ARG.to_owned(),
         GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
         GIT_DENSE_COMBINED_ARG.to_owned(),
-        record_format,
+        incursion_record_format(),
         target.to_string(),
     ]);
     arguments.extend(

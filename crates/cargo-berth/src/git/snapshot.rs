@@ -13,10 +13,16 @@ use std::sync::OnceLock;
 use super::command;
 use super::command::GitReply;
 use super::constants::COMPARE_FILE_NAMES;
+use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
+use super::constants::GIT_NAME_ONLY_ARG;
+use super::constants::GIT_NO_RENAMES_ARG;
+use super::constants::GIT_NO_SHOW_SIGNATURE_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PORCELAIN_ARG;
+use super::constants::GIT_RECURSIVE_ARG;
+use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
@@ -28,6 +34,7 @@ use super::merge_base::SharedHistory;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
+use super::paths;
 use super::reachability::BranchMergeSession;
 use super::reachability::MergeComparison;
 use super::reachability::ResolvedTrunkAncestry;
@@ -122,6 +129,7 @@ struct TrunkAncestryKey {
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
+type HeadMergeDiffs = HashMap<GitObjectId, Arc<RepositoryFact<Arc<GitReply>>>>;
 type HandMergedPathFacts = HashMap<GitObjectId, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
 type CheckoutStatusFacts = HashMap<PathBuf, Arc<RepositoryFact<CheckoutStatus>>>;
 
@@ -160,6 +168,7 @@ pub(crate) struct RepositorySnapshot {
     other_checkout_status: Arc<Mutex<CheckoutStatusFacts>>,
     branch_paths:          Arc<Mutex<BranchPathFacts>>,
     hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
+    head_merge_diff:       Arc<Mutex<HeadMergeDiffs>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
     saved_merges:          Arc<SavedMerges>,
@@ -190,6 +199,7 @@ impl RepositorySnapshot {
             status: Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths: Arc::new(Mutex::new(HashMap::new())),
+            head_merge_diff: Arc::new(Mutex::new(HashMap::new())),
             hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -208,6 +218,7 @@ impl RepositorySnapshot {
             status:                Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths:          Arc::clone(&self.branch_paths),
+            head_merge_diff:       Arc::clone(&self.head_merge_diff),
             hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
@@ -461,6 +472,35 @@ impl RepositorySnapshot {
             Ok(observation.paths)
         })?;
         Ok((paths.clone(), queries))
+    }
+
+    /// Give diff-tree only the second parent. The output includes the merge time and subject.
+    pub(crate) fn head_merge_diff(
+        &self,
+        head: &GitObjectId,
+        received: &GitObjectId,
+    ) -> Result<Arc<GitReply>, GitError> {
+        let fact = RepositoryFact::shared(&self.head_merge_diff, head.clone());
+        fact.read(|| {
+            let arguments = [
+                GIT_DIFF_TREE_COMMAND.to_owned(),
+                GIT_STDIN_ARG.to_owned(),
+                GIT_RECURSIVE_ARG.to_owned(),
+                GIT_NAME_ONLY_ARG.to_owned(),
+                GIT_NUL_TERMINATED_ARG.to_owned(),
+                GIT_NO_RENAMES_ARG.to_owned(),
+                GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
+                paths::incursion_record_format(),
+            ];
+            command::query_with_input(
+                self.repository_root(),
+                &arguments,
+                format!("{head} {received}\n").as_bytes(),
+            )?
+            .success()
+            .map(Arc::new)
+        })
+        .cloned()
     }
 
     /// Read the paths of a merge commit that differ from Git's own merge of its two parents.

@@ -582,6 +582,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `release` no longer refuses a commit that is already on its target because another
   open reservation with a different target protects that commit. The other reservation
   does not change and still protects the commit (List 6440).
+- A merge commit that brings in the holder's own commit to a held file no longer opens an
+  incursion. For work after the holder's checkpoint, or without a checkpoint, the holder's
+  worktree must be on its claim branch. If the merging unit changed the file itself, also
+  in the merge commit, or if the proof cannot be read, the incursion stays. It also stays
+  after a fast-forward (List 6533).
+- A merge commit of two branches that drops the holder's change to a held file opens an
+  incursion that names the merge. Drift finds this only while the merge is at `HEAD`. If a
+  third branch drops the change, and the unit merges that branch cleanly, no incursion opens.
+  A later merge can then lose the holder's change without a conflict (List 6533).
+- A merge commit of more than two branches keeps the incursion for the holder's commit, also
+  if the merge drops nothing. The commits of a holder's checkpoint give no incursion there
+  (List 6533).
+- After a merge of the holder's commit, a later commit in a checkout of the target opens no
+  incursion for that work. An amend or a rebase of the holder also opens none, if the reflog
+  of the claim branch names the earlier commit (List 6533).
+- The first `cargo-berth drift --full` after a merge no longer reports a collision for a
+  file that the holder held before the merge. A holder that appears during the command still
+  gives a collision (List 6554).
+- A merge that keeps a held file as it is in the first parent opens no incursion for a holder
+  that has the same version of the file (List 6554).
+- If `git diff-tree` fails for a merge at `HEAD`, drift keeps the incursion (List 6554).
+- One `git merge -X ours` or `git merge -s ours` command starts no post-commit hook. If no
+  full drift runs before the next commit, a dropped change of a holder gives no incursion
+  (List 6554).
+- An incursion no longer says "this phase authored it". The text for `phase_authored` is
+  "on this phase's own line, not on the first-parent line of a named holder". A different
+  commit that the target does not have gets the text "not on the integration target" and the
+  JSON value `not_on_target`. In a checkout of the target, such a different commit has the
+  text "origin undetermined". This is also the text if the target cannot be read (List 6533).
 
 ### Notes
 

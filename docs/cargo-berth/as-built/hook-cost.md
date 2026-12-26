@@ -65,9 +65,24 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 `SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
 `RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
+Even a clean two-parent merge at `HEAD` can start one `git merge-tree` comparison when the combined diff omits a queried file.
+Write selection queries committed files of the phase. Incursion attribution queries committed files with a foreign holder.
+A full drift run starts at most one `git diff-tree` to compare the merge with its second parent.
+This check applies when the combined diff omits a possible manual change at `HEAD`.
+Both checks share that result within the run.
+Drift compares the merge, first parent and holder trees in process.
+If the comparison with the second parent fails, drift reads the merge details in process.
+Neither read starts a Git process.
+
+Drift uses the observed graph for holder history and reads missing intervals in process.
+If an interval needs Git, drift starts one `git rev-list --first-parent` for that interval.
+If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
+It also runs `git rev-parse` if the ref exists.
+The reflog and earlier tips of a rewritten claim branch never start Git.
+
 The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
-`drift` and the post-commit hook do not use this record. Without an answer they count every file of the merge as a write, so they ask Git each time.
+`drift` and the post-commit hook do not use this record. They ask Git each time. Without an answer, they count each listed file as a write. At `HEAD`, they also check omitted files against the second parent.
 Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
 `the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
@@ -248,9 +263,10 @@ A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for e
 - A pass without a stopped rewrite has no second comparison.
 - The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
 - Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
-- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work. Only a possible match or an unavailable range needs an ordered `rev-list` for that phase and marker (`protected_phase_commits`).
-- While a marker is pending, the pass reads the reservation refs once. It reuses the commits from judgments and walks the remaining tips once per phase.
-- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed Git read causes separate retries.
+- For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work.
+- During judgment, `PendingRewrite::candidate` in `reconcile.rs` calls `protected_phase_commits` for a possible match or an unavailable range. This starts an ordered Git `rev-list` for that phase and marker.
+- While a marker is pending, the pass reads the reservation refs once. `RewritePhase::read_all` reuses the commits from judgments and walks the remaining tips once per phase. If the read in the process fails, the range is `Unavailable`. This step does not start Git after that failure. The phase keeps only its recorded tips, held commits and commits from earlier judgments.
+- If the repository requires Git, each batch uses one `rev-list` for all phases. Examples include shallow repositories and repositories with grafts or replacement refs. Only a failed shared Git read causes separate retries for each phase.
 - The ref of a new commit needs no checkpoint read and no comparison. A rewrite that waits for the comparison of its target also gets its ref in that pass.
 
 Measured for List 6407 and List 6510: a debug build on natedev, one `board` command in a test repository with 7000 commits, 100 outstanding reservations and 10 worktrees. Each cell has the Git processes of one counted pass and the median time of the 9 passes after it. The second pass has no time of its own. Each column is one run. The load of the machine can change a time by much more than 10 %, so the number of processes is the reliable value.
@@ -263,7 +279,7 @@ Measured for List 6407 and List 6510: a debug build on natedev, one `board` comm
 | Refused ref, later passes | 9, 315 ms | 100, 528 ms | 181, 578 ms | 10, 508 ms |
 
 - Refused ref: on main, the first pass deletes the marker, and the record of the new commit is lost. Now the marker stays, so each later pass judges it again. The programs in turn in one repository gave 336 ms for main and 531 ms now. Without the marker, both programs need the same time. The kept marker thus costs about 200 ms in each pass, until a person removes the lock of the ref.
-- Stopped rebase, second pass: the amended commit now gets a ref for 8 more reservations of its worktree. `kept_work` compares each new ref with the target one time, with about 6 Git processes, for at most 8 refs in one pass. Then it keeps the answer. The number of processes is thus higher than on main in the second and the third pass. From the fourth pass, it is the same as on main.
+- On the second pass of the stopped rebase, the amended commit gets a ref for 8 more reservations in its worktree. `kept_work` compares at most 8 refs per pass. Each comparison starts about 6 Git processes. `KeptCommit::is_due` reuses an `Unproved` result only while the target commit and holder tip stay the same. Each move of either tip makes the comparison due again. A moving target can therefore cause the higher process count to return. In this measurement, the second and third passes used more processes than main. From the fourth pass, the counts matched main.
 
 ## How it works
 

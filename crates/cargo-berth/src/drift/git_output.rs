@@ -206,6 +206,14 @@ pub(super) fn completed_git_output(
 pub(super) fn parse_incursion_path_log(
     bytes: &[u8],
 ) -> Result<Vec<IncursionPathCommit>, DriftFingerprintError> {
+    parse_selected_path_log(bytes, |_| true)
+}
+
+/// A second-parent diff can include unrelated names that do not use UTF-8.
+pub(super) fn parse_selected_path_log(
+    bytes: &[u8],
+    selected: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<IncursionPathCommit>, DriftFingerprintError> {
     let malformed = DriftFingerprintError::MalformedGitOutput;
     let records = git::marked_log_records::<{ INCURSION_RECORD_FIELDS.len() }>(
         bytes,
@@ -250,6 +258,7 @@ pub(super) fn parse_incursion_path_log(
             let paths = record
                 .paths
                 .into_iter()
+                .filter(|path| selected(path))
                 .map(parse_path)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(IncursionPathCommit {
@@ -788,6 +797,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             path_names
         );
+        output.extend_from_slice(b"unrelated-\xff\0");
+        let selected = super::parse_selected_path_log(&output, |path| path == b":leading.txt")?;
+        assert_eq!(selected[0].paths, commits[0].paths[..1]);
         Ok(())
     }
 

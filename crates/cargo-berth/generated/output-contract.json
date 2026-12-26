@@ -4405,7 +4405,7 @@
             },
             "origin": {
               "$ref": "#/$defs/IncursionCommitOrigin",
-              "description": "Whether this phase wrote the commit or received it."
+              "description": "What drift knows about the origin of this commit."
             },
             "paths": {
               "description": "The entered paths this commit introduced.",
@@ -4432,7 +4432,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit.",
               "type": "string"
             },
             {
@@ -4442,7 +4447,7 @@
             },
             {
               "const": "unknown",
-              "description": "The integration target could not be resolved, so the commit's origin was not decided.",
+              "description": "Drift cannot determine the origin of the commit.",
               "type": "string"
             }
           ]
@@ -13390,7 +13395,7 @@
             },
             "origin": {
               "$ref": "#/$defs/IncursionCommitOrigin",
-              "description": "Whether this phase wrote the commit or received it."
+              "description": "What drift knows about the origin of this commit."
             },
             "paths": {
               "description": "The entered paths this commit introduced.",
@@ -13417,7 +13422,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit.",
               "type": "string"
             },
             {
@@ -13427,7 +13437,7 @@
             },
             {
               "const": "unknown",
-              "description": "The integration target could not be resolved, so the commit's origin was not decided.",
+              "description": "Drift cannot determine the origin of the commit.",
               "type": "string"
             }
           ]

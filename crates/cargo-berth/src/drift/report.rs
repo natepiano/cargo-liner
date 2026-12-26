@@ -454,7 +454,7 @@ pub(crate) struct IncursionCommit {
     pub(crate) commit:  GitObjectId,
     /// The commit's subject line.
     pub(crate) subject: String,
-    /// Whether this phase wrote the commit or received it.
+    /// What drift knows about the origin of this commit.
     pub(crate) origin:  IncursionCommitOrigin,
     /// The entered paths this commit introduced.
     pub(crate) paths:   Vec<ReservationScopePath>,
@@ -468,12 +468,14 @@ declare_wire_enum! {
     #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
     #[serde(rename_all = "snake_case")]
     pub(crate) enum IncursionCommitOrigin {
-        /// The integration target does not carry the commit, so this phase authored it.
+        /// The phase has the commit on its first-parent chain. No named holder does.
         PhaseAuthored => "phase_authored";
+        /// The integration target lacks the commit.
+        NotOnTarget => "not_on_target";
         /// The integration target already carried the commit, so the phase received it rather
         /// than wrote it.
         AlreadyOnTrunk => "already_on_trunk";
-        /// The integration target could not be resolved, so the commit's origin was not decided.
+        /// Drift cannot determine the origin of the commit.
         Unknown => "unknown";
     }
 }

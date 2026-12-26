@@ -6,16 +6,21 @@ use std::path::Path;
 
 use gix::ObjectId;
 use gix::Repository;
+use gix::Tree;
 
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::CommitObjectResolution;
+use super::reachability::FirstParentChain;
 use super::read;
 use super::read::CommitRepositoryReader;
 use super::read::GitReadRequirement;
 use super::read::RepositoryRead;
+use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
@@ -105,6 +110,82 @@ fn history_repository<'a>(
     Ok(RepositoryRead::InProcess(repository))
 }
 
+/// Read the fields that the merge comparison normally supplies.
+pub(crate) fn merge_details(
+    root: &Path,
+    head: &GitObjectId,
+) -> Result<(CommitterTime, String), GitError> {
+    let reader = CommitRepositoryReader::new(root);
+    let RepositoryRead::InProcess(repository) = history_repository(&reader)? else {
+        return Err(read::failure(root, "read merge details", "Git required"));
+    };
+    let commit = repository
+        .find_commit(object_id(root, head)?)
+        .map_err(|error| read::failure(root, "read merge commit", error))?;
+    let time = commit
+        .time()
+        .map_err(|error| read::failure(root, "read merge time", error))?;
+    let committed_at = time
+        .seconds
+        .to_string()
+        .parse()
+        .map_err(|error| read::failure(root, "parse merge time", error))?;
+    let message = commit
+        .message()
+        .map_err(|error| read::failure(root, "read merge subject", error))?;
+    Ok((committed_at, message.summary().to_string()))
+}
+
+/// A missing entry agrees only with two other missing entries. A read error proves nothing.
+pub(crate) fn kept_holder_paths(
+    root: &Path,
+    head: &GitObjectId,
+    first: &GitObjectId,
+    paths: &[ReservationScopePath],
+    tips: &[(ReservationId, &GitObjectId)],
+) -> HashMap<ReservationId, HashSet<ReservationScopePath>> {
+    let mut kept = HashMap::new();
+    let reader = CommitRepositoryReader::new(root);
+    let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
+        return kept;
+    };
+    let tree = |id: &GitObjectId| {
+        repository
+            .find_commit(object_id(root, id).ok()?)
+            .ok()?
+            .tree()
+            .ok()
+    };
+    let (Some(merge), Some(parent)) = (tree(head), tree(first)) else {
+        return kept;
+    };
+    let entry = |tree: &Tree<'_>, path: &ReservationScopePath| {
+        tree.lookup_entry_by_path(path.as_str())
+            .map(|file| file.map(|file| (file.object_id(), file.mode())))
+    };
+    let unchanged = paths
+        .iter()
+        .filter_map(|path| {
+            let version = entry(&merge, path).ok()?;
+            (entry(&parent, path).ok()? == version).then_some((path, version))
+        })
+        .collect::<Vec<_>>();
+    if unchanged.is_empty() {
+        return kept;
+    }
+    for &(holder, tip) in tips {
+        let Some(holder_tree) = tree(tip) else {
+            continue;
+        };
+        for &(path, version) in &unchanged {
+            if entry(&holder_tree, path).is_ok_and(|current| current == version) {
+                kept.entry(holder).or_default().insert(path.clone());
+            }
+        }
+    }
+    kept
+}
+
 fn walk_parents(
     reader: &CommitRepositoryReader<'_>,
     object_ids: Vec<ObjectId>,
@@ -173,6 +254,53 @@ fn phase_endpoint(
         Ok(RepositoryRead::GitRequired(reason)) => PhaseEndpoint::GitRequired(reason),
         Err(_) => PhaseEndpoint::Unreadable,
     })
+}
+
+/// Accept a chain only when the oldest commit has the phase start as its first parent.
+pub(super) fn holder_chains(
+    root: &Path,
+    missing: &[(usize, &GitObjectId, &GitObjectId)],
+    chains: &mut [FirstParentChain],
+) -> Result<RepositoryRead<()>, GitError> {
+    #[cfg(test)]
+    test_work::record(Work::HistoryRead);
+    let reader = CommitRepositoryReader::new(root);
+    let repository = match history_repository(&reader)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let source = GitOutputSource::InProcess(GIT_REV_LIST_COMMAND, root);
+    for &(index, start, tip) in missing {
+        let start = match phase_endpoint(root, &reader, start)? {
+            PhaseEndpoint::Resolved(start) => start,
+            PhaseEndpoint::Missing | PhaseEndpoint::Unreadable => continue,
+            PhaseEndpoint::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        };
+        let Ok(walk) = repository
+            .rev_walk([object_id(root, tip)?])
+            .first_parent_only()
+            .with_hidden([start])
+            .all()
+        else {
+            continue;
+        };
+        let mut commits = HashSet::new();
+        for entry in walk {
+            let Ok(commit) = entry else {
+                break;
+            };
+            #[cfg(test)]
+            if commit.generation.is_none() {
+                test_work::record(Work::HistoryObjectDecode);
+            }
+            commits.insert(source.object_id(&commit.id.to_string())?);
+            if commit.parent_ids.first() == Some(&start) {
+                chains[index] = FirstParentChain::Known(commits);
+                break;
+            }
+        }
+    }
+    Ok(RepositoryRead::InProcess(()))
 }
 
 /// Open the repository once. Hide the start and its ancestors in each phase walk.
@@ -262,6 +390,8 @@ mod tests {
     use super::read;
     use super::read_tips;
     use super::rewrite_ranges;
+    use crate::git::FirstParentChain;
+    use crate::git::PhaseStartTargetFirstParentHistories;
     use crate::git::command;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
@@ -402,6 +532,20 @@ mod tests {
             let linear = &commits[depth + 1];
             let target = &commits[depth + 2];
             let merge = &commits[depth + 3];
+            let chains = PhaseStartTargetFirstParentHistories::default()
+                .holder_first_parent_chains(root, &[(start, merge)]);
+            assert!(matches!(
+                chains.as_slice(),
+                [FirstParentChain::Known(chain)]
+                    if *chain == HashSet::from([linear.clone(), merge.clone()])
+            ));
+            let work = WorkCounter::start();
+            let side = PhaseStartTargetFirstParentHistories::default()
+                .holder_first_parent_chains(root, &[(target, merge)]);
+            let counts = work.finish();
+            assert!(matches!(side.as_slice(), [FirstParentChain::Unavailable]));
+            // Only the merge, the linear commit and its parent precede the common ancestor.
+            assert_eq!(counts.history_object_decodes, 3);
             let phases = [
                 PhaseTips {
                     start,
