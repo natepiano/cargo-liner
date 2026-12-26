@@ -3316,6 +3316,33 @@ mod merge_extent {
         claim(&stacked, "file:branch.rs", SECOND_RUN);
     }
 
+    /// The overlap rule permits the work that the stack contains, so it does not judge a later
+    /// change of the same file.
+    #[test]
+    fn a_stacked_worktree_waits_for_a_holder_that_nobody_can_read() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "branch work\n");
+        write(&fixture.holder, "staged.rs", "uncommitted holder work\n");
+        board(fixture.trunk());
+        let stacked = fixture.worktrees.path().join("stacked");
+        GIT.add_worktree_without_hooks(fixture.trunk(), &stacked, "stacked", "holder");
+        write(&fixture.holder, "branch.rs", "later holder work\n");
+        let index = GIT.stdout(&fixture.holder, ["rev-parse", "--git-path", "index"]);
+        fs::write(fixture.holder.join(index), "not an index").expect("damage the holder index");
+
+        for (command, scope, status) in [
+            ("check", "file:branch.rs", "holder_unread"),
+            ("claim", "file:branch.rs", "holder_unread"),
+            ("check", "file:staged.rs", "blocked_by_overlap"),
+            ("claim", "file:staged.rs", "blocked_by_overlap"),
+        ] {
+            let answer = json(&berth(&stacked, &[command, scope, "--json"], SECOND_RUN));
+            assert_eq!(answer["status"], status, "{command} {scope}: {answer}");
+            assert_eq!(answer["blocked_by"], serde_json::json!([id]), "{answer}");
+        }
+    }
+
     #[test]
     fn a_clean_claim_that_has_not_written_keeps_running() {
         let fixture = Repository::new();

@@ -801,6 +801,31 @@ error. Repair that cause first, then repeat the command. For example, the lock
 file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
+`check` and `claim` return `status = "holder_unread"` and `exit_code = 6` when a
+worktree with a reservation could not be read, moved during the check, or has work
+in a requested file that no reservation protects yet. `blocked_by` names the open
+reservations of that worktree, `message` names the folder and the cause, and
+`payload.kind` is `no_facts`. Nothing is reserved. Repeat the command.
+
+If the worktree is not readable and did not reserve a requested file, the command
+succeeds. `payload.alerts` then has the alert `holder_unread`, one time in 24 hours
+for each folder and error in one repository:
+
+```json
+{
+  "kind": "holder_unread",
+  "data": {
+    "worktree": "/home/user/worktrees/holder",
+    "reservations": ["01a2ae27-6b3d-7f13-9c62-48c9b58a591c"],
+    "failure": "<the error in one line>"
+  }
+}
+```
+
+The board does not show this alert. It shows `merge_extent_unavailable` for each
+reservation that a failed read left with a last extent that protects files. If the
+last extent is empty, the board shows nothing.
+
 The rejection object is one of these tagged alternatives:
 
 - `kind = "stale_session_mapping"` carries `coordination_run_id`,

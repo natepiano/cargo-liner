@@ -288,17 +288,19 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     pub(super) fn wait(&mut self, duration: Duration) -> io::Result<ExitStatus> {
         let result = wait_for_exit(&mut self.child, &self.command, duration);
         if result.is_err() {
-            self.terminate();
+            self.terminate(TERMINATION_DEADLINE);
             self.stop();
         }
         result
     }
 
-    /// Let a late child remove its lock files before `stop` kills it.
-    fn terminate(&mut self) {
+    /// Let a late child remove its lock files before `stop` kills it. A stopped child handles
+    /// SIGTERM only after SIGCONT. The wait for its exit ends after `duration`.
+    fn terminate(&mut self, duration: Duration) {
         if self.group.owns_process_group() {
             signal_group(self.child.id(), Signal::TERM);
-            let _ = wait_for_exit(&mut self.child, &self.command, TERMINATION_DEADLINE);
+            signal_group(self.child.id(), Signal::CONT);
+            let _ = wait_for_exit(&mut self.child, &self.command, duration);
         }
     }
 
@@ -348,7 +350,7 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
             return Ok(PipeCompletion::GroupStopped);
         }
         let completion = if self.group.owns_process_group() {
-            output_writers_remain(&self.output_eof).map(|open| {
+            self.output_writers_remain().map(|open| {
                 if open {
                     PipeCompletion::InheritedWritersTerminated
                 } else {
@@ -360,6 +362,31 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
         };
         self.stop();
         completion
+    }
+
+    /// Whether a process still holds an output pipe open for writing. This check reads no bytes and
+    /// does not wait for a drain.
+    ///
+    /// # Errors
+    /// Returns an operating system error if pipe EOF cannot be inspected.
+    pub(super) fn output_writers_remain(&self) -> io::Result<bool> {
+        // Darwin registers the EOF filter only when input is requested.
+        let mut descriptors: Vec<_> = self
+            .output_eof
+            .iter()
+            .map(|pipe| PollFd::new(pipe, PollFlags::IN))
+            .collect();
+        loop {
+            match rustix::event::poll(&mut descriptors, Some(&Timespec::default())) {
+                Ok(_) => {
+                    return Ok(descriptors
+                        .iter()
+                        .any(|descriptor| !descriptor.revents().contains(PollFlags::HUP)));
+                },
+                Err(rustix::io::Errno::INTR) => {},
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
 
     /// Kill the group, including inherited pipe writers, then reap the direct child.
@@ -389,26 +416,6 @@ fn signal_group(group: u32, signal: Signal) {
         && let Some(group) = rustix::process::Pid::from_raw(group)
     {
         let _ = rustix::process::kill_process_group(group, signal);
-    }
-}
-
-/// Inspect pipe EOF without reading bytes or waiting for a drain to be scheduled.
-fn output_writers_remain(pipes: &[OwnedFd]) -> io::Result<bool> {
-    // Darwin registers the EOF filter only when input is requested.
-    let mut descriptors: Vec<_> = pipes
-        .iter()
-        .map(|pipe| PollFd::new(pipe, PollFlags::IN))
-        .collect();
-    loop {
-        match rustix::event::poll(&mut descriptors, Some(&Timespec::default())) {
-            Ok(_) => {
-                return Ok(descriptors
-                    .iter()
-                    .any(|descriptor| !descriptor.revents().contains(PollFlags::HUP)));
-            },
-            Err(rustix::io::Errno::INTR) => {},
-            Err(error) => return Err(error.into()),
-        }
     }
 }
 
@@ -708,6 +715,7 @@ mod tests {
     use std::io;
     use std::io::ErrorKind;
     use std::io::Read as _;
+    use std::path::Path;
     use std::process::Child;
     use std::process::Command;
     use std::process::ExitStatus;
@@ -747,9 +755,14 @@ mod tests {
     const STOPPED_CHILD_DEADLINE: Duration = Duration::from_millis(50);
 
     fn spawn_script(script: &str) -> io::Result<ChildProcess> {
+        spawn_script_in(Path::new("."), script)
+    }
+
+    fn spawn_script_in(directory: &Path, script: &str) -> io::Result<ChildProcess> {
         let mut command = Command::new("/bin/sh");
         command
             .args(["-c", script])
+            .current_dir(directory)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -758,10 +771,10 @@ mod tests {
 
     /// Kill the child if `wait` does not return, so that a fault fails the test and does not
     /// hang it. The drop of `ChildProcess` ends and reaps a child that is still there.
-    fn with_kill_limit(
+    fn with_kill_limit<T>(
         process: &mut ChildProcess,
-        wait: impl FnOnce(&mut Child) -> io::Result<ExitStatus>,
-    ) -> io::Result<ExitStatus> {
+        wait: impl FnOnce(&mut Child) -> io::Result<T>,
+    ) -> io::Result<T> {
         let group = process.child.id();
         let (finished, receiver) = mpsc::channel::<()>();
         let guard = thread::spawn(move || {
@@ -776,6 +789,20 @@ mod tests {
         drop(finished);
         let _ = guard.join();
         result
+    }
+
+    /// Return when the child is stopped. Use it inside `with_kill_limit`.
+    fn wait_until_stopped(child: &Child) -> io::Result<()> {
+        let status = process::waitid(
+            WaitId::Pid(Pid::from_child(child)),
+            WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )?
+        .ok_or_else(|| io::Error::other("the child must have a status"))?;
+        if status.stopped() {
+            Ok(())
+        } else {
+            Err(io::Error::other("the child must stop before the wait"))
+        }
     }
 
     /// Give `wait_with_descriptor` a descriptor that never becomes readable, because its writer
@@ -984,16 +1011,8 @@ mod tests {
     fn a_stopped_child_keeps_its_deadline() -> Result<(), Box<dyn Error>> {
         for wait in EXIT_WAITS {
             let mut child = spawn_script("kill -STOP $$; exit 7")?;
-            let pid = Pid::from_child(&child.child);
             let result = with_kill_limit(&mut child, |child| {
-                let status = process::waitid(
-                    WaitId::Pid(pid),
-                    WaitIdOptions::STOPPED | WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-                )?
-                .ok_or_else(|| io::Error::other("the child must have a status"))?;
-                if !status.stopped() {
-                    return Err(io::Error::other("the child must stop before the wait"));
-                }
+                wait_until_stopped(child)?;
                 wait(child, STOPPED_CHILD_DEADLINE)
             });
 
@@ -1003,6 +1022,27 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::TimedOut, "{error}");
             assert!(error.to_string().contains(CHILD_EXIT), "{error}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_stopped_child_handles_the_termination_signal() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let handled = directory.path().join("handled");
+        let mut child = spawn_script_in(
+            directory.path(),
+            "trap ': > handled; exit 1' TERM; kill -STOP $$; exit 7",
+        )?;
+        with_kill_limit(&mut child, |child| wait_until_stopped(child))?;
+        assert!(!handled.exists());
+
+        // `TERMINATION_DEADLINE` can end before a loaded system runs the trap.
+        child.terminate(KILL_LIMIT);
+
+        assert!(
+            handled.exists(),
+            "the stopped child did not handle the termination signal"
+        );
         Ok(())
     }
 
