@@ -41,10 +41,10 @@ pub(super) const LOCK_FILE: &str = ".lock";
 /// The start of the name of each log file. An older file has its number after it.
 pub(super) const LOG_FILE_NAME: &str = "courier";
 pub(super) const LOG_FILE_SUFFIX: &str = ".jsonl";
-pub(super) const RECORD_SUFFIX: &str = ".json";
+pub(crate) const RECORD_SUFFIX: &str = ".json";
 pub(super) const REPEAT_FILE: &str = "repeat.json";
 pub(crate) const SCHEDULE_FILE: &str = "schedule.json";
-pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
+pub(crate) const TEMPORARY_SUFFIX: &str = ".tmp";
 
 // folders
 /// The folder of the items that gave no message. The owner of the mailbox removes them.
@@ -54,6 +54,7 @@ pub(crate) const DELIVERY_FOLDER: &str = "delivery";
 pub(super) const LOG_FOLDER: &str = "log";
 /// The folder of all mailboxes in the state root.
 pub(crate) const MAILBOXES_FOLDER: &str = "mailboxes";
+pub(super) const MOVED_FOLDER: &str = "moved";
 pub(super) const PENDING_FOLDER: &str = "pending";
 /// The folder of the receipt pages, and the first part of a position of the cleanup in them.
 pub(super) const RECEIPTS_FOLDER: &str = "receipts";
@@ -63,8 +64,8 @@ pub(super) const RECEIPT_FOLDERS: [&str; 3] = [
     ROUTINE_RECEIPTS_FOLDER,
     URGENT_RECEIPTS_FOLDER,
 ];
-pub(super) const ROUTINE_RECEIPTS_FOLDER: &str = "receipts/routine";
-pub(super) const TEMPORARY_FOLDER: &str = "tmp";
+pub(crate) const ROUTINE_RECEIPTS_FOLDER: &str = "receipts/routine";
+pub(crate) const TEMPORARY_FOLDER: &str = "tmp";
 pub(super) const URGENT_RECEIPTS_FOLDER: &str = "receipts/urgent";
 
 // generation
@@ -161,6 +162,20 @@ pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
 /// The wait for the lock of the log. A result waits no longer for its line. It is not in the times
 /// of `send`, and the margin of their sum in the README covers it.
 pub(super) const LOG_LOCK_WAIT: Duration = Duration::from_millis(100);
+
+// move command
+pub(super) const MOVED_MESSAGE: &str =
+    "waiting message is in moved/. This service does not deliver it.";
+pub(super) const MOVED_MESSAGES: &str =
+    "waiting messages are in moved/. This service does not deliver them.";
+pub(super) const MOVE_LIST_FORM: u64 = 1;
+pub(super) const MOVE_OPTIONS: [(&str, OptionForm); 1] = [(MAILBOX_OPTION, OptionForm::Value)];
+pub(super) const MOVE_START: &str = "start";
+pub(super) const MOVE_START_COMMAND: &str = "move start";
+pub(super) const MOVE_STOP: &str = "stop";
+pub(super) const MOVE_STOP_COMMAND: &str = "move stop";
+pub(super) const MOVE_TIME: Duration = Duration::from_secs(30);
+pub(super) const TAKING_MAIL: &str = "taking mail";
 
 // notices
 /// The minutes that due mail waits before its senders get a notice.

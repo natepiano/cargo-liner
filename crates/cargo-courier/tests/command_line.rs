@@ -11,7 +11,7 @@ use support::courier;
 use support::courier_with;
 use tempfile::TempDir;
 
-const COMMANDS: [&str; 13] = [
+const COMMANDS: [&str; 14] = [
     "send",
     "status",
     "receive",
@@ -25,6 +25,7 @@ const COMMANDS: [&str; 13] = [
     "listen",
     "review",
     "measure",
+    "move",
 ];
 
 #[test]
@@ -41,6 +42,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "listen",
         "review",
         "measure",
+        "move",
     ];
     for command in COMMANDS
         .into_iter()
@@ -100,6 +102,18 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         (
             &["send", "--tex", "body"][..],
             "cargo-courier send: unknown option `--tex`",
+        ),
+        (
+            &["move"],
+            "cargo-courier move: the next word must be `stop` or `start`",
+        ),
+        (
+            &["move", "stop"],
+            "cargo-courier move stop: `--mailbox` is required",
+        ),
+        (
+            &["move", "start", "--other"],
+            "cargo-courier move start: unknown option `--other`",
         ),
         (
             &["prompt"],

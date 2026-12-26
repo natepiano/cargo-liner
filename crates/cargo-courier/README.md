@@ -3,7 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `prompt record`, `listen`, `hook-check` and `measure` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `review`, `prompt record`, `listen`, `hook-check`, `measure` and `move` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -23,6 +23,7 @@ Each other command prints a `REFUSED` line and returns 2.
 | `listen` | Wait for requests to the Claude Courier |
 | `review` | Show the mail that needs its owner, and end or restart a delivery |
 | `measure` | Measure the resource use of each command |
+| `move` | Stop or start one mailbox |
 
 `cargo-courier --help` prints this list. `cargo-courier --version` prints the version.
 An option name has no short form: `--tex` is not `--text`.
@@ -80,6 +81,10 @@ After `SENT` with `submitted`, the message waits in the input queue of the sessi
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again. Only a [repeat](#repeat-a-send) of stored mail is safe.
 `status` knows only stored mail. For direct mail, ask the recipient.
 A `send` that is stopped before its end prints no result. The message can be stored or delivered. With `--id`, ask `status` for stored mail. For direct mail, or without `--id`, ask the recipient before you send it again. A direct message then has no notice, or gets it later.
+After a rejection of stored urgent mail, `send` reports `KEPT` with `SEND_STATE: saved`.
+The first line says whether the mailbox tries again.
+After the last attempt or a stop during the attempt, the mailbox does not try again.
+The owner decides with `review`.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 `courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
@@ -149,6 +154,79 @@ A header that the command cannot read gives `unknown`.
 The sender can reduce the time and the read limit of a request. It cannot increase them above the settings of the receiver.
 To store a message, the programs of both machines need the same settings version, and their clocks can differ by `courier.clock.skew_seconds` at most. A question for the result needs neither.
 A login shell that prints text for a command without a terminal stops each request.
+
+## `move`
+
+Use these commands on the machine that holds the mailbox.
+
+After a move back, a working service continues to deliver the mail it still holds.
+New mail can arrive before older mail.
+
+1. Run `cargo-courier move stop --mailbox <mailbox>` before the old service takes the mail.
+2. Check the counts in the first line against the remaining lines.
+3. Store only the waiting messages in the old service.
+4. Remove the staff field `mailbox` after the old service has the messages.
+
+The first JSON line gives `form` (1), `mailbox`, `generation` and the three counts.
+Each subsequent line has a `kind`. Each group sorts by `sent_at` and then by `id`.
+
+- Each `waiting` line has the complete `message` with its body.
+- An `uncertain` message can already have reached the recipient. Never submit it again.
+- A `failed` message needs a decision from its owner.
+
+The last two groups give `id`, `from`, `sender_key`, `priority` and `sent_at`.
+An unreadable message or a changed body gives `null` for `from`.
+A stopped mailbox refuses new messages and retries. Receipt checks continue.
+A repeated stop gives the current list. Run `restore` to arm the cleanup timer of a new stopped mailbox.
+
+To return to this service, run `cargo-courier move start --mailbox <mailbox>`.
+The command keeps claims for uncertain messages and final failures in the mailbox.
+It moves waiting texts to `moved/`. These include texts that the list marks as failed because they changed or the command could not read them.
+
+On success, `move start` prints `taking mail` to stdout.
+If the command moves no text, this is the only line.
+Otherwise, the second line gives the number of messages.
+
+- For one message, it prints `1 waiting message is in moved/. This service does not deliver it.`
+- For more messages, it prints `<n> waiting messages are in moved/. This service does not deliver them.`
+
+Do not use `move stop` and `move start` as pause and continue.
+This service never delivers the waiting messages that `move start` puts in `moved/`.
+
+After a successful start, set the staff field `mailbox` to `cargo-courier`.
+Conversation addresses use the route switch of their family.
+A notice goes only to a receiver that uses this service.
+If either command prints `PENDING` (exit 5), repeat the command after the active attempt ends.
+
+The default limits permit 264 messages and 2,359,296 bytes of bodies per move.
+The files include message metadata. Each move can add more files.
+The program never removes `moved/` or its contents. A person must remove them.
+While a file remains there, `send --id` refuses its ID.
+
+### Read limits
+
+These sums give the largest number of bytes that one command reads with the default settings.
+
+| Command | Sum | Bytes |
+| --- | --- | ---: |
+| `move stop` | 393,221 + 802,818 + 37,020,175 + 3 × 280 × 290,817 | 282,502,494 |
+| `move start` | 393,221 + 802,818 + 1,614,085 + 4 × 280 × 290,817 + 136 × 401,409 | 383,116,788 |
+
+- The settings and the time zone use 5 × 65,537 + 65,536 = 393,221 bytes.
+- The recovery reads the schedule and the index: 270,337 + 532,481 = 802,818 bytes.
+- The other reads of `move stop` are the schedule, the index and 264 messages: 5 × 270,337 + 2 × 532,481 + 256 + 264 × 131,073 = 37,020,175 bytes.
+- The other reads of `move start` are the schedule and the index: 4 × 270,337 + 532,481 + 256 = 1,614,085 bytes.
+- One claim uses 290,817 bytes. The sums have one claim for each of the 264 messages, and 16 claims of direct mail. `move stop` reads each claim three times, and `move start` four times.
+- One receipt page uses 401,409 bytes. `move start` reads 136 pages at most.
+
+The sums apply to an existing mailbox that always had the default settings.
+The mailbox has no other claim files, no open reservation, no prepared claim and no unfinished change of a stopped process.
+The sums do not include folder entries and the metadata of files.
+
+In each other case, a command can read more, and the code has no limit for the number of claim files.
+Each recovery step then has 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes for its reads. The reads of claims, receipt pages and the repeat record are not in this number.
+One step repairs `courier.wake.cleanup_entries` reservations and claims at most.
+No new step starts after 30 seconds.
 
 ## `wake`
 
@@ -423,6 +501,9 @@ Two forms change one delivery. The command prints the IDs of its messages. It ne
 | --- | --- |
 | `review --mailbox <name> --delivery <delivery ID> --evidence <file>` | End an `uncertain` or `damaged` delivery as `confirmed`, and remove its messages |
 | `review --mailbox <name> --delivery <delivery ID> --action retry` | Give the messages of a `failed` delivery to a new delivery with a first attempt, and start a `wake` |
+
+A stopped mailbox refuses `review --action retry` with `REFUSED` and exit code 2.
+It changes no file and starts no timer. The list and `review --evidence` still work.
 
 The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. No evidence for a Codex conversation is accepted now.
 A damaged delivery does not name its conversation. The record must then come from the current conversation of the recipient.

@@ -222,11 +222,9 @@ pub(super) const DAY_BATCHES: u32 = 96;
 pub(super) const DAY_HOURS: u32 = 24;
 /// The time that the fixture recipient needs for one message.
 pub(super) const DELIVERY_DELAY: Duration = Duration::from_millis(25);
-/// The largest number of records of direct messages in one mailbox.
-pub(super) const DIRECT_RECORDS: u32 = 16;
 /// The mailboxes that are due at one time.
 pub(super) const DUE_MAILBOXES: u32 = 20;
-/// The prompts that a full mailbox holds.
+/// The number of held prompts in the mailbox-full scenario.
 pub(super) const HELD_PROMPTS: usize = 64;
 /// The threads that prepare the mailboxes of a scenario.
 pub(super) const PREPARING_THREADS: usize = 8;

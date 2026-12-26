@@ -1,6 +1,5 @@
 //! The scenarios about the size of the mailboxes and the time of their upkeep.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::fs::File;
 use std::io;
@@ -26,7 +25,6 @@ use super::constants::CLAUDE_ON;
 use super::constants::DAY_BATCHES;
 use super::constants::DAY_HOURS;
 use super::constants::DELIVERY_DELAY;
-use super::constants::DIRECT_RECORDS;
 use super::constants::DUE_MAILBOXES;
 use super::constants::EXPIRED_AGE;
 use super::constants::EXPIRED_ENTRIES;
@@ -76,13 +74,20 @@ use super::timer_calls;
 use super::workspace::Workspace;
 use crate::constants::FROM;
 use crate::constants::TO;
+use crate::mailbox::DIRECT_CLAIMS;
+use crate::mailbox::RECORD_SUFFIX;
+use crate::mailbox::ROUTINE_RECEIPTS_FOLDER;
 use crate::mailbox::SCHEDULE_FILE;
+use crate::mailbox::TEMPORARY_FOLDER;
+use crate::mailbox::TEMPORARY_SUFFIX;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 use crate::send::TEXT;
 use crate::send::URGENT;
 use crate::transport::claude::SEND_PLACES;
 use crate::wake::constants::INSTANCE_OPTION;
+use crate::wake::constants::SERVICE_SUFFIX;
+use crate::wake::constants::TIMER_SUFFIX;
 
 /// A staff member with a mailbox.
 struct Recipient {
@@ -261,7 +266,7 @@ pub(super) fn mailbox_full(workspace: &Workspace) -> Result<Run, StepError> {
     let stored = fill_mailbox(&attempt, &planner)?;
     // The claim comes last, so its first check is not due before the end of the scenario.
     let claim = direct_claim(&direct)?;
-    for _ in 0..DIRECT_RECORDS {
+    for _ in 0..DIRECT_CLAIMS {
         claim.add_copy(attempt.machine(), PLANNER)?;
     }
     // No command of this machine makes a hold, because only the Codex route does.
@@ -278,7 +283,7 @@ pub(super) fn mailbox_full(workspace: &Workspace) -> Result<Run, StepError> {
     step::require_success(WAKE[0], &output)?;
     let pending = attempt.machine().pending(PLANNER)?.len();
     step::require(pending as u64 == stored, WAKE[0], pending)?;
-    claim.require_copies(attempt.machine(), PLANNER, DIRECT_RECORDS, WAKE[0])?;
+    claim.require_copies(attempt.machine(), PLANNER, DIRECT_CLAIMS, WAKE[0])?;
     finish(&attempt, PLANNER)
 }
 
@@ -300,7 +305,11 @@ pub(super) fn receipts_day(workspace: &Workspace) -> Result<Run, StepError> {
         builder.deliver(&attempt, &peers, WAKE[0])?;
     }
     peers.finish()?;
-    let page = largest_file(&attempt.machine().mailbox(BUILDER).join("receipts/routine"))?;
+    let receipts = attempt
+        .machine()
+        .mailbox(BUILDER)
+        .join(ROUTINE_RECEIPTS_FOLDER);
+    let page = largest_file(&receipts)?;
     let page = read_json(&page)?;
     let id = page["entries"][0]["id"].as_str().unwrap_or_default();
     let words = scenarios::status_words_to(BUILDER_NAME, id);
@@ -393,7 +402,9 @@ pub(super) fn cleanup(workspace: &Workspace) -> Result<Run, StepError> {
     Ok(run)
 }
 
-fn temporary_folder(attempt: &Attempt) -> PathBuf { attempt.machine().mailbox(PLANNER).join("tmp") }
+fn temporary_folder(attempt: &Attempt) -> PathBuf {
+    attempt.machine().mailbox(PLANNER).join(TEMPORARY_FOLDER)
+}
 
 /// Puts expired temporary files of a writer that ended into the mailbox of planner, and makes its
 /// cleanup due.
@@ -401,7 +412,9 @@ fn add_expired_files(attempt: &Attempt) -> Result<(), StepError> {
     let folder = temporary_folder(attempt);
     let modified = SystemTime::now() - EXPIRED_AGE;
     for number in 0..EXPIRED_ENTRIES {
-        let path = folder.join(format!("{number}.json.{ABSENT_PROCESS}.tmp"));
+        let path = folder.join(format!(
+            "{number}{RECORD_SUFFIX}.{ABSENT_PROCESS}{TEMPORARY_SUFFIX}"
+        ));
         File::create_new(path)?.set_modified(modified)?;
     }
     change_schedule(attempt.machine(), PLANNER, |schedule| {
@@ -547,10 +560,7 @@ pub(super) fn restore(workspace: &Workspace) -> Result<Run, StepError> {
     let calls = calls.next()?;
     let units = |call: &Vec<String>| {
         call.iter()
-            .filter(|word| {
-                let extension = Path::new(word).extension().and_then(OsStr::to_str);
-                matches!(extension, Some("timer" | "service"))
-            })
+            .filter(|word| word.ends_with(TIMER_SUFFIX) || word.ends_with(SERVICE_SUFFIX))
             .count() as u64
     };
     let mut run = attempt.finish()?;
@@ -618,7 +628,6 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::DIRECT_RECORDS;
     use super::Machine;
     use super::PLANNER;
     use super::PLANNER_NAME;
@@ -628,7 +637,6 @@ mod tests {
     use super::peers::Folders;
     use super::stop_wake;
     use crate::constants::MEASURE_FILE;
-    use crate::mailbox::DIRECT_CLAIMS;
 
     #[test]
     fn the_cleanup_timer_spares_a_parent_with_other_arguments() -> io::Result<()> {
@@ -649,10 +657,5 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"0\n", "{output:?}");
         Ok(())
-    }
-
-    #[test]
-    fn a_full_mailbox_has_all_direct_records() {
-        assert_eq!(usize::try_from(DIRECT_RECORDS), Ok(DIRECT_CLAIMS));
     }
 }

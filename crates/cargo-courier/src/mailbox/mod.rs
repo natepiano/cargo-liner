@@ -97,6 +97,13 @@ pub(crate) mod review;
 pub(crate) mod schedule;
 pub(crate) mod settlement;
 mod support;
+pub(crate) mod transfer;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+pub(crate) mod transfer_tests;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -106,21 +113,25 @@ pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
 pub(crate) use admission::admit_with;
+pub(crate) use admission::check_direct_id;
 pub(crate) use admission::check_time;
 #[cfg(test)]
 pub(crate) use constants::DAMAGED_ITEMS;
 pub(crate) use constants::DELAY_MINUTES;
 pub(crate) use constants::DELIVERY_FOLDER;
-#[cfg(test)]
 pub(crate) use constants::DIRECT_CLAIMS;
 pub(crate) use constants::MAILBOX_MESSAGES;
 pub(crate) use constants::MAILBOXES_FOLDER;
 pub(crate) use constants::NOTICE_MESSAGES;
 pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
+pub(crate) use constants::RECORD_SUFFIX;
 pub(crate) use constants::REPEAT_TEXTS;
 #[cfg(test)]
 pub(crate) use constants::ROUTE_BYTES;
+pub(crate) use constants::ROUTINE_RECEIPTS_FOLDER;
 pub(crate) use constants::SCHEDULE_FILE;
+pub(crate) use constants::TEMPORARY_FOLDER;
+pub(crate) use constants::TEMPORARY_SUFFIX;
 #[cfg(test)]
 pub(crate) use constants::WRITE_BYTES;
 pub(crate) use immediate::deliver_now;
@@ -129,14 +140,13 @@ pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;
 pub(crate) use result::StoredResult;
+use settlement::Terms;
 pub(crate) use support::text_with_causes;
 
 use self::capacity::CapacityError;
 use self::claim::ClaimError;
 use self::constants::INDEX_FILE;
 use self::constants::PENDING_FOLDER;
-use self::constants::ROUTINE_RECEIPTS_FOLDER;
-use self::constants::TEMPORARY_FOLDER;
 use self::constants::URGENT_RECEIPTS_FOLDER;
 use self::durable::DurableError;
 use self::index::Index;
@@ -207,6 +217,8 @@ pub(crate) enum MailboxError {
     Wake(#[from] TimerError),
     #[error("the mailbox has no room for one more record of direct mail")]
     DirectClaimsFull,
+    #[error("the mailbox is stopped")]
+    Stopped,
     #[error("the index has no JSON form in its limits")]
     Form(#[from] JsonError),
     #[error(transparent)]
@@ -368,6 +380,32 @@ impl Mailbox {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<(), MailboxError> {
+        let schedule = self.initial_schedule(lock, settings, budget)?;
+        let version = schedule.index_version;
+        schedule.store(lock, version)?;
+        Ok(())
+    }
+
+    fn create_stopped(
+        &self,
+        lock: &MailboxLock,
+        terms: Terms<'_>,
+        budget: &mut Budget,
+    ) -> Result<(), MailboxError> {
+        let mut schedule = self.initial_schedule(lock, terms.settings, budget)?;
+        schedule.change_writer_state()?;
+        schedule.deadlines.cleanup = Some(terms.repair_time());
+        let version = schedule.index_version;
+        schedule.store(lock, version)?;
+        Ok(())
+    }
+
+    fn initial_schedule(
+        &self,
+        lock: &MailboxLock,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Schedule, MailboxError> {
         for folder in [
             DELIVERY_FOLDER,
             PENDING_FOLDER,
@@ -395,7 +433,6 @@ impl Mailbox {
             index
         };
         let receipt_pages = NonZeroU64::new(settings.receipts.pages).unwrap_or(NonZeroU64::MIN);
-        Schedule::first(index.version, receipt_pages).store(lock, index.version)?;
-        Ok(())
+        Ok(Schedule::first(index.version, receipt_pages))
     }
 }

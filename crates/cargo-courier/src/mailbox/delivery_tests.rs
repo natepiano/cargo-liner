@@ -46,6 +46,7 @@ use super::delivery::DeliveryError;
 use super::delivery::IndexBuild;
 use super::delivery::Mail;
 use super::delivery::RecipientFacts;
+use super::delivery::Retry;
 use super::delivery::Selection;
 use super::fixture;
 use super::fixture::Fixture;
@@ -262,7 +263,7 @@ impl Transport for ScriptedTransport<'_> {
 }
 
 /// A route to `thread`. The checks take a change of this ID for a new position.
-fn route(thread: &str) -> ProvenRoute {
+pub(super) fn route(thread: &str) -> ProvenRoute {
     serde_json::from_value(json!({
         "kind": "codex",
         "thread": thread,
@@ -1186,21 +1187,6 @@ fn a_transfer_during_the_attempt_stops_the_write() {
 }
 
 #[test]
-fn a_transfer_refuses_the_rejection_of_the_old_writer() {
-    let fixture = Fixture::new();
-    let scene = Scene::open(fixture.root());
-    let message = scene.add_new("body", arrival());
-    let transfer = || scene.change(|schedule| schedule.writer_generation += 1);
-    let transport = ScriptedTransport {
-        on_prove: &transfer,
-        asks: Asks::Never,
-        ..ScriptedTransport::with(&[REFUSED], &[])
-    };
-    assert_superseded(&scene.deliver(&transport, &select(&[&message]), due()));
-    assert!(matches!(scene.claims()[..], [StoredClaim::Prepared(_)]));
-}
-
-#[test]
 fn a_transfer_refuses_the_check_of_the_old_writer() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
@@ -1560,7 +1546,7 @@ fn a_late_rejection_ends_the_doubt_about_its_attempt() {
         ..ScriptedTransport::with(&[REFUSED], &[])
     };
     let result = scene.deliver(&transport, &select(&[&message]), due());
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let (schedule, _) = scene.state();
     assert_eq!(schedule.deadlines.retry, Some(after(30)));
@@ -1628,7 +1614,7 @@ fn a_check_of_an_older_claim_changes_nothing() {
     let rejected = scene.claims();
     let result = check_old();
     assert_eq!(scene.claims(), rejected, "{result:?}");
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
 
     let during_retry = || {
@@ -1658,7 +1644,10 @@ fn a_rejected_message_goes_again_after_each_delay() {
     let first = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(first, Delivered::Rejected), "{first:?}");
+    assert!(
+        matches!(first, Delivered::Rejected(Retry::Automatic)),
+        "{first:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let delivery = scene.delivery();
     for (seconds, later) in [(30, 90), (90, 210)] {
@@ -1666,9 +1655,15 @@ fn a_rejected_message_goes_again_after_each_delay() {
         let early = scene
             .retry(&transport, delivery, after(seconds - 1))
             .unwrap();
-        assert!(matches!(early, Delivered::Rejected), "{early:?}");
+        assert!(
+            matches!(early, Delivered::Rejected(Retry::Automatic)),
+            "{early:?}"
+        );
         let again = scene.retry(&transport, delivery, after(seconds)).unwrap();
-        assert!(matches!(again, Delivered::Rejected), "{again:?}");
+        assert!(
+            matches!(again, Delivered::Rejected(Retry::Automatic)),
+            "{again:?}"
+        );
         assert_eq!(scene.next_attempt(), NextAttempt::At(after(later)));
     }
     assert_eq!(transport.count(), 3);
@@ -1866,7 +1861,7 @@ fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
 
     // The next attempt is the first one that counts.
     let refused = scene.deliver(&transport, &selection, after(3)).unwrap();
-    assert!(matches!(refused, Delivered::Rejected), "{refused:?}");
+    assert!(matches!(refused, Delivered::Rejected(_)), "{refused:?}");
     scene.assert_first_attempt(after(33));
 
     let delivery = scene.delivery();
@@ -2241,7 +2236,10 @@ fn a_failed_message_stays_and_later_mail_goes() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert!(
+        matches!(result, Delivered::Rejected(Retry::OwnerReview)),
+        "{result:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::Never);
     let delivery = scene.delivery();
     let (schedule, index) = scene.state();
@@ -2420,7 +2418,7 @@ fn a_transport_that_never_wrote_uses_one_attempt() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert!(matches!(result, Delivered::Rejected(_)), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
 }
 

@@ -71,7 +71,7 @@ impl DeliveryEvidence {
                 | Delivered::ConfirmedOpen
                 | Delivered::Submitted
                 | Delivered::Uncertain
-                | Delivered::Rejected,
+                | Delivered::Rejected(_),
             ) => {
                 if matches!(self, Self::Nothing) {
                     *self = Self::Reached;

@@ -722,7 +722,7 @@ fn only_a_failure_with_almost_no_bytes_left_ends_at_the_read_limit() {
             },
             Unasked::Rejected => {
                 assert!(
-                    matches!(delivered, Ok(Delivered::Rejected)),
+                    matches!(delivered, Ok(Delivered::Rejected(_))),
                     "{rejection:?} with {left}: {delivered:?}"
                 );
                 let retry_at = due.plus(scene.settings.delivery.retry_delays[0]);
@@ -1146,7 +1146,7 @@ fn a_rejection_whose_end_does_not_fit_has_its_retry() {
     let due = delivery_tests::due();
     let delivered = scene.deliver_in_attempt(&transport, &mail_of(&group), due);
     assert!(
-        matches!(delivered, Ok(Delivered::Rejected)),
+        matches!(delivered, Ok(Delivered::Rejected(_))),
         "{delivered:?}"
     );
     let retry_at = due.plus(scene.settings.delivery.retry_delays[0]);

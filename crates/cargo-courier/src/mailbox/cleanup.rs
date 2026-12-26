@@ -21,6 +21,7 @@ use super::constants::DELIVERY_FOLDER;
 use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LOCK_FILE;
+use super::constants::MOVED_FOLDER;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECEIPT_FOLDERS;
 use super::constants::RECEIPTS_FOLDER;
@@ -46,9 +47,11 @@ use super::schedule::CleanupPosition;
 use super::schedule::MailboxCondition;
 use super::schedule::NoticeCondition;
 use super::schedule::Reservation;
+use super::schedule::WriterState;
 use super::settlement::Books;
 use super::settlement::Terms;
 use super::support;
+use super::transfer::FindService;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::identity::DeliveryId;
@@ -60,6 +63,8 @@ use crate::process;
 use crate::process::Liveness;
 use crate::process::Pid;
 use crate::process::ProcessError;
+use crate::routing;
+use crate::routing::MailService;
 
 /// What one call of the cleanup left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +138,7 @@ enum Contents {
 enum MailFolder {
     Damaged,
     Delivery,
+    Moved,
     Pending,
     Temporary,
 }
@@ -142,8 +148,9 @@ const _: () = assert!(matches!(MailFolder::ALL[0], MailFolder::Damaged));
 
 impl MailFolder {
     /// The folders in the order of the search for mail.
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Damaged,
+        Self::Moved,
         Self::Delivery,
         Self::Pending,
         Self::Temporary,
@@ -152,6 +159,7 @@ impl MailFolder {
     const fn name(self) -> &'static str {
         match self {
             Self::Damaged => DAMAGED_FOLDER,
+            Self::Moved => MOVED_FOLDER,
             Self::Delivery => DELIVERY_FOLDER,
             Self::Pending => PENDING_FOLDER,
             Self::Temporary => TEMPORARY_FOLDER,
@@ -173,7 +181,7 @@ impl MailFolder {
         // Whether a mailbox gives a name to a file of this folder.
         let is_mail_name: fn(&str) -> bool = match self {
             // Each entry is an item that a person must see, so the first one is sufficient.
-            Self::Damaged => {
+            Self::Damaged | Self::Moved => {
                 let item = entries
                     .next()
                     .transpose()
@@ -244,14 +252,15 @@ impl From<FileType> for EntryType {
 
 /// The entries that one call can still inspect, with the records that it changes.
 struct Sweep<'a> {
-    books:  Books<'a>,
+    find_service: &'a FindService<'a>,
+    books:        Books<'a>,
     /// The entries that one call can inspect.
-    limit:  usize,
-    left:   usize,
+    limit:        usize,
+    left:         usize,
     /// The first expiry that this cleanup saw, also in its earlier calls.
-    expiry: Option<Timestamp>,
+    expiry:       Option<Timestamp>,
     /// The first damaged receipt page that this call read.
-    damage: Option<(PageNumber, Priority)>,
+    damage:       Option<(PageNumber, Priority)>,
 }
 
 impl Sweep<'_> {
@@ -554,8 +563,13 @@ impl Sweep<'_> {
             },
             Err(error) => return Err(error),
             Ok(Contents::Repeats(until)) => Some(until),
-            Ok(Contents::Nothing) if self.books.schedule.writer_generation != FIRST_GENERATION => {
-                None
+            Ok(Contents::Nothing) if self.keep_generation(budget) => {
+                let schedule = &self.books.schedule;
+                if schedule.writer_state() == WriterState::Stopped {
+                    schedule.cleanup_due().map(|_| self.books.repair_time())
+                } else {
+                    None
+                }
             },
             Ok(Contents::Nothing) => match self.list_entries() {
                 Ok(entries) => {
@@ -573,6 +587,17 @@ impl Sweep<'_> {
         schedule.deadlines.cleanup = next;
         self.books.commit_schedule(budget)?;
         unknown_entry.map(|()| CleanupStep::Done)
+    }
+
+    /// Keep the stop until the staff record sends new mail elsewhere.
+    fn keep_generation(&self, budget: &mut Budget) -> bool {
+        let schedule = &self.books.schedule;
+        if schedule.writer_state() == WriterState::Taking || schedule.cleanup_due().is_none() {
+            return schedule.writer_generation != FIRST_GENERATION;
+        }
+        let service =
+            (self.find_service)(self.books.mailbox.id(), self.books.terms.settings, budget);
+        !matches!(service, Ok(MailService::Old | MailService::NotRecorded))
     }
 
     /// Each entry of an empty mailbox. A folder comes after the entries that it holds. An entry
@@ -626,7 +651,7 @@ impl Sweep<'_> {
         for folder in MailFolder::ALL {
             if folder.contents(lock.folder())? == Contents::Mail {
                 found = Contents::Mail;
-                if folder == MailFolder::Damaged {
+                if matches!(folder, MailFolder::Damaged | MailFolder::Moved) {
                     break;
                 }
             }
@@ -681,8 +706,19 @@ fn clean_files(
     limit: usize,
     budget: &mut Budget,
 ) -> Result<CleanupStep, MailboxError> {
+    clean_with_service(mailbox, terms, limit, budget, &routing::mail_service)
+}
+
+pub(super) fn clean_with_service(
+    mailbox: &Mailbox,
+    terms: Terms<'_>,
+    limit: usize,
+    budget: &mut Budget,
+    find_service: &FindService<'_>,
+) -> Result<CleanupStep, MailboxError> {
     let lock = mailbox.lock(budget)?;
     let mut sweep = Sweep {
+        find_service,
         books: Books::open(mailbox, &lock, terms, budget)?,
         limit,
         left: limit,
@@ -731,7 +767,7 @@ fn remove_other_files(
     let schedule = lock.folder().join(SCHEDULE_FILE);
     let mut result = Ok(());
     for (path, kind) in entries {
-        if *path == lock_file || *path == schedule {
+        if *path == lock_file || *path == schedule || *path == lock.folder().join(MOVED_FOLDER) {
             continue;
         }
         let removed = match kind {

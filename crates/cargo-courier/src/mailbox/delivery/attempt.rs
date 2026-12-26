@@ -22,6 +22,7 @@ use crate::identity::MessageId;
 use crate::mailbox::claim::Cause;
 use crate::mailbox::claim::ClaimError;
 use crate::mailbox::claim::ClaimFacts;
+use crate::mailbox::claim::NextAttempt;
 use crate::mailbox::claim::PreparedClaim;
 use crate::mailbox::claim::RejectedClaim;
 use crate::mailbox::claim::Sent;
@@ -35,12 +36,15 @@ use crate::mailbox::constants::REPEAT_FILE;
 use crate::mailbox::constants::SCHEDULE_HEAD_BYTES;
 use crate::mailbox::constants::SETTLEMENT_TIME;
 use crate::mailbox::constants::WRITE_BYTES;
+use crate::mailbox::index::EntryState;
+use crate::mailbox::index::Index;
 use crate::mailbox::log::LogSubject;
 use crate::mailbox::pending;
 use crate::mailbox::pending::PendingError;
 use crate::mailbox::receipts;
 use crate::mailbox::reserve;
 use crate::mailbox::schedule::Schedule;
+use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement;
 use crate::mailbox::settlement::AttemptKind;
 use crate::mailbox::settlement::GiveBack;
@@ -551,20 +555,14 @@ impl DeliveryContext<'_> {
     /// Its state comes first, because the schedule can be too large for `budget`.
     fn store_write(&self, ready: Ready, budget: &mut Budget) -> Result<Delivered, DeliveryError> {
         let Ready {
-            attempt:
-                Attempt {
-                    claim,
-                    quiet,
-                    generation,
-                },
+            attempt: Attempt { claim, quiet, .. },
             submission,
             route,
         } = ready;
         let facts = claim.facts.clone();
         budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
-        let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
-        head.require_generation(generation)?;
+        let (_, stored) = self.stored_state(&lock, facts.delivery, budget)?;
         if stored != Some(claim.clone().into()) {
             return Err(ClaimError::NotReady(facts.delivery).into());
         }
@@ -577,6 +575,10 @@ impl DeliveryContext<'_> {
             let mut schedule = Schedule::read(lock.folder(), budget)?;
             let version = schedule.version;
             settlement::start_submission(&mut schedule, &facts, self.terms(quiet));
+            if schedule.writer_state() == WriterState::Stopped {
+                schedule.batch_start = None;
+                schedule.deadlines.delivery = None;
+            }
             schedule.commit(&lock, version, budget)?;
         }
         Ok(Delivered::Submitted)
@@ -615,25 +617,51 @@ impl DeliveryContext<'_> {
         budget.deadline = budget.deadline.for_settlement(SETTLEMENT_TIME);
         let lock = self.mailbox.lock(budget)?;
         let (head, stored) = self.stored_state(&lock, facts.delivery, budget)?;
-        head.require_generation(generation)?;
         match stored {
             Some(
                 StoredClaim::Prepared(PreparedClaim { facts: stored, .. })
                 | StoredClaim::Submitting(SubmittingClaim { facts: stored, .. })
                 | StoredClaim::Uncertain(UncertainClaim { facts: stored, .. }),
             ) if stored == facts => {
+                let next_attempt = if generation == head.writer_generation
+                    && WriterState::of(generation) == WriterState::Taking
+                {
+                    self.terms(Duration::ZERO).next_attempt(facts.attempt)
+                } else {
+                    NextAttempt::Never
+                };
                 let claim = StoredClaim::from(RejectedClaim {
-                    next_attempt: self.terms(Duration::ZERO).next_attempt(facts.attempt),
+                    next_attempt,
                     facts,
                     cause: Cause::new(reason),
                 });
                 claim.save(&lock)?;
                 self.end(&lock, head, &claim, budget)?;
-                Ok(Delivered::Rejected)
+                Ok(Delivered::Rejected(next_attempt.into()))
             },
             stored => self.answer(&lock, head, stored, budget),
         }
     }
+}
+
+/// Recovery can give a damaged message its own claim before it shortens the retry.
+pub(super) fn retry_bytes(index: &Index, rejected: &mut RejectedClaim) -> Result<u64, ClaimError> {
+    let delivery = rejected.facts.delivery;
+    let mut bytes = 0;
+    rejected.facts.messages.retain(|id| {
+        if let Some(entry) = index.find(*id)
+            && entry.state == EntryState::Claimed(delivery)
+        {
+            bytes += entry.bytes;
+            true
+        } else {
+            false
+        }
+    });
+    if rejected.facts.messages.is_empty() {
+        return Err(ClaimError::NotReady(delivery));
+    }
+    Ok(bytes)
 }
 
 /// The refusal of a route whose proof gave `error`. A proof that ended at the limit of `budget`
