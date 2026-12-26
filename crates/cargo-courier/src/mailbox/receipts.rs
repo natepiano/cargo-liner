@@ -23,6 +23,7 @@ use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::constants::URGENT_RECEIPTS_FOLDER;
 use super::durable;
 use super::durable::DurableError;
+use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
@@ -134,6 +135,12 @@ impl ReceiptEntry {
             // the mailbox accepts the message, or a repeat stores a second copy.
             expires: at.max(message.sent_at).plus(settings.receipts.keep),
         }
+    }
+
+    /// This receipt gives the result if it is `Confirmed` or the same delivery claims `entry`.
+    /// A retry keeps the old failure until the new delivery ends.
+    pub(super) fn applies_to(&self, entry: &IndexEntry) -> bool {
+        self.result == ReceiptResult::Confirmed || entry.state == EntryState::Claimed(self.delivery)
     }
 }
 

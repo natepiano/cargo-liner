@@ -4,12 +4,16 @@
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/recorded_machine.rs"]
+mod recorded_machine;
 #[path = "support/recorders.rs"]
 mod recorders;
 #[path = "support/request.rs"]
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/review_claims.rs"]
+mod review_claims;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 #[path = "support/tree.rs"]
@@ -22,7 +26,6 @@ use std::fs::Permissions;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Output;
 use std::time::SystemTime;
 
@@ -32,6 +35,15 @@ use machine::SYSTEMD_RUN;
 use machine::THERE;
 use request::Request;
 use request::time;
+use review_claims::change;
+use review_claims::claim;
+use review_claims::claim_record;
+use review_claims::failed_notice;
+use review_claims::input_record;
+use review_claims::rejected;
+use review_claims::submitted_text;
+use review_claims::uncertain;
+use review_claims::write_evidence;
 use serde_json::Value;
 use serde_json::json;
 use temporary_machine::TemporaryMachine;
@@ -58,87 +70,6 @@ fn waiting<const COUNT: usize>() -> [Request; COUNT] {
     array::from_fn(|number| Request::new(&format!("text {number}")))
 }
 
-/// Changes a file in the mailbox of builder.
-fn change(machine: &Machine, file: &str, change: impl FnOnce(&mut Value)) -> io::Result<()> {
-    let path = machine.mailbox(BUILDER).join(file);
-    let mut value = serde_json::from_slice(&fs::read(&path)?)?;
-    change(&mut value);
-    fs::write(path, value.to_string())
-}
-
-/// Gives the message at `place` in the index to a new delivery with the file `claim`. The result
-/// is the ID of the delivery.
-fn claim(
-    machine: &Machine,
-    place: usize,
-    claim: impl FnOnce(&str) -> String,
-) -> io::Result<String> {
-    let delivery = Request::new("").id();
-    change(machine, INDEX, |index| {
-        let entry = &mut index["entries"][place];
-        entry["state"] = json!("claimed");
-        entry["delivery"] = json!(delivery);
-    })?;
-    let file = format!("delivery/{delivery}.json");
-    fs::write(machine.mailbox(BUILDER).join(file), claim(&delivery))?;
-    Ok(delivery)
-}
-
-/// A claim of `delivery` with the message `message`. The fields of `end` replace its other fields.
-fn claim_record(delivery: &str, message: &str, end: &Value) -> String {
-    let mut record = json!({
-        "delivery": delivery,
-        "messages": [message],
-        "priority": "routine",
-        "destination": {
-            "native_id": "session:00000000-0000-4000-8000-000000000001",
-            "owner": { "kind": "staff", "staff_id": "s00000000001" },
-        },
-        "attempt": 3,
-        "owner": { "pid": 1, "start": "1" },
-        "text_checksum": null,
-        "route": null,
-        "submitted_at": null,
-        "checks_done": 0,
-        "read_bytes_left": null,
-        "retry_at": null,
-        "cause": null,
-        "last_check": null,
-    });
-    for (field, value) in end.as_object().into_iter().flatten() {
-        record[field] = value.clone();
-    }
-    record.to_string()
-}
-
-/// The fields of a claim that ended with no proof.
-fn uncertain(last_check: &Value) -> Value {
-    json!({
-        "state": "uncertain",
-        "text_checksum": request::checksum(b"text"),
-        "route": {
-            "kind": "claude",
-            "session": "session:00000000-0000-4000-8000-000000000001",
-            "process": { "pid": 1, "start": "1" },
-            "courier": {
-                "staff_id": "s00000000005",
-                "session": "session:00000000-0000-4000-8000-000000000005",
-                "machine": THERE,
-                "generation": 1,
-            },
-            "cursor": {
-                "path": "/transcript.jsonl",
-                "identity": { "device": 1, "inode": 1 },
-                "position": "start_of_file",
-            },
-        },
-        "submitted_at": PAST,
-        "checks_done": 4,
-        "read_bytes_left": 0,
-        "last_check": last_check,
-    })
-}
-
 /// The fields of the record of a direct message.
 fn direct() -> Value {
     let mut fields = uncertain(&Value::Null);
@@ -160,52 +91,6 @@ fn direct() -> Value {
         "stage": { "kind": "checking" },
     });
     fields
-}
-
-/// The fields of a claim whose attempt was refused.
-fn rejected(retry_at: Option<&str>) -> Value {
-    json!({ "state": "rejected", "cause": "the route is closed", "retry_at": retry_at })
-}
-
-/// Writes `content` in the evidence file of the owner.
-fn write_evidence(machine: &Machine, content: &str) -> io::Result<PathBuf> {
-    let path = machine.root().join("evidence.json");
-    fs::write(&path, content)?;
-    Ok(path)
-}
-
-/// Gives the message `message` a fixed time, and gives the text that `delivery` made of its `body`.
-fn submitted_text(
-    machine: &Machine,
-    message: &str,
-    body: &str,
-    delivery: &str,
-) -> io::Result<String> {
-    change(machine, &format!("pending/{message}.json"), |message| {
-        message["sent_at"] = json!(PAST);
-    })?;
-    Ok(format!(
-        "{body}\n\
-         Sender native id: session:00000000-0000-4000-8000-000000000009\n\
-         Sender: tester\n\
-         Reply to: staff:s00000000009\n\
-         Sent: 2026-01-01 00:00 UTC\n\n\
-         Delivery ID: {delivery}"
-    ))
-}
-
-/// The record of the conversation of builder that shows `text` as an input.
-fn input_record(text: &str) -> String {
-    json!({
-        "type": "user",
-        "sessionId": "00000000-0000-4000-8000-000000000001",
-        "isSidechain": false,
-        "message": {
-            "content": format!("<cross-session-message>\n{text}\n</cross-session-message>"),
-        },
-        "origin": { "kind": "peer" },
-    })
-    .to_string()
 }
 
 /// Runs `review` with `options` for the mailbox of builder.
@@ -466,13 +351,7 @@ fn a_retry_starts_the_messages_of_a_failed_delivery_one_time() -> io::Result<()>
     let due = claim(&machine, 3, |id| {
         claim_record(id, &ids[3], &rejected(Some(&later)))
     })?;
-    change(&machine, SCHEDULE, |schedule| {
-        schedule["notices"] = json!([{
-            "condition": { "kind": "failed", "delivery": failed },
-            "since": PAST,
-            "state": "sent",
-        }]);
-    })?;
+    failed_notice(&machine, &failed)?;
 
     let retry = |delivery| ["--delivery", delivery, "--action", "retry"];
     let can_arrive = "the recipient can have the messages of delivery";
@@ -590,5 +469,60 @@ fn the_options_of_a_change_are_checked_together() -> io::Result<()> {
         assert!(stderr.contains(&error), "{stderr}");
     }
     assert!(!machine.state().exists());
+    Ok(())
+}
+
+#[test]
+fn a_retried_message_is_not_failed_for_its_sender() -> io::Result<()> {
+    let machine = recorded_machine::new(PROGRAM, "courier.receipt.pages=1\n")?;
+    let id = Request::new("").id();
+    let address = ["--from", "tester", "--to", "builder", "--id", &id];
+    let send = [&["send", "--text", "text"][..], &address].concat();
+    let status = [&["status"][..], &address].concat();
+    let output = machine.run(&send, b"")?;
+    assert!(output.status.success(), "{output:?}");
+    let delivery = claim(&machine, 0, |key| claim_record(key, &id, &rejected(None)))?;
+    let mailbox = machine.mailbox(BUILDER);
+    let index: Value = serde_json::from_slice(&fs::read(mailbox.join(INDEX))?)?;
+    let entry = &index["entries"][0];
+    let receipt = json!({
+        "id": id,
+        "sender": entry["sender"],
+        "recipient": BUILDER,
+        "priority": "routine",
+        "checksum": entry["checksum"],
+        "sent_at": entry["sent_at"],
+        "delivery": delivery,
+        "result": "failed",
+        "at": entry["sent_at"],
+        "expires": "2099-01-01T00:00:00Z",
+    });
+    fs::write(
+        mailbox.join("receipts/routine/000.json"),
+        json!({ "entries": [receipt] }).to_string(),
+    )?;
+    change(&machine, SCHEDULE, |schedule| {
+        schedule["counts"]["receipts"]["entries"] = json!(1);
+    })?;
+    failed_notice(&machine, &delivery)?;
+    let output = review_with(&machine, &["--delivery", &delivery, "--action", "retry"])?;
+    assert!(output.status.success(), "{output:?}");
+
+    let pending = mailbox.join("pending");
+    let before = tree::below(&pending)?;
+    let restarted = fs::read(mailbox.join(INDEX))?;
+    assert_eq!(machine.pending(BUILDER)?.len(), 1);
+    for words in [status, send] {
+        let output = machine.run(&words, b"")?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("KEPT: "), "{stdout}");
+        assert!(
+            stdout.lines().any(|line| line == "SEND_STATE: saved"),
+            "{stdout}"
+        );
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(tree::below(&pending)?, before);
+        assert_eq!(fs::read(mailbox.join(INDEX))?, restarted);
+    }
     Ok(())
 }

@@ -424,6 +424,11 @@ Two forms change one delivery. The command prints the IDs of its messages. It ne
 | `review --mailbox <name> --delivery <delivery ID> --evidence <file>` | End an `uncertain` or `damaged` delivery as `confirmed`, and remove its messages |
 | `review --mailbox <name> --delivery <delivery ID> --action retry` | Give the messages of a `failed` delivery to a new delivery with a first attempt, and start a `wake` |
 
+With the default settings, one `review --evidence` reads at most 46,456,930 bytes for a delivery of up to 32 messages.
+The sum is 2,097,152 for general reads + 1,048,576 for evidence + 32 × 131,072 for message files +
+64 × 401,409 to find receipts + 32 × 401,409 to store receipts + 2 × 290,817 for the claim.
+Each receipt page and claim read includes one byte to check the end of the file.
+
 The evidence file has one record from the transcript of the recipient. The record must show that the conversation read the input. An entry of the input queue is no proof. The text in the record must be equal to the text of the delivery, which the command makes again from the stored messages. Thus correct evidence is refused after a change of `user_zone.conf`, because the text has times in this zone. No evidence for a Codex conversation is accepted now.
 A damaged delivery does not name its conversation. The record must then come from the current conversation of the recipient.
 An `uncertain` or `damaged` delivery has no `retry`, because the recipient can have its messages. To send such a text again, send a new message.

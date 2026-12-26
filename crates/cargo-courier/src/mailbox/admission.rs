@@ -380,8 +380,9 @@ pub(super) fn reserve(
     })))
 }
 
-/// The result of the message from an earlier call. A delivery stores the receipt before it removes
-/// the index entry, so the receipt comes first.
+/// Checks the message against the record that gives its current result.
+/// A delivery stores the receipt before it removes the index entry, so a receipt with no entry
+/// counts.
 fn stored_result(
     mailbox: &Mailbox,
     (schedule, index): (&Schedule, &Index),
@@ -390,9 +391,11 @@ fn stored_result(
 ) -> Result<Option<StoredResult>, AdmitRefusal> {
     let pages = schedule.receipt_pages;
     let receipt = receipts::find(&mailbox.folder, message.id, pages, budget)?;
-    let (stored, facts) = if let Some(receipt) = receipt {
+    let entry = index.find(message.id);
+    let current = receipt.filter(|record| entry.is_none_or(|entry| record.applies_to(entry)));
+    let (stored, facts) = if let Some(receipt) = current {
         (StoredResult::from(&receipt), MessageFacts::from(receipt))
-    } else if let Some(entry) = index.find(message.id) {
+    } else if let Some(entry) = entry {
         (
             StoredResult::from(entry.state),
             MessageFacts::from_index(entry.clone(), mailbox.id.clone()),

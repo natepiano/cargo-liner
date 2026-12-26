@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Show the current result after `review --action retry` in `status` and repeated `send --id` commands.
 - Add the command table, the result lines and the settings reader.
 - Add the options of `send`, the rule for urgent mail and the text that a recipient reads.
 - Show the time of a message in the time zone of `user_zone.conf`.
