@@ -149,20 +149,22 @@ struct AnchorEvidence {
 impl AnchorEvidence {
     fn revisions(&self) -> (&[String], &str) {
         if let Some(commit) = &self.follow {
-            (
+            return (
                 std::slice::from_ref(commit),
                 "last follow commit is missing",
-            )
-        } else if !self.recorded.is_empty() {
-            (
+            );
+        }
+        if !self.recorded.is_empty() {
+            return (
                 std::slice::from_ref(&self.recorded),
                 "recorded anchor commit is missing",
-            )
-        } else if let Some(pair) = self.judging.first() {
-            (pair, "")
-        } else {
-            (&[], "no judging ticket for source anchor")
+            );
         }
+        self.judging
+            .first()
+            .map_or((&[], "no judging ticket for source anchor"), |pair| {
+                (pair.as_slice(), "")
+            })
     }
 }
 
