@@ -32,10 +32,10 @@ use crate::constants::PENDING_PREFIX;
 use crate::constants::RESERVATION_OPEN_EXIT_CODE;
 use crate::constants::SECOND_RUN;
 use crate::constants::SESSION_ENVIRONMENT;
+use crate::fixture_cache_root;
 use crate::fixture_tempdir;
 use crate::git_driver::GitDriver;
 use crate::git_driver::OptionalLocks;
-use crate::repository_template;
 use crate::repository_template::IdentityRenewal;
 
 /// The lock that gives one process ownership of a fixture build.
@@ -1155,7 +1155,7 @@ pub fn write_file(checkout: &Path, path: &str, contents: &str) {
     fs::write(file, contents).expect("fixture file writes");
 }
 
-/// An immutable initialized checkout owned by the build cache, never by `/tmp`.
+/// The fixture cache holds this immutable initialized checkout.
 struct InitializedMainSeed {
     root: PathBuf,
 }
@@ -1171,7 +1171,7 @@ impl InitializedMainSeed {
     }
 }
 
-/// Locate immutable fixtures under target, keyed by both executables that built them.
+/// Use both executables to locate immutable fixtures in the cache.
 fn fixture_build_directory(executable: &str, category: &str, name: &str) -> PathBuf {
     let mut identity = DefaultHasher::new();
     name.hash(&mut identity);
@@ -1186,7 +1186,7 @@ fn fixture_build_directory(executable: &str, category: &str, name: &str) -> Path
             .expect("executable modification should read")
             .hash(&mut identity);
     }
-    let builds = repository_template::fixture_cache_root(Path::new(executable))
+    let builds = fixture_cache_root()
         .join(category)
         .join(format!("{:016x}", identity.finish()));
     fs::create_dir_all(&builds).expect("fixture build directory should exist");

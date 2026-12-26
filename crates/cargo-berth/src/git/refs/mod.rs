@@ -43,6 +43,7 @@ use super::constants::GIT_REFLOG_SHOW_ARG;
 use super::constants::GIT_REFLOG_SUBJECT_FORMAT_ARG;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_STDIN_ARG;
+use super::constants::GIT_TRACKING_REF_PREFIX;
 use super::constants::GIT_UPDATE_REF_COMMAND;
 use super::constants::KEPT_WORK_REF_PREFIX;
 use super::constants::RESERVATION_RETENTION_REF_PREFIX;
@@ -121,6 +122,15 @@ impl IntegrationProofRef {
         match self {
             Self::Upstream(reference) | Self::LocalOnly(reference) => reference,
         }
+    }
+
+    /// The name of the ref in the words of a user, such as `origin/main` or `main`.
+    pub(crate) fn short_name(&self) -> &str {
+        let reference = self.reference().as_str();
+        reference
+            .strip_prefix(GIT_TRACKING_REF_PREFIX)
+            .or_else(|| reference.strip_prefix(GIT_LOCAL_BRANCH_REF_PREFIX))
+            .unwrap_or(reference)
     }
 }
 

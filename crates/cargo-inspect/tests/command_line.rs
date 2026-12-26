@@ -85,6 +85,7 @@ fn usage_errors_print_the_usage() -> io::Result<()> {
     for words in [
         &[][..],
         &["help"],
+        &["help", "--gpu-tests", "only"],
         &["help", "fmt"],
         &["help", "test", "a"],
         &["fmt", "a"],
@@ -304,6 +305,10 @@ fn refusals_print_one_exact_line_and_start_no_program() -> io::Result<()> {
     ];
     for (words, message) in cases.into_iter().chain(STEP_CASES.iter().copied()) {
         assert_refusal(&dir, words, message)?;
+    }
+    for word in ["help", "-h", "--help", ""] {
+        let words = ["--session-dir", "d", word, "--gpu-tests", "only"];
+        assert_refusal(&dir, &words, gpu_scope)?;
     }
     Ok(())
 }
@@ -560,27 +565,6 @@ fn assert_forwarded(dir: &TempDir, words: &[&str], calls: &str) -> io::Result<()
 }
 
 #[test]
-fn a_wrong_setting_names_the_cause() -> io::Result<()> {
-    let dir = TempDir::new()?;
-    fs::write(dir.path().join("Cargo.toml"), "[workspace]\n")?;
-    let mut command = inspect(&dir);
-    command.arg("check");
-    assert!(refusal(&mut command, &[])?.contains(SETTINGS));
-    let file = dir.path().join("missing.toml");
-    command.env(SETTINGS, &file);
-    assert!(refusal(&mut command, &[])?.contains("missing.toml"));
-    fs::write(&file, "")?;
-    assert!(refusal(&mut command, &[])?.contains("verify_script"));
-    fs::write(&file, "verify_script = 'absent.sh'")?;
-    let message = refusal(&mut command, &[])?;
-    assert!(
-        message.contains("verify_script") && message.contains("absent.sh"),
-        "{message}"
-    );
-    Ok(())
-}
-
-#[test]
 fn faults_before_the_first_step_give_the_status_of_today() -> io::Result<()> {
     let dir = tool_directory()?;
     let root = dir.path();
@@ -639,6 +623,16 @@ fn faults_before_the_first_step_give_the_status_of_today() -> io::Result<()> {
             assert_eq!(stderr, message, "{path:?}");
         }
     }
+    let mut command = inspect(&dir);
+    command.env(SETTINGS, &missing).arg("check");
+    fs::write(&missing, "")?;
+    assert!(refusal(&mut command, &[])?.contains("verify_script"));
+    fs::write(&missing, "verify_script = 'absent.sh'")?;
+    let message = refusal(&mut command, &[])?;
+    assert!(
+        message.contains("verify_script") && message.contains("absent.sh"),
+        "{message}"
+    );
     Ok(())
 }
 

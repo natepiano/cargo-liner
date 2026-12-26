@@ -1,5 +1,6 @@
-//! The advice of a refusal when only the remote can confirm a merge.
+//! The advice of a refusal or an open release when only the remote can confirm a merge.
 
+use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::IntegrationProofRef;
@@ -7,6 +8,7 @@ use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RemoteBranchCopy;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::WorktreeContext;
 use crate::reservation::Reservation;
@@ -66,7 +68,7 @@ impl MergeableWork {
 }
 
 /// Whether the holder changed one of these files after its last commit.
-fn has_uncommitted_change(
+pub(crate) fn has_uncommitted_change(
     objects: &OperationObjectReader,
     reservation: &Reservation,
     scopes: &ReservationScopeSet,
@@ -130,22 +132,47 @@ pub(crate) fn unconfirmed_merge(
         return None;
     }
     let Ok(copied) = proof.commit(objects) else {
-        let RemoteBranchCopy {
-            name: copy,
-            fetch_command,
-            ..
-        } = RemoteBranchCopy::of(objects, branch).ok()??;
-        return Some(format!(
-            "Reservation {id}: a merge into {branch} is not confirmed, because this repository has no copy of {copy}. Run `{fetch_command}`, then try again."
-        ));
+        return missing_copy(objects, id, branch);
     };
     let MergeableWork::Commit(work) = work else {
         return None;
     };
-    let local = git::branch_object_id(objects, branch).ok()?;
-    if !contains_commit(objects, &local, &work) || contains_commit(objects, &copied, &work) {
+    if !only_local_branch_contains(objects, branch, &copied, &work) {
         return None;
     }
+    local_only_merge(objects, id, branch)
+}
+
+/// Name the fetch when this repository has no copy of the remote branch that judges a merge into
+/// `branch`.
+pub(crate) fn missing_copy(
+    objects: &OperationObjectReader,
+    id: ReservationId,
+    branch: &str,
+) -> Option<String> {
+    let proof = IntegrationProofRef::resolve(objects, branch).ok()?;
+    if proof.commit(objects).is_ok() {
+        return None;
+    }
+    let RemoteBranchCopy {
+        name: copy,
+        fetch_command,
+        ..
+    } = RemoteBranchCopy::of(objects, branch).ok()??;
+    Some(format!(
+        "Reservation {id}: a merge into {branch} is not confirmed, because this repository has no copy of {copy}. Run `{fetch_command}`, then try again."
+    ))
+}
+
+/// Name the push for work that only the local `branch` contains.
+///
+/// The caller proves that state. A branch with no remote has no text, because the local branch
+/// judges it.
+pub(crate) fn local_only_merge(
+    objects: &OperationObjectReader,
+    id: ReservationId,
+    branch: &str,
+) -> Option<String> {
     let RemoteBranchCopy {
         name: copy,
         remote,
@@ -154,4 +181,51 @@ pub(crate) fn unconfirmed_merge(
     Some(format!(
         "Reservation {id}: the local branch {branch} contains this work, but {copy} is not confirmed to contain it. Push {branch}. If {remote} already has the merge, run `{fetch_command}`. Then try again."
     ))
+}
+
+/// Whether only a read of the remote can prove that the saved work of a reservation landed.
+///
+/// An uncommitted change of a file of the reservation keeps it open in each case, so no read is
+/// necessary then. A holder whose `HEAD` is not the saved commit may move its checkpoint. That must
+/// not need a network, so no read occurs then.
+pub(crate) fn remote_can_confirm_saved_work(
+    objects: &OperationObjectReader,
+    snapshot: &RepositorySnapshot,
+    reservation: &Reservation,
+) -> bool {
+    let Ok(ReservationEvidenceState::Outstanding { protected_tip, .. }) =
+        reservation.evidence_state()
+    else {
+        return false;
+    };
+    let saved: &GitObjectId = protected_tip.as_ref();
+    if snapshot.reservation(reservation.id()).is_ok_and(
+        |facts| matches!(&facts.worktree_head, WorktreeHead::Resolved(head) if head != saved),
+    ) {
+        return false;
+    }
+    let EdgeJudgingTarget::Branch(target) = snapshot.judging_target(reservation.id()) else {
+        return false;
+    };
+    let branch = target.short_name();
+    let Ok(proof) = IntegrationProofRef::resolve(objects, branch) else {
+        return false;
+    };
+    proof.is_remote()
+        && proof
+            .commit(objects)
+            .is_ok_and(|copied| only_local_branch_contains(objects, branch, &copied, saved))
+        && !has_uncommitted_change(objects, reservation, &reservation.landing_scopes())
+}
+
+/// Whether the local `branch` contains `work`, and the commit that judges a merge does not.
+fn only_local_branch_contains(
+    objects: &OperationObjectReader,
+    branch: &str,
+    copied: &GitObjectId,
+    work: &GitObjectId,
+) -> bool {
+    git::branch_object_id(objects, branch).is_ok_and(|local| {
+        contains_commit(objects, &local, work) && !contains_commit(objects, copied, work)
+    })
 }

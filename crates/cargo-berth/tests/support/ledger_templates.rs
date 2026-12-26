@@ -34,10 +34,9 @@ pub(super) const PROJECTION_HISTORY_STATE: &str = ".git/projection-history-reser
 
 /// An uninitialized Git checkout for the initialization behavior tests.
 pub(super) const SCRATCH_REPOSITORY: LedgerTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       EXECUTABLE,
-    name:             "ledger-scratch-main",
-    build:            build_git_repository,
+    executable: EXECUTABLE,
+    name:       "ledger-scratch-main",
+    build:      build_git_repository,
 }
 .before_run();
 
@@ -125,10 +124,9 @@ fn build_packed_predecessor(root: &Path) {
 
 pub(super) const PROJECTION_HISTORY: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       EXECUTABLE,
-        name:             "projection-history-seventeen-renewals",
-        build:            build_projection_history,
+        executable: EXECUTABLE,
+        name:       "projection-history-seventeen-renewals",
+        build:      build_projection_history,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

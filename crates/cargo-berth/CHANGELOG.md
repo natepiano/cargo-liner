@@ -72,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cargo-berth release <id>` ends a reservation with a checkpoint after its worktree is removed, when the target has the saved commit, also through a squash or a rebase. Before, it returned exit code 9. It returns exit code 8 when the target does not have the saved commit or later work of the holder on a reserved file, and it names that work. It returns exit code 9 when Git still lists the worktree or its recorded folder exists. Files without a commit at the last read are named and do not keep the reservation open (List 6218).
 
+- When `cargo-berth release` leaves a reservation open, its message names the branch and the commit that judge it. When a second `release` finds files that differ, the message also gives the reason and the next step. When the trunk has the work, the message explains when to merge the work into the recorded target instead of changing the target. It warns that a change of the target to the trunk followed by release ends file protection for units on the recorded target. If a branch setting selects that target, the message names the setting. The message lists only the files that the reservation holds or accepted, and it gives the number of other files. `pending_paths` in the JSON answer stays complete. A `release` also reads the remote when only the local target has the saved commit and the holder is at that commit. It also does so when the worktree of the holder is removed. It can then end the reservation without an earlier `git fetch`. An uncommitted change to a file of the reservation prevents this read. If the holder worktree still exists, the message asks for a commit first. If that read fails, the status is `target_unread`, and the exit code stays 8. The message still names the push even if a read of another target succeeds. With `CARGO_BERTH_NO_REMOTE_READ=1` it reads no remote, and the status stays `outstanding`. Before, the message listed all files without the branch and the reason (List 6298).
+
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
 
 - One check reads at most eight holder worktrees at the same time. Before, it started one thread for each holder, and each thread held the Git index of its worktree. In a test repository with 20 holders, the private memory of a Bash hook decreased from 120 MB to 57 MB, and its time increased from 0.26 s to 0.38 s (List 6127).
@@ -202,6 +204,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `check`, `claim` and the edit hook no longer block a file that is equal to the target when another worktree has an open merge of a branch that contains the target. Before, each file of such a merge counted as work of that worktree until the merge was committed. A conflict, a manual edit and each file that is not equal to the target still count as work (List 6585).
+
+- A Git command that only stopped, for example after SIGSTOP, now ends with the timeout error at its time limit. Before, on macOS, `cargo-berth` waited for the stopped command with no time limit. On macOS, `cargo-berth` now checks every 1 ms whether a Git command has ended. With the usual limit of 30 s, this gives approximately 30,000 checks at most (List 6387).
+
+- If a status must read the content of a file that uses a filter driver, for example `git-lfs`, Git now reads the status with a time limit. Before, `cargo-berth` started the driver itself and waited for it with no time limit (List 6409). If a filter driver is configured and the attributes of such a file are not readable, Git also reads the status. A drift check removes no file from a reservation while the attributes of one of the files to remove are not readable. Two limits stay. A file that selects a configured driver, or its attribute, can change after the check and before `cargo-berth` reads the status. `cargo-berth` can then start the driver itself, and that wait has no time limit. If a file with a driver was written in the same second as the Git index, each status of the file starts Git and the driver until another Git command updates the index.
+
+- A stopped Git command can now remove its lock files when its time limit ends. Before, `cargo-berth` killed the stopped command, and a lock file could stay in the repository (List 6409).
+
+- A failed `git merge-tree` command now ends with its exit status when a different process keeps its error output open. Before, `cargo-berth` waited for that process with no time limit (List 6409).
+
+- `cargo-berth` no longer uses the commit and the branch of an old worktree entry when two entries in `.git/worktrees` have the same path. It now reads the branch from the worktree itself, and the commit from this branch or from a detached `HEAD` (List 6409).
+
+- `cargo-berth init` now names each worktree entry that an unfinished removal left in `.git/worktrees` with a name that is not valid in a Git reference. While such an entry exists, each command that reads the worktree list starts at least one more Git command. The report has the reason `unavailable` and tells how to remove the entry. It also names a removal in progress, so the text tells you to make sure that no removal runs before you run `git worktree prune` (List 6409).
+
+- When `release` cannot confirm that the holder is absent, its text no longer tells you to run `git worktree prune` or `git worktree remove` without a check. When two entries have the same path, `git worktree prune` can remove the entry in use. The text now tells you to run `git worktree prune --dry-run --verbose` first, and what to do when it names an entry in use. It also tells you to make sure that no worktree removal is in progress before you run `git worktree prune` (List 6409).
+
+- `check`, `claim` and the edit hook no longer permit a change without a statement when `cargo-berth` could not read a worktree with a reservation, or when that worktree got a commit during the complete read. These commands read the requested files of that worktree one more time. If one of these files has work there, or the worktree moved again, the answer is `holder_unread` with exit code 6. If the worktree stays unreadable, a file that it reserved gives the same answer. This also applies when your branch already contains earlier work of that worktree in the file. For another file the change is permitted, and the new alert `holder_unread` names the folder and the error. The edit hook gives the alert to the agent. The repository gets this alert one time in 24 hours for each folder and error. The short check before the first edit of a worktree also reads the `HEAD` of each other worktree with a reservation a second time. If one of them moved, `cargo-berth` makes the complete read (List 6465).
+
 - The gate no longer reads the full history of a branch as new commits when Git gives the hook no old commit. Git does this for `git update-ref` without an old value, `git branch -f` and `git checkout -B`. The gate now reads the present commit of the branch. Before, it could refuse the update, or give a wrong warning, because of a reservation whose work the branch already has (List 6503).
 
 - When `cargo-berth drift --json` reports an incursion, its `presentation` now also names a changed file that more than one reservation can own. The board alert for a target without a worktree, and the board line for a remote that Git cannot read, now name the next command (List 6441).
@@ -256,6 +276,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A session that selects a reservation in another worktree can now use its one active claim in the current worktree when another key of the same unit made the claim. Before, the drift check refused with `session_worktree_mismatch` and checked nothing. Two such claims, or a claim of another unit, still give the refusal. A command with `--reservation` also accepts such a claim. `check --reservation <id>` now selects an active claim of the current worktree in one step, also when the session selects a claim in another worktree. The other claim stays active (List 6158).
 - A claim that a session made under another name before an update of `cargo-berth` now counts too. Before, `session_worktree_mismatch` stayed until such a claim ended, and the drift check checked nothing in that worktree. The first command that needs the earlier claims reads the claim records of the journal and saves them in the session index. Only one process reads them, and a stopped read continues at its last saved position. Until the read is complete, a command makes no decision from an absent claim and gives `contention`. Only the trunk gate of Git still states the mismatch (List 6158).
+- When an error stops the first read of the earlier claims after an update, the refusal now names the file and the error, and tells you to repair the cause. Before, each command gave the same text without the cause. For example, the lock file `earlier-claims.lock` cannot be opened. The status `contention` and the exit code do not change (List 6158).
 
 - A `claim` without an answer now accepts an overlap that a recorded answer already permits in the same worktree, as the edit check does. The answer must name the same path and the same holder, and it must still be valid. A path without such an answer is still refused, unless `default_answer` is set. Before, the refusal told a session to ask for an answer that another session of the worktree had already recorded. A widening no longer records an older overlap without an answer as answered, so the edit check refuses such a path until an answer is recorded. The record that a widening or such a claim keeps of earlier answers gives no permission of its own. So an old record without an answer permits nothing, and the permission of an answer in a reservation ends when that reservation is released. An answer for a path that the reservation already holds is recorded for the worktree, and it stays, as before (List 6158).
 
@@ -561,6 +582,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `release` no longer refuses a commit that is already on its target because another
   open reservation with a different target protects that commit. The other reservation
   does not change and still protects the commit (List 6440).
+- A merge commit that brings in the holder's own commit to a held file no longer opens an
+  incursion. For work after the holder's checkpoint, or without a checkpoint, the holder's
+  worktree must be on its claim branch. If the merging unit changed the file itself, also
+  in the merge commit, or if the proof cannot be read, the incursion stays. It also stays
+  after a fast-forward (List 6533).
+- A merge commit of two branches that drops the holder's change to a held file opens an
+  incursion that names the merge. Drift finds this only while the merge is at `HEAD`. If a
+  third branch drops the change, and the unit merges that branch cleanly, no incursion opens.
+  A later merge can then lose the holder's change without a conflict (List 6533).
+- A merge commit of more than two branches keeps the incursion for the holder's commit, also
+  if the merge drops nothing. The commits of a holder's checkpoint give no incursion there
+  (List 6533).
+- After a merge of the holder's commit, a later commit in a checkout of the target opens no
+  incursion for that work. An amend or a rebase of the holder also opens none, if the reflog
+  of the claim branch names the earlier commit (List 6533).
+- The first `cargo-berth drift --full` after a merge no longer reports a collision for a
+  file that the holder held before the merge. A holder that appears during the command still
+  gives a collision (List 6554).
+- A merge that keeps a held file as it is in the first parent opens no incursion for a holder
+  that has the same version of the file (List 6554).
+- If `git diff-tree` fails for a merge at `HEAD`, drift keeps the incursion (List 6554).
+- One `git merge -X ours` or `git merge -s ours` command starts no post-commit hook. If no
+  full drift runs before the next commit, a dropped change of a holder gives no incursion
+  (List 6554).
+- An incursion no longer says "this phase authored it". The text for `phase_authored` is
+  "on this phase's own line, not on the first-parent line of a named holder". A different
+  commit that the target does not have gets the text "not on the integration target" and the
+  JSON value `not_on_target`. In a checkout of the target, such a different commit has the
+  text "origin undetermined". This is also the text if the target cannot be read (List 6533).
 
 ### Notes
 

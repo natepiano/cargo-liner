@@ -43,10 +43,9 @@ pub(super) struct LostEvidenceState {
 
 pub(super) const INCURSION_ANSWERED_LOST_EVIDENCE: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       EXECUTABLE,
-        name:             "incursion-answered-lost-evidence",
-        build:            |root| {
+        executable: EXECUTABLE,
+        name:       "incursion-answered-lost-evidence",
+        build:      |root| {
             let built = build_answered_incursion_with_lost_evidence(root);
             assert!(
                 built.is_ok(),

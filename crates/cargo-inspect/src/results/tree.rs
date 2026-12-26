@@ -17,7 +17,30 @@ use super::Environment;
 use super::error::ReadError;
 use super::hash::Parts;
 use super::session::SessionFolders;
+use crate::call::Package;
+use crate::constants::FLAG_CACHED;
+use crate::constants::FLAG_DIRECTORY;
+use crate::constants::FLAG_EXCLUDE_STANDARD;
+use crate::constants::FLAG_FULL_TREE;
+use crate::constants::FLAG_GET;
+use crate::constants::FLAG_GIT_PATH;
+use crate::constants::FLAG_IGNORED;
+use crate::constants::FLAG_NO_FILTERS;
+use crate::constants::FLAG_NO_OPTIONAL_LOCKS;
+use crate::constants::FLAG_NO_RENAMES;
+use crate::constants::FLAG_NUL_ENDED;
+use crate::constants::FLAG_NULL;
+use crate::constants::FLAG_OTHERS;
+use crate::constants::FLAG_PATH;
+use crate::constants::FLAG_PATH_FORMAT_ABSOLUTE;
+use crate::constants::FLAG_PORCELAIN;
+use crate::constants::FLAG_QUIET;
+use crate::constants::FLAG_RECURSIVE;
+use crate::constants::FLAG_SHOW_TOPLEVEL;
+use crate::constants::FLAG_STDIN;
+use crate::constants::FLAG_UNTRACKED_FILES_ALL;
 use crate::constants::GIT;
+use crate::workspace::UnknownPackage;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Debug)]
@@ -48,7 +71,7 @@ impl Git<'_> {
             .current_dir(self.folder)
             .env_clear()
             .envs(self.env)
-            .arg("--no-optional-locks")
+            .arg(FLAG_NO_OPTIONAL_LOCKS)
             .args(args);
         command
     }
@@ -69,20 +92,20 @@ impl Git<'_> {
     pub(super) fn ignored(&self) -> Result<Vec<u8>, ReadError> {
         self.run(&[
             "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--directory",
-            "--exclude-standard",
+            FLAG_NUL_ENDED,
+            FLAG_OTHERS,
+            FLAG_IGNORED,
+            FLAG_DIRECTORY,
+            FLAG_EXCLUDE_STANDARD,
         ])
     }
 
     pub(super) fn tracked(&self) -> Result<Vec<u8>, ReadError> {
-        self.run(&["ls-files", "-z", "--cached"])
+        self.run(&["ls-files", FLAG_NUL_ENDED, FLAG_CACHED])
     }
 
     pub(super) fn control_paths(&self) -> Result<Vec<u8>, ReadError> {
-        let mut command = self.command(&["rev-parse", "--path-format=absolute"]);
+        let mut command = self.command(&["rev-parse", FLAG_PATH_FORMAT_ABSOLUTE]);
         for name in [
             "HEAD",
             "index",
@@ -91,20 +114,25 @@ impl Git<'_> {
             "config",
             "config.worktree",
         ] {
-            command.args(["--git-path", name]);
+            command.args([FLAG_GIT_PATH, name]);
         }
-        let branch = self.optional(&["symbolic-ref", "-q", "HEAD"])?;
+        let branch = self.optional(&["symbolic-ref", FLAG_QUIET, "HEAD"])?;
         if !branch.is_empty() {
             command
-                .arg("--git-path")
+                .arg(FLAG_GIT_PATH)
                 .arg(OsStr::from_bytes(branch.trim_ascii()));
         }
         checked(command.output()?)
     }
 
     pub(super) fn exclude_paths(&self) -> Result<Vec<PathBuf>, ReadError> {
-        let configured =
-            self.optional(&["config", "--null", "--path", "--get", "core.excludesFile"])?;
+        let configured = self.optional(&[
+            "config",
+            FLAG_NULL,
+            FLAG_PATH,
+            FLAG_GET,
+            "core.excludesFile",
+        ])?;
         let excludes = if configured.is_empty() {
             let config =
                 if let Some(path) = self.env.get("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
@@ -125,7 +153,7 @@ impl Git<'_> {
 
     fn link_id(&self, target: &Path) -> Result<Vec<u8>, ReadError> {
         let mut child = self
-            .command(&["hash-object", "--stdin"])
+            .command(&["hash-object", FLAG_STDIN])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -187,7 +215,7 @@ impl Git<'_> {
         }
         if !files.is_empty() {
             let ids = checked(
-                self.command(&["hash-object", "--no-filters", "--"])
+                self.command(&["hash-object", FLAG_NO_FILTERS, "--"])
                     .args(files.iter().map(|(p, _)| p))
                     .output()?,
             )?;
@@ -222,7 +250,7 @@ pub(super) fn read(
 }
 
 pub(super) fn root_path(folder: &Path, env: &Environment) -> Result<PathBuf, ReadError> {
-    let top = Git { folder, env }.run(&["rev-parse", "--show-toplevel"])?;
+    let top = Git { folder, env }.run(&["rev-parse", FLAG_SHOW_TOPLEVEL])?;
     Ok(PathBuf::from(OsStr::from_bytes(
         top.strip_suffix(b"\n").unwrap_or(&top),
     )))
@@ -236,17 +264,17 @@ pub(super) fn read_root(
     let git = Git { folder: &root, env };
     let status = git.run(&[
         "status",
-        "--porcelain",
-        "-z",
-        "--untracked-files=all",
-        "--no-renames",
+        FLAG_PORCELAIN,
+        FLAG_NUL_ENDED,
+        FLAG_UNTRACKED_FILES_ALL,
+        FLAG_NO_RENAMES,
     ])?;
     let head = git.run(&["rev-parse", "HEAD^{tree}"])?;
     let listing = git.run(&[
         "ls-tree",
-        "-r",
-        "-z",
-        "--full-tree",
+        FLAG_RECURSIVE,
+        FLAG_NUL_ENDED,
+        FLAG_FULL_TREE,
         OsStr::from_bytes(head.trim_ascii())
             .to_str()
             .ok_or_else(|| ReadError::Git("invalid tree ID".into()))?,
@@ -353,14 +381,10 @@ fn resolve_links(path: &Path, result: &mut PathBuf, links: &mut HashSet<PathBuf>
     }
 }
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("unknown package: {0}")]
-pub(super) struct UnknownPackage(pub(super) String);
-
 impl WatchScope {
     pub(super) fn new(
         workspace: &WorkspaceFacts,
-        packages: &[&str],
+        packages: &[&Package],
     ) -> Result<Self, UnknownPackage> {
         let members: BTreeMap<_, _> = workspace
             .metadata()
@@ -369,21 +393,20 @@ impl WatchScope {
             .filter_map(|p| Some((resolved(p.manifest_path.as_std_path().parent()?), p)))
             .collect();
         let cargo_root = resolved(workspace.metadata().workspace_root.as_std_path());
-        for &name in packages {
-            if !members.values().any(|member| member.name.as_str() == name) {
-                return Err(UnknownPackage(name.to_owned()));
+        let [package] = packages else {
+            for package in packages {
+                workspace.member(package)?;
             }
-        }
-        let [name] = packages else {
             return Ok(Self {
                 cargo_root,
                 roots: members.into_keys().collect(),
                 selection: Selection::Workspace,
             });
         };
+        let member = workspace.member(package)?;
         let mut pending: Vec<_> = members
             .iter()
-            .filter(|(_, p)| p.name.as_str() == *name)
+            .filter(|(_, package)| package.name == member.name)
             .map(|(path, _)| path.clone())
             .collect();
         let mut built = HashSet::new();

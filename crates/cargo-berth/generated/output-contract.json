@@ -4405,7 +4405,7 @@
             },
             "origin": {
               "$ref": "#/$defs/IncursionCommitOrigin",
-              "description": "Whether this phase wrote the commit or received it."
+              "description": "What drift knows about the origin of this commit."
             },
             "paths": {
               "description": "The entered paths this commit introduced.",
@@ -4432,7 +4432,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit.",
               "type": "string"
             },
             {
@@ -4442,7 +4447,7 @@
             },
             {
               "const": "unknown",
-              "description": "The integration target could not be resolved, so the commit's origin was not decided.",
+              "description": "Drift cannot determine the origin of the commit.",
               "type": "string"
             }
           ]
@@ -7188,6 +7193,45 @@
               "type": "object"
             },
             {
+              "description": "An edit or a claim passed although cargo-berth could not read a holder worktree.\n\nOne repository gets this alert one time for each folder and error, and again after 24 hours.",
+              "properties": {
+                "data": {
+                  "properties": {
+                    "failure": {
+                      "description": "The error of the read, in one line.",
+                      "type": "string"
+                    },
+                    "reservations": {
+                      "description": "The open reservations of that worktree.",
+                      "items": {
+                        "$ref": "#/$defs/uuid_v7_identifier"
+                      },
+                      "type": "array"
+                    },
+                    "worktree": {
+                      "$ref": "#/$defs/canonical_worktree_root",
+                      "description": "The folder of the worktree that was not read."
+                    }
+                  },
+                  "required": [
+                    "worktree",
+                    "reservations",
+                    "failure"
+                  ],
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "holder_unread",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
               "description": "A released reservation no longer has affirmative integration evidence.",
               "properties": {
                 "data": {
@@ -9596,6 +9640,11 @@
             {
               "const": "contention",
               "description": "Another mutation retained the ledger lock through the retry window.",
+              "type": "string"
+            },
+            {
+              "const": "holder_unread",
+              "description": "A worktree with a reservation was not readable, moved or changed a requested file.",
               "type": "string"
             },
             {
@@ -13346,7 +13395,7 @@
             },
             "origin": {
               "$ref": "#/$defs/IncursionCommitOrigin",
-              "description": "Whether this phase wrote the commit or received it."
+              "description": "What drift knows about the origin of this commit."
             },
             "paths": {
               "description": "The entered paths this commit introduced.",
@@ -13373,7 +13422,12 @@
           "oneOf": [
             {
               "const": "phase_authored",
-              "description": "The integration target does not carry the commit, so this phase authored it.",
+              "description": "The phase has the commit on its first-parent chain. No named holder does.",
+              "type": "string"
+            },
+            {
+              "const": "not_on_target",
+              "description": "The integration target lacks the commit.",
               "type": "string"
             },
             {
@@ -13383,7 +13437,7 @@
             },
             {
               "const": "unknown",
-              "description": "The integration target could not be resolved, so the commit's origin was not decided.",
+              "description": "Drift cannot determine the origin of the commit.",
               "type": "string"
             }
           ]

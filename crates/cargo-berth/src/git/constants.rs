@@ -347,6 +347,14 @@ pub(super) const RAW_ENTRY_START: u8 = b':';
 /// Start of a `--raw` entry of a merge, which has one more `RAW_ENTRY_START` for each more parent.
 pub(super) const RAW_MERGE_ENTRY_START: &[u8] = b"::";
 
+// Read steps that a failure names
+/// The step that compares file names after a read without letter case.
+pub(super) const COMPARE_FILE_NAMES: &str = "compare file names without letter case";
+/// The step that reads the packed references of the registered worktrees.
+pub(super) const READ_PACKED_WORKTREE_REFS: &str = "read packed worktree refs";
+/// The step of a read that must not start a Git process.
+pub(super) const READ_WITHOUT_GIT_PROCESS: &str = "read the repository without a Git process";
+
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.
 pub(super) const GIT_ANCESTOR_RANGE_INFIX: &str = "..";
@@ -368,6 +376,8 @@ pub(super) const GIT_HOOKS_PATH: &str = "hooks";
 pub(super) const GIT_INDEX_LOCK_PATH: &str = "index.lock";
 /// The prefix for local branch refs.
 pub(crate) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
+/// `HEAD` of the main worktree. Git accepts this name in each worktree of the repository.
+pub(super) const GIT_MAIN_WORKTREE_HEAD: &str = "main-worktree/HEAD";
 /// Git's per-worktree marker for a merge awaiting completion.
 pub(super) const GIT_MERGE_STATE_PATH: &str = "MERGE_HEAD";
 /// Git's per-worktree state directory for a rebase or `am` running on the apply backend.
@@ -457,6 +467,8 @@ pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
 ];
 
 // status of some files
+/// The Git attribute that selects a filter driver for a file.
+pub(super) const GIT_FILTER_ATTRIBUTE: &str = "filter";
 /// Prefix that makes a repository-root-relative pathspec literal.
 pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
 /// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
@@ -468,3 +480,18 @@ pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
 pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
 /// The reason of a failure when Git status reports a rename.
 pub(super) const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";
+
+// worktree entries
+/// Tell how to remove an unused entry. When two entries have the same path, `git worktree prune`
+/// can remove the entry in use, so the dry run comes first.
+pub(crate) const UNUSED_ENTRY_REMOVAL_ADVICE: &str = "To remove an unused worktree entry, first run `git worktree prune --dry-run --verbose`. \
+     Before you run `git worktree prune`, make sure that no worktree removal is in progress. \
+     During a removal, the folder of the worktree can be absent for a short time only, and `git worktree prune` removes each entry that the dry run names. \
+     If it names only unused entries, run `git worktree prune`. \
+     If it names an entry in use, do not run `git worktree prune`. \
+     If it does not name the unused entry, `git worktree prune` cannot remove that entry. \
+     In these two cases, a person must examine the entries. \
+     The `.git` file of a checkout names the entry in use. \
+     If it names a folder that does not exist, an entry with the path of that checkout can hold its `HEAD` and index. \
+     Do not remove that entry before you save the work of the checkout. \
+     Remove only the unused entry folder.";

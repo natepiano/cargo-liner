@@ -34,10 +34,9 @@ pub(crate) enum GitReferenceStorage {
 
 /// One commit tagged `INITIAL_COMMIT_TAG`, then `cargo-berth init`.
 const INITIALIZED: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "lifecycle-initialized",
-    build:            |root| build_initialized_repository(root, GitReferenceStorage::Loose),
+    executable: BERTH_EXECUTABLE,
+    name:       "lifecycle-initialized",
+    build:      |root| build_initialized_repository(root, GitReferenceStorage::Loose),
 };
 
 /// The repository most lifecycle tests start from.

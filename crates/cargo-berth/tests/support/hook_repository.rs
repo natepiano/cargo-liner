@@ -47,10 +47,9 @@ pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 
 /// A Git repository with one commit and no cargo-berth state.
 const GIT_ONLY: RepositoryTemplate = RepositoryTemplate {
-    target_directory: env!("CARGO_TARGET_TMPDIR"),
-    executable:       BERTH_EXECUTABLE,
-    name:             "hook-git-only",
-    build:            |root| {
+    executable: BERTH_EXECUTABLE,
+    name:       "hook-git-only",
+    build:      |root| {
         let built = build_git_repository(root);
         assert!(built.is_ok(), "git repository template failed: {built:?}");
     },

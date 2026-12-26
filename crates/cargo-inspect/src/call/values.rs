@@ -1,11 +1,16 @@
+use std::collections::HashSet;
+
 use cargo_metadata::PackageName;
 
+use super::TwoOrMore;
 use super::ValueError;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Package(PackageName);
 
 impl Package {
+    pub(crate) const fn name(&self) -> &PackageName { &self.0 }
+
     pub(crate) fn new(name: &str, members: &[PackageName]) -> Result<Self, ValueError> {
         members
             .iter()
@@ -14,6 +19,40 @@ impl Package {
             .map(Self)
             .ok_or_else(|| ValueError::UnknownPackage(name.into()))
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PackageList<Name>(TwoOrMore<Name>);
+
+impl<Name: AsRef<str>> PackageList<Name> {
+    pub(crate) fn new(names: TwoOrMore<Name>) -> Result<Self, Name> {
+        let mut seen = HashSet::new();
+        names
+            .try_map(|name| {
+                if seen.insert(name.as_ref().to_owned()) {
+                    Ok(name)
+                } else {
+                    Err(name)
+                }
+            })
+            .map(Self)
+    }
+}
+
+impl PackageList<&str> {
+    pub(crate) fn resolve(
+        self,
+        members: &[PackageName],
+    ) -> Result<PackageList<Package>, ValueError> {
+        self.0
+            .try_map(|name| Package::new(name, members))
+            .map(PackageList)
+    }
+}
+
+#[cfg(test)]
+impl PackageList<Package> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Package> { self.0.iter() }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -100,8 +139,8 @@ impl TryFrom<&str> for TreeWord {
 pub(crate) struct FeatureName(String);
 
 impl FeatureName {
-    pub(crate) fn qualified(package: &str, feature: &Self) -> Self {
-        Self(format!("{package}/{}", feature.0))
+    pub(crate) fn qualify(self, package: &PackageName) -> Self {
+        Self(qualified_feature(package, &self.0))
     }
 }
 
@@ -114,6 +153,11 @@ impl TryFrom<&str> for FeatureName {
         }
         Ok(Self(name.into()))
     }
+}
+
+#[cfg(test)]
+impl AsRef<str> for FeatureName {
+    fn as_ref(&self) -> &str { &self.0 }
 }
 
 impl AsRef<str> for Package {
@@ -173,11 +217,14 @@ impl AsRef<str> for ProgramName {
 }
 
 #[cfg(test)]
-impl AsRef<str> for FeatureName {
+impl AsRef<str> for TestName {
     fn as_ref(&self) -> &str { &self.0 }
 }
 
-#[cfg(test)]
-impl AsRef<str> for TestName {
-    fn as_ref(&self) -> &str { &self.0 }
+pub(crate) fn qualified_feature(package: &PackageName, name: &str) -> String {
+    if name.contains('/') {
+        name.into()
+    } else {
+        format!("{package}/{name}")
+    }
 }

@@ -46,6 +46,61 @@ When Git cannot read a branch that orders the two reservations, the text names t
 Berth cannot read branch <branch>, which orders these reservations. Run `git log -1 refs/heads/<branch>` to read the cause. Repair that branch, then run `cargo-berth integrate <id>`.
 ```
 
+## Open release (List 6298)
+
+A second `release` with `payload.data.status` `outstanding` and exit code 8 starts with the branch and the commit that judge the reservation. A reservation whose worktree is removed has [its own texts](#release-after-the-worktree-is-removed-list-6218).
+`<ref>` is the ref that supplies the proof, for example `origin/main`. A commit in these texts has 8 characters.
+
+```text
+Reservation <id> remains outstanding: its recorded target is <branch>, judged at <ref> (<commit>).
+Reservation <id> remains outstanding. Its recorded target <branch> does not exist, so <ref> at <commit> judges it.
+Reservation <id> remains outstanding: Git cannot read the commit of <ref>, which judges it.
+```
+
+Then the message lists the files that the reservation holds or accepted. It gives the other files only as a number, because the holder cannot land them with this reservation.
+`pending_paths` in the JSON answer lists all files. The protection does not change.
+
+```text
+Pending paths: <paths>. <count> other files differ between <ref> and the holder worktree.
+```
+
+The table lists the texts that give the reason and the next step. `<target>` is the branch that judges the reservation.
+If the next release can move the reservation to its rewritten commits, the message omits all texts in the table. The rewrite notice then gives the next step.
+
+| State | Text |
+|---|---|
+| The target does not have the saved work. The holder worktree still exists and has an uncommitted change to a file of the reservation. | "Commit the change. Merge the work into <target>. Then run `cargo-berth release <id>`." |
+| The target does not have the work. | "Merge the work into <target>. Then run `cargo-berth release <id>`." |
+| The target has the saved commit, and a file of the reservation differs. | "<target> has the saved commit <commit>, but not the later work. Commit and merge the later work into <target>. Then run `cargo-berth release <id>`." |
+| The target has the saved commit, and only other files differ. | "<target> has the saved commit <commit>. Only files outside this reservation differ, and they keep it open. Run `cargo-berth release <id> --json` to list them in `pending_paths`. When <target> and the holder worktree agree on these files, run `cargo-berth release <id>`." |
+| Only the local target branch has the work, also through a squash. | "Reservation <id>: the local branch <target> contains this work, but <copy> is not confirmed to contain it. Push <target>. If <remote> already has the merge, run `git fetch <remote>`. Then try again." |
+| The trunk has the work, but the recorded target does not. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
+| Only the local trunk has the work. | "The local trunk <trunk> contains this work, but <copy> is not confirmed to contain it. The recorded target <target> does not contain it. Choose one. (1) If units that merge into <target> still need protection, merge the work into <target>. Then run `cargo-berth release <id>`. (2) Push <trunk>. Then run `cargo-berth retarget <id> --target <trunk>`. Then run `cargo-berth release <id>`. Choice 2 ends protection of these files for units that merge into <target>." |
+| The trunk has the work, and it is the claim branch. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
+| Only the local trunk has the work, and it is the claim branch. | "The local trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
+| This repository has no copy of the remote branch of the target. | "Reservation <id>: a merge into <target> is not confirmed, because this repository has no copy of <copy>. Run `git fetch <remote>`, then try again." |
+| Git cannot prove or disprove the merge for a different reason. | "Integrate the pending changes. Run `cargo-berth release <id>`." |
+
+If the setting of the claim branch names the recorded target, a text with the `retarget` command ends with this sentence:
+
+```text
+The setting `branch.<name>.cargoBerthTarget` is <target>, so new claims on this branch also use <target>.
+```
+
+The answer `evidence_revalidated` with `not_integrated` does not start with these texts. If the holder worktree still exists, the last observation determines the next step. If it shows an uncommitted change to a file of the reservation, the notice asks for a commit first. Otherwise, the answer adds a notice about the local target branch or the trunk when applicable. It omits that notice if the next release can move the reservation to its rewritten commits. The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
+
+If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, `payload.data.status` is `target_unread`, and the exit code is 8:
+
+```text
+Cannot read the branch <branch> from <remote>. Reservation <id> stays open. When Git can read the remote, run `cargo-berth release <id>` again. Cause: <detail>
+```
+
+If only the local target has the saved work, the message also gives the push instruction from the table.
+
+With `CARGO_BERTH_NO_REMOTE_READ=1` there is no such read. The status stays `outstanding`, and the message gives the text for the local target branch.
+
+A `release` does not end a reservation because the trunk has the work. If other units still need protection, merge the work into the recorded target. A change of the target to the trunk followed by release ends that protection.
+
 ## Release after the worktree is removed (List 6218)
 
 This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
@@ -115,7 +170,7 @@ Cannot read the merge bases of A and B (holder reservation H) for requesting res
 | `reservation/phase_boundary/checkpoint.rs`, `later_claim_owns_suffix` | The caller lost the reason for a failed ancestry or path read. | The protected reservation, the failed read, and its commits or path. |
 | `reservation/phase_boundary/checkpoint.rs`, `range_touches_only` | An invalid path appeared as a scope mismatch. | The escaped path and its decoding or scope error. |
 | `verb/release/mod.rs`, `ReleaseError::Checkpoint` | The main message omitted unowned paths and shared work with reservations that did not have an open owner. | Each unowned path and commit. Each shared commit and reservation. |
-| `git/reachability.rs`, `MergeTreeProcess::merge` | A silent failure in the path comparison produced an empty diagnostic. | The `merge-tree` exit status when Git writes no stderr. |
+| `git/reachability.rs`, `MergeTreeProcess::merge` | A silent failure in the path comparison produced an empty diagnostic. | The `merge-tree` exit status when Git writes no stderr, or when another process holds the stderr pipe for more than 250 ms (`PIPE_EOF_DEADLINE`). |
 | `reconcile.rs`, `observe_merge_extent` | A merge path error did not identify the commit pair. | The source commit, the destination commit, and the error. |
 | `hook/pre_tool_use.rs`, `execute` and `resolve_named_edit_target` | Directory and repository errors omitted the supplied path. | The repository working directory, hook working directory, or edit path that failed. |
 | `hook/pre_tool_use.rs`, `ResolvedEditTarget::Ledger` | The hook reported an invalid reservation scope for a ledger edit. | The resolved path and an instruction to use cargo-berth commands. |

@@ -26,6 +26,7 @@ use crate::reconcile::ReconcileError;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationReplayError;
 use crate::scope::PathCaseError;
+use crate::unread_holder::UnreadHolderRefusal;
 
 impl From<ClaimRunValidationError> for ClaimRejection {
     fn from(error: ClaimRunValidationError) -> Self {
@@ -64,6 +65,7 @@ pub(super) enum ClaimRejection {
 pub(crate) enum ClaimError {
     FullReconciliationRequired(PathBuf),
     CapacityRecovery(Box<ReconcileError>),
+    HolderUnread(UnreadHolderRefusal),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
     Git(GitError),
@@ -103,6 +105,7 @@ impl Display for ClaimError {
                 )
             },
             Self::CapacityRecovery(error) => Display::fmt(error, formatter),
+            Self::HolderUnread(refusal) => formatter.write_str(&refusal.message),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
             Self::Git(error) => error.fmt(formatter),
@@ -187,6 +190,7 @@ impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
             Self::CapacityRecovery(error) => error.into_output(command_verb),
+            Self::HolderUnread(refusal) => OutputEnvelope::holder_unread(command_verb, refusal),
             Self::InvalidTarget(error) => {
                 OutputEnvelope::invalid_with_recovery(command_verb, &error.message())
             },

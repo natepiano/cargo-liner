@@ -27,10 +27,9 @@ pub(super) const FEATURE_PATH: &str = ".git/fixture-worktrees/feature";
 /// Two active phases and an upstream commit before the tested rebase.
 pub(super) const TWO_PHASE_REBASE: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       BERTH_EXECUTABLE,
-        name:             "two-phase-rebase",
-        build:            build_two_phase_rebase,
+        executable: BERTH_EXECUTABLE,
+        name:       "two-phase-rebase",
+        build:      build_two_phase_rebase,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

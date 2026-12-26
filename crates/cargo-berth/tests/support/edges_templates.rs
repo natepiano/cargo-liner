@@ -71,10 +71,9 @@ pub const CROSS_TARGET_AFTER_PAIR: LedgerTemplate = LedgerTemplate {
 /// A claimed repository whose copied projection must be rebuilt.
 pub const RECORDED_PROJECTION: LedgerTemplate = LedgerTemplate {
     repository:   RepositoryTemplate {
-        target_directory: env!("CARGO_TARGET_TMPDIR"),
-        executable:       BERTH_EXECUTABLE,
-        name:             "recorded-projection",
-        build:            build_recorded_projection,
+        executable: BERTH_EXECUTABLE,
+        name:       "recorded-projection",
+        build:      build_recorded_projection,
     },
     ledger:       LedgerFixture::Recorded,
     build_timing: TemplateBuildTiming::BeforeRun,

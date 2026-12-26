@@ -282,8 +282,8 @@ impl ResultStore {
                 reason = Miss::Machine;
                 continue;
             }
-            if let Membership::Unknown(name) = &facts.membership {
-                return Lookup::UnknownPackage(name.clone());
+            if let Membership::Unknown(error) = &facts.membership {
+                return Lookup::UnknownPackage(error.0.clone());
             }
             return record.answer(facts, &base.with_extension("log"));
         }

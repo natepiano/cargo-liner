@@ -54,9 +54,36 @@ continue:
 | `operation_in_progress` | Finish or abort the rebase, merge, cherry-pick, or revert, then retry. |
 | `no_merge_base` | Ensure `HEAD` and the selected target branch resolve to commits with a shared ancestor, then retry. |
 | `git_failure` | Repair the Git command failure shown in the diagnostic, then retry. |
-| `unavailable` | Restore access to the registered worktree, or remove its stale registration through Git. |
+| `unavailable` | Restore access to the registered worktree, or remove its unused entry as described below. |
 | `reservation_limit_reached` | Retry `init` when a reservation ends. Exit code 1 indicates that the limit blocked enrollment. |
 | `record_too_large` | Reduce the work footprint before retrying; enrollment does not split a claim across journal records. |
+
+An unfinished worktree removal can leave an entry in `.git/worktrees` with a
+name such as `.removing-123-0123`. This name is not valid in a Git reference.
+While the entry exists, each command that reads the worktree list starts at least one
+more Git command. `init` reports the entry as `unavailable` and names its folder.
+`init` selects these entries only by their name, so it also reports a removal that
+is in progress. During a removal, the folder of the worktree can be absent for a
+short time only.
+
+To remove an unused worktree entry:
+
+1. Run `git worktree prune --dry-run --verbose`.
+2. Make sure that no worktree removal is in progress. `git worktree prune`
+   removes each entry that the dry run names.
+3. If it names only unused entries, run `git worktree prune`.
+4. If it names an entry in use, do not run `git worktree prune`. When two
+   entries have the same path, Git keeps only the entry whose name sorts first.
+   This can remove the entry of a new checkout.
+5. If it does not name the unused entry, `git worktree prune` cannot remove
+   that entry.
+6. In the cases of steps 4 and 5, examine the entries. The `.git` file of a
+   checkout names the entry in use. If it names a folder that does not exist, an
+   entry with the path of that checkout can hold its `HEAD` and index. Do not
+   remove that entry before you save the work of the checkout. Remove only the
+   unused entry folder.
+
+`release` gives the same advice when it cannot confirm that a holder is absent.
 
 Enrollment publishes a coordination-run marker in each enrolled worktree and
 leaves the invoking harness session mapping unchanged. An unmapped session
@@ -98,6 +125,8 @@ Active and checkpointed work keeps its evidence under judgment at any age.
 
 `cargo-berth retarget <reservation> --target <local-branch>` changes an unreleased reservation's recorded target and resets its integration evidence. `init` pins old reservations that have no recorded target to the current repository trunk once; repeated `init` does not append another pin. Reconciliation and release judge each reservation at its recorded target; the reference-transaction gate judges every live target and the repository trunk. A malformed `--target` names why it is not a local branch, while a well-formed branch without a ref reports that it does not resolve.
 
+A `release` never changes the recorded target. If only the trunk has the work, merge the work into the recorded target when other units still need protection. The message also gives the `retarget` command unless the claim branch is the trunk. A change of the target to the trunk followed by release ends file protection for units that merge into the recorded target. The setting `branch.<name>.cargoBerthTarget` can cause such a target. The message then names the setting, because new claims on that branch also use its target. See [Open release](diagnostics.md#open-release-list-6298).
+
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof.
 
 ### Upstream reads
@@ -109,6 +138,11 @@ only when the fetched upstream contains the work.
 - A `claim`, a `release` and a hand-run `board` fetch.
 - They fetch only when the local data shows a merged reservation on a branch
   with a remote upstream. Without one, they do not use the network.
+- A `release` also fetches for its own reservation when only the local target
+  branch has the saved commit. The push can be on the remote already.
+- That `release` does not fetch when the holder has an uncommitted change of a
+  file of the reservation. It also does not fetch when the `HEAD` of the holder
+  is not the saved commit, because a new checkpoint must not need a network.
 - Each command reads each such branch once. It reads different branches at the
   same time. It tries once more if another
   command holds the lock of the same tracking ref.
@@ -123,7 +157,8 @@ only when the fetched upstream contains the work.
   with a waiting merge then takes 5 seconds longer, until the agent is warm.
 
 A merge that someone makes on the remote, for example with a pull request, is not
-in the local data. cargo-berth finds it only after you run `git fetch`.
+in the local data. If the local target branch also does not have the work,
+cargo-berth finds the merge only after you run `git fetch`.
 
 A target branch can follow a remote branch that no fetch refspec of the remote
 copies. cargo-berth then uses the copy `<remote>/<name>`. A plain `git fetch` does
@@ -166,6 +201,9 @@ Cannot read the branch <name> from <remote>. Reservation <id> stays open. When G
 [exit 8]
 ```
 
+If only the local target has the saved work, the message also names the push.
+A successful read of another target does not clear this failure.
+
 If the remote deleted the target branch, a second try cannot help. The answer names
 the commands that end the wait:
 
@@ -188,6 +226,9 @@ local copy of the upstream, and a reservation that needs a read stays open:
 ```text
 The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read. Merged reservations on it stay open for now. To confirm the merge, run `cargo-berth board` without that variable.
 ```
+
+If the local copy does not have the merge, a `release` with this variable stays
+`outstanding` and names the push ([Open release](diagnostics.md#open-release-list-6298)).
 
 The local copy of the upstream also decides which paths a reservation protects.
 A merge that is only in the local target branch therefore keeps its files
@@ -455,8 +496,12 @@ untracked, or unmerged paths in its checkout that the reservation declares,
 plus those no other unreleased reservation of the same worktree and target
 declares; [parallel-phases.md](parallel-phases.md) covers phases that share a
 worktree. At a present non-trunk target settlement also waits for the target's
-cover, as above. After the merge, one `release` answers `released`; while work
-remains, `release` answers `outstanding` and names the pending paths.
+cover, as above. After the merge, one `release` answers `released`. While files
+differ, `release` answers `outstanding`. The message names the branch and the
+commit that judge the reservation. It also names the pending paths of the
+reservation and the number of other files that differ. Then it gives the reason and the next step
+([Open release](diagnostics.md#open-release-list-6298)). In the JSON answer,
+`pending_paths` lists all these files.
 
 An active orphan ends by itself only if its last observation found no work and
 its claim branch has no unmerged path. If the branch is gone, the last recorded

@@ -75,6 +75,13 @@ impl IntegrationTarget {
             .unwrap_or_default()
     }
 
+    /// Whether the `branch.<name>.cargoBerthTarget` setting of `branch` names this target.
+    pub(crate) fn is_setting_of(&self, common_git_directory: &Path, branch: &str) -> bool {
+        branch_target_setting(common_git_directory, branch).is_some_and(|setting| {
+            Self::from_branch_argument(&setting).is_ok_and(|target| target == *self)
+        })
+    }
+
     /// Select the branch that judges a reservation after a target ref disappears.
     pub(crate) fn judging_branch<'target>(
         &'target self,

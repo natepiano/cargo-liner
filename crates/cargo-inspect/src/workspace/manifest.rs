@@ -30,8 +30,30 @@ pub(crate) enum Checkout {
     None,
     Required {
         variable: VariableName,
-        packages: OneOrMore<String>,
+        packages: OneOrMore<CheckoutPackage>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CheckoutPackage(String);
+
+impl TryFrom<&str> for CheckoutPackage {
+    type Error = ManifestError;
+
+    fn try_from(name: &str) -> Result<Self, Self::Error> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err(ManifestError::Checkout);
+        }
+        Ok(Self(name.into()))
+    }
+}
+
+impl AsRef<str> for CheckoutPackage {
+    fn as_ref(&self) -> &str { &self.0 }
 }
 
 #[derive(Debug)]
@@ -156,18 +178,16 @@ fn checkout(value: &Value) -> Result<Checkout, ManifestError> {
         .and_then(Value::as_str)
         .and_then(|name| VariableName::try_from(name).ok())
         .ok_or(ManifestError::Checkout)?;
-    let packages = strings(fields.get("packages").ok_or(ManifestError::Checkout)?)
-        .map_err(|()| ManifestError::Checkout)?;
-    if fields.len() != 2
-        || packages.iter().any(|p| {
-            p.is_empty()
-                || !p
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        })
-    {
+    if fields.len() != 2 {
         return Err(ManifestError::Checkout);
     }
+    let packages = fields
+        .get("packages")
+        .and_then(Value::as_array)
+        .ok_or(ManifestError::Checkout)?
+        .iter()
+        .map(|value| CheckoutPackage::try_from(value.as_str().ok_or(ManifestError::Checkout)?))
+        .collect::<Result<_, _>>()?;
     Ok(Checkout::Required {
         variable: name,
         packages: nonempty(packages, ManifestError::Checkout)?,

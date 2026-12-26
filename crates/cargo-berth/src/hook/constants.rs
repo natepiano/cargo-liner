@@ -21,6 +21,8 @@ pub(super) const NOTE_LIFETIME: Duration = Duration::from_mins(5);
 pub(super) const QUIET_NOTE_FILE_PREFIX: &str = "hook-quiet-";
 /// The suffix every published file of one reader carries.
 pub(super) const READER_FILE_SUFFIX: &str = ".json";
+/// The name of the record of the repository. A record of a reader has a hash here.
+pub(super) const REPOSITORY_RECORD_NAME: &str = "repository";
 /// The prefix every told-record file carries, a temporary one included.
 pub(super) const TOLD_RECORD_FILE_PREFIX: &str = "hook-told-";
 

@@ -11,6 +11,10 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::env::VarError;
 use std::ffi::OsStr;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::io::Error;
 use std::io::ErrorKind;
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -18,17 +22,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use gix::AttributeStack;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::attrs::StateRef;
 use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::config::File;
 use gix::config::Source;
 use gix::diff::index::Change;
+use gix::filter::Pipeline;
 use gix::fs::Capabilities;
 use gix::index::Entry;
 use gix::index::entry::Flags;
+use gix::index::entry::Mode;
 use gix::index::entry::Stat;
 use gix::index::entry::stat::Options;
 use gix::index::fs::Metadata;
@@ -44,6 +52,7 @@ use gix::status::index_worktree::iter::Summary;
 use gix::status::tree_index::TrackRenames;
 use gix::worktree::Index;
 use gix::worktree::IndexPersistedOrInMemory;
+use gix::worktree::stack::state::attributes;
 
 use super::command;
 use super::constants::GIT_BRANCH_CONFIGURATION_SECTION;
@@ -61,6 +70,7 @@ use super::constants::GIT_CONFIG_ZERO_VALUE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
+use super::constants::GIT_FILTER_ATTRIBUTE;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
 use super::constants::GIT_GRAFTS_PATH;
@@ -83,6 +93,7 @@ use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::MAXIMUM_HEAD_LOOKUPS;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::constants::READ_WITHOUT_GIT_PROCESS;
 use super::constants::RENAME_TRACKING_ENABLED;
 use super::error::GitError;
 use super::error::GitOutputSource;
@@ -97,6 +108,8 @@ use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::refs::RetentionRefMutation;
 use super::snapshot::CheckoutStatus;
+use super::snapshot::EditedPathStatus;
+use super::snapshot::HolderFilesRequest;
 use super::work;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -124,6 +137,8 @@ pub(super) enum GitReadRequirement {
     UnmergedIndex,
     /// Git treats intent-to-add entries specially in its tree/index comparison.
     IntentToAdd,
+    /// `gix` waits for a filter driver without a time limit. A Git process has a time limit.
+    FilterDriver,
     /// Git interprets registrations with unavailable metadata.
     ExtendedWorktreeRegistration,
     /// Symbolic refs outside HEAD retain Git's dereferencing and broken-ref behavior.
@@ -164,6 +179,7 @@ impl GitReadRequirement {
             | Self::SubmoduleStatus
             | Self::UnmergedIndex
             | Self::IntentToAdd
+            | Self::FilterDriver
             | Self::ExtendedWorktreeRegistration
             | Self::SymbolicReference
             | Self::AnnotatedTag
@@ -175,7 +191,42 @@ impl GitReadRequirement {
     }
 }
 
+impl Display for GitReadRequirement {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::RepositoryEnvironment => "an environment variable selects a different repository",
+            Self::ConfigurationEnvironment => "the environment changes the Git configuration",
+            Self::Sha256Objects => "the repository uses SHA-256 objects",
+            Self::ReftableReferences => "the repository uses reftable references",
+            Self::FileSystemMonitor => "the worktree uses a file system monitor",
+            Self::SparseCheckout => "the worktree uses a sparse checkout",
+            Self::SplitIndex => "the worktree uses a split index",
+            Self::SubmoduleStatus => "the index has a submodule",
+            Self::UnmergedIndex => "the index has a merge conflict",
+            Self::IntentToAdd => "the index has an intent-to-add entry",
+            Self::FilterDriver => "the status can start a filter driver",
+            Self::ExtendedWorktreeRegistration => "a worktree registration is not readable",
+            Self::SymbolicReference => "a symbolic reference has no direct commit",
+            Self::AnnotatedTag => "a reference names an annotated tag",
+            Self::RevisionExpression => "a revision is not a full reference or a commit",
+            Self::HistoryOverrides => "the history is shallow or has grafts",
+            Self::MultipleUpstreamBranches => "a branch has more than one upstream branch",
+            Self::LocalUpstreamHead => "the upstream branch of a local branch is HEAD",
+        })
+    }
+}
+
 impl<T> RepositoryRead<T> {
+    /// Return an error for a read that needs Git, because the caller must not start a process.
+    pub(super) fn without_git(self, root: &Path) -> Result<T, GitError> {
+        match self {
+            Self::InProcess(value) => Ok(value),
+            Self::GitRequired(requirement) => {
+                Err(failure(root, READ_WITHOUT_GIT_PROCESS, requirement))
+            },
+        }
+    }
+
     pub(super) fn or_git(
         self,
         subprocess: impl FnOnce() -> Result<T, GitError>,
@@ -446,7 +497,7 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     if index
         .entries()
         .iter()
-        .any(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+        .any(|entry| entry.mode == Mode::COMMIT)
     {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::SubmoduleStatus,
@@ -455,22 +506,164 @@ fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitE
     Ok(RepositoryRead::InProcess((repository, index)))
 }
 
-/// Configure a status that names each untracked file and finds no renames in the worktree.
+/// Open the attributes that a status applies to the files of the checkout.
+fn attribute_stack<'repository>(
+    root: &Path,
+    repository: &'repository Repository,
+    index: &Index,
+) -> Result<AttributeStack<'repository>, GitError> {
+    repository
+        .attributes_only(index, attributes::Source::WorktreeThenIdMapping)
+        .map_err(|error| failure(root, "configure attributes", error))
+}
+
+/// Whether a failed metadata read proves that nothing is at the path.
+fn is_absent(error: &Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+}
+
+/// Whether the `filter` attribute of a file names a configured filter driver.
+#[derive(Clone, Copy)]
+enum DriverSelection {
+    Selected,
+    Unselected,
+}
+
+impl From<bool> for DriverSelection {
+    fn from(selects_driver: bool) -> Self {
+        if selects_driver {
+            Self::Selected
+        } else {
+            Self::Unselected
+        }
+    }
+}
+
+/// Require Git if the status of one file can start a filter driver.
+///
+/// A file with unreadable attributes can select a driver, so an error counts as
+/// `DriverSelection::Selected`. An error of the status is not safe here: the holder then counts
+/// as not read, and an edit of a file that it did not reserve can pass.
+fn filter_driver_read<E>(
+    driver_selection: Result<DriverSelection, E>,
+    content_read_is_possible: impl FnOnce() -> bool,
+) -> RepositoryRead<()> {
+    match driver_selection.unwrap_or(DriverSelection::Selected) {
+        DriverSelection::Selected if content_read_is_possible() => {
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        },
+        DriverSelection::Selected | DriverSelection::Unselected => RepositoryRead::InProcess(()),
+    }
+}
+
+/// Require Git if the status of the `pathspecs` can start a filter driver.
+///
+/// `gix` starts the driver of a file when it reads the content of the file. Without a configured
+/// driver, this check reads no file. With one, it reads the attribute files for the tracked files
+/// that the `pathspecs` select. It reads the metadata only of a file that selects a driver or whose
+/// attributes are not readable.
+fn filter_drivers(
+    root: &Path,
+    repository: &Repository,
+    index: &Index,
+    pathspecs: &[BString],
+) -> Result<RepositoryRead<()>, GitError> {
+    let mut drivers = Pipeline::options(repository)
+        .map_err(|error| failure(root, "read filter drivers", error))?
+        .drivers;
+    // `gix` also tries to start an empty command. Git ignores it.
+    drivers.retain(|driver| driver.clean.is_some() || driver.process.is_some());
+    if drivers.is_empty() {
+        return Ok(RepositoryRead::InProcess(()));
+    }
+    // Without the attributes, each file can select a driver. This read is before the read of the
+    // `pathspecs`, so a cause that stops both reads needs Git and is no error.
+    let Ok(mut stack) = attribute_stack(root, repository, index) else {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::FilterDriver,
+        ));
+    };
+    let mut pathspec = repository
+        .pathspec(
+            false,
+            pathspecs,
+            true,
+            index,
+            attributes::Source::WorktreeThenIdMapping,
+        )
+        .map_err(|error| failure(root, "read status pathspecs", error))?;
+    let metadata = IndexedMetadata::new(root, repository, index)?;
+    let entries = index
+        .prefixed_entries(pathspec.search().common_prefix())
+        .unwrap_or_default();
+    let Some(first) = entries.first() else {
+        return Ok(RepositoryRead::InProcess(()));
+    };
+    // Make `selected` after the first `at_entry`, so that a macro in a root attribute file cannot
+    // hide a driver. `status_with_a_filter_driver_in_a_macro_uses_git` tests this case.
+    let mut driver_selection = stack
+        .at_entry(first.path(index), Some(first.mode))
+        .map(|_| DriverSelection::Unselected);
+    let mut selected = stack.selected_attribute_matches([GIT_FILTER_ATTRIBUTE]);
+    for entry in entries {
+        let relative_path = entry.path(index);
+        if !pathspec.is_included(relative_path, Some(false)) {
+            continue;
+        }
+        // After an error, the state of `stack` is not known. The error then stays for each later
+        // file.
+        if driver_selection.is_ok() {
+            driver_selection = stack
+                .at_entry(relative_path, Some(entry.mode))
+                .map(|platform| {
+                    let selects_driver = platform.matching_attributes(&mut selected)
+                        && selected.iter_selected().any(|attribute| {
+                            matches!(
+                                attribute.assignment.state,
+                                StateRef::Value(name)
+                                    if drivers.iter().any(|driver| driver.name == name.as_bstr())
+                            )
+                        });
+                    selects_driver.into()
+                });
+        }
+        let path = gix::path::from_bstr(relative_path)
+            .map_err(|error| failure(root, "read an index path", error))?;
+        let read = filter_driver_read(driver_selection.as_ref().copied(), || {
+            metadata.content_read_is_possible(&path, entry)
+        });
+        if matches!(read, RepositoryRead::GitRequired(_)) {
+            return Ok(read);
+        }
+    }
+    Ok(RepositoryRead::InProcess(()))
+}
+
+/// Configure a status that names each untracked file and finds no renames in the worktree. Give
+/// the same `pathspecs` to its iterator. The status starts a filter driver only if a file or its
+/// attributes change after the check in `filter_drivers`.
 fn status_platform<'repository>(
     root: &Path,
     repository: &'repository Repository,
     index: Index,
-) -> Result<Platform<'repository, Discard>, GitError> {
+    pathspecs: &[BString],
+) -> Result<RepositoryRead<Platform<'repository, Discard>>, GitError> {
+    if let RepositoryRead::GitRequired(reason) =
+        filter_drivers(root, repository, &index, pathspecs)?
+    {
+        return Ok(RepositoryRead::GitRequired(reason));
+    }
     let dirwalk = repository
         .dirwalk_options()
         .map_err(|error| failure(root, "configure untracked files", error))?;
-    Ok(repository
+    let platform = repository
         .status(Discard)
         .map_err(|error| failure(root, "configure status", error))?
         .index(IndexPersistedOrInMemory::Persisted(index))
         .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
         .untracked_files(UntrackedFiles::Files)
-        .index_worktree_rewrites(None))
+        .index_worktree_rewrites(None);
+    Ok(RepositoryRead::InProcess(platform))
 }
 
 /// Read the no-renames porcelain columns that drift uses.
@@ -482,13 +675,17 @@ pub(super) fn status_for_pathspecs(
         RepositoryRead::InProcess(read) => read,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
-    let changes = status_platform(root, &repository, index)?
+    let pathspecs: Vec<_> = pathspecs
+        .iter()
+        .map(|pathspec| BString::from(pathspec.as_bytes()))
+        .collect();
+    let platform = match status_platform(root, &repository, index, &pathspecs)? {
+        RepositoryRead::InProcess(platform) => platform,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let changes = platform
         .tree_index_track_renames(TrackRenames::Disabled)
-        .into_iter(
-            pathspecs
-                .iter()
-                .map(|pathspec| gix::bstr::BString::from(pathspec.as_bytes())),
-        )
+        .into_iter(pathspecs)
         .map_err(|error| failure(root, "read status", error))?;
     let mut columns = StatusColumns::default();
     for change in changes {
@@ -567,34 +764,64 @@ impl<'read> IndexedMetadata<'read> {
     /// `false` is no proof of a change. Git compares the content of such a file, or its ignore
     /// rules.
     fn agrees(&mut self, file: &ReservationScopePath, entry: Option<&Entry>) -> bool {
-        let metadata = Metadata::from_path_no_follow(&self.root.join(file.as_str()));
+        let path = Path::new(file.as_str());
         let Some(entry) = entry else {
-            return metadata.is_err_and(|error| {
-                matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-            });
+            return Metadata::from_path_no_follow(&self.root.join(path))
+                .is_err_and(|error| is_absent(&error));
         };
-        let Ok(metadata) = metadata else {
+        self.entry_agrees(path, entry) && self.is_in_real_folder(file)
+    }
+
+    /// Whether the metadata at this path is the metadata of the index entry. A symbolic link in
+    /// the path can lead to a different file.
+    fn entry_agrees(&self, path: &Path, entry: &Entry) -> bool {
+        let Ok(metadata) = Metadata::from_path_no_follow(&self.root.join(path)) else {
             return false;
         };
         // Git sets the size to zero when the recorded metadata proves nothing.
-        entry.stat.size != 0
-            && self.stat.check_stat
+        entry.stat.size != 0 && self.metadata_agrees(&metadata, entry)
+    }
+
+    /// Whether a status of `gix` can read the content of the file. `true` is the answer when this
+    /// is not certain.
+    fn content_read_is_possible(&self, path: &Path, entry: &Entry) -> bool {
+        if entry
+            .flags
+            .intersects(Flags::ASSUME_VALID | Flags::SKIP_WORKTREE)
+        {
+            return false;
+        }
+        let Ok(metadata) = Metadata::from_path_no_follow(&self.root.join(path)) else {
+            return true;
+        };
+        let has_empty_blob = entry.id.is_empty_blob();
+        let has_empty_record = entry.stat.size == 0;
+        // A different size proves a change, but a record of zero can be a mark that Git set.
+        if u64::from(entry.stat.size) != metadata.len() && (has_empty_blob || !has_empty_record) {
+            return false;
+        }
+        // `gix` reads a file again if only one of its blob and its recorded size is empty.
+        has_empty_blob != has_empty_record || !self.metadata_agrees(&metadata, entry)
+    }
+
+    /// Whether this metadata is the recorded metadata, without a check of a recorded size of zero.
+    fn metadata_agrees(&self, metadata: &Metadata, entry: &Entry) -> bool {
+        self.stat.check_stat
             && !entry.flags.intersects(
                 Flags::INTENT_TO_ADD | Flags::ASSUME_VALID | Flags::SKIP_WORKTREE | Flags::REMOVE,
             )
             && entry
                 .mode
                 .change_to_match_fs(
-                    &metadata,
+                    metadata,
                     self.filesystem.symlink,
                     self.filesystem.executable_bit,
                 )
                 .is_none()
-            && Stat::from_fs(&metadata).is_ok_and(|current| {
+            && Stat::from_fs(metadata).is_ok_and(|current| {
                 current.matches(&entry.stat, self.stat)
                     && !current.is_racy(self.index.timestamp(), self.stat)
             })
-            && self.is_in_real_folder(file)
     }
 
     /// A moved folder keeps the metadata of its files. A link at its old place then shows them.
@@ -689,12 +916,16 @@ pub(super) fn status_for_files(
     if unproven.len() > MAXIMUM_STATUS_PATHSPECS {
         return status_for_pathspecs(root, &[]);
     }
-    let changes = status_platform(root, &repository, index)?
-        .into_index_worktree_iter(
-            unproven
-                .into_iter()
-                .map(|file| BString::from(format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))),
-        )
+    let pathspecs: Vec<_> = unproven
+        .into_iter()
+        .map(|file| BString::from(format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")))
+        .collect();
+    let platform = match status_platform(root, &repository, index, &pathspecs)? {
+        RepositoryRead::InProcess(platform) => platform,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let changes = platform
+        .into_index_worktree_iter(pathspecs)
         .map_err(|error| failure(root, "read status", error))?;
     for change in changes {
         let change = change.map_err(|error| failure(root, "read status entry", error))?;
@@ -804,19 +1035,22 @@ fn porcelain_status(paths: BTreeMap<Vec<u8>, [u8; 2]>) -> Vec<u8> {
 ///
 /// A status is silent about an ignored file, and about a tracked file that the index marks as
 /// unchanged without a look at it. No file is in the result when only Git can read the status.
+///
+/// Without its attributes, a changed file can look unchanged. So no file is in the result when the
+/// metadata or the attributes of one of the other `files` are not readable. An absent file needs no
+/// attributes, because a status shows its deletion without its content.
 pub(crate) fn files_that_status_can_show(
     root: &Path,
     mut files: Vec<ReservationScopePath>,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
-    let RepositoryRead::InProcess((_, index)) = status_index(root)? else {
+    let RepositoryRead::InProcess((repository, index)) = status_index(root)? else {
         return Ok(Vec::new());
     };
     files.retain(|file| {
         index.entry_by_path(file.as_str().into()).map_or_else(
             || {
-                Metadata::from_path_no_follow(&root.join(file.as_str())).is_err_and(|error| {
-                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
-                })
+                Metadata::from_path_no_follow(&root.join(file.as_str()))
+                    .is_err_and(|error| is_absent(&error))
             },
             |entry| {
                 !entry
@@ -825,7 +1059,34 @@ pub(crate) fn files_that_status_can_show(
             },
         )
     });
-    Ok(files)
+    if files.is_empty() {
+        return Ok(files);
+    }
+    let Ok(mut stack) = attribute_stack(root, &repository, &index) else {
+        return Ok(Vec::new());
+    };
+    let attributes_are_known = attributes_are_known(root, &files, |file| {
+        stack
+            .at_entry(BStr::new(file.as_str()), Some(Mode::FILE))
+            .map(|_| ())
+    });
+    Ok(if attributes_are_known {
+        files
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether `read_attributes` and the metadata read succeed for each of the `files` that is there.
+fn attributes_are_known<E>(
+    root: &Path,
+    files: &[ReservationScopePath],
+    mut read_attributes: impl FnMut(&ReservationScopePath) -> Result<(), E>,
+) -> bool {
+    files.iter().all(|file| {
+        Metadata::from_path_no_follow(&root.join(file.as_str()))
+            .map_or_else(|error| is_absent(&error), |_| read_attributes(file).is_ok())
+    })
 }
 
 /// Require Git for a history whose parent links the shallow file or [`GIT_GRAFTS_PATH`] replaces.
@@ -1055,6 +1316,21 @@ fn linear_merge_base(
     Err(MergeRequired)
 }
 
+/// Find the one merge base of two commits, first without the shared history.
+fn unique_merge_base(
+    repository: &Repository,
+    acting: ObjectId,
+    holder: ObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<ObjectId, MergeRequired> {
+    linear_merge_base(repository, acting, holder).or_else(|_| {
+        shared_history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unique_merge_base(repository, acting, holder)
+    })
+}
+
 /// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
 pub(super) fn dirty_file_changes(
     root: &Path,
@@ -1074,12 +1350,7 @@ pub(super) fn dirty_file_changes(
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
-        shared_history
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .unique_merge_base(&repository, local, foreign)
-    })?;
+    let base = unique_merge_base(&repository, local, foreign, shared_history)?;
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -1109,6 +1380,104 @@ pub(super) fn dirty_file_changes(
     Ok(changes)
 }
 
+/// Judge the requested files in one commit of a holder against the target of the holder.
+///
+/// This read compares trees and merges nothing, so it starts no Git process. A file that only the
+/// target changed is clean.
+pub(super) fn committed_files_status(
+    request: &HolderFilesRequest<'_>,
+    commit: &GitObjectId,
+    shared_history: &Mutex<SharedHistory>,
+) -> Result<EditedPathStatus, GitError> {
+    if commit == request.target {
+        return Ok(EditedPathStatus::Clean);
+    }
+    let root = request.root;
+    let repository = open(root)?.without_git(root)?;
+    history_overrides(&repository)?.without_git(root)?;
+    let object_id = |id: &GitObjectId| {
+        ObjectId::from_hex(id.to_string().as_bytes())
+            .map_err(|error| failure(root, "read exact object id", error))
+    };
+    let target = object_id(request.target)?;
+    let commit = object_id(commit)?;
+    let base = unique_merge_base(&repository, target, commit, shared_history).map_err(|_| {
+        failure(
+            root,
+            COMPARE_GIT_TREES,
+            "a branch of the worktree and its target do not have exactly one merge base",
+        )
+    })?;
+    let tree = |id: ObjectId| {
+        repository
+            .find_commit(id)
+            .and_then(|commit| commit.tree())
+            .map_err(|error| failure(root, "read a commit tree", error))
+    };
+    let [base, target, commit] = [tree(base)?, tree(target)?, tree(commit)?];
+    command::with_spawn_lock(|| {
+        let requested_changes = |from: &Tree<'_>| {
+            changed_tree_paths(root, from, &commit).map(|mut paths| {
+                paths.retain(|path| request.selects(path));
+                paths
+            })
+        };
+        let unmerged = requested_changes(&target)?;
+        if unmerged.is_empty() {
+            return Ok(EditedPathStatus::Clean);
+        }
+        let own = requested_changes(&base)?;
+        if unmerged.iter().any(|path| own.contains(path)) {
+            return Ok(EditedPathStatus::Changed);
+        }
+        for scope in request.scopes {
+            let is_in = |tree: &Tree<'_>| {
+                tree.lookup_entry_by_path(scope.path.as_str())
+                    .map(|entry| entry.is_some())
+                    .map_err(|error| failure(root, COMPARE_GIT_TREES, error))
+            };
+            // A rename in the target can move work of the holder to this new file.
+            if is_in(&target)? && !is_in(&base)? {
+                return Err(failure(
+                    root,
+                    COMPARE_GIT_TREES,
+                    "only the target of the worktree has one of the files",
+                ));
+            }
+        }
+        Ok(EditedPathStatus::Clean)
+    })
+    .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
+}
+
+/// Name the files that differ between two trees, with both sides of a rename.
+///
+/// The caller holds the spawn lock.
+fn changed_tree_paths(
+    root: &Path,
+    from: &Tree<'_>,
+    to: &Tree<'_>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let mut names = Vec::new();
+    from.changes()
+        .map_err(|error| failure(root, "prepare tree comparison", error))?
+        .options(|options| {
+            options.track_path().track_rewrites(None);
+        })
+        .for_each_to_obtain_tree(to, |change| {
+            if !change.entry_mode().is_tree() {
+                names.push(change.location().to_vec());
+            }
+            Ok(ControlFlow::Continue(()))
+        })
+        .map_err(|error| failure(root, COMPARE_GIT_TREES, error))?;
+    let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
+    names
+        .into_iter()
+        .map(|name| source.path(&source.text(name)?))
+        .collect()
+}
+
 /// Compare a commit tree with a merge-result tree, retaining both sides of a rename.
 pub(super) fn merge_result_paths(
     root: &Path,
@@ -1132,26 +1501,7 @@ pub(super) fn merge_result_paths(
         let result = repository
             .find_tree(object_id(result_tree, "parse merge result tree id")?)
             .map_err(|error| failure(root, "read merge result tree", error))?;
-        let mut names = Vec::new();
-        trunk
-            .changes()
-            .map_err(|error| failure(root, "prepare tree comparison", error))?
-            .options(|options| {
-                options.track_path().track_rewrites(None);
-            })
-            .for_each_to_obtain_tree(&result, |change| {
-                if !change.entry_mode().is_tree() {
-                    names.push(change.location().to_vec());
-                }
-                Ok(ControlFlow::Continue(()))
-            })
-            .map_err(|error| failure(root, "compare merge result tree", error))?;
-        let source = GitOutputSource::InProcess(GIT_DIFF_COMMAND, root);
-        let paths = names
-            .into_iter()
-            .map(|name| source.path(&source.text(name)?))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(RepositoryRead::InProcess(paths))
+        changed_tree_paths(root, &trunk, &result).map(RepositoryRead::InProcess)
     })
     .map_err(|error| GitError::file_io(COMPARE_GIT_TREES, root, error))?
 }
@@ -1301,9 +1651,11 @@ pub(super) fn branches_at(
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::io::Error;
     use std::io::ErrorKind;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::process::Stdio;
     use std::sync::Mutex;
@@ -1314,19 +1666,27 @@ mod tests {
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use gix::config::Source;
 
+    use super::COMPARE_GIT_TREES;
     use super::CommitRepositoryReader;
+    use super::DriverSelection;
     use super::GitOutputSource;
     use super::GitReadRequirement;
     use super::MAXIMUM_HEAD_LOOKUPS;
     use super::MAXIMUM_STATUS_PATHSPECS;
+    use super::READ_WITHOUT_GIT_PROCESS;
     use super::RepositoryRead;
     use super::SharedHistory;
+    use super::attributes_are_known;
     use super::dirty_file_changes;
+    use super::filter_driver_read;
     use super::status;
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
     use crate::git::command;
+    use crate::git::constants::ATTRIBUTES_FILE;
+    use crate::git::constants::GIT_ATTRIBUTES_FILE_KEY;
     use crate::git::constants::GIT_COMMAND_DEADLINE;
+    use crate::git::constants::GIT_CONFIG_COMMAND;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1337,6 +1697,7 @@ mod tests {
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
+    use crate::ids::ReservationScopePath;
 
     /// The one modification time of the files that a test compares by their metadata.
     const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
@@ -1464,9 +1825,10 @@ mod tests {
     #[test]
     fn read_failure_names_the_step_and_directory() {
         let path = std::path::Path::new("/repo");
-        let error = std::io::Error::from(ErrorKind::PermissionDenied);
+        let error = Error::from(ErrorKind::PermissionDenied);
         for activity in [
-            "compare merge result tree",
+            COMPARE_GIT_TREES,
+            READ_WITHOUT_GIT_PROCESS,
             "configure status",
             "configure untracked files",
             "discover repository",
@@ -1489,6 +1851,7 @@ mod tests {
             "read branch object",
             "read branches for upstreams",
             "read branches for tip matching",
+            "read a commit tree",
             "read commit reference",
             "read common directory",
             "read current packed retention refs",
@@ -2278,6 +2641,191 @@ mod tests {
         fixture.write(PRIMARY_PATH, "dirty\n")?;
         fixture.git(&["add", PRIMARY_PATH])?;
         assert_status_route(&fixture, GitReadRequirement::SplitIndex)
+    }
+
+    /// Configure a filter driver and change `PRIMARY_PATH` with `attributes` in the commit.
+    /// The new content has the size of the committed content, so a status must read the file.
+    /// The driver ends by itself. Return the file that it writes when it starts.
+    fn change_with_filter_driver(
+        fixture: &PatchEquivalenceFixture,
+        attributes: &str,
+    ) -> FixtureResult<PathBuf> {
+        let started = fixture.root().join(".git/filter-started");
+        fixture.write(ATTRIBUTES_FILE, attributes)?;
+        fixture.write(PRIMARY_PATH, "committed\n")?;
+        fixture.commit("attributes")?;
+        let command = format!(
+            "tee {}",
+            coordination_identity::shell_quote(started.to_str().ok_or("path encoding")?)
+        );
+        fixture.git(&["config", "filter.fixture.clean", &command])?;
+        fixture.write(PRIMARY_PATH, "different\n")?;
+        Ok(started)
+    }
+
+    /// `gix` starts a filter driver and waits for it without a time limit.
+    #[test]
+    fn status_of_a_changed_file_with_a_filter_driver_uses_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let started =
+            change_with_filter_driver(&fixture, &format!("{PRIMARY_PATH} filter=fixture\n"))?;
+
+        let complete = status(fixture.root())?;
+        assert!(!started.exists(), "the status started the filter driver");
+        assert!(matches!(
+            complete,
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+
+        let scoped = super::status_for_files(fixture.root(), &[PRIMARY_PATH.parse()?])?;
+        assert!(!started.exists(), "the status started the filter driver");
+        assert!(matches!(
+            scoped,
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+        assert_status_route(&fixture, GitReadRequirement::FilterDriver)
+    }
+
+    /// The user file and the repository define the same macro. The macro of the repository applies.
+    #[test]
+    fn status_with_a_filter_driver_in_a_macro_uses_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let user_attributes = ".git/user-attributes";
+        fixture.write(user_attributes, "[attr]media -text\n*.psd filter=fixture\n")?;
+        let user_file = fixture.root().join(user_attributes);
+        fixture.git(&[
+            GIT_CONFIG_COMMAND,
+            GIT_ATTRIBUTES_FILE_KEY,
+            user_file.to_str().ok_or("path encoding")?,
+        ])?;
+        let started = change_with_filter_driver(
+            &fixture,
+            &format!("[attr]media filter=fixture -text\n{PRIMARY_PATH} media\n"),
+        )?;
+
+        let complete = status(fixture.root())?;
+        assert!(!started.exists(), "the status started the filter driver");
+        assert!(matches!(
+            complete,
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+        Ok(())
+    }
+
+    /// If `filter_drivers` gives an error, the merge extent of the holder becomes `Unavailable` and
+    /// can protect nothing. The edit of a different worktree then passes. A file whose metadata
+    /// decides needs no Git, so its change stays visible.
+    #[test]
+    fn a_file_with_unreadable_attributes_needs_the_status_from_git() {
+        let error = Error::from(ErrorKind::PermissionDenied);
+
+        assert!(matches!(
+            filter_driver_read(Err(error), || true),
+            RepositoryRead::GitRequired(GitReadRequirement::FilterDriver)
+        ));
+
+        let error = Error::from(ErrorKind::PermissionDenied);
+        assert!(matches!(
+            filter_driver_read(Err(error), || false),
+            RepositoryRead::InProcess(())
+        ));
+    }
+
+    /// A status shows the deletion of an absent file without its attributes.
+    #[test]
+    fn one_present_file_with_unreadable_attributes_is_sufficient_to_know_nothing() -> FixtureResult
+    {
+        let folder = tempfile::tempdir()?;
+        for name in ["readable.rs", "unreadable.rs"] {
+            std::fs::write(folder.path().join(name), "")?;
+        }
+        let are_known = |names: &[&str]| -> FixtureResult<bool> {
+            let files = names
+                .iter()
+                .map(|name| name.parse())
+                .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+            Ok(attributes_are_known(folder.path(), &files, |file| {
+                if file.as_str() == "readable.rs" {
+                    Ok(())
+                } else {
+                    Err(Error::from(ErrorKind::PermissionDenied))
+                }
+            }))
+        };
+
+        assert!(are_known(&["readable.rs", "absent.rs"])?);
+        assert!(!are_known(&["readable.rs", "unreadable.rs"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_without_a_filter_driver_stays_in_process() {
+        assert!(matches!(
+            filter_driver_read(Ok::<_, Error>(DriverSelection::Unselected), || true),
+            RepositoryRead::InProcess(())
+        ));
+    }
+
+    /// `gix` reads such a file again although its metadata agrees with the entry.
+    #[test]
+    fn status_of_an_empty_blob_from_a_filter_driver_uses_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["config", "filter.fixture.clean", "cat > /dev/null"])?;
+        fixture.write(ATTRIBUTES_FILE, "emptied filter=fixture\n")?;
+        fixture.write("emptied", "content\n")?;
+        set_fixed_modification_time(&fixture, "emptied")?;
+        fixture.commit("a file that the driver makes empty")?;
+
+        assert_status_route(&fixture, GitReadRequirement::FilterDriver)
+    }
+
+    /// The size proves the change, so `gix` does not read the file.
+    #[test]
+    fn status_of_a_file_with_a_filter_driver_and_a_different_size_stays_in_process() -> FixtureResult
+    {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let started =
+            change_with_filter_driver(&fixture, &format!("{PRIMARY_PATH} filter=fixture\n"))?;
+        fixture.write(PRIMARY_PATH, "a different size\n")?;
+
+        assert_eq!(in_process(status(fixture.root())?)?, b" M src/primary.rs\0");
+        assert!(!started.exists(), "the status started the filter driver");
+        Ok(())
+    }
+
+    #[test]
+    fn status_of_an_unchanged_empty_file_with_a_filter_driver_stays_in_process() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.write("empty", "")?;
+        set_fixed_modification_time(&fixture, "empty")?;
+        let started = change_with_filter_driver(&fixture, "empty filter=fixture\n")?;
+
+        assert_eq!(in_process(status(fixture.root())?)?, b" M src/primary.rs\0");
+        assert!(!started.exists(), "the status started the filter driver");
+        Ok(())
+    }
+
+    #[test]
+    fn status_of_a_flagged_file_with_a_filter_driver_stays_in_process() -> FixtureResult {
+        for flag in ["--skip-worktree", "--assume-unchanged"] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            change_with_filter_driver(&fixture, &format!("{PRIMARY_PATH} filter=fixture\n"))?;
+            fixture.git(&["update-index", flag, PRIMARY_PATH])?;
+
+            assert_eq!(in_process(status(fixture.root())?)?, b"", "{flag}");
+        }
+        Ok(())
+    }
+
+    /// A global configuration can define a driver, such as `git-lfs`, for each repository.
+    #[test]
+    fn status_with_an_unselected_filter_driver_stays_in_process() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let started = change_with_filter_driver(&fixture, "other filter=fixture\n")?;
+
+        assert_eq!(in_process(status(fixture.root())?)?, b" M src/primary.rs\0");
+        assert!(!started.exists());
+        Ok(())
     }
 
     #[test]
