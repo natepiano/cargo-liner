@@ -845,20 +845,26 @@ pub(crate) fn head_commit_record<'commits>(
         format!("{GIT_MAX_COUNT_ARG_PREFIX}{}", MAXIMUM_JUDGED_MERGES + 1),
         repository_snapshot.head_object_id()?.to_string(),
     ];
+    let mut names = Vec::new();
     for branch in branches {
         if let IntegrationProofRef::Upstream(upstream) =
             IntegrationProofRef::resolve(&objects, branch)?
         {
-            arguments.push(format!(
-                "{GIT_EXCLUDE_REVISION_PREFIX}{}",
-                upstream.as_str()
-            ));
+            names.push(upstream.to_string());
         }
         let local = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
         if !matches!(head_attachment, HeadAttachment::Branch { full_ref } if full_ref.as_str() == local)
         {
-            arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{local}"));
+            names.push(local);
         }
+    }
+    let resolutions = repository_snapshot.resolve_commit_objects(&names)?;
+    for (name, resolution) in names.iter().zip(resolutions) {
+        if resolution == CommitObjectResolution::Missing {
+            continue;
+        }
+        let commit = resolution.required(repository_snapshot.repository_root(), name)?;
+        arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}"));
     }
     arguments.extend(
         checkpoints
@@ -905,13 +911,28 @@ pub(crate) fn branch_commit_reachability(
 ) -> Result<CommitTargetReachabilityObservation, GitError> {
     let objects = repository_snapshot.object_reader();
     let proof = super::refs::IntegrationProofRef::resolve(&objects, branch)?;
-    // A missing configured upstream is unavailable proof, not a missing local target that
-    // reconciliation may replace with the repository trunk. Pin the observed upstream tip.
+    // Reconciliation can use the trunk only when the local target is absent.
     let target = match proof {
-        IntegrationProofRef::Upstream(_) => proof.commit(&objects)?.to_string(),
-        IntegrationProofRef::LocalOnly(reference) => reference.as_str().to_owned(),
+        // A missing upstream gives no proof. Pin the observed upstream tip for the history read.
+        IntegrationProofRef::Upstream(_) => proof.commit(&objects)?,
+        IntegrationProofRef::LocalOnly(reference) => {
+            let observation =
+                uncontested_commit_target_reachability(repository_snapshot, reference.as_str())?;
+            match observation.reachability {
+                CommitTargetReachability::Resolved { target, .. }
+                    if !candidate_ancestors.is_empty() =>
+                {
+                    target
+                },
+                _ => return Ok(observation),
+            }
+        },
     };
-    commit_target_reachability(repository_snapshot, &target, candidate_ancestors)
+    commit_target_reachability(
+        repository_snapshot,
+        &target.to_string(),
+        candidate_ancestors,
+    )
 }
 
 /// The merge extent and the subprocess work actually required to obtain it.
@@ -2554,6 +2575,37 @@ mod tests {
                 assert_eq!(first_parent_commits_after_ancestor, &expected);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_absent_target_branch_has_no_history_for_a_candidate() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["update-ref", "refs/heads/refs/heads/topic", "HEAD"])?;
+        let repository = RepositorySnapshot::discover(fixture.root())?;
+        let observation = super::branch_commit_reachability(
+            &repository,
+            "topic",
+            std::slice::from_ref(&fixture.phase_start_head),
+        )?;
+        assert_eq!(
+            observation.reachability,
+            super::CommitTargetReachability::Missing
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_absent_branch_cannot_hide_work_only_in_this_checkout() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.write(PRIMARY_PATH, "local work\n")?;
+        fixture.commit("local work")?;
+        fixture.git(&["update-ref", "refs/heads/refs/heads/topic", "HEAD"])?;
+        let repository = RepositorySnapshot::discover(fixture.root())?;
+        assert_eq!(
+            super::head_commit_record(&repository, &["topic"].into(), [&fixture.phase_start_head])?,
+            super::HeadCommitRecord::Incomplete
+        );
         Ok(())
     }
 

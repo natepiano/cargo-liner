@@ -24,6 +24,7 @@ use std::sync::Mutex;
 
 use gix::AttributeStack;
 use gix::ObjectId;
+use gix::Reference;
 use gix::Repository;
 use gix::Tree;
 use gix::attrs::StateRef;
@@ -91,6 +92,7 @@ use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
 use super::constants::GIT_SPARSE_CHECKOUT_KEY;
 use super::constants::GIT_SPLIT_INDEX_KEY;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
+use super::constants::MAX_REF_DEPTH;
 use super::constants::MAXIMUM_HEAD_LOOKUPS;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::constants::READ_WITHOUT_GIT_PROCESS;
@@ -1151,6 +1153,45 @@ pub(super) fn attachment(root: &Path) -> Result<RepositoryRead<HeadAttachment>, 
     Ok(RepositoryRead::InProcess(attachment))
 }
 
+fn without_commit_peel(expression: &str) -> &str {
+    expression
+        .strip_suffix(GIT_COMMIT_PEEL_SUFFIX)
+        .unwrap_or(expression)
+}
+
+pub(super) fn full_reference_name(expression: &str) -> Option<&str> {
+    expression
+        .starts_with("refs/")
+        .then(|| without_commit_peel(expression))
+}
+
+// gix also tries longer names when the requested reference does not exist.
+fn exact_reference<'repo>(
+    repository: &'repo Repository,
+    root: &Path,
+    name: &str,
+    activity: &'static str,
+) -> Result<Option<Reference<'repo>>, GitError> {
+    let find = |requested: &BStr| {
+        repository
+            .try_find_reference(requested)
+            .map(|found| found.filter(|reference| reference.name().as_bstr() == requested))
+            .map_err(|error| failure(root, activity, error))
+    };
+    let mut current = find(BStr::new(name))?;
+    for _ in 1..MAX_REF_DEPTH {
+        let Some(reference) = current else {
+            return Ok(None);
+        };
+        let target = reference.target();
+        let Some(next) = target.try_name() else {
+            return Ok(Some(reference));
+        };
+        current = find(next.as_bstr())?;
+    }
+    Ok(current.filter(|reference| reference.try_id().is_some()))
+}
+
 pub(super) fn reference(
     root: &Path,
     name: &str,
@@ -1159,19 +1200,14 @@ pub(super) fn reference(
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
-    let reference = repository
-        .try_find_reference(name)
-        .map_err(|error| failure(root, "read reference", error))?;
-    match reference {
-        Some(reference) => match reference.try_id() {
-            Some(id) => Ok(RepositoryRead::InProcess(ReferenceLookup::Present(
-                GitOutputSource::InProcess(GIT_REV_PARSE_COMMAND, root)
-                    .object_id(&id.to_string())?,
-            ))),
-            None => Ok(RepositoryRead::GitRequired(
-                GitReadRequirement::SymbolicReference,
-            )),
-        },
+    match exact_reference(&repository, root, name, "read reference")? {
+        Some(reference) if reference.name().as_bstr() != BStr::new(name) => Ok(
+            RepositoryRead::GitRequired(GitReadRequirement::SymbolicReference),
+        ),
+        Some(reference) => Ok(RepositoryRead::InProcess(ReferenceLookup::Present(
+            GitOutputSource::InProcess(GIT_REV_PARSE_COMMAND, root)
+                .object_id(&reference.id().to_string())?,
+        ))),
         None => Ok(RepositoryRead::InProcess(ReferenceLookup::Missing)),
     }
 }
@@ -1203,13 +1239,10 @@ impl<'root> CommitRepositoryReader<'root> {
         &self,
         expression: &str,
     ) -> Result<RepositoryRead<CommitObjectResolution>, GitError> {
-        let reference_name = expression
-            .strip_suffix(GIT_COMMIT_PEEL_SUFFIX)
-            .unwrap_or(expression);
+        let full_reference = full_reference_name(expression);
+        let reference_name = full_reference.unwrap_or_else(|| without_commit_peel(expression));
         let exact_object = reference_name.parse::<GitObjectId>().ok();
-        if exact_object.is_none()
-            && reference_name != GIT_HEAD_REVISION
-            && !reference_name.starts_with("refs/")
+        if exact_object.is_none() && reference_name != GIT_HEAD_REVISION && full_reference.is_none()
         {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::RevisionExpression,
@@ -1217,7 +1250,8 @@ impl<'root> CommitRepositoryReader<'root> {
         }
         if reference_name
             .bytes()
-            .any(|byte| matches!(byte, b'^' | b'~' | b'@' | b':' | b'*' | b'?'))
+            .any(|byte| matches!(byte, b'^' | b'~' | b':' | b'*' | b'?'))
+            || reference_name.contains("@{")
         {
             return Ok(RepositoryRead::GitRequired(
                 GitReadRequirement::RevisionExpression,
@@ -1244,20 +1278,13 @@ impl<'root> CommitRepositoryReader<'root> {
             }
             head.id().map(gix::Id::detach)
         } else {
-            match repository
-                .try_find_reference(reference_name)
-                .map_err(|error| failure(self.root, "read commit reference", error))?
-            {
-                Some(reference) => match reference.try_id() {
-                    Some(id) => Some(id.detach()),
-                    None => {
-                        return Ok(RepositoryRead::GitRequired(
-                            GitReadRequirement::SymbolicReference,
-                        ));
-                    },
-                },
-                None => None,
-            }
+            exact_reference(
+                repository,
+                self.root,
+                reference_name,
+                "read commit reference",
+            )?
+            .map(|reference| reference.id().detach())
         };
         let Some(id) = id else {
             return Ok(RepositoryRead::InProcess(CommitObjectResolution::Missing));
@@ -2597,6 +2624,19 @@ mod tests {
             crate::git::reference_lookup(fixture.root(), "refs/heads/missing")?,
             ReferenceLookup::Missing
         );
+        fixture.git(&["update-ref", "refs/heads/refs/heads/missing", "HEAD"])?;
+        assert_eq!(
+            OperationObjectReader::new(fixture.root()).resolve(&[
+                "HEAD~0".to_owned(),
+                "refs/heads/missing^{commit}".to_owned(),
+                "refs/heads/main".to_owned(),
+            ])?,
+            [
+                CommitObjectResolution::Resolved(fixture.phase_start_head.clone()),
+                CommitObjectResolution::Missing,
+                CommitObjectResolution::Resolved(fixture.phase_start_head),
+            ]
+        );
         Ok(())
     }
 
@@ -2877,6 +2917,76 @@ mod tests {
             "not an object\n",
         )?;
         assert!(super::reference(fixture.root(), "refs/heads/corrupt").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_reference_name_selects_only_the_exact_branch() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        for name in ["refs/heads/topic", "refs/heads/user@topic"] {
+            fixture.git(&["update-ref", &format!("refs/heads/{name}"), "HEAD"])?;
+            assert_eq!(
+                in_process(CommitRepositoryReader::new(fixture.root()).commit(name)?)?,
+                CommitObjectResolution::Missing
+            );
+            assert_eq!(
+                in_process(super::reference(fixture.root(), name)?)?,
+                ReferenceLookup::Missing
+            );
+        }
+
+        let name = "refs/heads/topic";
+        fixture.write(PRIMARY_PATH, "topic work\n")?;
+        let tip = fixture.commit("topic work")?;
+        fixture.git(&["update-ref", name, "HEAD"])?;
+        assert_eq!(
+            in_process(CommitRepositoryReader::new(fixture.root()).commit(name)?)?,
+            CommitObjectResolution::Resolved(tip.clone())
+        );
+        assert_eq!(
+            in_process(super::reference(fixture.root(), name)?)?,
+            ReferenceLookup::Present(tip)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_dangling_symbolic_reference_cannot_select_another_branch() -> FixtureResult {
+        let alias = "refs/heads/alias";
+        for reftable in [false, true] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            if reftable {
+                fixture.git(&["refs", "migrate", "--ref-format=reftable"])?;
+            }
+            fixture.git(&["symbolic-ref", alias, "refs/heads/absent"])?;
+            fixture.git(&["update-ref", "refs/heads/refs/heads/alias", "HEAD"])?;
+            fixture.git(&["update-ref", "refs/heads/refs/heads/absent", "HEAD"])?;
+            if reftable {
+                assert_eq!(
+                    OperationObjectReader::new(fixture.root()).resolve(&[alias.to_owned()])?,
+                    [CommitObjectResolution::Missing]
+                );
+            } else {
+                assert_eq!(
+                    in_process(CommitRepositoryReader::new(fixture.root()).commit(alias)?)?,
+                    CommitObjectResolution::Missing
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn git_reports_a_corrupt_reference_as_a_missing_commit() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["commit", "--allow-empty", "-m", "replacement"])?;
+        fixture.git(&["replace", "HEAD", "HEAD^"])?;
+        let name = "refs/heads/corrupt";
+        std::fs::write(fixture.root().join(".git").join(name), "not an object\n")?;
+        assert_eq!(
+            OperationObjectReader::new(fixture.root()).resolve(&[name.to_owned()])?,
+            [CommitObjectResolution::Missing]
+        );
         Ok(())
     }
 
