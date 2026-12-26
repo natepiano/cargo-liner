@@ -3,7 +3,7 @@ use std::ops::DerefMut;
 use std::path::Path;
 
 use super::rust_info::RustInfo;
-use super::vendored_package::VendoredPackage;
+use super::rust_info::VendoredPackage;
 use crate::lint::LintRuns;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
