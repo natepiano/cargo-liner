@@ -66,8 +66,9 @@ pub(crate) fn select_owned_reservation(
     let context = WorktreeContext::discover(&directory)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     let ledger_directory = context.ledger_directory();
-    let store = SessionIdentityStore::read_with_earlier_claims(&ledger_directory)
-        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
+    let (store, earlier_claims_read) =
+        SessionIdentityStore::read_with_earlier_claims(&ledger_directory)
+            .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let reservations = Ledger::open_from_discovered_worktree(&context)
         .and_then(|ledger| ledger.read_validated_live_reservations())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?
@@ -80,13 +81,13 @@ pub(crate) fn select_owned_reservation(
     {
         return Ok(());
     }
-    let other_names = store.owned_under_other_names(&harness_session_id);
+    let other_names = store.owned_under_other_names(&harness_session_id, earlier_claims_read);
     let owned_run = store
         .owned_reservations
         .get(&harness_session_id)
         .and_then(|owned| owned.get(&reservation_id))
         .or_else(|| match &other_names {
-            OtherNameClaims::NotRead => None,
+            OtherNameClaims::NotRead(_) => None,
             OtherNameClaims::Read(claims) => claims.get(&reservation_id),
         })
         .copied();
@@ -112,9 +113,9 @@ pub(crate) fn select_owned_reservation(
             )
     }) else {
         return match other_names {
-            OtherNameClaims::NotRead => {
-                Err(Box::new(OutputEnvelope::earlier_claims_not_read(verb)))
-            },
+            OtherNameClaims::NotRead(not_read) => Err(Box::new(
+                OutputEnvelope::earlier_claims_not_read(verb, &not_read),
+            )),
             OtherNameClaims::Read(_) => Ok(()),
         };
     };
