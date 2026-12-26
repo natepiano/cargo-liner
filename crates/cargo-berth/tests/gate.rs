@@ -2622,16 +2622,10 @@ fn target_gate_holds_the_successor_of_an_unanswered_sequenced_pair() {
     assert_success(&successor_claim);
     let successor_id = claim_id(&successor_claim);
 
-    let sequenced = repository.run(
-        repository.root(),
-        &[
-            "sequence",
-            &predecessor_id,
-            &successor_id,
-            "--why",
-            "hold the ready lane behind the rename",
-            "--json",
-        ],
+    let sequenced = repository.sequence(
+        &predecessor_id,
+        &successor_id,
+        "hold the ready lane behind the rename",
     );
     assert_success(&sequenced);
     let edge = &json(&sequenced)["payload"]["data"]["edge"];
@@ -3210,17 +3204,7 @@ fn held_integrate_is_blocked_even_when_target_tip_is_unchanged() {
     );
     assert_success(&deferred);
     let successor_id = claim_id(&deferred);
-    assert_success(&repository.run(
-        repository.root(),
-        &[
-            "sequence",
-            &predecessor_id,
-            &successor_id,
-            "--why",
-            "A lands before B",
-            "--json",
-        ],
-    ));
+    assert_success(&repository.sequence(&predecessor_id, &successor_id, "A lands before B"));
     let target_tip = repository.git_stdout(repository.root(), &["rev-parse", "integration"]);
     assert_eq!(
         repository.git_stdout(&successor, &["rev-parse", "HEAD"]),
@@ -3308,17 +3292,7 @@ fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main(
     } = IntegrationRepository::cross_target_pair(edges_templates::CROSS_TARGET_PAIR);
     let successor = repo.recorded_lane("cross-x");
     repo.merge_by_commit("cross-a");
-    let sequenced = repo.run(
-        repo.root(),
-        &[
-            "sequence",
-            &predecessor_id,
-            &successor_id,
-            "--why",
-            "A lands before X",
-            "--json",
-        ],
-    );
+    let sequenced = repo.sequence(&predecessor_id, &successor_id, "A lands before X");
     assert_success(&sequenced);
     assert_eq!(
         json(&sequenced)["payload"]["data"]["readiness"]["hold"]["reason"],
@@ -3356,6 +3330,192 @@ fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main(
         repo.git_stdout(repo.root(), &["rev-parse", "integration"]),
         main
     );
+}
+
+/// `HEAD` of the successor holds the predecessor, but neither its released tip nor the earlier tip
+/// that this one replaced does.
+#[test]
+fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
+    let cargo_berth_test_support::CrossTargetPair {
+        repository: repo,
+        predecessor_id,
+        successor_id,
+    } = IntegrationRepository::cross_target_pair(edges_templates::CROSS_TARGET_PAIR);
+    let successor = repo.recorded_lane("cross-x");
+    assert_success(&repo.sequence(&predecessor_id, &successor_id, "A lands before X"));
+    let [replaced_tip, released_tip] = ["X\n", "X again\n"].map(|contents| {
+        repo.commit_file(&successor, "shared.txt", contents, "X work");
+        assert_reservation_open(&repo.run(&successor, &["release", &successor_id, "--json"]));
+        repo.git_stdout(&successor, &["rev-parse", "HEAD"])
+    });
+    repo.git(&successor, &["merge", "--no-edit", "-X", "ours", "cross-a"]);
+    let merged_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    set_gate_mode(repo.root(), "enforce");
+    let main = repo.git_stdout(repo.root(), &["rev-parse", "main"]);
+
+    let replaced_tip_text = format!(
+        "This update brings commit {replaced_tip}, an earlier protected tip of reservation {successor_id}."
+    );
+    for (proposed, names_replaced_tip) in [(&replaced_tip, true), (&released_tip, false)] {
+        let rejected = propose_trunk(repo.root(), &main, proposed);
+        let denial = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{denial}");
+        assert!(
+            denial.contains("land integration on main before integrating this reservation"),
+            "{denial}"
+        );
+        assert_eq!(
+            denial.contains(&replaced_tip_text),
+            names_replaced_tip,
+            "{denial}"
+        );
+    }
+
+    let admitted = propose_trunk(repo.root(), &main, &merged_head);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+}
+
+/// `main` has the work of the predecessor only as a squash that no record names. A new release at
+/// the merged `HEAD` keeps the recorded tip of the successor. The merge brings commits that the
+/// open cover claim of `integration` can own. The tip stays held. The merged `HEAD` can land, as
+/// the refusal says.
+#[test]
+fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_target() {
+    let cargo_berth_test_support::CrossTargetPair {
+        repository: repo,
+        predecessor_id,
+        successor_id,
+    } = IntegrationRepository::cross_target_pair(edges_templates::CROSS_TARGET_AFTER_PAIR);
+    let successor = repo.recorded_lane("cross-x");
+    repo.commit_file(&successor, "shared.txt", "X\n", "X work");
+    let release = || repo.run(&successor, &["release", &successor_id, "--json"]);
+    assert_reservation_open(&release());
+    let released_tip = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    repo.merge_by_commit("cross-a");
+    repo.git_without_hooks(
+        &successor,
+        &["merge", "--no-edit", "-X", "ours", "integration"],
+    );
+    let merged_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+
+    let commit_tree = |tree: &str, parents: &[&str]| {
+        let tree = format!("{tree}^{{tree}}");
+        let mut arguments = vec!["commit-tree", &tree, "-m", "landing"];
+        arguments.extend(parents.iter().flat_map(|parent| ["-p", *parent]));
+        repo.git_stdout(repo.root(), &arguments)
+    };
+    let squash = commit_tree("integration", &["main"]);
+    repo.git_without_hooks(repo.root(), &["reset", "--quiet", "--hard", &squash]);
+    set_gate_mode(repo.root(), "enforce");
+    let [tip_landing, head_landing] =
+        [&released_tip, &merged_head].map(|commit| commit_tree(commit, &[&squash, commit]));
+    let assert_tip_is_held = || {
+        let rejected = propose_trunk(repo.root(), &squash, &tip_landing);
+        let denial = String::from_utf8_lossy(&rejected.stderr);
+        assert!(!rejected.status.success(), "{denial}");
+        assert!(
+            denial.contains(&format!(
+                "If main gets integration only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor_id} lands on integration, merge integration and the target of reservation {successor_id} into the worktree of reservation {successor_id}. Then land its `HEAD`. This also lands the newer commits of integration."
+            )),
+            "{denial}"
+        );
+    };
+
+    assert_tip_is_held();
+    assert_reservation_open(&release());
+    assert!(
+        journal_events(repo.root(), "resnapshot")
+            .iter()
+            .all(|event| event["reservation_id"] != successor_id)
+    );
+    assert_tip_is_held();
+    let admitted = propose_trunk(repo.root(), &squash, &head_landing);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+
+    // The merge of `integration` alone does not let `main` fast-forward to the `HEAD`.
+    repo.git_without_hooks(repo.root(), &["reset", "--quiet", "--hard", &squash]);
+    let descends_from_squash =
+        |head: &str| GIT.succeeds(repo.root(), &["merge-base", "--is-ancestor", &squash, head]);
+    assert!(!descends_from_squash(&merged_head));
+    repo.git_without_hooks(&successor, &["merge", "--no-edit", "-X", "ours", "main"]);
+    let updated_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    assert!(descends_from_squash(&updated_head));
+    assert_success(&propose_trunk(repo.root(), &squash, &updated_head));
+}
+
+/// The successor has no commit of its own, so its protected tip is the start of its claim. That
+/// commit is on `integration`. An update that brings it to `main` brings no work of the successor.
+#[test]
+fn enforce_gate_admits_an_update_that_brings_only_the_claim_start_of_a_successor() {
+    let cargo_berth_test_support::CrossTargetPair {
+        repository: repo,
+        predecessor_id,
+        ..
+    } = IntegrationRepository::cross_target_pair(edges_templates::CROSS_TARGET_PAIR);
+    let successor = repo.lane("claim-start", "main");
+    let claim_start = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    let claimed = repo.claim(&successor, "file:successor.txt", THIRD_RUN, Some("main"));
+    assert_success(&claimed);
+    let successor_id = claim_id(&claimed);
+    assert_success(&repo.sequence(&predecessor_id, &successor_id, "A lands first"));
+    write_file(&successor, "successor.txt", "uncommitted\n");
+    let release = repo.run(&successor, &["release", &successor_id, "--json"]);
+    assert_reservation_open(&release);
+    assert_eq!(
+        json_output(&release)["payload"]["data"]["protected_tip"],
+        claim_start
+    );
+    repo.git_without_hooks(&successor, &["merge", "--no-ff", "--no-edit", "cross-a"]);
+    set_gate_mode(repo.root(), "enforce");
+    let main = repo.git_stdout(repo.root(), &["rev-parse", "main"]);
+    assert_ne!(claim_start, main);
+
+    assert_success(&propose_trunk(repo.root(), &main, &claim_start));
+}
+
+/// The successor merges the commit that has the work of the predecessor, but not the later commit
+/// of `integration`.
+fn assert_successor_of_a_rewritten_landing_is_admitted(template: LedgerTemplate) {
+    let repo = IntegrationRepository::from_recorded_template(template);
+    let successor = repo.recorded_lane("cross-x");
+    repo.git_without_hooks(
+        &successor,
+        &["merge", "--no-edit", "-X", "ours", "integration~1"],
+    );
+    let merged_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    for absent in ["integration", "cross-a"] {
+        assert!(!GIT.succeeds(
+            repo.root(),
+            &["merge-base", "--is-ancestor", absent, &merged_head]
+        ));
+    }
+    set_gate_mode(repo.root(), "enforce");
+    let main = repo.git_stdout(repo.root(), &["rev-parse", "main"]);
+
+    let admitted = propose_trunk(repo.root(), &main, &merged_head);
+    assert!(
+        admitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&admitted.stderr)
+    );
+}
+
+#[test]
+fn enforce_gate_admits_the_successor_of_a_squashed_predecessor() {
+    assert_successor_of_a_rewritten_landing_is_admitted(gate_templates::SQUASHED_PREDECESSOR);
+}
+
+#[test]
+fn enforce_gate_admits_the_successor_of_a_rewritten_predecessor() {
+    assert_successor_of_a_rewritten_landing_is_admitted(gate_templates::REWRITTEN_PREDECESSOR);
 }
 
 #[test]
@@ -6100,15 +6260,25 @@ fn integrate_does_not_accept_a_replaced_tip_as_the_current_work() {
 fn a_landed_replaced_tip_uses_the_forced_permit_of_its_reservation() {
     let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
     fixture.release_peer_again();
-    let trunk = fixture.trunk();
-    // The lock stops the trunk update after the gate issued the permit.
-    let trunk_lock = fixture.root().join(".git/refs/heads/main.lock");
+    leave_an_unused_permit(fixture.root(), &fixture.state.peer, &fixture.state.peer_id);
+
+    assert_success(&fixture.propose_lane("enforce"));
+
+    assert_checkpoint_permit_audit(fixture.root(), &fixture.state.peer_id);
+}
+
+/// Force the integration of `reservation_id`, and stop the trunk update after the gate issued the
+/// permit.
+#[track_caller]
+fn leave_an_unused_permit(root: &Path, worktree: &Path, reservation_id: &str) {
+    let trunk = git_stdout(root, &["rev-parse", "main"]);
+    let trunk_lock = root.join(".git/refs/heads/main.lock");
     fs::write(&trunk_lock, "").expect("trunk lock should write");
     let stopped = run_berth(
-        &fixture.state.peer,
+        worktree,
         &[
             "integrate",
-            &fixture.state.peer_id,
+            reservation_id,
             "--force",
             "--why",
             "exercise the permit",
@@ -6117,15 +6287,50 @@ fn a_landed_replaced_tip_uses_the_forced_permit_of_its_reservation() {
     );
     fs::remove_file(&trunk_lock).expect("trunk lock should be removable");
     assert!(!stopped.status.success(), "{stopped:?}");
-    assert_eq!(fixture.trunk(), trunk);
+    assert_eq!(git_stdout(root, &["rev-parse", "main"]), trunk);
     assert!(
-        journal_events(fixture.root(), "consume_forced_integration_permit").is_empty(),
+        journal_events(root, "consume_forced_integration_permit").is_empty(),
         "{stopped:?}"
     );
+}
 
-    assert_success(&fixture.propose_lane("enforce"));
+/// The two reservations hold each other, and only the requester has a permit. Their work lands
+/// without the gate. The audit then records the permit of the requester.
+#[test]
+fn an_audit_records_a_permit_beside_a_landed_reservation_without_one() {
+    let repository =
+        BEFORE_OBSERVE_ENFORCE_AND_ONE_USE_FORCE_APPLY_TO_BOTH_DEFERRED_ENDPOINTS.instantiate();
+    let ObserveEnforceAndOneUseForceApplyToBothDeferredEndpointsState {
+        base,
+        requester_id,
+        holder_head,
+        requester_root,
+        ..
+    } = recorded_history::read(repository.path());
+    let root = repository.path();
+    commit_work(
+        &requester_root,
+        "src/lib.rs",
+        "pub fn requester_work() {}\n",
+        "requester work",
+    );
+    set_gate_mode(root, "enforce");
+    leave_an_unused_permit(root, &requester_root, &requester_id);
+    GIT.run_without_hooks(
+        &requester_root,
+        ["merge", "--quiet", "--no-edit", &holder_head],
+    );
+    let landed = git_stdout(&requester_root, &["rev-parse", "HEAD"]);
+    GIT.run_without_hooks(root, ["update-ref", "refs/heads/main", &landed]);
 
-    assert_checkpoint_permit_audit(fixture.root(), &fixture.state.peer_id);
+    let audited = run_private_hook(
+        root,
+        "committed",
+        &format!("{base} {landed} refs/heads/main\n"),
+    );
+
+    assert_success(&audited);
+    assert_checkpoint_permit_audit(root, &requester_id);
 }
 
 #[test]
@@ -6144,6 +6349,32 @@ fn pending_rebase_checkpoint_obeys_ordering_in_direct_integration() {
     assert!(denial.contains(&fixture.blocked_id), "{denial}");
     assert!(denial.contains("Ordering edge"), "{denial}");
     assert_eq!(git_stdout(root, &["rev-parse", "main"]), base);
+}
+
+/// The amend dropped the protected work and added a file with a name that no reservation can hold.
+/// The new commit thus does not replace the checkpoint, and the ordering edge does not hold it.
+#[test]
+fn an_amend_that_dropped_the_protected_work_enters_without_the_ordering_edge() {
+    let fixture = pending_rebase_checkpoint_with_ordering_hold();
+    let root = fixture.repository.path();
+    let base = git_stdout(root, &["rev-parse", "main"]);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    assert_eq!(pending_bypass_count(root), 0);
+    for (file, contents) in [
+        ("src/lib.rs", "pub fn different_work() {}\n"),
+        (r"bad\name.txt", "work without a reservation\n"),
+    ] {
+        fs::write(fixture.blocked_root.join(file), contents).expect("amend source should write");
+        git(&fixture.blocked_root, &["--literal-pathspecs", "add", file]);
+    }
+    git(
+        &fixture.blocked_root,
+        &["commit", "--quiet", "--amend", "--no-edit"],
+    );
+    let amended = git_stdout(&fixture.blocked_root, &["rev-parse", "HEAD"]);
+
+    assert_success(&propose_trunk(root, &base, &amended));
+    assert_eq!(git_stdout(root, &["rev-parse", "main"]), amended);
 }
 
 #[test]

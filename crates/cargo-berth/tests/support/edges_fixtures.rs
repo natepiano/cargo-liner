@@ -15,6 +15,7 @@ pub(super) use cargo_berth_test_support::deferring_run_scope;
 pub(super) use cargo_berth_test_support::write_file;
 
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
+use crate::edges_templates::sequence;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -168,13 +169,6 @@ pub(super) fn deferred_pair(holder_root: &Path, requester_root: &Path) -> (Strin
     let requester = defer_claim(requester_root, "file:src/lib.rs", SECOND_RUN, &holder_id);
     assert!(requester.status.success());
     (holder_id, reservation_id(&requester))
-}
-
-pub(super) fn sequence(repository_root: &Path, before: &str, after: &str, why: &str) -> Output {
-    run_berth(
-        repository_root,
-        &["sequence", before, after, "--why", why, "--json"],
-    )
 }
 
 /// Claim [`deferring_run_scope`] for `run`, then answer `blocker` on `scope` with `--defer`.

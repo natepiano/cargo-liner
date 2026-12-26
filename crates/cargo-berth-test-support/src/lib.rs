@@ -91,6 +91,7 @@ pub use integration_repository::deferring_run_path;
 pub use integration_repository::deferring_run_scope;
 pub use integration_repository::journal_events;
 pub use integration_repository::json;
+pub use integration_repository::lock_reference;
 pub use integration_repository::pending_markers;
 pub use integration_repository::read_journal;
 pub use integration_repository::reservation_row;

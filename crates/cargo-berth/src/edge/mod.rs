@@ -36,11 +36,14 @@ pub(crate) use snapshot::EdgeOrderingTarget;
 pub(crate) use snapshot::JudgedTargetTip;
 pub(crate) use snapshot::MissingReadinessFact;
 pub(crate) use snapshot::PredecessorSuccessorIncorporation;
+pub(crate) use snapshot::ProposedLanding;
+use snapshot::ProposedOrder;
 pub(crate) use snapshot::ReadinessError;
 pub(crate) use snapshot::RepositoryReservationEvidence;
 pub(crate) use snapshot::RepositoryReservationSnapshot;
 pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use snapshot::SuccessorIncorporationEvidence;
+pub(crate) use snapshot::SuccessorLanding;
 pub(crate) use snapshot::TargetObservation;
 
 use crate::answer::AuthorizedOverlapSet;
@@ -444,7 +447,7 @@ impl OrderingEdge {
         repository_snapshot: &RepositorySnapshot,
         integration_evidence_status: &IntegrationEvidenceStatus,
     ) -> Result<EdgeReadiness, MissingReadinessFact> {
-        let shared_target = self.shares_judging_target(repository_snapshot);
+        let shared_target = repository_snapshot.shares_judging_target(self.before, self.after);
         let evidence = if shared_target {
             PredecessorOrderingEvidence::from(integration_evidence_status)
         } else {
@@ -460,8 +463,25 @@ impl OrderingEdge {
                 .successor_incorporation_evidence(self.before, self.after)?
             {
                 SuccessorIncorporationEvidence::ProtectedTipAncestor
-                | SuccessorIncorporationEvidence::IntegratedTrunkAncestor
-                | SuccessorIncorporationEvidence::ScopedPatchEquivalent => {
+                | SuccessorIncorporationEvidence::IntegratedTrunkAncestor => Ok(match evidence {
+                    PredecessorOrderingEvidence::OnTarget => EdgeReadiness::Fulfilled,
+                    // The successor's head can hold the predecessor while its landing tip does not.
+                    PredecessorOrderingEvidence::NotOnTarget(reason) => {
+                        match repository_snapshot.proposed_order(self.before, self.after)? {
+                            ProposedOrder::Kept => EdgeReadiness::Fulfilled,
+                            ProposedOrder::PredecessorMissing => EdgeReadiness::Holding {
+                                hold: EdgeHold::PredecessorNotOnOrderingTarget { evidence: reason },
+                            },
+                            ProposedOrder::PredecessorUnknown => evidence.with_failed_comparison(
+                                UnintegratedPredecessorEvidence::PredecessorUnknown,
+                            ),
+                            ProposedOrder::ComparisonFailed => evidence.with_failed_comparison(
+                                UnintegratedPredecessorEvidence::ComparisonFailed,
+                            ),
+                        }
+                    },
+                }),
+                SuccessorIncorporationEvidence::ScopedPatchEquivalent => {
                     Ok(EdgeReadiness::Fulfilled)
                 },
                 SuccessorIncorporationEvidence::NotIncorporated => Ok(match evidence {
@@ -472,59 +492,50 @@ impl OrderingEdge {
                         hold: EdgeHold::PredecessorNotOnOrderingTarget { evidence: reason },
                     },
                 }),
-                SuccessorIncorporationEvidence::ObjectUnknown => Ok(match evidence {
-                    PredecessorOrderingEvidence::OnTarget => EdgeReadiness::Holding {
-                        hold: EdgeHold::AwaitingSuccessorIncorporation,
-                    },
-                    PredecessorOrderingEvidence::NotOnTarget(_) => EdgeReadiness::Holding {
-                        hold: EdgeHold::PredecessorNotOnOrderingTarget {
-                            evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
-                        },
-                    },
-                }),
+                SuccessorIncorporationEvidence::PredecessorUnknown => Ok(evidence
+                    .with_failed_comparison(UnintegratedPredecessorEvidence::PredecessorUnknown)),
+                SuccessorIncorporationEvidence::SuccessorUnknown => Ok(evidence
+                    .with_failed_comparison(UnintegratedPredecessorEvidence::SuccessorUnknown)),
+                SuccessorIncorporationEvidence::SuccessorWorktreeMissing => Ok(evidence
+                    .with_failed_comparison(
+                        UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+                    )),
+                SuccessorIncorporationEvidence::SuccessorWorktreeUnverified => Ok(evidence
+                    .with_failed_comparison(
+                        UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+                    )),
+                SuccessorIncorporationEvidence::ComparisonFailed => Ok(evidence
+                    .with_failed_comparison(UnintegratedPredecessorEvidence::ComparisonFailed)),
             },
         }
     }
 
-    fn shares_judging_target(&self, repository_snapshot: &RepositorySnapshot) -> bool {
-        matches!(
-            (
-                repository_snapshot.judging_target(self.before),
-                repository_snapshot.judging_target(self.after),
-            ),
-            (
-                snapshot::EdgeJudgingTarget::Branch(before),
-                snapshot::EdgeJudgingTarget::Branch(after)
-            ) if before == after
-        )
-    }
-
     fn ordering_target(&self, repository_snapshot: &RepositorySnapshot) -> EdgeOrderingTarget {
-        if self.shares_judging_target(repository_snapshot) {
-            match repository_snapshot.judging_target(self.before) {
-                EdgeJudgingTarget::Branch(integration_target)
-                    if &integration_target == repository_snapshot.repository_trunk_target() =>
-                {
-                    EdgeOrderingTarget::RepositoryTrunk(integration_target)
-                },
-                EdgeJudgingTarget::Branch(integration_target) => {
-                    EdgeOrderingTarget::SharedTarget(integration_target)
-                },
-                EdgeJudgingTarget::Unavailable => EdgeOrderingTarget::Unavailable,
-            }
-        } else {
-            match repository_snapshot.judging_target(self.before) {
-                EdgeJudgingTarget::Branch(predecessor)
-                    if &predecessor == repository_snapshot.repository_trunk_target() =>
-                {
-                    EdgeOrderingTarget::RepositoryTrunk(predecessor)
-                },
-                EdgeJudgingTarget::Branch(predecessor) => EdgeOrderingTarget::CrossTarget {
-                    predecessor,
-                    trunk: repository_snapshot.repository_trunk_target().clone(),
-                },
-                EdgeJudgingTarget::Unavailable => EdgeOrderingTarget::Unavailable,
-            }
+        let trunk = repository_snapshot.repository_trunk_target();
+        let (predecessor, successor) = match (
+            repository_snapshot.judging_target(self.before),
+            repository_snapshot.judging_target(self.after),
+        ) {
+            (EdgeJudgingTarget::Branch(predecessor), EdgeJudgingTarget::Branch(successor)) => {
+                (predecessor, successor)
+            },
+            (EdgeJudgingTarget::Unreadable(target), _)
+            | (_, EdgeJudgingTarget::Unreadable(target)) => {
+                return EdgeOrderingTarget::Unreadable(target);
+            },
+        };
+        if predecessor == successor && predecessor != *trunk {
+            return EdgeOrderingTarget::SharedTarget(predecessor);
+        }
+        match repository_snapshot.repository_trunk() {
+            JudgedTargetTip::ObjectUnknown => EdgeOrderingTarget::Unreadable(trunk.clone()),
+            JudgedTargetTip::Resolved(_) if predecessor == *trunk => {
+                EdgeOrderingTarget::RepositoryTrunk(predecessor)
+            },
+            JudgedTargetTip::Resolved(_) => EdgeOrderingTarget::CrossTarget {
+                predecessor,
+                trunk: trunk.clone(),
+            },
         }
     }
 
@@ -534,28 +545,35 @@ impl OrderingEdge {
     ) -> Result<PredecessorOrderingEvidence, MissingReadinessFact> {
         if matches!(
             repository_snapshot.judging_target(self.before),
-            snapshot::EdgeJudgingTarget::Unavailable
+            EdgeJudgingTarget::Unreadable(_)
         ) || matches!(
             repository_snapshot.judging_target(self.after),
-            snapshot::EdgeJudgingTarget::Unavailable
+            EdgeJudgingTarget::Unreadable(_)
         ) {
             return Ok(PredecessorOrderingEvidence::NotOnTarget(
-                UnintegratedPredecessorEvidence::ObjectUnknown,
+                UnintegratedPredecessorEvidence::TargetUnknown,
             ));
         }
         Ok(
             match repository_snapshot.cross_target_predecessor(self.before)? {
-                CrossTargetPredecessorReachability::OnTrunk(_) => {
+                CrossTargetPredecessorReachability::Reached(_) => {
                     PredecessorOrderingEvidence::OnTarget
                 },
-                CrossTargetPredecessorReachability::NotOnTrunk => {
+                CrossTargetPredecessorReachability::NotReached => {
                     PredecessorOrderingEvidence::NotOnTarget(
                         UnintegratedPredecessorEvidence::NotIntegrated,
                     )
                 },
                 CrossTargetPredecessorReachability::ObjectUnknown => {
                     PredecessorOrderingEvidence::NotOnTarget(
-                        UnintegratedPredecessorEvidence::ObjectUnknown,
+                        match repository_snapshot.repository_trunk() {
+                            JudgedTargetTip::Resolved(_) => {
+                                UnintegratedPredecessorEvidence::PredecessorUnknown
+                            },
+                            JudgedTargetTip::ObjectUnknown => {
+                                UnintegratedPredecessorEvidence::TargetUnknown
+                            },
+                        },
                     )
                 },
             },
@@ -570,6 +588,34 @@ enum PredecessorOrderingEvidence {
     NotOnTarget(UnintegratedPredecessorEvidence),
 }
 
+impl PredecessorOrderingEvidence {
+    /// State the hold after `failed_check` failed.
+    ///
+    /// A target check that failed first keeps its own cause.
+    const fn with_failed_comparison(
+        self,
+        failed_check: UnintegratedPredecessorEvidence,
+    ) -> EdgeReadiness {
+        EdgeReadiness::Holding {
+            hold: match self {
+                Self::OnTarget => EdgeHold::AwaitingSuccessorIncorporation,
+                Self::NotOnTarget(reason) => EdgeHold::PredecessorNotOnOrderingTarget {
+                    evidence: match reason {
+                        UnintegratedPredecessorEvidence::NotIntegrated
+                        | UnintegratedPredecessorEvidence::TrunkRewritten => failed_check,
+                        UnintegratedPredecessorEvidence::PredecessorUnknown
+                        | UnintegratedPredecessorEvidence::SuccessorUnknown
+                        | UnintegratedPredecessorEvidence::SuccessorWorktreeMissing
+                        | UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified
+                        | UnintegratedPredecessorEvidence::ComparisonFailed
+                        | UnintegratedPredecessorEvidence::TargetUnknown => reason,
+                    },
+                },
+            },
+        }
+    }
+}
+
 impl From<&IntegrationEvidenceStatus> for PredecessorOrderingEvidence {
     fn from(integration_evidence_status: &IntegrationEvidenceStatus) -> Self {
         match integration_evidence_status {
@@ -581,7 +627,7 @@ impl From<&IntegrationEvidenceStatus> for PredecessorOrderingEvidence {
                 Self::NotOnTarget(UnintegratedPredecessorEvidence::TrunkRewritten)
             },
             IntegrationEvidenceStatus::ObjectUnknown => {
-                Self::NotOnTarget(UnintegratedPredecessorEvidence::ObjectUnknown)
+                Self::NotOnTarget(UnintegratedPredecessorEvidence::PredecessorUnknown)
             },
         }
     }
@@ -628,8 +674,35 @@ pub(crate) enum UnintegratedPredecessorEvidence {
     /// A rewrite of the ordering target invalidated the recorded evidence; re-record it with
     /// `resolve --integrated-as <target-oid>`.
     TrunkRewritten,
-    /// Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.
-    ObjectUnknown,
+    /// Berth cannot judge the predecessor; `cargo-berth release` on it names the cause. The wire
+    /// states `object_unknown`, as it does for each variant after this one.
+    #[serde(rename = "object_unknown")]
+    #[schemars(
+        description = "Berth cannot compare the predecessor, the successor's `HEAD` and an ordering branch; the refusal text names the failed check."
+    )]
+    PredecessorUnknown,
+    /// Berth cannot read the `HEAD` of the successor's worktree.
+    #[serde(rename = "object_unknown", skip_deserializing)]
+    #[schemars(skip)]
+    SuccessorUnknown,
+    /// Git lists no worktree that holds the successor.
+    #[serde(rename = "object_unknown", skip_deserializing)]
+    #[schemars(skip)]
+    SuccessorWorktreeMissing,
+    /// Git lists a worktree at the recorded folder of the successor, but Berth cannot verify that
+    /// it holds the successor.
+    #[serde(rename = "object_unknown", skip_deserializing)]
+    #[schemars(skip)]
+    SuccessorWorktreeUnverified,
+    /// Git could not complete the comparison of the predecessor with the successor's `HEAD`, or of
+    /// both reservations with the proposed tip.
+    #[serde(rename = "object_unknown", skip_deserializing)]
+    #[schemars(skip)]
+    ComparisonFailed,
+    /// Berth cannot read a branch that orders the edge. `EdgeOrderingTarget::Unreadable` names it.
+    #[serde(rename = "object_unknown", skip_deserializing)]
+    #[schemars(skip)]
+    TargetUnknown,
 }
 
 impl EdgeReadiness {
@@ -651,21 +724,27 @@ impl Error for EmptyOrderingReason {}
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::error::Error;
 
     use super::CrossTargetPredecessorEvidence;
     use super::CrossTargetPredecessorReachability;
     use super::EdgeDeclaration;
     use super::EdgeHold;
+    use super::EdgeOrderingTarget;
     use super::EdgeReadiness;
+    use super::MissingReadinessFact;
     use super::OrderingEdge;
     use super::OrderingOverlapScopeSet;
     use super::OrderingReason;
     use super::PredecessorSuccessorIncorporation;
+    use super::ProposedLanding;
     use super::RepositoryReservationEvidence;
     use super::RepositoryReservationSnapshot;
     use super::RepositorySnapshot;
     use super::SuccessorIncorporationEvidence;
+    use super::SuccessorLanding;
     use super::TargetObservation;
     use super::UnintegratedPredecessorEvidence;
     use crate::ids::EdgeId;
@@ -673,6 +752,7 @@ mod tests {
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
+    use crate::ledger::IntegrationTarget;
     use crate::ledger::ReservationScope;
     use crate::ledger::ReservationScopeSet;
     use crate::ledger::ScopeKind;
@@ -690,30 +770,13 @@ mod tests {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
         let live_head = LIVE_HEAD.parse::<GitObjectId>()?;
-        let ordering_edge = OrderingEdge {
-            edge_id:              EdgeId::new(),
-            before:               predecessor,
-            after:                successor,
-            scopes:               OrderingOverlapScopeSet(ReservationScopeSet::try_from(vec![
-                ReservationScope {
-                    path: RETAINED_SCOPE_PATH.parse::<ReservationScopePath>()?,
-                    kind: ScopeKind::File,
-                },
-            ])?),
-            reason:               OrderingReason("predecessor lands first".to_owned()),
-            declaration_event_id: EventId::new(),
-            declaration:          EdgeDeclaration::DeferredResolution,
-        };
-        let trunk = crate::ledger::IntegrationTarget::from_branch_argument("main")
-            .map_err(std::io::Error::other)?;
+        let ordering_edge = ordering_edge(predecessor, successor)?;
+        let trunk = IntegrationTarget::from_branch_argument("main")?;
         let snapshot_with_predecessor_evidence = |evidence| {
             RepositorySnapshot::new(
                 trunk.clone(),
-                std::collections::BTreeMap::from([(
-                    trunk.clone(),
-                    TargetObservation::ObjectUnknown,
-                )]),
-                std::collections::HashMap::new(),
+                BTreeMap::from([(trunk.clone(), TargetObservation::ObjectUnknown)]),
+                HashMap::new(),
                 vec![
                     RepositoryReservationSnapshot {
                         reservation_id: predecessor,
@@ -729,7 +792,7 @@ mod tests {
                     },
                 ],
                 Vec::new(),
-                super::CrossTargetPredecessorEvidence::default(),
+                CrossTargetPredecessorEvidence::default(),
             )
         };
 
@@ -769,76 +832,294 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn cross_target_unknown_successor_read_preserves_unknown_hold() -> Result<(), Box<dyn Error>> {
-        let predecessor = ReservationId::new();
-        let successor = ReservationId::new();
-        let head = LIVE_HEAD.parse::<GitObjectId>()?;
-        let trunk = crate::ledger::IntegrationTarget::from_branch_argument("main")
-            .map_err(std::io::Error::other)?;
-        let integration = crate::ledger::IntegrationTarget::from_branch_argument("integration")
-            .map_err(std::io::Error::other)?;
-        let ordering_edge = OrderingEdge {
-            edge_id:              EdgeId::new(),
-            before:               predecessor,
-            after:                successor,
-            scopes:               OrderingOverlapScopeSet(ReservationScopeSet::try_from(vec![
+    /// One order across `integration` and `main`, with an outstanding predecessor.
+    struct CrossTargetOrder {
+        edge: OrderingEdge,
+        head: GitObjectId,
+    }
+
+    impl CrossTargetOrder {
+        fn new() -> Result<Self, Box<dyn Error>> {
+            Ok(Self {
+                edge: ordering_edge(ReservationId::new(), ReservationId::new())?,
+                head: LIVE_HEAD.parse()?,
+            })
+        }
+
+        fn snapshot(
+            &self,
+            trunk_observation: TargetObservation,
+            predecessor_reachability: CrossTargetPredecessorReachability,
+            successor_incorporation: PredecessorSuccessorIncorporation,
+        ) -> Result<RepositorySnapshot, Box<dyn Error>> {
+            self.snapshot_with_successor_worktree(
+                WorktreeLiveness::Live,
+                WorktreeHead::Resolved(self.head.clone()),
+                trunk_observation,
+                predecessor_reachability,
+                successor_incorporation,
+            )
+        }
+
+        fn snapshot_with_successor_worktree(
+            &self,
+            worktree_liveness: WorktreeLiveness,
+            worktree_head: WorktreeHead,
+            trunk_observation: TargetObservation,
+            predecessor_reachability: CrossTargetPredecessorReachability,
+            successor_incorporation: PredecessorSuccessorIncorporation,
+        ) -> Result<RepositorySnapshot, Box<dyn Error>> {
+            let trunk = IntegrationTarget::from_branch_argument("main")?;
+            let integration = IntegrationTarget::from_branch_argument("integration")?;
+            Ok(RepositorySnapshot::new(
+                trunk.clone(),
+                BTreeMap::from([
+                    (trunk.clone(), trunk_observation),
+                    (
+                        integration.clone(),
+                        TargetObservation::Resolved(self.head.clone()),
+                    ),
+                ]),
+                HashMap::from([(self.edge.before, integration), (self.edge.after, trunk)]),
+                vec![
+                    RepositoryReservationSnapshot {
+                        reservation_id:    self.edge.before,
+                        worktree_liveness: WorktreeLiveness::Live,
+                        worktree_head:     WorktreeHead::Resolved(self.head.clone()),
+                        evidence:          RepositoryReservationEvidence::Outstanding {
+                            protected_tip:      self.head.clone().into(),
+                            integration_status: IntegrationEvidenceStatus::NotIntegrated,
+                        },
+                    },
+                    RepositoryReservationSnapshot {
+                        reservation_id: self.edge.after,
+                        worktree_liveness,
+                        worktree_head,
+                        evidence: RepositoryReservationEvidence::Active,
+                    },
+                ],
+                vec![(self.edge.before, successor_incorporation)],
+                self.predecessor_evidence(predecessor_reachability),
+            ))
+        }
+
+        fn predecessor_evidence(
+            &self,
+            reachability: CrossTargetPredecessorReachability,
+        ) -> CrossTargetPredecessorEvidence {
+            CrossTargetPredecessorEvidence::new(HashMap::from([(self.edge.before, reachability)]))
+        }
+
+        fn classified(
+            &self,
+            evidence: SuccessorIncorporationEvidence,
+        ) -> PredecessorSuccessorIncorporation {
+            PredecessorSuccessorIncorporation::Classified(HashMap::from([(
+                self.head.clone(),
+                evidence,
+            )]))
+        }
+    }
+
+    fn ordering_edge(
+        before: ReservationId,
+        after: ReservationId,
+    ) -> Result<OrderingEdge, Box<dyn Error>> {
+        Ok(OrderingEdge {
+            edge_id: EdgeId::new(),
+            before,
+            after,
+            scopes: OrderingOverlapScopeSet(ReservationScopeSet::try_from(vec![
                 ReservationScope {
                     path: RETAINED_SCOPE_PATH.parse::<ReservationScopePath>()?,
                     kind: ScopeKind::File,
                 },
             ])?),
-            reason:               OrderingReason("predecessor lands first".to_owned()),
+            reason: OrderingReason("predecessor lands first".to_owned()),
             declaration_event_id: EventId::new(),
-            declaration:          EdgeDeclaration::DeferredResolution,
-        };
-        let snapshot = RepositorySnapshot::new(
-            trunk.clone(),
-            std::collections::BTreeMap::from([
-                (trunk.clone(), TargetObservation::Resolved(head.clone())),
-                (
-                    integration.clone(),
-                    TargetObservation::Resolved(head.clone()),
-                ),
-            ]),
-            std::collections::HashMap::from([(predecessor, integration), (successor, trunk)]),
-            vec![
-                RepositoryReservationSnapshot {
-                    reservation_id:    predecessor,
-                    worktree_liveness: WorktreeLiveness::Live,
-                    worktree_head:     WorktreeHead::Resolved(head.clone()),
-                    evidence:          RepositoryReservationEvidence::Outstanding {
-                        protected_tip:      head.clone().into(),
-                        integration_status: IntegrationEvidenceStatus::NotIntegrated,
-                    },
-                },
-                RepositoryReservationSnapshot {
-                    reservation_id:    successor,
-                    worktree_liveness: WorktreeLiveness::Live,
-                    worktree_head:     WorktreeHead::Resolved(head.clone()),
-                    evidence:          RepositoryReservationEvidence::Active,
-                },
-            ],
-            vec![(
-                predecessor,
-                PredecessorSuccessorIncorporation::Classified(std::collections::HashMap::from([(
-                    head,
-                    SuccessorIncorporationEvidence::ObjectUnknown,
-                )])),
-            )],
-            CrossTargetPredecessorEvidence::new(std::collections::HashMap::from([(
-                predecessor,
-                CrossTargetPredecessorReachability::NotOnTrunk,
-            )])),
-        );
+            declaration: EdgeDeclaration::DeferredResolution,
+        })
+    }
+
+    const fn not_on_ordering_target(evidence: UnintegratedPredecessorEvidence) -> EdgeReadiness {
+        EdgeReadiness::Holding {
+            hold: EdgeHold::PredecessorNotOnOrderingTarget { evidence },
+        }
+    }
+
+    #[test]
+    fn cross_target_hold_names_the_check_that_failed() -> Result<(), Box<dyn Error>> {
+        let order = CrossTargetOrder::new()?;
+        for (trunk_observation, reachability, incorporation, expected) in [
+            (
+                TargetObservation::Resolved(order.head.clone()),
+                CrossTargetPredecessorReachability::NotReached,
+                order.classified(SuccessorIncorporationEvidence::SuccessorUnknown),
+                UnintegratedPredecessorEvidence::SuccessorUnknown,
+            ),
+            (
+                TargetObservation::Resolved(order.head.clone()),
+                CrossTargetPredecessorReachability::NotReached,
+                PredecessorSuccessorIncorporation::QueryFailed,
+                UnintegratedPredecessorEvidence::ComparisonFailed,
+            ),
+            (
+                TargetObservation::Resolved(order.head.clone()),
+                CrossTargetPredecessorReachability::NotReached,
+                PredecessorSuccessorIncorporation::PredecessorObjectUnknown,
+                UnintegratedPredecessorEvidence::PredecessorUnknown,
+            ),
+            (
+                TargetObservation::Resolved(order.head.clone()),
+                CrossTargetPredecessorReachability::ObjectUnknown,
+                PredecessorSuccessorIncorporation::QueryFailed,
+                UnintegratedPredecessorEvidence::PredecessorUnknown,
+            ),
+            (
+                TargetObservation::ObjectUnknown,
+                CrossTargetPredecessorReachability::ObjectUnknown,
+                order.classified(SuccessorIncorporationEvidence::NotIncorporated),
+                UnintegratedPredecessorEvidence::TargetUnknown,
+            ),
+            (
+                TargetObservation::Missing,
+                CrossTargetPredecessorReachability::ObjectUnknown,
+                PredecessorSuccessorIncorporation::QueryFailed,
+                UnintegratedPredecessorEvidence::TargetUnknown,
+            ),
+        ] {
+            let snapshot = order.snapshot(trunk_observation, reachability, incorporation)?;
+            assert_eq!(
+                order.edge.readiness(&snapshot)?,
+                not_on_ordering_target(expected)
+            );
+            assert_eq!(serde_json::to_value(expected)?, "object_unknown");
+        }
+        Ok(())
+    }
+
+    /// The repair is different for a removed holder and for one that Git still lists.
+    #[test]
+    fn a_successor_without_a_worktree_has_its_own_cause() -> Result<(), Box<dyn Error>> {
+        let order = CrossTargetOrder::new()?;
+        for (worktree_liveness, expected) in [
+            (
+                WorktreeLiveness::Orphaned,
+                UnintegratedPredecessorEvidence::SuccessorWorktreeMissing,
+            ),
+            (
+                WorktreeLiveness::Unknown,
+                UnintegratedPredecessorEvidence::SuccessorWorktreeUnverified,
+            ),
+            (
+                WorktreeLiveness::Unavailable,
+                UnintegratedPredecessorEvidence::SuccessorUnknown,
+            ),
+        ] {
+            let snapshot = order.snapshot_with_successor_worktree(
+                worktree_liveness,
+                WorktreeHead::Unavailable,
+                TargetObservation::Resolved(order.head.clone()),
+                CrossTargetPredecessorReachability::NotReached,
+                order.classified(SuccessorIncorporationEvidence::NotIncorporated),
+            )?;
+            assert_eq!(
+                order.edge.readiness(&snapshot)?,
+                not_on_ordering_target(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_trunk_is_the_named_ordering_target() -> Result<(), Box<dyn Error>> {
+        let order = CrossTargetOrder::new()?;
+        let snapshot = order.snapshot(
+            TargetObservation::ObjectUnknown,
+            CrossTargetPredecessorReachability::ObjectUnknown,
+            order.classified(SuccessorIncorporationEvidence::NotIncorporated),
+        )?;
         assert_eq!(
-            ordering_edge.readiness(&snapshot)?,
-            EdgeReadiness::Holding {
-                hold: EdgeHold::PredecessorNotOnOrderingTarget {
-                    evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
-                },
-            }
+            order.edge.ordering_target(&snapshot),
+            EdgeOrderingTarget::Unreadable(IntegrationTarget::from_branch_argument("main")?)
         );
+        Ok(())
+    }
+
+    /// A `HEAD` that holds the predecessor cannot fulfill the order for a tip that does not.
+    #[test]
+    fn a_landing_without_the_predecessor_holds_its_successor() -> Result<(), Box<dyn Error>> {
+        let order = CrossTargetOrder::new()?;
+        let on_proposed_tip = || CrossTargetPredecessorReachability::Reached(order.head.clone());
+        let not_integrated = not_on_ordering_target(UnintegratedPredecessorEvidence::NotIntegrated);
+        let landing = |successor, reachability| ProposedLanding {
+            successors:   HashMap::from([(successor, SuccessorLanding::Proved)]),
+            predecessors: order.predecessor_evidence(reachability),
+        };
+        let unknown_landing = |reachability| ProposedLanding {
+            successors:   HashMap::from([(order.edge.after, SuccessorLanding::Unknown)]),
+            predecessors: order.predecessor_evidence(reachability),
+        };
+        let snapshot = |proposed_landing| -> Result<RepositorySnapshot, Box<dyn Error>> {
+            Ok(order
+                .snapshot(
+                    TargetObservation::Resolved(order.head.clone()),
+                    CrossTargetPredecessorReachability::NotReached,
+                    order.classified(SuccessorIncorporationEvidence::ProtectedTipAncestor),
+                )?
+                .with_proposed_landing(proposed_landing))
+        };
+        for (proposed_landing, expected) in [
+            (ProposedLanding::default(), EdgeReadiness::Fulfilled),
+            (
+                landing(
+                    order.edge.after,
+                    CrossTargetPredecessorReachability::NotReached,
+                ),
+                not_integrated,
+            ),
+            (
+                landing(
+                    order.edge.after,
+                    CrossTargetPredecessorReachability::ObjectUnknown,
+                ),
+                not_on_ordering_target(UnintegratedPredecessorEvidence::PredecessorUnknown),
+            ),
+            (
+                landing(order.edge.after, on_proposed_tip()),
+                EdgeReadiness::Fulfilled,
+            ),
+            (
+                unknown_landing(CrossTargetPredecessorReachability::ObjectUnknown),
+                not_on_ordering_target(UnintegratedPredecessorEvidence::ComparisonFailed),
+            ),
+            (
+                unknown_landing(CrossTargetPredecessorReachability::NotReached),
+                EdgeReadiness::Fulfilled,
+            ),
+            (unknown_landing(on_proposed_tip()), EdgeReadiness::Fulfilled),
+            (
+                landing(
+                    ReservationId::new(),
+                    CrossTargetPredecessorReachability::NotReached,
+                ),
+                EdgeReadiness::Fulfilled,
+            ),
+        ] {
+            assert_eq!(
+                order.edge.readiness(&snapshot(proposed_landing)?)?,
+                expected
+            );
+        }
+        let without_evidence = snapshot(ProposedLanding {
+            successors:   HashMap::from([(order.edge.after, SuccessorLanding::Proved)]),
+            predecessors: CrossTargetPredecessorEvidence::default(),
+        })?;
+        assert!(matches!(
+            order.edge.readiness(&without_evidence),
+            Err(MissingReadinessFact::CrossTargetPredecessor(predecessor))
+                if predecessor == order.edge.before
+        ));
         Ok(())
     }
 }

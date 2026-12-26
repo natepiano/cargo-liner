@@ -30,6 +30,8 @@ pub(crate) enum CheckpointEvidenceStep {
     MergeConflicts,
     MergeHistory,
     MergeReplay,
+    MergeWithoutFiles,
+    MissingTargetBranch,
     PathEncoding,
     PathScope,
     PhaseLine,
@@ -52,7 +54,9 @@ impl CheckpointEvidenceStep {
     const fn action(self) -> &'static str {
         match self {
             Self::Ancestry => "verify the ancestry of",
-            Self::ClaimBoundary | Self::LaterClaimBoundary => "select a claim boundary from",
+            Self::ClaimBoundary | Self::LaterClaimBoundary | Self::MergeWithoutFiles => {
+                "select a claim boundary from"
+            },
             Self::CommitPaths => "read the changed paths in",
             Self::GitVersion => "read the Git version in",
             Self::HolderHead | Self::UnknownHolderPaths => "read the holder HEAD at",
@@ -66,7 +70,9 @@ impl CheckpointEvidenceStep {
             Self::PathEncoding | Self::PathScope => "read the reservation scope for path",
             Self::PhaseLine => "find the start of your own commits in",
             Self::RecoveryCommand => "render the recovery command for path",
-            Self::TargetBranch => "verify the checkpoint against target branch",
+            Self::MissingTargetBranch | Self::TargetBranch => {
+                "verify the checkpoint against target branch"
+            },
             Self::TreeChanges => "read the tree changes between",
             Self::UnlandedCommit => "read a shared unlanded commit in",
             Self::WorktreeRegistry => "read the worktree registry in",

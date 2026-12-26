@@ -25,11 +25,13 @@ use crate::FixtureCommand as Command;
 use crate::repository_template;
 
 /// The files and directories under one root, with each file's permissions.
+#[derive(Debug, Eq, PartialEq)]
 pub struct DirectorySnapshot {
     entries: Vec<SnapshotEntry>,
 }
 
 /// One path relative to a `DirectorySnapshot` root; a directory precedes its entries.
+#[derive(Debug, Eq, PartialEq)]
 enum SnapshotEntry {
     Directory(PathBuf),
     File {

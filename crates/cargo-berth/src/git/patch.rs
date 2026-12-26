@@ -26,6 +26,7 @@ use super::constants::GIT_EQUIVALENT_COMMIT_MARK;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ANCESTOR_INFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
+use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
 use super::constants::GIT_LEFT_RIGHT_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
@@ -930,6 +931,7 @@ pub(super) fn scoped_name_diff(
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         left.to_string(),
         right.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -1338,6 +1340,7 @@ fn protected_scoped_changes(
         GIT_DIFF_COMMAND.to_owned(),
         GIT_NAME_STATUS_ARG.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
         phase_start_head.to_string(),
         protected_tip.to_string(),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
@@ -2812,6 +2815,27 @@ mod tests {
                 &fixture::file_scopes(&[PRIMARY_PATH])?,
                 &protected_tip,
                 &target
+            )?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    /// The Git configuration hides the submodule change, and the target does not have it.
+    #[test]
+    fn a_hidden_submodule_change_is_not_equivalent() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let submodule = format!("160000,{},module", fixture.phase_start_head);
+        fixture.git(&["update-index", "--add", "--cacheinfo", &submodule])?;
+        fixture.git(&["commit", "--quiet", "-m", "submodule"])?;
+        fixture.git(&["config", "diff.ignoreSubmodules", "all"])?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&["module"])?,
+                &protected_tip,
+                &fixture.phase_start_head
             )?,
             ScopedPatchComparison::Different
         );

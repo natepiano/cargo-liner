@@ -1,12 +1,19 @@
 //! The notices of a second release that keeps its protected tip.
 
+use std::path::Path;
+
+use crate::constants::KEEP_HEAD_STEP;
 use crate::coordination_identity;
+use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointRefusal;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::kept_work;
 use crate::output;
+use crate::reconcile::WaitingRewrite;
 use crate::reservation::ProtectedReservationTip;
+use crate::reservation::phase_boundary::ProtectedTipState;
 use crate::reservation::phase_boundary::UnprotectedLaterFiles;
 
 /// Name each file whose later changes have no protection, and the command that protects them.
@@ -14,15 +21,24 @@ pub(super) fn unprotected_file_notices(
     unprotected_files: &UnprotectedLaterFiles,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
+    tip_state: ProtectedTipState,
 ) -> Vec<String> {
     let UnprotectedLaterFiles {
         active_siblings,
         other_worktrees,
         unheld,
     } = unprotected_files;
+    let cause = match tip_state {
+        ProtectedTipState::Movable => format!(
+            "cargo-berth cannot prove that each commit after {protected_tip} is work of this reservation."
+        ),
+        ProtectedTipState::Landed => format!(
+            "The integration target already has the work of protected tip {protected_tip}, so this tip does not move to later commits."
+        ),
+    };
     let unprotected = |files: &[ReservationScopePath]| {
         format!(
-            "Reservation {reservation_id} does not protect the later changes of these files: {}. cargo-berth cannot prove that each commit after {protected_tip} is work of this reservation.",
+            "Reservation {reservation_id} does not protect the later changes of these files: {}. {cause}",
             output::joined_paths(files)
         )
     };
@@ -61,7 +77,7 @@ pub(super) fn separate_head_notice(
     protected_tip: &ProtectedReservationTip,
 ) -> String {
     format!(
-        "HEAD {head} does not contain protected tip {protected_tip}, so reservation {reservation_id} does not protect the commits of HEAD. If they are work of this reservation, put them directly on {protected_tip}. Then run `cargo-berth release {reservation_id}`."
+        "HEAD {head} does not contain protected tip {protected_tip}, so reservation {reservation_id} does not protect the commits of HEAD. If they are work of this reservation, do these steps. {KEEP_HEAD_STEP} Then put them directly on {protected_tip}. Run `cargo-berth release {reservation_id}`."
     )
 }
 
@@ -73,24 +89,75 @@ pub(super) fn refusal_notice(
 ) -> String {
     format!(
         "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {} Then run `cargo-berth release {reservation_id}`.",
-        refusal_cause(refusal, protected_tip)
+        refusal_cause(refusal, reservation_id, protected_tip)
     )
 }
 
-/// Name the cause that keeps the protected tip on the commits before a rewrite.
+/// Name the cause that keeps the protected tip on the commits before a rewrite, and the command
+/// that ends the wait. A rewrite that cannot move also has the ref that keeps its new commits.
 pub(super) fn waiting_rewrite_notice(
+    repository_root: &Path,
+    waiting: &WaitingRewrite,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+) -> String {
+    let next_step = match waiting {
+        WaitingRewrite::NextPass => {
+            format!(
+                "To move it, run `cargo-berth release {reservation_id}` again. If the next release gives this message with the same protected tip {protected_tip}, Git cannot compare the commits. {}",
+                keep_work_step(reservation_id)
+            )
+        },
+        WaitingRewrite::Refused { refusal, new_tip } => {
+            let next_step = match refusal {
+                CheckpointRefusal::UnavailableEvidence(evidence)
+                    if matches!(
+                        evidence.step,
+                        Some(
+                            CheckpointEvidenceStep::PathEncoding
+                                | CheckpointEvidenceStep::PathScope
+                        )
+                    ) =>
+                {
+                    format!(
+                        "{evidence}. {KEEP_HEAD_STEP} Then put your commits directly on {protected_tip} with a different name for the file. Then run `cargo-berth release {reservation_id}`. {}",
+                        keep_work_step(reservation_id)
+                    )
+                },
+                _ => refusal_cause(refusal, reservation_id, protected_tip),
+            };
+            match kept_work::commit_location(repository_root, reservation_id, new_tip) {
+                Some(location) => format!("{next_step} {location}."),
+                None => next_step,
+            }
+        },
+    };
+    format!(
+        "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {next_step}"
+    )
+}
+
+/// The command that ends a reservation whose checkpoint cannot move.
+fn keep_work_step(reservation_id: ReservationId) -> String {
+    format!(
+        "To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`."
+    )
+}
+
+fn refusal_cause(
     refusal: &CheckpointRefusal,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
 ) -> String {
-    format!(
-        "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {}",
-        refusal_cause(refusal, protected_tip)
-    )
-}
-
-fn refusal_cause(refusal: &CheckpointRefusal, protected_tip: &ProtectedReservationTip) -> String {
     match refusal {
+        CheckpointRefusal::UnavailableEvidence(evidence)
+            if matches!(
+                evidence.step,
+                Some(CheckpointEvidenceStep::MissingTargetBranch)
+            ) =>
+        {
+            format!("{evidence}. {}", super::missing_target_step(reservation_id))
+        },
         CheckpointRefusal::UnavailableEvidence(evidence) => {
             format!("{evidence}. Correct the cause.")
         },
@@ -98,7 +165,7 @@ fn refusal_cause(refusal: &CheckpointRefusal, protected_tip: &ProtectedReservati
             format!("Git {version} cannot replay merges. Install Git with merge replay support.")
         },
         CheckpointRefusal::Ownership { .. } => format!(
-            "The commits after {protected_tip} can have work of another reservation. Put your own commits directly on {protected_tip}."
+            "The commits after {protected_tip} can have work of another reservation. {KEEP_HEAD_STEP} Then put your own commits directly on {protected_tip}."
         ),
     }
 }
@@ -126,11 +193,13 @@ mod tests {
 
     use super::refusal_notice;
     use super::unprotected_file_notices;
+    use crate::constants::KEEP_HEAD_STEP;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::ids::ReservationId;
     use crate::reservation::ProtectedReservationTip;
     use crate::reservation::phase_boundary::HeldLaterFiles;
+    use crate::reservation::phase_boundary::ProtectedTipState;
     use crate::reservation::phase_boundary::UnprotectedLaterFiles;
 
     const RESERVATION: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
@@ -142,7 +211,12 @@ mod tests {
         let reservation: ReservationId = RESERVATION.parse()?;
         let tip: ProtectedReservationTip = PROTECTED_TIP.parse()?;
         assert_eq!(
-            unprotected_file_notices(&UnprotectedLaterFiles::default(), reservation, &tip),
+            unprotected_file_notices(
+                &UnprotectedLaterFiles::default(),
+                reservation,
+                &tip,
+                ProtectedTipState::Movable
+            ),
             Vec::<String>::new()
         );
         let held = |file: &str| -> Result<_, Box<dyn Error>> {
@@ -162,7 +236,7 @@ mod tests {
             )
         };
         assert_eq!(
-            unprotected_file_notices(&files, reservation, &tip),
+            unprotected_file_notices(&files, reservation, &tip, ProtectedTipState::Movable),
             [
                 format!(
                     "{} Reservation {OTHER_RESERVATION} holds these files. To protect the changes, run `cargo-berth release {OTHER_RESERVATION}`.",
@@ -178,6 +252,16 @@ mod tests {
                 ),
             ]
         );
+        let later = UnprotectedLaterFiles {
+            unheld: vec!["later.rs".parse()?],
+            ..UnprotectedLaterFiles::default()
+        };
+        assert_eq!(
+            unprotected_file_notices(&later, reservation, &tip, ProtectedTipState::Landed),
+            [format!(
+                "Reservation {RESERVATION} does not protect the later changes of these files: later.rs. The integration target already has the work of protected tip {PROTECTED_TIP}, so this tip does not move to later commits. No other open reservation protects all these changes. To protect them, run `cargo-berth claim --head {PROTECTED_TIP} --path later.rs`."
+            )]
+        );
         Ok(())
     }
 
@@ -186,7 +270,7 @@ mod tests {
         let reservation: ReservationId = RESERVATION.parse()?;
         let tip: ProtectedReservationTip = PROTECTED_TIP.parse()?;
         let foreign_work = format!(
-            "The commits after {PROTECTED_TIP} can have work of another reservation. Put your own commits directly on {PROTECTED_TIP}."
+            "The commits after {PROTECTED_TIP} can have work of another reservation. {KEEP_HEAD_STEP} Then put your own commits directly on {PROTECTED_TIP}."
         );
         for (refusal, cause) in [
             (
@@ -209,6 +293,13 @@ mod tests {
                     blocking_claims: Vec::new(),
                 },
                 foreign_work.as_str(),
+            ),
+            (
+                CheckpointEvidenceStep::MissingTargetBranch.refusal(
+                    "refs/heads/integration",
+                    "the branch is missing and the checkpoint ends at tip before HEAD",
+                ),
+                "Cannot verify the checkpoint against target branch refs/heads/integration: the branch is missing and the checkpoint ends at tip before HEAD. Restore the branch, or set a different target with `cargo-berth retarget 01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f --target <branch>`.",
             ),
         ] {
             assert_eq!(
