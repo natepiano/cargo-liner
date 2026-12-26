@@ -10,9 +10,9 @@ use rusqlite::Connection;
 
 use super::busy::BusyFiles;
 use super::held;
-use super::ranking;
 use super::ranking::RankAdmission;
 use super::ranking::RankInputs;
+use super::ranking::RankNotes;
 use super::ranking::RankedWork;
 use super::request::QueueError;
 use super::state::QueueState;
@@ -50,8 +50,11 @@ pub(crate) struct Selection<'a> {
 
 pub(crate) struct SelectionWork {
     pub(crate) queue:           CandidateQueue,
-    pub(crate) ranked:          RankedWork,
-    pub(crate) rank_notes:      BTreeMap<String, (Family, Family)>,
+    /// The ranks that admit work.
+    pub(crate) ranked:          Rc<RankedWork>,
+    /// The ranks that `rank_notes` comes from.
+    pub(crate) note_ranks:      Rc<RankedWork>,
+    pub(crate) rank_notes:      RankNotes,
     pub(crate) blocked_crates:  Vec<String>,
     pub(crate) repeated:        Vec<Cell>,
     pub(crate) structure_files: HashSet<String>,
@@ -135,7 +138,7 @@ impl Selection<'_> {
             cells,
             pins,
         } = inputs;
-        let ranked = RankedWork::read(
+        let ranked = Rc::new(RankedWork::read(
             connection,
             source,
             cells,
@@ -147,7 +150,7 @@ impl Selection<'_> {
                 pins,
                 filing,
             },
-        )?;
+        )?);
         let held = held::unchanged(
             source,
             self.synced,
@@ -194,27 +197,9 @@ impl Selection<'_> {
                 absent: &absent,
             },
         )?;
-        let rank_notes = rank_notes(self.state, &ranked, cells);
+        let rank_notes = rank_notes(self.state, &ranked, cells, &held);
         let blocked_crates = blocked_crates(self.state, cells, &held);
-        let structure_files = cells
-            .iter()
-            .filter(|cell| {
-                cell.tier == Tier::D
-                    && cell.state != CellState::Current
-                    && !held.contains(&(cell.rule.as_str(), cell.path.as_str()))
-            })
-            .map(|cell| {
-                if cell.path == cell.member {
-                    if cell.member == "." {
-                        "Cargo.toml".to_owned()
-                    } else {
-                        format!("{}/Cargo.toml", cell.member)
-                    }
-                } else {
-                    cell.path.clone()
-                }
-            })
-            .collect();
+        let structure_files = structure_files(cells, &held);
         let repeated = cells
             .iter()
             .filter(|cell| repeated.contains(&(cell.rule.as_str(), cell.path.as_str())))
@@ -222,6 +207,7 @@ impl Selection<'_> {
             .collect();
         Ok(SelectionWork {
             queue,
+            note_ranks: Rc::clone(&ranked),
             ranked,
             rank_notes,
             blocked_crates,
@@ -231,22 +217,47 @@ impl Selection<'_> {
     }
 }
 
+fn structure_files(cells: &[Cell], held: &CellKeys<'_>) -> HashSet<String> {
+    cells
+        .iter()
+        .filter(|cell| {
+            cell.tier == Tier::D
+                && cell.state != CellState::Current
+                && !held.contains(&(cell.rule.as_str(), cell.path.as_str()))
+        })
+        .map(|cell| {
+            if cell.path == cell.member {
+                if cell.member == "." {
+                    "Cargo.toml".to_owned()
+                } else {
+                    format!("{}/Cargo.toml", cell.member)
+                }
+            } else {
+                cell.path.clone()
+            }
+        })
+        .collect()
+}
+
 fn rank_notes(
     state: &QueueState,
     ranked: &RankedWork,
     cells: &[Cell],
-) -> BTreeMap<String, (Family, Family)> {
-    let families = &state.families;
-    families.iter().min_by_key(|&&family| ranking::family_rank(family))
-            .map_or_else(BTreeMap::new, |&family| {
-                cells.iter().filter(|cell| cell.state.is_pending()
-                    && state.in_pilot_scope(&cell.member)
-                    && matches!(cell.family, RuleFamily::Known(family) if families.contains(&family)))
-                    .filter_map(|cell| match ranked.admits(family, &cell.path) {
-                        RankAdmission::Ready => None,
-                        RankAdmission::WaitFor(higher) => Some((cell.path.clone(), (family, higher))),
-                    }).collect()
-            })
+    held: &CellKeys<'_>,
+) -> RankNotes {
+    let mut notes = RankNotes::new();
+    for cell in cells {
+        if cell.state.is_pending()
+            && state.in_pilot_scope(&cell.member)
+            && !held.contains(&(cell.rule.as_str(), cell.path.as_str()))
+            && let RuleFamily::Known(family) = cell.family
+            && state.families.contains(&family)
+            && let RankAdmission::WaitFor(higher) = ranked.admits(family, &cell.path)
+        {
+            let _ = notes.insert((cell.path.clone(), family), higher);
+        }
+    }
+    notes
 }
 
 #[derive(PartialEq, Eq)]
@@ -262,7 +273,7 @@ fn blocked_crates(state: &QueueState, cells: &[Cell], held: &CellKeys<'_>) -> Ve
             && !held.contains(&(cell.rule.as_str(), cell.path.as_str()))
     });
     let families = &state.families;
-    let mut own = BTreeMap::<(&str, u8), StructureAdmission>::new();
+    let mut own = BTreeMap::<(&str, Family), StructureAdmission>::new();
     let mut structure = BTreeMap::<&str, HashSet<&str>>::new();
     for cell in eligible.clone().filter(|cell| cell.tier == Tier::D) {
         let _ = structure
@@ -278,7 +289,7 @@ fn blocked_crates(state: &QueueState, cells: &[Cell], held: &CellKeys<'_>) -> Ve
                 cell.path == cell.member || paths.contains(cell.path.as_str())
             });
             let all_blocked = own
-                .entry((&cell.member, ranking::family_rank(family)))
+                .entry((&cell.member, family))
                 .or_insert(StructureAdmission::AllBlocked);
             if !blocked {
                 *all_blocked = StructureAdmission::HasAvailableCell;

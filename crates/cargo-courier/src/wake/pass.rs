@@ -81,6 +81,8 @@ use crate::message::Timestamp;
 use crate::routing;
 use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
+use crate::send::failure_alert::ConditionChange;
+use crate::send::failure_alert::FailureAlerts;
 use crate::transport;
 use crate::transport::RouteError;
 use crate::transport::Transport;
@@ -214,6 +216,8 @@ pub(super) struct Pass<'a> {
     pub(super) read_recipient: &'a ReadRecipient<'a>,
     pub(super) find_owner:     &'a FindOwner<'a>,
     pub(super) find_sender:    &'a FindSender<'a>,
+    /// The alerts about deliveries that stop before their write.
+    pub(super) failure_alerts: &'a FailureAlerts<'a>,
     pub(super) slots:          &'a Slots,
     pub(super) timers:         &'a Timers,
     /// The timer that started this pass.
@@ -429,6 +433,7 @@ impl Pass<'_> {
             );
         }
         evidence.add(&delivered);
+        self.tell_owner(transport, &delivered);
         progress(delivered)
     }
 
@@ -452,10 +457,19 @@ impl Pass<'_> {
             },
         };
         let slot_use = Cell::default();
-        progress(delivery::check(
-            &self.context(transport, &slot_use),
-            delivery,
-        ))
+        let checked = delivery::check(&self.context(transport, &slot_use), delivery);
+        self.tell_owner(transport, &checked);
+        progress(checked)
+    }
+
+    /// Opens and ends the alerts to the owner after a delivery or its check. An error here is no
+    /// failure of the pass, and the next delivery tries again.
+    fn tell_owner(&self, transport: &dyn Transport, delivered: &Result<Delivered, DeliveryError>) {
+        self.failure_alerts.tell_owner(
+            WAKE_COMMAND,
+            transport.take_session_records(),
+            ConditionChange::after_stored(self.mailbox.id(), delivered),
+        );
     }
 
     fn context<'c>(
@@ -517,7 +531,13 @@ impl Pass<'_> {
         let budget = &mut attempt_budget(self.settings);
         let limit = self.entry_limit();
         let wake = arming::stored_wake(self.mailbox, budget)?;
-        match cleanup::clean(self.mailbox, self.terms(recipient), limit, budget)? {
+        let step = cleanup::clean(self.mailbox, self.terms(recipient), limit, budget)?;
+        // The marks of the failure alerts are not of this mailbox, so an error stops no pass.
+        let budget = &mut attempt_budget(self.settings);
+        if let Err(error) = self.failure_alerts.expire_marks(limit, budget) {
+            cli::print_command_error(WAKE_COMMAND, error);
+        }
+        match step {
             CleanupStep::Done | CleanupStep::More => Ok(Progress::Moved),
             CleanupStep::Emptied => {
                 let unused = wake.filter(|wake| self.used_unit != Some(wake.unit.as_str()));
@@ -682,6 +702,7 @@ fn wake(
         },
         find_owner: &notifier::alert_holder,
         find_sender: &notices::original_sender,
+        failure_alerts: &FailureAlerts::of_this_machine(settings, now)?,
         slots: &Slots::open()?,
         timers: &timers,
         used_unit: version.unit(id, settings).as_deref(),

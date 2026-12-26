@@ -7,7 +7,11 @@ use std::time::Duration;
 
 use anyhow::Error;
 
+use super::constants::SEND_COMMAND;
 use super::direct;
+use super::direct::DirectError;
+use super::failure_alert::ConditionChange;
+use super::failure_alert::FailureAlerts;
 use super::options::IdSource;
 use super::options::Timeout;
 use super::report;
@@ -45,6 +49,7 @@ use crate::routing::EndsError;
 use crate::routing::MessageEnds;
 use crate::routing::Recipient;
 use crate::transport;
+use crate::transport::SessionRecords;
 use crate::wake::slots::SlotError;
 use crate::zone::Zone;
 
@@ -81,9 +86,69 @@ impl MessageRoute {
     }
 }
 
+/// The result of one message, and what its delivery means for the alerts to the owner.
+pub(super) struct Decision {
+    pub(super) report: Report,
+    alert_facts:       AlertFacts,
+}
+
+impl Decision {
+    /// Opens and ends the alerts to the owner. An error here changes no result, so only stderr has
+    /// it.
+    pub(super) fn tell_owner(self, now: Timestamp, settings: &Settings) {
+        let AlertFacts {
+            session_records,
+            condition_change,
+        } = self.alert_facts;
+        if session_records == SessionRecords::NotSearched
+            && condition_change == ConditionChange::None
+        {
+            return;
+        }
+        match FailureAlerts::of_this_machine(settings, now) {
+            Ok(failure_alerts) => {
+                failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
+            },
+            Err(error) => report::print_cause(error),
+        }
+    }
+}
+
+/// What a delivery shows about the conditions that the owner gets alerts for.
+struct AlertFacts {
+    session_records:  SessionRecords,
+    condition_change: ConditionChange,
+}
+
+impl AlertFacts {
+    /// The facts of a message that no route of this machine took.
+    const fn without_delivery() -> Self {
+        Self {
+            session_records:  SessionRecords::NotSearched,
+            condition_change: ConditionChange::None,
+        }
+    }
+}
+
+/// What one route did with the message. After an error, this command stored nothing and delivered
+/// nothing.
+struct Attempt {
+    result:      Result<Report, Error>,
+    alert_facts: AlertFacts,
+}
+
+impl From<Result<Report, Error>> for Attempt {
+    fn from(result: Result<Report, Error>) -> Self {
+        Self {
+            result,
+            alert_facts: AlertFacts::without_delivery(),
+        }
+    }
+}
+
 /// Delivers or stores the message at the time `now`, one time at most. The message has the time of
 /// its ID, so a repeat with the same ID is the same message.
-pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Report {
+pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decision {
     let id_source = draft.id_source;
     let id = match id_source {
         IdSource::New => MessageId::new(),
@@ -109,7 +174,12 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
     let ends = routing::resolve_ends(&from, &address, &scope, settings, &mut budget);
     let MessageEnds { sender, recipient } = match ends {
         Ok(ends) => ends,
-        Err(error) => return lookup_report(error, id_source, id),
+        Err(error) => {
+            return Decision {
+                report:      lookup_report(error, id_source, id),
+                alert_facts: AlertFacts::without_delivery(),
+            };
+        },
     };
     let priority = message::priority(draft.urgent, &draft.body, recipient.role);
     let time_limit = match priority {
@@ -142,18 +212,11 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
         hold: recipient.hold,
         protection: draft.protection,
     };
-    let report = match route {
-        MessageRoute::Direct => transport::for_family(recipient.family, settings)
-            .map_err(Error::from)
-            .and_then(|transport| {
-                direct::direct(
-                    &request.message,
-                    &recipient,
-                    transport.as_ref(),
-                    budget,
-                    settings,
-                )
-            }),
+    let Attempt {
+        result,
+        alert_facts,
+    } = match route {
+        MessageRoute::Direct => send_direct(&request.message, &recipient, budget, settings),
         MessageRoute::MailboxHere => {
             store_here(&request, recipient.family, now, settings, &mut budget)
         },
@@ -163,11 +226,38 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Repor
             time_limit,
             settings,
             &mut budget,
-        ),
+        )
+        .into(),
     };
-    report
-        .unwrap_or_else(|error| failed_report(error, id_source))
-        .with_id(id)
+    Decision {
+        report: result
+            .unwrap_or_else(|error| failed_report(error, id_source))
+            .with_id(id),
+        alert_facts,
+    }
+}
+
+/// Delivers the message direct.
+fn send_direct(
+    message: &StoredMessage,
+    recipient: &Recipient,
+    budget: Budget,
+    settings: &Settings,
+) -> Attempt {
+    let (result, session_records) = match transport::for_family(recipient.family, settings) {
+        Ok(transport) => (
+            direct::direct(message, recipient, transport.as_ref(), budget, settings),
+            transport.take_session_records(),
+        ),
+        Err(error) => (Err(DirectError::from(error)), SessionRecords::NotSearched),
+    };
+    Attempt {
+        alert_facts: AlertFacts {
+            condition_change: ConditionChange::after_direct(message, &result),
+            session_records,
+        },
+        result:      result.map_err(|error| direct::with_free_time(error, &settings.zone)),
+    }
 }
 
 /// Stores the message in a mailbox of this machine. Urgent mail then goes at once. After an error,
@@ -178,16 +268,17 @@ fn store_here(
     now: Timestamp,
     settings: &Settings,
     budget: &mut Budget,
-) -> Result<Report, Error> {
+) -> Attempt {
     let answer =
         mailbox::admit(request, now, settings, budget).map_or_else(Answer::from, Answer::from);
     let is_urgent = request.message.priority == Priority::Urgent;
     if !(is_urgent && matches!(answer, Answer::Kept { .. })) {
-        return first_report(answer, &settings.zone);
+        return first_report(answer, &settings.zone).into();
     }
     // The typed address can be a name, and that name can have another owner now.
-    let address = Address::from(&request.message.mailbox());
-    Ok(match transport::for_family(family, settings) {
+    let owner = request.message.mailbox();
+    let address = Address::from(&owner);
+    match transport::for_family(family, settings) {
         Ok(transport) => {
             let delivered = mailbox::deliver_now(
                 &request.message,
@@ -199,10 +290,16 @@ fn store_here(
                 settings,
                 budget,
             );
-            delivered_report(delivered, &settings.zone)
+            Attempt {
+                alert_facts: AlertFacts {
+                    condition_change: ConditionChange::after_stored(&owner, &delivered),
+                    session_records:  transport.take_session_records(),
+                },
+                result:      Ok(delivered_report(delivered, &settings.zone)),
+            }
         },
-        Err(error) => tried_again(error),
-    })
+        Err(error) => Attempt::from(Ok(tried_again(error))),
+    }
 }
 
 /// Asks the machine of the recipient to store the message. A lost reply permits one more request,

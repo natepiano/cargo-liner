@@ -491,6 +491,7 @@ fn environment_keys() -> ResultOf<()> {
         ("CARGO_PROFILE_DEV_DEBUG", "1", ALL),
         ("NEXTEST_CARGO_PROFILE", "release", ALL),
         ("CARGO_MAKEFLAGS", "-j", NONE),
+        (crate::constants::SETTINGS, "settings.toml", NONE),
         (
             "NEXTEST_RETRIES",
             "1",

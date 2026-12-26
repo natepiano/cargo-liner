@@ -50,7 +50,7 @@ use crate::zone::Zone;
 
 /// The proof that nothing went to the recipient.
 #[derive(Debug, thiserror::Error)]
-enum DirectError {
+pub(super) enum DirectError {
     #[error(transparent)]
     Slot(#[from] SlotError),
     #[error(transparent)]
@@ -138,7 +138,10 @@ impl DirectDelivery<'_> {
         submission: &Submission,
         budget: &mut Budget,
     ) -> Result<UnprovenDelivery, DirectError> {
-        let route = self.transport.prove(destination, budget)?;
+        let route = self
+            .transport
+            .prove(destination, budget)
+            .map_err(|error| delivery::proof_refusal(error, budget))?;
 
         let stop = OnceCell::new();
         let before_write = |budget: &mut Budget| match self.compare(destination, budget) {
@@ -154,7 +157,10 @@ impl DirectDelivery<'_> {
         drop(slot);
         let progress = match result {
             SubmitResult::Rejected(reason) => {
-                return Err(stop.into_inner().unwrap_or_else(|| reason.into()));
+                return Err(stop.into_inner().unwrap_or_else(|| {
+                    delivery::read_limit_of_submission(reason, budget)
+                        .map_or_else(DirectError::from, DirectError::from)
+                }));
             },
             SubmitResult::Later(at) => return Err(DirectError::Later(at)),
             SubmitResult::Uncertain(reason) => Progress::Uncertain(reason),
@@ -259,28 +265,25 @@ pub(super) fn direct(
     transport: &dyn Transport,
     budget: Budget,
     settings: &Settings,
-) -> Result<Report, Error> {
-    let deliver = || -> Result<Report, DirectError> {
-        let slots = Slots::open()?;
-        // The typed address can be a name, and that name can have another owner now.
-        let address = Address::from(&recipient.mailbox);
-        DirectDelivery {
-            transport,
-            slots: &slots,
-            wake_next: &|| mailbox::wake_next(&slots, Priority::Urgent, settings),
-            read_destination: &|budget| {
-                Ok(routing::resolve_here(&address, settings, budget)?.destination())
-            },
-            settings,
-            interval: DIRECT_INTERVAL,
-        }
-        .run(message, recipient.destination(), budget)
-    };
-    deliver().map_err(|error| with_free_time(error, &settings.zone))
+) -> Result<Report, DirectError> {
+    let slots = Slots::open()?;
+    // The typed address can be a name, and that name can have another owner now.
+    let address = Address::from(&recipient.mailbox);
+    DirectDelivery {
+        transport,
+        slots: &slots,
+        wake_next: &|| mailbox::wake_next(&slots, Priority::Urgent, settings),
+        read_destination: &|budget| {
+            Ok(routing::resolve_here(&address, settings, budget)?.destination())
+        },
+        settings,
+        interval: DIRECT_INTERVAL,
+    }
+    .run(message, recipient.destination(), budget)
 }
 
 /// The error with the time from which the next message can go, when the limit stopped this one.
-fn with_free_time(error: DirectError, zone: &Zone) -> Error {
+pub(super) fn with_free_time(error: DirectError, zone: &Zone) -> Error {
     match error {
         DirectError::Later(at) => anyhow!(
             "{error}; the next message can go from {}",
@@ -315,6 +318,7 @@ mod tests {
     use super::DirectDelivery;
     use super::DirectError;
     use super::ReceiptCheck;
+    use super::RejectionReason;
     use super::RoutingError;
     use super::Slots;
     use super::StopReason;
@@ -620,6 +624,39 @@ mod tests {
         assert_eq!(error.to_string(), expected);
         assert_eq!(transport.count(), 0);
         assert_eq!(scene.wakes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_delivery_that_ends_at_the_read_limit_gives_its_numbers() {
+        let scene = Scene::new();
+        let unreadable = || ScriptedTransport {
+            proof: Proof::Unreadable,
+            proof_reads: 60,
+            ..ScriptedTransport::new()
+        };
+        let nothing_written = || {
+            let reason = RejectionReason::NothingWritten("a cause".to_owned());
+            ScriptedTransport::with(&[SubmitResult::Rejected(reason)], &[])
+        };
+        // With many bytes left, the read limit is not the cause. The lookup before the write uses
+        // one byte.
+        let ample = 1_000_000;
+        let at_limit = |read| {
+            format!("the attempt read {read} of the 100 bytes that it permits before the write")
+        };
+        for (transport, limit, expected) in [
+            (unreadable(), 100, at_limit(60)),
+            (
+                unreadable(),
+                ample,
+                "read the facts of the route".to_owned(),
+            ),
+            (nothing_written(), 100, at_limit(1)),
+            (nothing_written(), ample, "a cause".to_owned()),
+        ] {
+            let result = scene.deliver(&transport, || Ok(conversation("a")), budget(limit));
+            assert_eq!(result.unwrap_err().to_string(), expected);
+        }
     }
 
     #[test]

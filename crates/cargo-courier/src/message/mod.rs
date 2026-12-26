@@ -87,6 +87,16 @@ impl Sender {
         }
     }
 
+    /// Whether this program wrote the message as a notice.
+    pub(crate) const fn is_delivery_service(&self) -> bool {
+        matches!(
+            self.identity,
+            SenderIdentity::Unavailable {
+                reason: UnavailableReason::ServiceNotice,
+            }
+        )
+    }
+
     /// The agent family of the sender, or `None` when its conversation is not known.
     pub(crate) const fn family(&self) -> Option<Family> {
         match &self.identity {

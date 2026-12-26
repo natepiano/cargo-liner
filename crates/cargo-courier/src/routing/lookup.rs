@@ -54,7 +54,7 @@ enum RecipientMachine {
 /// The current conversation of a recipient.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
-enum CurrentConversation {
+pub(crate) enum CurrentConversation {
     Known(NativeId),
     /// The staff member has no conversation yet.
     None,
@@ -83,7 +83,7 @@ pub(crate) struct Recipient {
     pub(crate) role:         RecipientRole,
     pub(crate) hold:         Hold,
     pub(crate) quiet_period: QuietPeriod,
-    current:                 CurrentConversation,
+    pub(crate) current:      CurrentConversation,
 }
 
 impl Recipient {

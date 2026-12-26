@@ -13,12 +13,14 @@ pub(crate) use values::ProgramName;
 pub(crate) use values::TargetName;
 pub(crate) use values::TestName;
 pub(crate) use values::TreeWord;
+pub(crate) use values::WaitingRunNumber;
 
 #[derive(Debug)]
 pub(crate) enum ValueError {
     UnknownPackage(String),
     TestName,
     Item,
+    RunNumber(String),
     EmptyTree,
     Feature,
     EmptyName,
@@ -240,8 +242,10 @@ pub(crate) enum Test {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CallContext {
-    pub(crate) session: SessionFolderChoice,
-    pub(crate) item:    ListItemChoice,
+    pub(crate) session:  SessionFolderChoice,
+    pub(crate) item:     ListItemChoice,
+    /// The runs whose place this call takes in the queue.
+    pub(crate) replaces: Vec<WaitingRunNumber>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

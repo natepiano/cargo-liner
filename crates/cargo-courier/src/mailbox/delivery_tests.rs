@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fs;
+use std::io;
 use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
@@ -98,6 +99,7 @@ use crate::transport::ReceiptCheck;
 use crate::transport::RejectionReason;
 use crate::transport::RouteError;
 use crate::transport::RouteState;
+use crate::transport::SessionRecords;
 use crate::transport::StopReason;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
@@ -126,45 +128,52 @@ pub(crate) enum Proof {
     Refused,
     /// The route does not find the conversation.
     NotLive,
+    /// The files of the route are too large.
+    ReadLimit,
+    /// A file of the route cannot be read.
+    Unreadable,
 }
 
 /// A transport that follows a script. With an empty script, the write of a submission is complete
 /// and a check finds nothing.
 pub(crate) struct ScriptedTransport<'a> {
-    pub(crate) submits:       Mutex<VecDeque<SubmitResult>>,
-    pub(crate) checks:        Mutex<VecDeque<ReceiptCheck>>,
+    pub(crate) submits:         Mutex<VecDeque<SubmitResult>>,
+    pub(crate) checks:          Mutex<VecDeque<ReceiptCheck>>,
     /// Each text that a recipient can have.
-    pub(crate) submitted:     Mutex<Vec<Submission>>,
+    pub(crate) submitted:       Mutex<Vec<Submission>>,
     /// What a check does to the route, and what it reads after its first byte.
-    pub(crate) on_check:      &'a (dyn Fn(&mut ProvenRoute, &mut Budget) + Sync),
+    pub(crate) on_check:        &'a (dyn Fn(&mut ProvenRoute, &mut Budget) + Sync),
     /// What another program does after the proof of the route.
-    pub(crate) on_prove:      &'a (dyn Fn() + Sync),
+    pub(crate) on_prove:        &'a (dyn Fn() + Sync),
     /// What the submission reads, and what another program does, before the question to write.
-    pub(crate) on_submit:     &'a (dyn Fn(&mut Budget) + Sync),
+    pub(crate) on_submit:       &'a (dyn Fn(&mut Budget) + Sync),
     /// What another program does between the permission to write and the answer.
-    pub(crate) on_permission: &'a (dyn Fn() + Sync),
+    pub(crate) on_permission:   &'a (dyn Fn() + Sync),
     /// Runs when the text goes to the recipient.
-    pub(crate) on_write:      &'a (dyn Fn() + Sync),
-    pub(crate) asks:          Asks,
-    pub(crate) proof:         Proof,
+    pub(crate) on_write:        &'a (dyn Fn() + Sync),
+    pub(crate) asks:            Asks,
+    pub(crate) proof:           Proof,
     /// The bytes that the proof of the route reads.
-    pub(crate) proof_reads:   u64,
+    pub(crate) proof_reads:     u64,
+    /// The session records that each proof of the route finds.
+    pub(crate) session_records: SessionRecords,
 }
 
 impl ScriptedTransport<'_> {
     pub(crate) fn new() -> Self {
         Self {
-            submits:       Mutex::default(),
-            checks:        Mutex::default(),
-            submitted:     Mutex::default(),
-            on_check:      &|_, _| (),
-            on_prove:      &|| (),
-            on_submit:     &|_| (),
-            on_permission: &|| (),
-            on_write:      &|| (),
-            asks:          Asks::Once,
-            proof:         Proof::Given,
-            proof_reads:   0,
+            submits:         Mutex::default(),
+            checks:          Mutex::default(),
+            submitted:       Mutex::default(),
+            on_check:        &|_, _| (),
+            on_prove:        &|| (),
+            on_submit:       &|_| (),
+            on_permission:   &|| (),
+            on_write:        &|| (),
+            asks:            Asks::Once,
+            proof:           Proof::Given,
+            proof_reads:     0,
+            session_records: SessionRecords::NotSearched,
         }
     }
 
@@ -195,6 +204,11 @@ impl Transport for ScriptedTransport<'_> {
             Proof::Given => Ok(route("codex:a")),
             Proof::Refused => Err(RouteError::NoServer),
             Proof::NotLive => Err(RouteError::NotLive),
+            Proof::ReadLimit => Err(RouteError::ReadLimit {
+                allowance: 10,
+                read:      9,
+            }),
+            Proof::Unreadable => Err(RouteError::Read(io::Error::other("a cause"))),
         }
     }
 
@@ -242,6 +256,8 @@ impl Transport for ScriptedTransport<'_> {
         let result = self.checks.lock().unwrap().pop_front();
         result.unwrap_or(ReceiptCheck::NotFound)
     }
+
+    fn take_session_records(&self) -> SessionRecords { self.session_records }
 }
 
 /// A route to `native_id`. The checks take a change of this ID for a new position.

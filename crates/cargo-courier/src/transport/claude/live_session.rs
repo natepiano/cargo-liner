@@ -1,5 +1,6 @@
 //! The search for the running process of a Claude conversation.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::Error;
 use std::os::unix::fs::FileTypeExt;
@@ -10,6 +11,7 @@ use serde_json::Value;
 
 use super::constants::MAX_RECORDS;
 use super::constants::MAX_SEARCH_BYTES;
+use super::constants::NEAR_LIMIT_BYTES;
 use super::constants::RECORD_EXTENSION;
 use super::endpoint::Endpoint;
 use super::session_record;
@@ -24,6 +26,7 @@ use crate::process::Liveness;
 use crate::process::Pid;
 use crate::process::ProcessError;
 use crate::process::ProcessStart;
+use crate::transport::SessionRecords;
 
 /// The running process of a conversation and the socket that accepts its messages.
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +80,29 @@ impl From<RecordError> for SessionError {
     }
 }
 
+/// The bytes of the largest complete search since the last look at this value. More bytes than
+/// `MAX_SEARCH_BYTES` stand for a search that stopped at this limit.
+#[derive(Debug, Default)]
+pub(super) struct LargestSearch(Cell<Option<u64>>);
+
+impl LargestSearch {
+    fn record(&self, bytes: u64) { self.0.set(self.0.get().max(Some(bytes))); }
+
+    pub(super) fn take(&self) -> SessionRecords {
+        match self.0.take() {
+            None => SessionRecords::NotSearched,
+            Some(bytes) if bytes > MAX_SEARCH_BYTES => SessionRecords::AboveLimit {
+                limit: MAX_SEARCH_BYTES,
+            },
+            Some(bytes) if bytes > NEAR_LIMIT_BYTES => SessionRecords::NearLimit {
+                bytes,
+                limit: MAX_SEARCH_BYTES,
+            },
+            Some(_) => SessionRecords::Small,
+        }
+    }
+}
+
 /// What the read of all records gives for one conversation.
 struct Search {
     /// The records of the conversation.
@@ -113,10 +139,12 @@ pub(super) fn courier_socket(
     }
 }
 
-/// Finds the one running process of the conversation `session` in the folder `sessions`.
+/// Finds the one running process of the conversation `session` in the folder `sessions`. It gives
+/// `largest_search` the bytes of a search that read each record or stopped at `MAX_SEARCH_BYTES`.
 pub(super) fn find(
     sessions: &Path,
     session: &str,
+    largest_search: &LargestSearch,
     budget: &mut Budget,
 ) -> Result<LiveSession, SessionError> {
     let left = budget.reads.remaining();
@@ -132,10 +160,12 @@ pub(super) fn find(
     } = match result {
         // The attempt had enough bytes, so the limit of the search stopped it.
         Err(SessionError::Stopped(ReadError::Allowance(_))) if left > MAX_SEARCH_BYTES => {
+            largest_search.record(MAX_SEARCH_BYTES + 1);
             return Err(SessionError::TooManyBytes);
         },
         result => result?,
     };
+    largest_search.record(search_budget.reads.used());
 
     let mut found = None;
     for record in records {
@@ -228,13 +258,16 @@ mod tests {
     use tempfile::TempDir;
 
     use super::Endpoint;
+    use super::LargestSearch;
     use super::LiveSession;
     use super::MAX_RECORDS;
     use super::MAX_SEARCH_BYTES;
+    use super::NEAR_LIMIT_BYTES;
     use super::NativeId;
     use super::RECORD_EXTENSION;
     use super::RecordError;
     use super::SessionError;
+    use super::SessionRecords;
     use super::courier_socket;
     use super::find;
     use crate::bounded::ReadError;
@@ -254,8 +287,9 @@ mod tests {
 
     /// A folder of session records with one socket.
     struct Fixture {
-        folder:    TempDir,
-        _listener: UnixListener,
+        folder:         TempDir,
+        largest_search: LargestSearch,
+        _listener:      UnixListener,
     }
 
     impl Fixture {
@@ -264,6 +298,7 @@ mod tests {
             let listener = UnixListener::bind(folder.path().join(SOCKET)).unwrap();
             Self {
                 folder,
+                largest_search: LargestSearch::default(),
                 _listener: listener,
             }
         }
@@ -301,7 +336,7 @@ mod tests {
         fn find(&self) -> Result<LiveSession, SessionError> { self.find_with(&mut tests::ample()) }
 
         fn find_with(&self, budget: &mut Budget) -> Result<LiveSession, SessionError> {
-            find(self.folder.path(), SESSION, budget)
+            find(self.folder.path(), SESSION, &self.largest_search, budget)
         }
     }
 
@@ -395,6 +430,11 @@ mod tests {
             );
         }
         assert_eq!(fixture.find().unwrap(), fixture.live());
+        let at_limit = SessionRecords::NearLimit {
+            bytes: MAX_SEARCH_BYTES,
+            limit: MAX_SEARCH_BYTES,
+        };
+        assert_eq!(fixture.largest_search.take(), at_limit);
 
         fixture.write("b.json", " ");
         let mut budget = tests::ample();
@@ -403,6 +443,10 @@ mod tests {
             Err(SessionError::TooManyBytes)
         ));
         assert_eq!(budget.reads.used(), MAX_SEARCH_BYTES + 1);
+        let above_limit = SessionRecords::AboveLimit {
+            limit: MAX_SEARCH_BYTES,
+        };
+        assert_eq!(fixture.largest_search.take(), above_limit);
 
         // Here the attempt has no more bytes, so the limit of the search is not the cause.
         budget.reads = ReadAllowance::new(MAX_SEARCH_BYTES);
@@ -411,6 +455,26 @@ mod tests {
             Err(SessionError::Stopped(ReadError::Allowance(_)))
         ));
         assert_eq!(budget.reads.remaining(), 0);
+        assert_eq!(fixture.largest_search.take(), SessionRecords::NotSearched);
+    }
+
+    #[test]
+    fn the_largest_search_of_a_delivery_gives_the_size_of_the_records() {
+        let largest_search = LargestSearch::default();
+        let near = SessionRecords::NearLimit {
+            bytes: NEAR_LIMIT_BYTES + 1,
+            limit: MAX_SEARCH_BYTES,
+        };
+        for (searches, expected) in [
+            ([0, NEAR_LIMIT_BYTES], SessionRecords::Small),
+            ([NEAR_LIMIT_BYTES + 1, 0], near),
+        ] {
+            for bytes in searches {
+                largest_search.record(bytes);
+            }
+            assert_eq!(largest_search.take(), expected);
+            assert_eq!(largest_search.take(), SessionRecords::NotSearched);
+        }
     }
 
     #[test]

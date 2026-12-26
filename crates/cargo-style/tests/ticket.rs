@@ -686,6 +686,34 @@ fn ticket_edit_closure_replaces_primary_and_preserves_pins() -> TestResult<()> {
 }
 
 #[test]
+fn ticket_edit_refuses_an_old_revision_without_writes() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-revision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let mut request = edit(&json!({"action":"yield-findings","named":["finding"],
+        "paths":{"finding":["x"],"b":["x","y"],"c":["y"],"d":["z"]}}));
+    request["revision"] = json!(0);
+    // SQLite changes this value when another connection commits a write.
+    let data_version = || db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0));
+    let before = data_version()?;
+    let refused = call(&path, "yield-findings", &request)?;
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("1: ledger changed before edit"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert_eq!(data_version()?, before);
+    request["revision"] = json!(1);
+    assert_eq!(
+        successful(&call(&path, "yield-findings", &request)?)?["status"],
+        "applied"
+    );
+    assert_ne!(data_version()?, before);
+    Ok(())
+}
+
+#[test]
 fn ticket_edit_widen_checks_approval_and_reservation() -> TestResult<()> {
     let root = fixture_tempdir("ticket-widen-");
     let path = root.path().join("db");
