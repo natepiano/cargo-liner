@@ -15,6 +15,8 @@ use tempfile::TempDir;
 const COMMANDS: &[&str] = &[
     "check", "test", "lint", "doc", "example", "build", "final", "help",
 ];
+const RUN: &str = "20261225T082204-1464073-96dd";
+const RUN_WITH_STAFF_ID: &str = "20261225T095100-7-00a0@staff-7";
 const FLAGS: &[&str] = &[
     "--test",
     "--name",
@@ -26,6 +28,7 @@ const FLAGS: &[&str] = &[
     "--run-ignored",
     "--features",
     "--no-cache",
+    "--replace",
     "--attached",
     "--linux-only",
     "--item",
@@ -92,6 +95,7 @@ fn usage_errors_print_the_usage() -> io::Result<()> {
         &["check", "--features", ""],
         &["check", "a", "--session-dir"],
         &["final", "--saved", "--tree"],
+        &["--session-dir", "d"],
         &["--session-dir", "d", "help"],
         &["--session-dir", "d", "-h"],
         &["example", "--saved"],
@@ -105,6 +109,7 @@ fn usage_errors_print_the_usage() -> io::Result<()> {
         (&["check", "--bin"], "check"),
         (&["check", "a", "--session-dir", "x"], "check"),
         (&["final", "--session-dir"], "final"),
+        (&["final", "--help"], "final"),
         (&["build", "--example"], "build"),
         (&["example", "a", "--box-type"], "example"),
         (&["lint", "--region"], "lint"),
@@ -198,6 +203,15 @@ const STEP_CASES: &[(&[&str], &str)] = &[
     ),
 ];
 
+fn assert_refusal(dir: &TempDir, words: &[&str], message: &str) -> io::Result<()> {
+    assert_eq!(
+        refusal(&mut inspect(dir), words)?,
+        format!("verify.sh: {message}\n"),
+        "{words:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn refusals_print_one_exact_line_and_start_no_program() -> io::Result<()> {
     let dir = TempDir::new()?;
@@ -289,11 +303,60 @@ fn refusals_print_one_exact_line_and_start_no_program() -> io::Result<()> {
         (&["test", "--outside-daily-limit", ""], limit_error),
     ];
     for (words, message) in cases.into_iter().chain(STEP_CASES.iter().copied()) {
-        assert_eq!(
-            refusal(&mut inspect(&dir), words)?,
-            format!("verify.sh: {message}\n"),
-            "{words:?}"
-        );
+        assert_refusal(&dir, words, message)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrong_replace_prints_one_exact_line() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    let not_a_number = |value: &str| {
+        format!(
+            "--replace {value} is not a run number. Use the number in the start message of the run, for example 20261225T082204-1464073-96dd. A run with no start message has no number"
+        )
+    };
+    for value in [
+        "12:34",
+        "20261225T082204-1464073",
+        "20261225T082204-1464073-96dd-1",
+        "20261225T082204-1464073-96dd ",
+        "20261225T082204-1464073-96DD",
+        "20261225T082204-1464073-96d",
+        "20261225T082204--96dd",
+        "20261225T082204-+7-96dd",
+        "2026122T0822041-1464073-96dd",
+        "20261225082204-1464073-96dd",
+        "20261225T082204-1464073-96dd@a\nb",
+        "@20261225T082204-1464073-96dd",
+        "--item",
+    ] {
+        assert_refusal(&dir, &["check", "--replace", value], &not_a_number(value))?;
+    }
+    let nothing = not_a_number("(nothing)");
+    let wrong = not_a_number("x");
+    let query = "--replace needs a run. A saved result query starts no run.";
+    for (words, message) in [
+        (&["check", "--replace"][..], nothing.as_str()),
+        (&["check", "--replace", ""], &nothing),
+        (
+            &["check", "+", "--replace", "x", "test", "--mac", "x"],
+            &wrong,
+        ),
+        (&["check", "--replace", RUN, "--replace", "x"], &wrong),
+        (&["final", "--saved", "--replace", "x"], &wrong),
+        (&["test,unknown", "--replace", "x"], &wrong),
+        (&["--session-dir", "d", "--replace", "x"], &wrong),
+        (&["--session-dir", "d", "help", "--replace", "x"], &wrong),
+        (
+            &["check", "--replace", "x", "--item", "12"],
+            "Use --item L<number> to name the List item.",
+        ),
+        (&["check", "--replace", "x", "+"], EMPTY_STEP),
+        (&["final", "--saved", "--replace", RUN], query),
+        (&["--replace", RUN, "final", "--saved", "a"], query),
+    ] {
+        assert_refusal(&dir, words, message)?;
     }
     Ok(())
 }
@@ -445,6 +508,18 @@ fn a_valid_call_goes_to_the_script_with_its_words() -> io::Result<()> {
             workspace,
         ),
         (&["test", "a", "+", "lint", "a", "--item", "L12"], named),
+        (
+            &[
+                "--replace",
+                RUN,
+                "check",
+                "+",
+                "--replace",
+                RUN_WITH_STAFF_ID,
+                "doc",
+            ],
+            workspace,
+        ),
         (&["--session-dir", "a folder", "lint", "--check"], workspace),
         (&["test", "a,b", "--features", "a/x , b/y"], named),
         (&["final", "--saved", "--tree", "HEAD"], workspace),

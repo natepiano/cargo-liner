@@ -33,6 +33,7 @@ Flags:
   --run-ignored only   test: run only ignored tests, with optional filters
   --features <list>    check, test, doc, build: enable Cargo features
   --no-cache           test, lint: ignore saved results
+  --replace <run number>  Take the place of a waiting run. Repeat for each run.
   --attached           build: stay in the foreground; never detach
   --linux-only         build: the output must be Linux
   --item LNNNN        name the List item for all steps
@@ -109,13 +110,18 @@ config/lint.conf selects mend, rustfmt and Clippy. Taplo always runs.
 Format the named package and members that differ from HEAD.
 No package formats all members.
 --check reports findings without applying fixes.
+With no change in a tracked file at the start, lint fails if it changes one.
+In a list of commands, the start is before the first command.
+The last lines name each changed file. Commit the repaired files.
+With a change in a tracked file, lint judges the repaired files.
 Tree writes stay on natedev under every routing flag.
 Judgment uses the configured target order, or the pinned target.
 
 A manual run without a worker session always runs lint.
 UNIT_RUN_DIR, UNIT_SESSION_DIR or --session-dir enables saved results.
 In that session, reuse a pass or failure when the tree and inputs match.
-A plain package lint result can answer another package in the workspace.
+A workspace lint pass also answers each package.
+A package lint result answers only that package.
 Do not save a result if edits change the tree after judgment.
 Do not save a result from a run that a signal or a hold stop ends.
 --no-cache ignores saved results.";
