@@ -1725,7 +1725,7 @@ mod tests {
             ),
         ] {
             let mut rejection =
-                mismatch_rejection(current_root(), Vec::new(), IssuingWorktreeWork::Unknown);
+                mismatch_rejection(current_root(), Vec::new(), IssuingWorktreeWork::NotRead);
             rejection.retry = MismatchRetry::EarlierClaimsNotRead(not_read);
             let message = rejection.to_string();
             let expected = format!("{UNKNOWN_CLAIM}{cause}{REPEAT}");
