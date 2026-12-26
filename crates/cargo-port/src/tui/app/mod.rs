@@ -3153,6 +3153,7 @@ mod tests {
     use crate::project::MemberGroup;
     use crate::project::NonRustProject;
     use crate::project::Package;
+    use crate::project::PackageDeclaredName;
     use crate::project::ProjectCiData;
     use crate::project::ProjectCiInfo;
     use crate::project::ProjectFields;
@@ -3227,7 +3228,7 @@ mod tests {
                 "~/rust/bevy_window_manager",
                 vec![inline_group(vec![Package {
                     path: test_path("~/rust/bevy_window_manager/crates/bevy_window_manager"),
-                    name: Some("bevy_window_manager".to_string()),
+                    name: PackageDeclaredName::Named("bevy_window_manager".to_string()),
                     ..Package::default()
                 }])],
                 None,
@@ -3240,7 +3241,7 @@ mod tests {
                     path: test_path(
                         "~/rust/bevy_window_manager_style_fix/crates/bevy_window_manager",
                     ),
-                    name: Some("bevy_window_manager".to_string()),
+                    name: PackageDeclaredName::Named("bevy_window_manager".to_string()),
                     worktree_status: WorktreeStatus::Linked {
                         primary: test_path("~/rust/bevy_window_manager"),
                     },
@@ -6507,6 +6508,7 @@ mod tests {
         use crate::project::ManifestFingerprint;
         use crate::project::MemberGroup;
         use crate::project::Package;
+        use crate::project::PackageDeclaredName;
         use crate::project::PackageRecord;
         use crate::project::PinnedCommit;
         use crate::project::PublishPolicy;
@@ -6608,7 +6610,7 @@ mod tests {
             };
             Package {
                 path: AbsolutePath::from(path),
-                name: Some(name.to_string()),
+                name: PackageDeclaredName::Named(name.to_string()),
                 worktree_status,
                 ..Package::default()
             }
@@ -6619,7 +6621,7 @@ mod tests {
         fn make_member(name: &str, path: &Path) -> Package {
             Package {
                 path: AbsolutePath::from(path),
-                name: Some(name.to_string()),
+                name: PackageDeclaredName::Named(name.to_string()),
                 ..Package::default()
             }
         }
@@ -11053,7 +11055,7 @@ mod tests {
             let project_path = test_path("~/demo");
             let project = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".to_string()),
+                name: PackageDeclaredName::Named("demo".to_string()),
                 ..Package::default()
             }));
             let mut app = make_app(std::slice::from_ref(&project));
@@ -14078,14 +14080,14 @@ mod tests {
                 name: Some("bevy".to_string()),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir),
-                    name: Some("core".to_string()),
+                    name: PackageDeclaredName::Named("core".to_string()),
                     ..Package::default()
                 }])],
                 ..Workspace::default()
             }));
             let primary = Package {
                 path: AbsolutePath::from(primary_dir.clone()),
-                name: Some("cargo-port".to_string()),
+                name: PackageDeclaredName::Named("cargo-port".to_string()),
                 worktree_status: WorktreeStatus::Primary {
                     root: AbsolutePath::from(primary_dir.clone()),
                 },
@@ -14093,7 +14095,7 @@ mod tests {
             };
             let linked = Package {
                 path: AbsolutePath::from(linked_dir),
-                name: Some("cargo-port_feat".to_string()),
+                name: PackageDeclaredName::Named("cargo-port_feat".to_string()),
                 worktree_status: WorktreeStatus::Linked {
                     primary: AbsolutePath::from(primary_dir.clone()),
                 },
@@ -14133,7 +14135,7 @@ mod tests {
                 name: Some("bevy".to_string()),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir.clone()),
-                    name: Some("core".to_string()),
+                    name: PackageDeclaredName::Named("core".to_string()),
                     ..Package::default()
                 }])],
                 ..Workspace::default()
@@ -14505,7 +14507,7 @@ mod tests {
             let root_item = {
                 let pkg = Package {
                     path: test_path("~/app"),
-                    name: Some("app".to_string()),
+                    name: PackageDeclaredName::Named("app".to_string()),
                     rust: RustInfo {
                         vendored: vec![super::make_vendored(Some("helper"), "~/app/vendor/helper")],
                         ..RustInfo::default()
@@ -16841,13 +16843,13 @@ mod tests {
             let mut app = make_app(&[make_package_worktrees_item(
                 Package {
                     path: root.clone(),
-                    name: Some("orphan".into()),
+                    name: PackageDeclaredName::Named("orphan".into()),
                     worktree_status: WorktreeStatus::Primary { root: root.clone() },
                     ..Package::default()
                 },
                 vec![Package {
                     path: AbsolutePath::from(linked.path()),
-                    name: Some("linked".into()),
+                    name: PackageDeclaredName::Named("linked".into()),
                     worktree_status: WorktreeStatus::Linked {
                         primary: root.clone(),
                     },
@@ -16942,7 +16944,7 @@ mod tests {
             let workspace_root = AbsolutePath::from(tmp.path().join("deleted_workspace"));
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: workspace_root.clone(),
-                name: Some("ghost".into()),
+                name: PackageDeclaredName::Named("ghost".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -16994,7 +16996,7 @@ mod tests {
 
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -17038,7 +17040,7 @@ mod tests {
 
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -17070,7 +17072,7 @@ mod tests {
 
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -17096,7 +17098,7 @@ mod tests {
 
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -17122,7 +17124,7 @@ mod tests {
 
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -18012,7 +18014,7 @@ mod tests {
             let linked_path = test_path("~/cargo-port_feat");
             let primary = Package {
                 path: primary_path.clone(),
-                name: Some("cargo-port".to_string()),
+                name: PackageDeclaredName::Named("cargo-port".to_string()),
                 worktree_status: WorktreeStatus::Primary {
                     root: primary_path.clone(),
                 },
@@ -18020,7 +18022,7 @@ mod tests {
             };
             let linked = Package {
                 path: linked_path.clone(),
-                name: Some("cargo-port_feat".to_string()),
+                name: PackageDeclaredName::Named("cargo-port_feat".to_string()),
                 worktree_status: WorktreeStatus::Linked {
                     primary: primary_path.clone(),
                 },
@@ -18108,7 +18110,7 @@ mod tests {
             let target_dir = AbsolutePath::from(PathBuf::from("/elsewhere/target"));
             let pkg = RootItem::Rust(RustProject::Package(Package {
                 path: workspace_root.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg]);
@@ -18145,7 +18147,7 @@ mod tests {
             let project_path = AbsolutePath::from(PathBuf::from("/abs/demo"));
             let pkg_item = RootItem::Rust(RustProject::Package(Package {
                 path: project_path.clone(),
-                name: Some("demo".into()),
+                name: PackageDeclaredName::Named("demo".into()),
                 ..Package::default()
             }));
             let mut app = make_app(&[pkg_item]);
@@ -19666,7 +19668,7 @@ mod tests {
     fn make_project(name: Option<&str>, path: &str) -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             ..Package::default()
         }))
     }
@@ -19888,7 +19890,7 @@ mod tests {
     fn make_member(name: Option<&str>, path: &str) -> Package {
         Package {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             ..Package::default()
         }
     }
@@ -19919,7 +19921,7 @@ mod tests {
     ) -> Package {
         Package {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             worktree_status: status_for(worktree_marker, primary_abs_path),
             ..Package::default()
         }
@@ -19966,7 +19968,7 @@ mod tests {
     ) -> Package {
         Package {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             rust: RustInfo {
                 vendored,
                 ..RustInfo::default()
@@ -20678,6 +20680,7 @@ mod tests {
     mod priority_fetch {
         use crate::project::AbsolutePath;
         use crate::project::Package;
+        use crate::project::PackageDeclaredName;
         use crate::project::RootItem;
         use crate::project::RustProject;
         use crate::tui::app::PriorityCratesIoQuery;
@@ -20689,7 +20692,7 @@ mod tests {
         fn package(name: &str, path: &str) -> RootItem {
             RootItem::Rust(RustProject::Package(Package {
                 path: AbsolutePath::from(path),
-                name: Some(name.to_string()),
+                name: PackageDeclaredName::Named(name.to_string()),
                 ..Package::default()
             }))
         }

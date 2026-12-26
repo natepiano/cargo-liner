@@ -170,7 +170,7 @@ mod tests {
     ) -> RootItem {
         RootItem::Rust(RustProject::Package(Package {
             path: AbsolutePath::from(abs_path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             worktree_status: status_for(is_linked_worktree, primary_abs),
             ..Package::default()
         }))

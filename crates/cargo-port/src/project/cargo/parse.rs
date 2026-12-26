@@ -108,7 +108,7 @@ pub(crate) fn from_cargo_toml(
     } else {
         Ok(CargoParseResult::Package(Package {
             path: abs_path,
-            name,
+            name: name.into(),
             worktree_status,
             rust,
         }))

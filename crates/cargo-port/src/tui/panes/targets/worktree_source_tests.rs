@@ -13,6 +13,7 @@ use super::data::TargetLookupContext;
 use crate::project::AbsolutePath;
 use crate::project::ManifestFingerprint;
 use crate::project::Package;
+use crate::project::PackageDeclaredName;
 use crate::project::PackageRecord;
 use crate::project::PublishPolicy;
 use crate::project::RootItem;
@@ -82,7 +83,7 @@ fn same_name_worktree_sources_stay_distinct_after_the_width_cut() -> anyhow::Res
             .map(|root| {
                 RustProject::Package(Package {
                     path: AbsolutePath::from(root.as_path()),
-                    name: Some("proof_crate".to_string()),
+                    name: PackageDeclaredName::Named("proof_crate".to_string()),
                     ..Package::default()
                 })
             })
@@ -171,7 +172,7 @@ fn assert_long_checkout_sources(parents: &[&str]) -> anyhow::Result<()> {
         .map(|root| {
             RustProject::Package(Package {
                 path: AbsolutePath::from(root.as_path()),
-                name: Some("proof_crate".to_string()),
+                name: PackageDeclaredName::Named("proof_crate".to_string()),
                 ..Package::default()
             })
         })
