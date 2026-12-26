@@ -651,8 +651,17 @@ pub(super) fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
     amend.assert_ended_with_a_kept_commit();
 }
 
-/// A lock stops the ref of one reservation. The commands of the other reservations continue.
-pub(super) fn a_refused_ref_stops_no_command_of_another_reservation() {
+/// A checkpoint of another reservation that stays open beside a refused ref, and a third worktree.
+struct CheckpointBesideRefusedRef {
+    amend:     UnprotectedAmend,
+    other_id:  String,
+    other_tip: String,
+    third:     PathBuf,
+}
+
+/// Land the old commits of the amend, lock the ref of its new commit, and add a third worktree. The
+/// other checkpoint stays open.
+fn checkpoint_beside_a_refused_ref() -> CheckpointBesideRefusedRef {
     let fixture =
         RewriteFixture::from_repository(UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT.instantiate());
     let reanchoring_templates::OtherReservationState {
@@ -663,30 +672,57 @@ pub(super) fn a_refused_ref_stops_no_command_of_another_reservation() {
         ..
     } = reanchoring_templates::read_state(fixture.root());
     let amend = UnprotectedAmend::land(fixture, id, &old_tip);
-    let root = amend.fixture.root();
-    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", &other_tip]);
     let third = amend.fixture.add_third_worktree();
     amend.lock_reference();
+    CheckpointBesideRefusedRef {
+        amend,
+        other_id,
+        other_tip,
+        third,
+    }
+}
 
+/// The other run can release its reservation and claim again. A third run can claim and check a
+/// file.
+pub(super) fn a_refused_ref_permits_release_claim_and_check_in_other_worktrees() {
+    let CheckpointBesideRefusedRef {
+        amend,
+        other_id,
+        other_tip,
+        third,
+    } = checkpoint_beside_a_refused_ref();
+    let root = amend.fixture.root();
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-edit", &other_tip]);
     let other = reanchoring_templates::other_reservation_worktree(root);
     let released = run_berth(&other, &["release", &other_id, "--json"]);
     assert!(released.status.success(), "{}", json_output(&released));
     assert!(has_ended(root, &other_id));
-    let later_id = claim(&other, "file:later.txt", SECOND_RUN);
-    let third_id = claim_third_file(&third);
+    claim(&other, "file:later.txt", SECOND_RUN);
+    claim_third_file(&third);
     let checked =
         super::run_berth_with_run(&third, &["check", "file:third.txt", "--json"], THIRD_RUN);
     assert!(checked.status.success(), "{}", json_output(&checked));
-    order(root, &later_id, &third_id);
+    amend.assert_names_the_lock(&reanchoring_templates::board(root));
+    assert!(!amend.has_ended());
+}
+
+/// The new reservation can follow the other checkpoint in the order, renew and change its target.
+pub(super) fn a_refused_ref_permits_order_renew_and_retarget_for_other_reservations() {
+    let CheckpointBesideRefusedRef {
+        amend,
+        other_id,
+        third,
+        ..
+    } = checkpoint_beside_a_refused_ref();
+    let root = amend.fixture.root();
+    let third_id = claim_third_file(&third);
+    order(root, &other_id, &third_id);
     GIT.run_without_hooks(root, ["branch", "integration", "main"]);
-    for (worktree, arguments) in [
-        (&third, ["renew", &third_id, "--json"].as_slice()),
-        (
-            &other,
-            &["retarget", &later_id, "--target", "integration", "--json"],
-        ),
+    for arguments in [
+        ["renew", &third_id, "--json"].as_slice(),
+        &["retarget", &third_id, "--target", "integration", "--json"],
     ] {
-        let answered = run_berth(worktree, arguments);
+        let answered = run_berth(&third, arguments);
         assert!(answered.status.success(), "{}", json_output(&answered));
     }
     amend.assert_names_the_lock(&reanchoring_templates::board(root));
