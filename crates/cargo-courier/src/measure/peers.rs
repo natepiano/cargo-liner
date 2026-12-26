@@ -30,17 +30,30 @@ pub(super) use request::checksum;
 pub(super) use request::reply;
 pub(super) use running_command::output_during;
 
+#[cfg(all(debug_assertions, not(test)))]
+use crate::budget::TestClock;
 use crate::constants::MEASURE_FILE;
+
+#[cfg(all(debug_assertions, not(test)))]
+pub(super) fn testing() -> bool { matches!(TestClock::selected(), TestClock::Measure) }
 
 /// Makes each timer program of `machine` run `script` before its usual answer. The program also
 /// adds a line to the count file of the command that starts it, as a command of the program does.
 /// So the lines give the number of processes.
 pub(super) fn add_timer_programs(machine: &Machine, script: &str) -> io::Result<()> {
+    #[cfg(all(debug_assertions, not(test)))]
+    let check = if testing() {
+        "[ \"$COURIER_TEST_CLOCK\" = still-no-flush ] || exit 1\n"
+    } else {
+        ""
+    };
+    #[cfg(any(test, not(debug_assertions)))]
+    let check = "";
     for name in [SYSTEMCTL, SYSTEMD_RUN] {
         let answers = machine::answers(name, "");
         machine.add_program(
             name,
-            &format!("echo \"$$ 0\" >> \"${MEASURE_FILE}\"\n{script}{answers}"),
+            &format!("{check}echo \"$$ 0\" >> \"${MEASURE_FILE}\"\n{script}{answers}"),
         )?;
     }
     Ok(())

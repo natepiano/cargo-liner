@@ -16,15 +16,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
 
 const ACCEPTED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
     Connection: Upgrade\r\n\r\n";
-/// The longest wait for bytes of the program. A test that passes does not wait so long.
-const CLIENT_WAIT: Duration = Duration::from_secs(30);
 const HEAD_END: &[u8] = b"\r\n\r\n";
 /// The size that a reply of `Behavior::DeclareLargeReply` declares.
 const LARGE_REPLY_BYTES: u64 = 1_260_000_000;
@@ -149,7 +146,6 @@ struct Connection {
 impl Connection {
     /// Answers the requests of one connection, which comes after `earlier` other ones.
     fn serve(&self, mut stream: UnixStream, earlier: usize) -> io::Result<()> {
-        stream.set_read_timeout(Some(CLIENT_WAIT))?;
         let mut head = Vec::new();
         while !head.ends_with(HEAD_END) {
             head.extend(read_array::<1>(&mut stream)?);

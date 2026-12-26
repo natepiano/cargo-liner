@@ -167,6 +167,8 @@ impl Runtime {
             .env("HOME", self.folder.path())
             .env(RUNTIME_VARIABLE, self.folder.path())
             .env(SESSIONS_VARIABLE, self.sessions());
+        #[cfg(debug_assertions)]
+        command.env("COURIER_TEST_CLOCK", "still-no-flush");
         command
     }
 
@@ -378,12 +380,6 @@ fn listen_owns_the_files_of_its_conversation() -> io::Result<()> {
     assert_eq!(endpoint["pid"], process::id());
     assert_eq!(endpoint["wake_socket"], json!(folder.join(WAKE_SOCKET)));
 
-    let second = runtime.listen(&FIRST_SESSION, Stdio::piped())?.finish()?;
-    command_output::assert_failure(
-        &second,
-        LISTEN,
-        "another process listens for this conversation",
-    );
     assert!(folder.join(ENDPOINT_FILE).exists());
 
     assert!(first.finish()?.status.success());

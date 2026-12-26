@@ -15,7 +15,6 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::Value;
 use serde_json::json;
@@ -74,8 +73,6 @@ const HELD_FILE: &str = "held";
 const LOCK_FOLDER: &str = "COURIER_TEST_LOCK_FOLDER";
 /// More reservations than a schedule file can hold.
 const MANY_RESERVATIONS: usize = 2 * MAILBOX_MESSAGES;
-/// The longest wait for a read that must not wait.
-const READ_WAIT: Duration = Duration::from_secs(1);
 /// More messages than an index file can hold.
 const TOO_MANY_MESSAGES: usize = 4 * MAILBOX_MESSAGES;
 
@@ -129,8 +126,7 @@ fn a_process_that_stops_releases_the_lock() {
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
-    let start = Instant::now();
-    while !folder.path().join(HELD_FILE).exists() && start.elapsed() < WAIT {
+    while !folder.path().join(HELD_FILE).exists() {
         thread::sleep(Duration::from_millis(1));
     }
     let second = MailboxLock::acquire(folder.path(), Duration::ZERO);
@@ -858,7 +854,7 @@ fn a_record_that_is_a_named_pipe_does_not_stop_its_reader() {
             let is_damaged = read.is_err_and(|error| error.is_damaged());
             sender.send(is_damaged).unwrap();
         });
-        let is_damaged = receiver.recv_timeout(READ_WAIT);
+        let is_damaged = receiver.recv();
         // A writer that opens and closes the pipe ends a read that waits.
         let writer = OpenOptions::new().read(true).write(true).open(&pipe);
         drop(writer.unwrap());

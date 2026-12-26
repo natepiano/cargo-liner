@@ -59,19 +59,34 @@ const PAST: &str = "2026-01-01T00:00:00Z";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 /// The mailbox of reader, who can get the alert duty.
 const READER: &str = "staff-s00000000007";
+const QUIET_MINUTES: u64 = 20_000;
 const SCHEDULE: &str = "schedule.json";
 const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
 
 /// The machine of builder. It records each call of the service manager and starts no timer.
 fn machine() -> io::Result<TemporaryMachine> {
     let machine = TemporaryMachine::new(THERE, PROGRAM)?;
+    // A slow disk must not make a wake due or a request too old.
+    fs::write(
+        machine.settings().join("send.conf"),
+        format!(
+            "courier.timer.machine={THERE}\n\
+                 courier.repair.interval_seconds=1000000\n\
+                 producer_batch_minutes={QUIET_MINUTES}\n\
+                 session_batch_minutes={QUIET_MINUTES}\n\
+                 courier.clock.skew_seconds=1000000\n"
+        ),
+    )?;
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         machine.add_recorder(program, "")?;
     }
     Ok(machine)
 }
 
-fn urgent(body: &str) -> Request { Request::new(body).with("/message/priority", json!("urgent")) }
+// Admission takes the quiet period from the sender. A pass takes it from the local settings.
+fn mail(body: &str) -> Request { Request::new(body).with("/quiet/minutes", json!(QUIET_MINUTES)) }
+
+fn urgent(body: &str) -> Request { mail(body).with("/message/priority", json!("urgent")) }
 
 fn assert_done(output: &Output) {
     assert!(output.status.success(), "{output:?}");
@@ -241,7 +256,7 @@ fn a_wake_of_an_empty_mailbox_starts_no_timer() -> io::Result<()> {
     }
 
     // Here the mailbox has its files and no work.
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     for path in machine.pending(BUILDER)? {
         fs::remove_file(path)?;
     }
@@ -267,7 +282,7 @@ fn a_wake_of_an_empty_mailbox_starts_no_timer() -> io::Result<()> {
 #[test]
 fn two_wakes_at_one_time_leave_an_index_and_a_schedule_that_agree() -> io::Result<()> {
     let machine = machine()?;
-    let requests = [Request::new("first"), urgent("second")];
+    let requests = [mail("first"), urgent("second")];
     let [first, second] = &requests;
     first.assert_reply(&machine, "kept")?;
     let schedule = machine.mailbox(BUILDER).join(SCHEDULE);
@@ -311,11 +326,7 @@ fn two_wakes_at_one_time_leave_an_index_and_a_schedule_that_agree() -> io::Resul
 #[test]
 fn a_wake_with_both_routes_off_keeps_each_message() -> io::Result<()> {
     let machine = machine()?;
-    let requests = [
-        Request::new("first"),
-        urgent("second"),
-        Request::new("third"),
-    ];
+    let requests = [mail("first"), urgent("second"), mail("third")];
     for request in &requests {
         request.assert_reply(&machine, "kept")?;
     }
@@ -343,7 +354,7 @@ fn a_wake_with_both_routes_off_keeps_each_message() -> io::Result<()> {
 #[test]
 fn a_wake_before_the_time_of_its_timer_starts_a_new_one() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let used = armed_wake(&machine)?;
 
     let version = ["--version", unit_version(&used)];
@@ -358,7 +369,7 @@ fn a_wake_before_the_time_of_its_timer_starts_a_new_one() -> io::Result<()> {
 fn a_wake_that_cannot_read_the_staff_record_fails_and_keeps_each_deadline() -> io::Result<()> {
     let machine = machine()?;
     // The urgent message is due, so a pass that continues changes the schedule.
-    for request in [Request::new("first"), urgent("second")] {
+    for request in [mail("first"), urgent("second")] {
         request.assert_reply(&machine, "kept")?;
     }
     let state = || -> io::Result<_> {
@@ -412,7 +423,7 @@ fn a_wake_that_cannot_read_the_staff_record_fails_and_keeps_each_deadline() -> i
 #[test]
 fn a_wake_for_an_unknown_recipient_keeps_the_mail_and_is_no_failure() -> io::Result<()> {
     let machine = machine()?;
-    let requests = [Request::new("first"), urgent("second")];
+    let requests = [mail("first"), urgent("second")];
     for request in &requests {
         request.assert_reply(&machine, "kept")?;
     }
@@ -449,7 +460,7 @@ fn a_notice_goes_to_a_sender_of_this_machine_and_to_the_holder_of_the_alert_duty
         set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
         let body = "a text for the recipient only";
         let route = json!({ "address": "staff:s00000000004", "machine": sender_machine });
-        let request = Request::new(body).with("/message/reply_route", route);
+        let request = mail(body).with("/message/reply_route", route);
         request.assert_reply(&machine, "kept")?;
 
         // Nothing proves the end of a delivery whose claim is damaged.
@@ -507,7 +518,7 @@ fn a_damaged_receipt_page_gives_one_alert_and_no_failure() -> io::Result<()> {
     ];
     for change in changes {
         let machine = machine()?;
-        Request::new("text").assert_reply(&machine, "kept")?;
+        mail("text").assert_reply(&machine, "kept")?;
         change_staff(&machine, change)?;
         let page = machine.mailbox(BUILDER).join("receipts/routine/000.json");
         fs::write(&page, "{")?;
@@ -554,7 +565,7 @@ fn a_damaged_receipt_page_gives_one_alert_and_no_failure() -> io::Result<()> {
 #[test]
 fn a_cleanup_keeps_only_the_failure_marks_of_listed_recipients() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let state = machine.state().join("cargo-courier");
     let [marks, machine_marks] = [DIRECT_FAILURES, MACHINE_FAILURES].map(|name| state.join(name));
     fs::create_dir_all(&marks)?;
@@ -593,7 +604,7 @@ fn a_failed_wake_without_a_version_leaves_one_timer() -> io::Result<()> {
         [damage_staff, damage_index, refuse_next_timer];
     for fail in failures {
         let machine = machine()?;
-        Request::new("text").assert_reply(&machine, "kept")?;
+        mail("text").assert_reply(&machine, "kept")?;
         forget_wake(&machine)?;
         fail(&machine)?;
         assert_eq!(failed_wake(&machine)?["alert"], "none");
@@ -607,7 +618,7 @@ fn a_failed_wake_opens_the_alert_only_when_no_timer_starts() -> io::Result<()> {
     let only_repair_wakes = "case \"$*\" in *-repair-wake-*) exit 0;; esac\nexit 1";
     for (script, alert) in [(only_repair_wakes, "none"), ("exit 1", "open")] {
         let machine = machine()?;
-        Request::new("text").assert_reply(&machine, "kept")?;
+        mail("text").assert_reply(&machine, "kept")?;
         forget_wake(&machine)?;
         machine.add_recorder(SYSTEMD_RUN, script)?;
         assert_eq!(failed_wake(&machine)?["alert"], alert);
@@ -622,7 +633,7 @@ fn a_failed_wake_opens_the_alert_only_when_no_timer_starts() -> io::Result<()> {
 #[test]
 fn a_lost_schedule_is_an_error_until_it_is_there_again() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let sent = messages(&machine)?;
     let schedule = stored(&machine, SCHEDULE)?;
     fs::remove_file(machine.mailbox(BUILDER).join(SCHEDULE))?;
@@ -645,7 +656,7 @@ fn a_lost_schedule_is_an_error_until_it_is_there_again() -> io::Result<()> {
 #[test]
 fn a_repair_opens_one_request_and_arms_one_wake() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let used = armed_wake(&machine)?;
     let version = unit_version(&used);
     let instance = format!("{THERE}:{BUILDER}:{version}");
@@ -679,7 +690,7 @@ fn a_repair_opens_one_request_and_arms_one_wake() -> io::Result<()> {
 #[test]
 fn a_repair_stores_its_request_with_a_real_flush() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let used = armed_wake(&machine)?;
     let version = unit_version(&used);
     let instance = format!("{THERE}:{BUILDER}:{version}");
@@ -691,12 +702,11 @@ fn a_repair_stores_its_request_with_a_real_flush() -> io::Result<()> {
     request["alert"] = json!("none");
     fs::write(&path, request.to_string())?;
 
-    // Remove the test setting so the program flushes the request and its folder.
-    let output = machine
-        .command(&repair)
-        .env_remove("COURIER_TEST_NO_FLUSH")
-        .stdin(Stdio::null())
-        .output()?;
+    let mut command = machine.command(&repair);
+    // Keep the clock still while the program flushes the request and its folder.
+    #[cfg(debug_assertions)]
+    command.env("COURIER_TEST_CLOCK", "still");
+    let output = command.stdin(Stdio::null()).output()?;
     assert_done(&output);
     request["alert"] = json!("open");
     let stored: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -708,7 +718,7 @@ fn a_repair_stores_its_request_with_a_real_flush() -> io::Result<()> {
 #[test]
 fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let restore = |result: &str| -> io::Result<()> {
         let output = machine.run(&["restore", "--mailbox", BUILDER], b"")?;
         assert_done(&output);
@@ -731,7 +741,7 @@ fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
 #[test]
 fn the_second_failed_restore_in_sequence_opens_one_alert() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let failure = failure_file(&machine);
     let read_failure =
         || -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(&failure)?)?) };
@@ -765,7 +775,7 @@ fn the_second_failed_restore_in_sequence_opens_one_alert() -> io::Result<()> {
 #[test]
 fn an_open_alert_with_no_timer_program_stays_open_and_gives_one_line() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let version = unit_version(&armed_wake(&machine)?).to_owned();
     fs::remove_file(machine.root().join("bin").join(SYSTEMCTL))?;
     let assert_lines = |words: &[&str], count: usize| -> io::Result<()> {
@@ -808,7 +818,7 @@ fn an_open_alert_with_no_timer_program_stays_open_and_gives_one_line() -> io::Re
 #[test]
 fn a_good_restore_removes_a_link_in_the_place_of_its_failure_file() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     let failure = failure_file(&machine);
     let target = machine.root().join("target.json");
     let content = json!({
@@ -834,7 +844,7 @@ fn a_good_restore_removes_a_link_in_the_place_of_its_failure_file() -> io::Resul
 #[test]
 fn an_error_line_has_the_program_the_command_and_each_cause() -> io::Result<()> {
     let machine = machine()?;
-    Request::new("text").assert_reply(&machine, "kept")?;
+    mail("text").assert_reply(&machine, "kept")?;
     forget_wake(&machine)?;
     // No process can lock a folder.
     let lock = machine.mailbox(BUILDER).join(LOCK);

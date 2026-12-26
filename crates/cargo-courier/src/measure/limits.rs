@@ -43,6 +43,7 @@ use super::report::Run;
 use super::scenarios;
 use super::step;
 use super::step::StepError;
+use super::test_settings;
 use super::usage::Count;
 use super::workspace::Workspace;
 use crate::config::SMALLEST_RECEIPT_CHECK;
@@ -54,6 +55,11 @@ use crate::transport::RouteError;
 
 /// Gives an error when a command does not stop at its limit.
 type Proof = fn(&Attempt) -> Result<(), StepError>;
+
+/// Slow file calls must not make a third check due during the second check.
+/// Keep receipts past the last check and all retry delays.
+const CHECK_TIMES: &str = "courier.receipt.check_offsets_seconds=0 1000000 2000000 3000000 4000000\n\
+    courier.receipt.keep_hours=1200\n";
 
 /// What the machine of a group has in its settings.
 enum GroupSettings {
@@ -67,15 +73,16 @@ enum GroupSettings {
 
 impl GroupSettings {
     fn text(&self) -> String {
+        let check_times = test_settings(CHECK_TIMES);
         match self {
             Self::Defaults => String::new(),
             Self::ClaudeOn => CLAUDE_ON.to_owned(),
             Self::SmallestChecks => format!(
-                "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
+                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n"
             ),
             Self::OneCheck => format!(
-                "{CLAUDE_ON}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
+                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n\
                  courier.attempt.read_bytes={DELIVERY_BYTES}\n"
             ),

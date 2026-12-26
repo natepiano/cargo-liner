@@ -54,7 +54,8 @@ use crate::wake::timer::Timers;
 
 /// The bytes that the reads of one scenario can use.
 const READ_BYTES: u64 = 64 * 1_024 * 1_024;
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+/// A positive wait on the still clock. Only the test runner limits the wait.
+pub(super) const WAIT: Duration = Duration::MAX;
 
 /// The folder with one file for each unit that the service manager does not know.
 const ABSENT_UNITS: &str = "absent";
@@ -154,7 +155,7 @@ pub(crate) fn folder() -> TempDir { TempDir::new().unwrap() }
 pub(crate) struct Fixture {
     state:               TempDir,
     root:                PathBuf,
-    pub(super) settings: Settings,
+    pub(crate) settings: Settings,
     pub(super) budget:   Budget,
 }
 

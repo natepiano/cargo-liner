@@ -325,7 +325,11 @@ impl Mailbox {
     pub(crate) fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
         durable::require_folders(self.state_root(), &self.folder)?;
         let wait = budget.deadline.remaining()?;
-        Ok(MailboxLock::acquire(&self.folder, wait)?)
+        Ok(MailboxLock::with_clock(
+            &self.folder,
+            wait,
+            budget.deadline.clock,
+        )?)
     }
 
     /// Reads the schedule and the index that belongs to it.

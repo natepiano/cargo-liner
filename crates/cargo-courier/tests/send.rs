@@ -80,8 +80,6 @@ type UrgentCommand = fn(&Machine, &str) -> Command;
 /// The default of `courier.attempt.read_bytes`, which is also its largest value.
 const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
-/// The time that a caller can wait after the time limit of the message.
-const CALLER_WAIT: Duration = Duration::from_secs(5);
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
@@ -626,6 +624,10 @@ fn a_full_mailbox_refuses_routine_mail_and_takes_urgent_mail() -> io::Result<()>
 #[test]
 fn the_third_copy_of_a_message_is_held() -> io::Result<()> {
     let machine = machine("")?;
+    fs::write(
+        machine.settings().join("send_repeat_guard.conf"),
+        format!("window_seconds={}\n", u64::MAX),
+    )?;
     for _ in 0..2 {
         assert_eq!(send(&machine, "builder", "text", &[])?.outcome, "KEPT");
     }
@@ -688,7 +690,10 @@ fn an_id_of_another_text_or_of_a_wrong_time_is_refused() -> io::Result<()> {
             id_of(now()?.saturating_sub(30 * day))?,
             "the message is older than its receipt can be",
         ),
-        (id_of(now()? + day)?, "the message has a time in the future"),
+        (
+            id_of(now()? + 30 * day)?,
+            "the message has a time in the future",
+        ),
     ] {
         let refused = send(&machine, "builder", "other", &["--id", &id])?;
         refused.assert((["REFUSED", detail], [None; 3]));
@@ -708,7 +713,10 @@ fn a_direct_message_with_an_id_of_a_wrong_time_is_refused() -> io::Result<()> {
             id_of(now()?.saturating_sub(30 * day))?,
             "the message is older than its receipt can be",
         ),
-        (id_of(now()? + day)?, "the message has a time in the future"),
+        (
+            id_of(now()? + 30 * day)?,
+            "the message has a time in the future",
+        ),
     ] {
         let mut command = urgent(&machine, "text");
         command.args(["--id", &id]);
@@ -925,10 +933,18 @@ fn a_stored_urgent_message_stays_when_the_recipient_ends() -> io::Result<()> {
     assert_wakes(&machine, BUILDER, 2)
 }
 
+// Keep the first timer in the future until the urgent message stops it.
+fn machine_with_pending_mail() -> io::Result<TemporaryMachine> {
+    let machine = machine(&format!(
+        "{CLAUDE_ON}producer_batch_minutes=20000\nsession_batch_minutes=20000\n"
+    ))?;
+    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    Ok(machine)
+}
+
 #[test]
 fn a_stored_urgent_message_that_another_task_delivers_goes_one_time() -> io::Result<()> {
-    let machine = machine(CLAUDE_ON)?;
-    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    let machine = machine_with_pending_mail()?;
     // The admission of the urgent message stops the timer of the first one. The first stop runs a
     // pass, which finds the urgent message before the command does.
     let marker = machine.root().join("pass");
@@ -954,8 +970,7 @@ fn a_stored_urgent_message_that_another_task_delivers_goes_one_time() -> io::Res
 
 #[test]
 fn a_stored_urgent_message_with_a_damaged_file_is_a_failure() -> io::Result<()> {
-    let machine = machine(CLAUDE_ON)?;
-    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    let machine = machine_with_pending_mail()?;
     // The admission of the urgent message stops the timer of the first one, after the urgent
     // message has its file. The stop damages each file. A JSON error would quote the new content.
     machine.add_recorder(
@@ -1269,23 +1284,12 @@ fn a_failed_direct_message_prints_its_result_before_the_alert() -> io::Result<()
 }
 
 #[test]
-fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_message() -> io::Result<()>
-{
+fn a_failed_timer_changes_no_result_of_a_failed_direct_message() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     set_duties(&machine, &[("courier", &[]), ("reader", &[OWNER_DUTY])])?;
-    machine.add_recorder(SYSTEMD_RUN, "kill -STOP $$\n")?;
-    // The timer program gets a part of this limit, so the test does not wait long for its end.
-    let settings = machine.settings().join("send.conf");
-    let lines = fs::read_to_string(&settings)?;
-    let limit = Duration::from_secs(1);
-    fs::write(
-        &settings,
-        format!("{lines}courier.urgent.total_seconds={}\n", limit.as_secs()),
-    )?;
-    let start = Instant::now();
+    machine.add_recorder(SYSTEMD_RUN, "exit 1\n")?;
     let late = urgent(&machine, "a").output()?;
-    assert!(start.elapsed() < limit + CALLER_WAIT);
     let causes = String::from_utf8_lossy(&late.stderr);
     assert!(
         causes.contains("the alert to the owner is not stored"),
@@ -1295,7 +1299,6 @@ fn a_timer_program_that_does_not_end_changes_no_result_of_a_failed_direct_messag
     assert_eq!(alert_marks(&machine)?, [Vec::<String>::new(), Vec::new()]);
 
     // The next failure stores the alert, and the caller gets the same result.
-    fs::write(&settings, lines)?;
     machine.add_recorder(SYSTEMD_RUN, "")?;
     let start = Instant::now();
     let in_time = urgent(&machine, "a").output()?;

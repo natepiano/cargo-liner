@@ -415,7 +415,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
     use std::sync::mpsc;
-    use std::thread;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -437,6 +436,7 @@ mod tests {
     use super::SubmitResult;
     use super::Timestamp;
     use crate::budget::ReadAllowance;
+    use crate::budget::tests::controlled;
     use crate::config::Settings;
     use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::NativeId;
@@ -453,8 +453,6 @@ mod tests {
     use crate::transport::UncertainReason;
 
     const RECORDED: &str = "SENT: the recipient recorded the message\nSEND_STATE: confirmed\n";
-    /// Only a defect makes a test wait this long for a signal.
-    const SIGNAL_LIMIT: Duration = Duration::from_secs(30);
     const SUBMITTED: &str = "SENT: the input queue of the session has the message; the session can \
                              end before it reads it\nSEND_STATE: submitted\n\
                              SEND_ACTION: do not send again; a later check sends a notice if it \
@@ -624,19 +622,17 @@ mod tests {
         let scene = Scene::new();
         let checks = AtomicUsize::new(0);
         let transport = ScriptedTransport {
-            // The loop reads the deadline again at each turn, so the deadline must pass after the
-            // start of the loop. The wait makes it pass during the first check. A deadline that
-            // passes sooner gives the same result.
             on_check: &|_, limits| {
                 checks.fetch_add(1, Ordering::Relaxed);
-                if let Ok(remaining) = limits.deadline.remaining() {
-                    thread::sleep(remaining);
-                }
+                limits
+                    .deadline
+                    .clock
+                    .advance(limits.deadline.remaining().unwrap());
             },
             ..ScriptedTransport::with(&[], &[ReceiptCheck::Queued])
         };
         let limits = Budget {
-            deadline: Deadline::after(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
+            deadline: controlled(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
             ..budget(100)
         };
         let result = scene.deliver(&transport, || Ok(conversation("a")), limits);
@@ -966,20 +962,12 @@ mod tests {
         let transport = ScriptedTransport {
             on_check: &|_, _| {
                 check_starts.send(()).unwrap();
-                wake_ended
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(SIGNAL_LIMIT)
-                    .unwrap();
+                wake_ended.lock().unwrap().recv().unwrap();
             },
             ..ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
         };
         let wake = || {
-            check_started
-                .lock()
-                .unwrap()
-                .recv_timeout(SIGNAL_LIMIT)
-                .unwrap();
+            check_started.lock().unwrap().recv().unwrap();
             wake_ends.send(()).unwrap();
         };
         let result =

@@ -63,13 +63,7 @@ const COVERED_MAILBOXES: usize = 200;
 /// Seconds after the end of the quiet period. The repair interval is over, and the cleanup comes
 /// later.
 const LATE: u64 = 3_600;
-/// The whole time of each budget while a mailbox has a held lock. The later times are for a machine
-/// that starts no timer in the first one.
-const LOCK_TIMEOUTS: [Duration; 3] = [
-    Duration::from_millis(500),
-    Duration::from_secs(2),
-    Duration::from_secs(8),
-];
+const LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 const MAILBOXES: usize = 130;
 /// The file with the position of `restore` at each start of a timer.
 const POSITIONS_FILE: &str = "positions";
@@ -453,24 +447,15 @@ fn a_restore_continues_after_a_mailbox_that_cannot_be_read() {
 fn a_restore_continues_after_a_mailbox_with_a_held_lock() {
     let machine = Machine::new();
     let [mut first, second] = [1, 2].map(|number| add_without_wake(&machine, number));
-    // The first start of a new script can be slow, so it is not in the short time.
-    machine
-        .timers
-        .retire(&name(0), &tests::ample().deadline)
-        .unwrap();
     let held = first.mailbox.lock(&tests::ample()).unwrap();
-    // The first mailbox uses the whole time of its budget. With no budget of its own, the second
-    // one gets no wake at any of the times.
-    let result = LOCK_TIMEOUTS
-        .into_iter()
-        .map(|timeout| {
-            first.settings.delivery.timeout = timeout;
-            restore(&machine, &first.settings)
-        })
-        .find(|_| is_armed(&second));
+    first.settings.delivery.timeout = LOCK_TIMEOUT;
+    let deadline = tests::controlled(Duration::MAX);
+    let result = tests::after_wait(deadline, LOCK_TIMEOUT, || {
+        restore_until(&machine, &first.settings, deadline)
+    });
     drop(held);
     assert!(
-        matches!(result, Some(Err(RestoreError::Unverified(1)))),
+        matches!(result, Err(RestoreError::Unverified(1))),
         "{result:?}"
     );
     assert_eq!([&first, &second].map(is_armed), [false, true]);
@@ -484,9 +469,12 @@ fn restore_after_stop(group: u64) {
     let [first, ..] = &scenes;
     let held = first.mailbox.lock(&tests::ample()).unwrap();
     // The time of one mailbox is longer than the time for all checks.
-    let [time, ..] = LOCK_TIMEOUTS;
+    let time = LOCK_TIMEOUT;
     assert!(first.settings.delivery.timeout > time);
-    let result = restore_until(&machine, &first.settings, Deadline::after(time));
+    let deadline = tests::controlled(time);
+    let result = tests::after_wait(deadline, time, || {
+        restore_until(&machine, &first.settings, deadline)
+    });
     drop(held);
     assert!(
         matches!(
@@ -521,12 +509,18 @@ fn a_question_with_too_little_time_is_no_check() {
     let machine = Machine::new();
     let mut scenes = [1, 2].map(|number| add_without_wake(&machine, number));
     restore(&machine, &scenes[0].settings).unwrap();
-    let script = "#!/bin/sh\nexec sleep 60\n";
+    let script = format!("#!/bin/sh\n{}\n", tests::STOP);
     fs::write(machine.programs.path().join(SYSTEMCTL), script).unwrap();
-    let [time, ..] = LOCK_TIMEOUTS;
+    let time = LOCK_TIMEOUT;
     let settings = &mut scenes[0].settings;
     assert!(settings.delivery.timeout > time);
-    let result = restore_until(&machine, settings, Deadline::after(time));
+    let question = |settings: &Settings, limit| {
+        let deadline = tests::controlled(limit);
+        tests::after_signal(machine.programs.path(), deadline, time / 2, || {
+            restore_until(&machine, settings, deadline)
+        })
+    };
+    let result = question(settings, time);
     assert!(
         matches!(
             result,
@@ -541,7 +535,7 @@ fn a_question_with_too_little_time_is_no_check() {
 
     // With the whole time of an attempt, the same question is an error of each mailbox.
     settings.delivery.timeout = time;
-    let result = restore(&machine, settings);
+    let result = question(settings, Duration::MAX);
     assert!(
         matches!(result, Err(RestoreError::Unverified(2))),
         "{result:?}"
@@ -842,7 +836,7 @@ fn a_restore_with_nothing_to_do_asks_one_time_for_each_group() {
 
 #[test]
 fn a_failed_restore_starts_one_timer_for_the_same_command() {
-    let now = Timestamp::now();
+    let now = fixture::time("2100-01-01T00:00:00Z");
     for (scope, unit, options) in scopes() {
         let (calls, repair_interval) =
             calls_after_failure(&scope, now, &unit, &[TIMER_SUFFIX, SERVICE_SUFFIX]);

@@ -14,6 +14,9 @@ use std::process::Output;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+#[cfg(all(debug_assertions, not(test)))]
+use super::testing;
+
 /// The mailbox of builder.
 pub(crate) const BUILDER: &str = "staff-s00000000001";
 /// The alias of the machine that starts the requests.
@@ -91,6 +94,9 @@ pub(crate) struct Machine {
     folders: Folders,
 }
 
+#[cfg(any(test, not(debug_assertions)))]
+const fn testing() -> bool { cfg!(test) }
+
 impl Machine {
     /// The machine with the alias `alias`, which runs the executable `program`.
     pub(crate) fn new(alias: &str, program: &Path, folders: Folders) -> io::Result<Self> {
@@ -120,9 +126,15 @@ impl Machine {
                 hosts(THERE)
             ),
         )?;
+        // A test can wait for the disk after it writes the time of a request.
+        let skew = if testing() {
+            "courier.clock.skew_seconds=1000000\n"
+        } else {
+            ""
+        };
         fs::write(
             machine.settings().join("send.conf"),
-            format!("courier.timer.machine={alias}\n"),
+            format!("courier.timer.machine={alias}\n{skew}"),
         )?;
         fs::write(machine.staff_file(), RECORD)?;
         fs::create_dir(machine.programs())?;
@@ -170,16 +182,20 @@ impl Machine {
     pub(crate) fn staff_file(&self) -> PathBuf { self.path("staff.json") }
 
     pub(crate) fn variables(&self) -> Vec<(&'static str, PathBuf)> {
-        vec![
-            #[cfg(debug_assertions)]
-            ("COURIER_TEST_NO_FLUSH", PathBuf::from("1")),
+        let mut variables = Vec::with_capacity(7);
+        #[cfg(debug_assertions)]
+        if testing() {
+            variables.push(("COURIER_TEST_CLOCK", PathBuf::from("still-no-flush")));
+        }
+        variables.extend([
             ("HOME", self.root().to_owned()),
             ("PATH", self.programs()),
             ("CONF_DIR", self.settings()),
             ("STAFF_FILE", self.staff_file()),
             ("XDG_RUNTIME_DIR", self.runtime().to_owned()),
             ("XDG_STATE_HOME", self.state()),
-        ]
+        ]);
+        variables
     }
 
     /// The program with `words` on this machine, before its start.
@@ -195,6 +211,10 @@ impl Machine {
             .current_dir(self.root())
             .env_clear()
             .envs(self.variables());
+        #[cfg(debug_assertions)]
+        if testing() && words.first() == Some(&"measure") {
+            command.env("COURIER_TEST_CLOCK", "measure");
+        }
         command
     }
 

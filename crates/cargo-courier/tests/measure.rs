@@ -239,3 +239,29 @@ fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_measurement_refuses_a_still_clock_before_it_writes_a_file() -> io::Result<()> {
+    let out = folder::temporary()?;
+    let folder = out.path().canonicalize()?;
+    let record = folder.join("record");
+    let path = folder.to_string_lossy();
+    let file = record.to_string_lossy();
+    let scenario = ["measure", "startup", "--out", &path];
+    let helper = ["measure", "child", &file, "--", "/bin/sh", "-c", "exit 0"];
+    for words in [scenario.as_slice(), helper.as_slice()] {
+        for clock in ["still", "still-no-flush"] {
+            let output = courier_with(words, b"", &[("COURIER_TEST_CLOCK", Path::new(clock))])?;
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                "cargo-courier measure: remove COURIER_TEST_CLOCK before you measure with the \
+                 machine clock\n",
+                "{output:?}"
+            );
+            assert_eq!(names(out.path())?, Vec::<String>::new());
+        }
+    }
+    Ok(())
+}

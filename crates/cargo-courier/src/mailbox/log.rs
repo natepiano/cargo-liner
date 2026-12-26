@@ -13,6 +13,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Error;
@@ -368,7 +369,13 @@ fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Resu
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
         .create(&folder)?;
-    let lock = LockedFile::acquire(&folder, LOCK_FILE, LOG_LOCK_WAIT)?;
+    // A unit test can hold the log lock until this call returns.
+    let wait = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        LOG_LOCK_WAIT
+    };
+    let lock = LockedFile::acquire(&folder, LOCK_FILE, wait)?;
     let changed = work(&folder);
     drop(lock);
     changed

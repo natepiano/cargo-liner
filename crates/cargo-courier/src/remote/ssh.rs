@@ -224,6 +224,7 @@ mod tests {
     use crate::budget::Deadline;
     use crate::budget::DeadlineError;
     use crate::budget::ReadAllowance;
+    use crate::budget::tests;
     use crate::config::Settings;
     use crate::constants::PROGRAM;
     use crate::identity::MachineName;
@@ -232,8 +233,6 @@ mod tests {
     use crate::shared_fixture;
 
     const BODY: &str = "secret text";
-    /// The first time for a script that sends the ready line and no reply.
-    const FIRST_TIME: Duration = Duration::from_millis(100);
     /// Sufficient time for a script that ends by itself.
     const LONG: Duration = Duration::from_secs(10);
     const OTHER_ID: &str = "01900000-0000-7000-8000-000000000002";
@@ -255,15 +254,15 @@ mod tests {
     }
 
     fn call(folder: &Path, script: &str, time: Duration) -> Result<Answer, SshError> {
-        call_program(&ssh(folder, script), time)
+        call_program(&ssh(folder, script), Deadline::after(time))
     }
 
     /// Calls the program with a message that has the text `BODY`.
-    fn call_program(ssh: &Ssh, time: Duration) -> Result<Answer, SshError> {
+    fn call_program(ssh: &Ssh, deadline: Deadline) -> Result<Answer, SshError> {
         let action = Action::New(Box::new(fixture::mail(ID, BODY)));
         let mut budget = Budget {
-            reads:    ReadAllowance::new(1_024 * 1_024),
-            deadline: Deadline::after(time),
+            reads: ReadAllowance::new(1_024 * 1_024),
+            deadline,
         };
         // The folder of the program has no settings file.
         let settings = Settings::load(ssh.program.parent().unwrap());
@@ -293,9 +292,23 @@ mod tests {
             // The text of a login shell comes before the line.
             (format!("echo Welcome\necho '{ready_line}'\n{copy}"), LONG),
             (format!("echo '{ready_line}0'\n{copy}"), LONG),
-            (copy, SHORT),
+            (
+                format!(
+                    r#": > "${{0%/*}}/waiting"
+{copy}"#
+                ),
+                SHORT,
+            ),
         ] {
-            let result = call(folder.path(), &script, time);
+            let result = if time == SHORT {
+                let ssh = ssh(folder.path(), &script);
+                let deadline = tests::controlled(time);
+                tests::after_signal(folder.path(), deadline, time, || {
+                    call_program(&ssh, deadline)
+                })
+            } else {
+                call(folder.path(), &script, time)
+            };
             assert!(
                 matches!(result, Err(SshError::NotSent(_))),
                 "{script}: {result:?}"
@@ -304,7 +317,7 @@ mod tests {
         }
 
         let program = folder.path().join("absent");
-        let result = call_program(&Ssh { program }, LONG);
+        let result = call_program(&Ssh { program }, Deadline::after(LONG));
         assert!(matches!(result, Err(SshError::NotSent(_))), "{result:?}");
     }
 
@@ -333,18 +346,15 @@ mod tests {
         let folder = TempDir::new().unwrap();
         // The script reads the whole request and keeps its output open.
         let script = format!(
-            "echo '{}'\nwhile read -r line; do :; done\nexec sleep 60",
-            protocol::ready_line()
+            "echo '{}'\nwhile read -r line; do :; done\n{}",
+            protocol::ready_line(),
+            tests::STOP,
         );
         let ssh = ssh(folder.path(), &script);
-        // A shell that starts too late for the ready line gets two times the time.
-        let mut time = FIRST_TIME;
-        let result = loop {
-            match call_program(&ssh, time) {
-                Err(SshError::NotSent(_)) if time < LONG => time *= 2,
-                result => break result,
-            }
-        };
+        let deadline = tests::controlled(SHORT);
+        let result = tests::after_signal(folder.path(), deadline, SHORT, || {
+            call_program(&ssh, deadline)
+        });
         assert!(
             matches!(
                 &result,

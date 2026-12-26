@@ -2,8 +2,6 @@
 //!
 //! `File::sync_all` calls `fsync` on Linux and `F_FULLFSYNC` on macOS.
 
-#[cfg(all(debug_assertions, not(test)))]
-use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::fs::DirBuilder;
@@ -30,6 +28,8 @@ use super::constants::TEMPORARY_SUFFIX;
 #[cfg(test)]
 use super::fixture;
 use super::lock::MailboxLock;
+#[cfg(all(debug_assertions, not(test)))]
+use crate::budget::TestClock;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::message::Timestamp;
 
@@ -272,7 +272,7 @@ fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {
 fn flush(file: &File) -> io::Result<()> {
     // A busy disk can make tests miss deadlines. The installed program always flushes.
     #[cfg(debug_assertions)]
-    if env::var_os("COURIER_TEST_NO_FLUSH").is_some() {
+    if matches!(TestClock::selected(), TestClock::StillWithoutFlush) {
         return Ok(());
     }
     file.sync_all()
