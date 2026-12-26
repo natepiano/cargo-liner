@@ -27,6 +27,7 @@ use liveness_fixtures::BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDEN
 use liveness_fixtures::BEFORE_UNRESOLVED_TRUNK_ALERT_SURVIVES_AND_DEFERS_INTEGRATED_AS_RECOVERY;
 use liveness_fixtures::BERTH_EXECUTABLE;
 use liveness_fixtures::DirectReleaseWaitsForACoverAtAPresentIntegrationTargetHistory;
+use liveness_fixtures::ExpectedRetirementAdvice;
 use liveness_fixtures::FIRST_RUN;
 use liveness_fixtures::GIT;
 use liveness_fixtures::HISTORY_ASSERT_CHECK_SESSION_REJECTIONS_PREPARED;
@@ -2976,6 +2977,7 @@ fn rewritten_integration_replacement_validates_evidence() {
         &rewritten_id,
         &unrelated_commit,
         &unreachable_tip,
+        ExpectedRetirementAdvice::Withheld,
     );
 
     // A trunk commit carrying identical scoped content proves the work, so reconciliation
@@ -3044,6 +3046,7 @@ fn rewritten_integration_replacement_accepts_equivalent_content() {
         &rewritten_id,
         &unrelated_commit,
         &unreachable_tip,
+        ExpectedRetirementAdvice::Offered,
     );
     commit_rewritten_trunk_without_hooks(repository, "squashed again");
     let equivalent_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");

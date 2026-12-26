@@ -701,6 +701,7 @@ pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_EQUIVALENT_CO
             &rewritten_id,
             &unrelated_commit,
             &unreachable_tip,
+            ExpectedRetirementAdvice::Withheld,
         );
 
         commit_rewritten_trunk_without_hooks(repository, "squashed integration");
@@ -766,6 +767,7 @@ pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCEST
             &rewritten_id,
             &unrelated_commit,
             &unreachable_tip,
+            ExpectedRetirementAdvice::Withheld,
         );
 
         commit_rewritten_trunk_without_hooks(repository, "squashed integration");
@@ -791,6 +793,7 @@ pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCEST
             &rewritten_id,
             &unrelated_commit,
             &unreachable_tip,
+            ExpectedRetirementAdvice::Offered,
         );
         commit_rewritten_trunk_without_hooks(repository, "squashed again");
         let equivalent_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
@@ -875,11 +878,18 @@ pub(super) fn replace_the_integration_evidence(
     );
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ExpectedRetirementAdvice {
+    Offered,
+    Withheld,
+}
+
 pub(super) fn assert_integrated_as_lacks_the_work(
     repository: &Path,
     reservation_id: &str,
     commit: &str,
     protected_tip: &str,
+    advice: ExpectedRetirementAdvice,
 ) {
     let refused = run_berth(
         repository,
@@ -898,12 +908,17 @@ pub(super) fn assert_integrated_as_lacks_the_work(
         .to_owned();
     assert!(message.contains(commit), "{message}");
     assert!(message.contains(protected_tip), "{message}");
-    assert!(
-        message.contains(&format!(
-            "cargo-berth resolve {reservation_id} --retire-orphan --why <reason>"
-        )),
-        "{message}"
-    );
+    match advice {
+        ExpectedRetirementAdvice::Offered => assert!(
+            message.contains(&format!(
+                "cargo-berth resolve {reservation_id} --retire-orphan --why <reason>"
+            )),
+            "{message}"
+        ),
+        ExpectedRetirementAdvice::Withheld => {
+            assert!(!message.contains("--retire-orphan"), "{message}");
+        },
+    }
 }
 
 pub(super) const HISTORY_MISSING_TARGET_RECOVERY: cargo_berth_test_support::LedgerTemplate =
@@ -1026,6 +1041,7 @@ pub(super) const ROUND_THREE_RETIRE_ORPHAN_REPLACES_LOST_INTEGRATION_EVIDENCE_AN
         &reservation_id,
         &reworked_commit,
         &protected_tip,
+        ExpectedRetirementAdvice::Offered,
     );
     let board = json_output(&run_berth(repository.path(), &["board", "--json"]));
     let alert = lost_evidence_alert(&board, &reservation_id)

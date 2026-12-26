@@ -609,6 +609,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One `git merge -X ours` or `git merge -s ours` command starts no post-commit hook. If no
   full drift runs before the next commit, a dropped change of a holder gives no incursion
   (List 6554).
+- When the holder and the target share merged commits, `resolve --integrated-as` and
+  automatic release now accept a commit that contains all the protected work.
+  Previously, both refused the commit if a shared commit came between two target
+  commits that brought the work (List 6543).
+- `resolve --integrated-as` still refuses a rewritten commit that lacks part of the
+  protected work, also if an earlier target commit had that part. Automatic release
+  still needs one target commit that has all the work (List 6543).
+- For an outstanding reservation, the `resolve --integrated-as` refusal for missing
+  work offers `--retire-orphan` only when cargo-berth confirms that the holder's
+  worktree is gone (List 6543).
 - An incursion no longer says "this phase authored it". The text for `phase_authored` is
   "on this phase's own line, not on the first-parent line of a named holder". A different
   commit that the target does not have gets the text "not on the integration target" and the

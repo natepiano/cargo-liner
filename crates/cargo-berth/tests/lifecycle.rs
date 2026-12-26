@@ -6352,6 +6352,271 @@ mod merge_extent {
         )
     }
 
+    const HELD_FILE: &str = "held/one.txt";
+    const SECOND_FILE: &str = "held/two.txt";
+    const HELD_CONTENT: &str = "first\n1\n2\n3\n4\n5\n6\n7\nold\n8\n9\n10\n11\n12\n13\n14\nside\n15\n16\n17\n18\n19\n20\n21\nlater\n22\n23\n24\n25\n26\n27\n28\nlast\n";
+
+    fn change_line(root: &Path, file: &str, before: &str, after: &str) {
+        let contents = fs::read_to_string(root.join(file)).expect("held file should read");
+        commit(root, file, &contents.replace(before, after));
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum SharedHistory {
+        Main,
+        MainAndSide,
+        SplitCopy,
+        MergedFirstPart,
+        SharedMergeDoesNotSeparate,
+        MainMergesFirstPart,
+        SharedCopySurvivesTwoLaterChanges,
+        SameFirstPart,
+        RemovedFirstPart,
+    }
+
+    const BOTH_FILES: [&str; 2] = [HELD_FILE, SECOND_FILE];
+
+    fn claim_shared_files(trunk: &Path, holder: &Path, files: &[&str]) -> String {
+        for file in files {
+            commit(trunk, file, HELD_CONTENT);
+        }
+        GIT.run(holder, ["merge", "--ff-only", "main"]);
+        claim(holder, "tree:held", FIRST_RUN)
+    }
+
+    fn merge_older_main(trunk: &Path, holder: &Path, files: &[&str]) {
+        for file in files {
+            change_line(trunk, file, "old", "older main");
+        }
+        GIT.run(holder, ["merge", "--no-edit", "main"]);
+    }
+
+    fn commit_later_main_changes(trunk: &Path, files: &[&str]) {
+        for file in files {
+            change_line(trunk, file, "later", "later main");
+        }
+    }
+
+    fn commit_last_part(trunk: &Path, holder: &Path, files: &[&str]) {
+        commit_later_main_changes(trunk, files);
+        change_line(
+            holder,
+            files.last().expect("held file"),
+            "last",
+            "last part",
+        );
+    }
+
+    fn integrate_shared_history(trunk: &Path, history: SharedHistory) {
+        match history {
+            SharedHistory::Main
+            | SharedHistory::MainAndSide
+            | SharedHistory::MainMergesFirstPart
+            | SharedHistory::SameFirstPart => {},
+            SharedHistory::MergedFirstPart => {
+                GIT.run(trunk, ["merge", "--no-edit", "first-part"]);
+            },
+            SharedHistory::SharedMergeDoesNotSeparate => {
+                GIT.run(trunk, ["merge", "--no-edit", "first-part"]);
+                change_line(trunk, HELD_FILE, "side", "other work");
+            },
+            SharedHistory::RemovedFirstPart => {
+                change_line(trunk, HELD_FILE, "first part", "first");
+            },
+            SharedHistory::SplitCopy => {
+                GIT.run(trunk, ["cherry-pick", "--no-commit", "holder"]);
+                for file in BOTH_FILES {
+                    GIT.run(trunk, ["commit", "-m", "one file", "--", file]);
+                }
+                return;
+            },
+            SharedHistory::SharedCopySurvivesTwoLaterChanges => {
+                GIT.run(trunk, ["merge", "--ff-only", "holder^2"]);
+                change_line(trunk, HELD_FILE, "side", "other work");
+                commit_later_main_changes(trunk, &[HELD_FILE]);
+                return;
+            },
+        }
+        GIT.run(trunk, ["cherry-pick", "holder"]);
+    }
+
+    fn shared_checkpoint(history: SharedHistory) -> (Repository, String) {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let holder = &fixture.holder;
+        let files = &[HELD_FILE];
+        let id = match history {
+            SharedHistory::Main => {
+                let id = claim_shared_files(trunk, holder, files);
+                merge_older_main(trunk, holder, files);
+                commit_last_part(trunk, holder, files);
+                id
+            },
+            SharedHistory::MainAndSide => {
+                let id = claim_shared_files(trunk, holder, files);
+                GIT.run(trunk, ["switch", "-c", "side"]);
+                change_line(trunk, HELD_FILE, "side", "side work");
+                GIT.run(trunk, ["switch", "main"]);
+                merge_older_main(trunk, holder, files);
+                GIT.run(holder, ["merge", "-m", "holder takes side", "side"]);
+                GIT.run(trunk, ["merge", "-m", "main takes side", "side"]);
+                commit_last_part(trunk, holder, files);
+                id
+            },
+            SharedHistory::SplitCopy => {
+                let id = claim_shared_files(trunk, holder, &BOTH_FILES);
+                merge_older_main(trunk, holder, &BOTH_FILES);
+                commit_later_main_changes(trunk, &BOTH_FILES);
+                for file in BOTH_FILES {
+                    write(
+                        holder,
+                        file,
+                        &HELD_CONTENT
+                            .replace("old", "older main")
+                            .replace("last", "last part"),
+                    );
+                }
+                GIT.run(holder, ["commit", "-am", "both files"]);
+                id
+            },
+            SharedHistory::MergedFirstPart | SharedHistory::SharedMergeDoesNotSeparate => {
+                let id = claim_shared_files(trunk, holder, &BOTH_FILES);
+                change_line(holder, HELD_FILE, "first", "first part");
+                GIT.run(holder, ["branch", "first-part"]);
+                merge_older_main(trunk, holder, &BOTH_FILES);
+                commit_last_part(trunk, holder, &BOTH_FILES);
+                id
+            },
+            SharedHistory::MainMergesFirstPart => {
+                let id = claim_shared_files(trunk, holder, files);
+                change_line(holder, HELD_FILE, "first", "first part");
+                change_line(trunk, HELD_FILE, "old", "older main");
+                GIT.run(trunk, ["merge", "--no-edit", "holder"]);
+                commit_last_part(trunk, holder, files);
+                id
+            },
+            SharedHistory::SameFirstPart | SharedHistory::RemovedFirstPart => {
+                let id = claim_shared_files(trunk, holder, files);
+                change_line(holder, HELD_FILE, "first", "first part");
+                GIT.run(trunk, ["merge", "--ff-only", "holder"]);
+                commit_last_part(trunk, holder, files);
+                id
+            },
+            SharedHistory::SharedCopySurvivesTwoLaterChanges => {
+                let id = claim_shared_files(trunk, holder, files);
+                change_line(holder, HELD_FILE, "first", "branch work");
+                change_line(trunk, HELD_FILE, "old", "older main");
+                GIT.run(trunk, ["cherry-pick", "-x", "holder"]);
+                GIT.run(holder, ["merge", "--no-edit", "main"]);
+                // Keep the copy off main until the holder saves the checkpoint.
+                GIT.run(trunk, ["reset", "--keep", "HEAD^"]);
+                id
+            },
+        };
+        assert_reservation_open(&berth(holder, &["release", &id, "--json"], FIRST_RUN));
+        integrate_shared_history(trunk, history);
+        (fixture, id)
+    }
+
+    #[track_caller]
+    fn assert_shared_history_releases_work(history: SharedHistory) {
+        {
+            let (fixture, id) = shared_checkpoint(history);
+            let trunk = fixture.trunk();
+            let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            succeed(&integrate_as(trunk, &id, named.trim()));
+        }
+
+        let (fixture, id) = shared_checkpoint(history);
+        let observed = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "released",
+            "{history:?} {observed}"
+        );
+    }
+
+    #[test]
+    fn shared_history_does_not_separate_equivalent_work() {
+        assert_shared_history_releases_work(SharedHistory::Main);
+    }
+
+    #[test]
+    fn shared_history_accepts_work_when_both_branches_merge_the_side_branch() {
+        assert_shared_history_releases_work(SharedHistory::MainAndSide);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_copy_split_into_two_commits() {
+        assert_shared_history_releases_work(SharedHistory::SplitCopy);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_merge_of_the_first_part_after_the_checkpoint() {
+        assert_shared_history_releases_work(SharedHistory::MergedFirstPart);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_change_after_the_merge_of_the_first_part() {
+        assert_shared_history_releases_work(SharedHistory::SharedMergeDoesNotSeparate);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_merge_of_the_first_part_before_the_checkpoint() {
+        assert_shared_history_releases_work(SharedHistory::MainMergesFirstPart);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_copy_that_survives_two_later_changes() {
+        assert_shared_history_releases_work(SharedHistory::SharedCopySurvivesTwoLaterChanges);
+    }
+
+    #[test]
+    fn shared_history_accepts_a_fast_forward_to_the_first_part() {
+        assert_shared_history_releases_work(SharedHistory::SameFirstPart);
+    }
+
+    #[test]
+    fn shared_history_requires_complete_work() {
+        let (fixture, id) = shared_checkpoint(SharedHistory::RemovedFirstPart);
+        let trunk = fixture.trunk();
+        let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        let refused = integrate_as(trunk, &id, named.trim());
+        assert_eq!(refused.status.code(), Some(5), "{}", json(&refused));
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "outstanding",
+            "{observed}"
+        );
+    }
+
+    #[test]
+    fn integrated_as_with_partial_work_offers_retirement_only_for_an_absent_holder() {
+        for absent in [false, true] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let id = save_checkpoint_of(&fixture, "tree:held", &[HELD_FILE, SECOND_FILE]);
+            GIT.run(trunk, ["merge", "--ff-only", "holder~1"]);
+            if absent {
+                remove_holder(&fixture);
+            }
+            let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            let refused = integrate_as(trunk, &id, named.trim());
+            let answer = json(&refused);
+            assert_eq!(refused.status.code(), Some(5), "{answer}");
+            assert_message_names(
+                &answer,
+                &[
+                    named.trim(),
+                    "integration target commit that carries this work",
+                ],
+            );
+            let message = answer["message"].as_str().expect("refusal message");
+            assert_eq!(message.contains("--retire-orphan"), absent, "{answer}");
+        }
+    }
+
     #[track_caller]
     fn assert_absent_work_stays_open(trunk: &Path, id: &str, merge: &str) {
         let release = berth(trunk, &["release", id, "--json"], THIRD_RUN);

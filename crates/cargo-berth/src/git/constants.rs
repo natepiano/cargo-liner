@@ -223,6 +223,8 @@ pub(super) const GIT_IGNORE_NO_SUBMODULES_ARG: &str = "--ignore-submodules=none"
 pub(super) const GIT_IS_ANCESTOR_ARG: &str = "--is-ancestor";
 /// Prefix symmetric-difference commits by their left or right side.
 pub(super) const GIT_LEFT_RIGHT_ARG: &str = "--left-right";
+/// Show the side mark, the commit ID and the parent IDs.
+pub(super) const GIT_MARKED_COMMIT_PARENTS_FORMAT_ARG: &str = "--format=%m%H %P";
 /// Prefix bounding a revision walk to a number of commits.
 pub(super) const GIT_MAX_COUNT_ARG_PREFIX: &str = "--max-count=";
 /// Read only the newest reflog entry.
@@ -247,6 +249,8 @@ pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
 pub(super) const GIT_NO_COLOR_ARG: &str = "--no-color";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
+/// Omit the default header from each formatted commit.
+pub(super) const GIT_NO_COMMIT_HEADER_ARG: &str = "--no-commit-header";
 /// Do not start the diff program of the user.
 pub(super) const GIT_NO_EXTERNAL_DIFF_ARG: &str = "--no-ext-diff";
 /// Do not follow a file through a rename.

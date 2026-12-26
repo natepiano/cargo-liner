@@ -768,6 +768,31 @@ Named permissive overlap answers widen only the selected reservation with paths 
 
 Four dispositions rest on a decision or an observation rather than on a checkpoint's protected tip, so `release_without_checkpoint` admits `KeptOnBranch`, `Abandoned`, `RetiredOrphan`, and `UnchangedScopes` from `Active` as well as from `Outstanding`. `KeptOnBranch` (`release --keep-work --why`) records that unintegrated work stays on its branch for later work; `UnchangedScopes` records the target commit at which reconciliation found no change in the reservation's scopes. All four cancel the reservation's ordering edges rather than fulfil them, and none claims integration. `RetiredOrphan` has a second source besides the `resolve --retire-orphan` verb: `reconcile::append_orphan_retirements` writes it for an `Active` holder that `WorktreeRegistry::classify` answers `Orphaned` for, and whose merge extent carries a completed observation of emptiness — `MergeExtent::proved_empty_key` — taken under a key whose head was trunk with no tracked and no untracked path. Without it such a reservation has no ending available at all: `Reservation::is_terminal` requires `!is_active()`, `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, and a deleted worktree can never observe again, so the row stays an `active_constraint` with `edit_blocking_status: blocking` until a user runs `resolve`. The guard is a strict conjunction and every other liveness retains the reservation, including the prunable `OrphanCandidate` and the locked `Unavailable`: a retained dead row costs a reader one puzzled look, while retiring a live holder stops protecting its work in every session at once. An `Outstanding` orphan is retained too — it checkpointed a commit, and `alert::for_orphaned_outstanding` reports it with a `RecoverabilityVerdict` so the work can be recovered.
 
+For a checkpoint, automatic release and `resolve --integrated-as` use the same
+test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
+requires both checks.
+
+1. Git replays the complete change from `phase_start_head` to `protected_tip`
+   on the candidate commit. No protected file can have a conflict or change.
+2. The target commits that brought the work must follow each other in the
+   first-parent history of the affected files. This rule also applies when
+   different commits brought different files.
+
+The position check ignores a target commit that the protected tip contains.
+It also ignores a target merge if the protected tip contains all parents
+after the first. These commits neither count as copies nor separate copies.
+The check compares the complete history if no scoped target commit remains
+or no protected patch needs a copy outside the shared history.
+The position check ignores merges on the protected branch when it filters
+the target history. Only the replay proves the content of a merge.
+
+If reconciliation during `resolve` records the exact requested witness, the
+command reports that release. If the named commit lacks work, the refusal
+asks for a target commit that carries the work.
+For an outstanding reservation, the refusal offers `--retire-orphan` only
+when cargo-berth verifies that the holder is absent. For a released reservation
+with lost evidence, the refusal always offers `--retire-orphan`.
+
 Explicit `resolve --integrated-as` can release an active reservation without a
 checkpoint. The named commit must be reachable from the reservation's target
 proof commit and the repository trunk. It must contain the clean work head and
