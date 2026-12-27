@@ -24,6 +24,7 @@ use super::proof_rows;
 use super::proof_rows::ProofRows;
 use super::recheck;
 use super::test_files;
+use super::test_files::Families;
 use super::yield_couplings;
 use super::yield_path;
 use super::yield_path::PathYield;
@@ -50,6 +51,7 @@ use crate::footprint::ReservationRequest;
 use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::FindingKind;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
@@ -57,11 +59,85 @@ use crate::next::TicketFollow;
 use crate::rename_admission;
 use crate::rename_admission::PolicyInput;
 use crate::rename_applied;
+use crate::rename_classifiers::FileRenamePlan;
+use crate::rename_classifiers::RenameClassifiers;
+use crate::rename_classifiers::RenameIntent;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view;
+
+#[derive(Deserialize)]
+struct RenameFinding {
+    id:     String,
+    path:   String,
+    kind:   String,
+    before: String,
+    after:  String,
+}
+
+pub(super) fn finding_renames(input: &str) -> Result<Value, Box<dyn Error>> {
+    let [rows]: [Vec<RenameFinding>; 1] = serde_json::from_str(input)?;
+    let only_renames = rows.iter().all(|row| row.kind == "rename");
+    let parser = RenameClassifiers::new()?;
+    let mut findings = Vec::new();
+    let mut plans = BTreeMap::new();
+    let mut pairs = Vec::new();
+    for RenameFinding {
+        id,
+        path,
+        kind,
+        before,
+        after,
+    } in rows
+    {
+        let edit = FindingEdit {
+            kind: FindingKind::from(kind),
+            before,
+            after,
+        };
+        let own_file_rename = match RenameIntent::read(&path, &edit) {
+            RenameIntent::Unparsed => {
+                return Ok(
+                    json!({"reason":format!("{id}: cannot parse all file renames in {path}")}),
+                );
+            },
+            RenameIntent::FileMoves(plan) => {
+                plans.insert(id.clone(), plan);
+                false
+            },
+            RenameIntent::Qualified(pair) => {
+                if only_renames {
+                    let mut qualifier = pair.owner.split("::").collect::<Vec<_>>();
+                    let parent = qualifier.pop().unwrap_or_default();
+                    pairs.push(json!({"qualifier":qualifier,"parent":parent,"old":pair.old,"new":pair.new}));
+                }
+                !only_renames
+            },
+            RenameIntent::Binding => true,
+            RenameIntent::OtherKind => false,
+        };
+        let splits = parser.split_destinations(&path, &edit)?;
+        findings.push((
+            id,
+            matches!(edit.kind, FindingKind::Rename),
+            splits,
+            own_file_rename,
+        ));
+    }
+    let reused = FileRenamePlan::reused_paths(plans.values());
+    if !reused.is_empty() {
+        let paths = reused.into_iter().collect::<Vec<_>>().join(", ");
+        return Ok(json!({"reason":format!("paths used in more than one file rename: {paths}")}));
+    }
+    let findings: Vec<_> = findings.into_iter().map(|(id, rename, splits, own_file_rename)| {
+        let moves: Vec<_> = plans.get(&id).filter(|_| rename).into_iter().flat_map(FileRenamePlan::moves)
+            .map(|item| json!({"old":item.old,"new":item.new})).collect();
+        json!({"id":id,"moves":moves,"splits":splits,"own_file_rename":own_file_rename && moves.is_empty()})
+    }).collect();
+    Ok(json!({"findings":findings,"pairs":pairs}))
+}
 
 /// The caller checks the finding and revision again after this repository read.
 #[derive(Deserialize)]
@@ -122,7 +198,9 @@ enum Request {
         id: Option<String>,
     },
     FoldMembers {
-        members: Vec<Member>,
+        members:  Vec<Member>,
+        #[serde(default)]
+        families: Families,
     },
     Unfold,
     Follow(TicketFollow),
@@ -360,12 +438,12 @@ fn decide(
         }
         return files_naming(repo, &commit, names, files, word_class);
     }
-    if let Request::FoldMembers { members } = request {
+    if let Request::FoldMembers { members, families } = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
         // The writer checks the proposed identity against its own uncommitted rows.
-        return test_files::from_members(repo, members, |_| Ok(true));
+        return test_files::from_members(repo, members, families, |_| Ok(true));
     }
     stage_times::during!(Stage::Ledger, || read_snapshot(
         ledger, repo, action, request
@@ -655,4 +733,363 @@ fn checked_read_accepts_a_ticket_object() -> Result<(), Box<dyn Error>> {
         matches!(checked_request(input)?, Request::Path { id, path, .. } if id == "7" && path == "src/lib.rs")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod finding_decisions {
+    use std::env;
+    use std::error::Error;
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+
+    use cargo_berth_test_support::FixtureCommand;
+    use cargo_berth_test_support::fixture_git_command;
+    use cargo_berth_test_support::fixture_tempdir;
+    use cargo_berth_test_support::remove_loose_object;
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::checked_request;
+    use super::decide;
+    use super::finding_renames;
+    use crate::finding_anchor;
+
+    fn git(repo: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+        let output = fixture_git_command()
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    }
+
+    fn commit(repo: &Path) -> Result<String, Box<dyn Error>> {
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-qm", "Record source"])?;
+        git(repo, &["rev-parse", "HEAD"])
+    }
+
+    #[test]
+    fn anchor_coordinates() -> Result<(), Box<dyn Error>> {
+        let folder = fixture_tempdir("ticket-anchor-");
+        let repo = folder.path();
+        git(repo, &["init", "-q", "--object-format=sha1"])?;
+        let cases: [(&str, &[u8], &[u8]); 7] = [
+            ("equal", b"same\n", b"same\n"),
+            ("empty", b"", b""),
+            ("crlf", b"site\r\nold\r\n", b"site\r\nnew\r\n"),
+            ("changed", b"old\n", b"site\n"),
+            ("moved", b"site\n", b"added\nsite\n"),
+            ("encoding", b"site\n\xff", b"site\n"),
+            ("stable", b"site\nold\n", b"site\nnew\n"),
+        ];
+        for (path, before, _) in cases {
+            fs::write(repo.join(path), before)?;
+        }
+        fs::write(repo.join("original"), "site\n")?;
+        let base = commit(repo)?;
+        fs::rename(repo.join("original"), repo.join("renamed"))?;
+        for (path, _, after) in cases {
+            fs::write(repo.join(path), after)?;
+        }
+        let tip = commit(repo)?;
+        let mut sites = Vec::new();
+        let mut answers = Vec::new();
+        for (path, line, checkpoint, prior, answer) in [
+            ("equal", 1, &tip, &base, json!({"commit":base})),
+            ("empty", 1, &tip, &base, json!({"commit":base})),
+            ("crlf", 1, &tip, &base, json!({"commit":base})),
+            ("original", 1, &tip, &base, json!({"commit":base})),
+            ("renamed", 1, &tip, &base, json!({"commit":tip})),
+            ("changed", 1, &tip, &base, json!({"commit":tip})),
+            ("moved", 1, &tip, &base, json!({"commit":base})),
+            ("encoding", 1, &tip, &base, json!({"commit":tip})),
+            ("stable", 1, &tip, &base, json!({"commit":base})),
+            (
+                "stable",
+                1,
+                &base,
+                &tip,
+                json!({"reason":"source anchor is ambiguous between base and checkpoint"}),
+            ),
+            (
+                "changed",
+                3,
+                &tip,
+                &base,
+                json!({"reason":"no source anchor matches the stored coordinate"}),
+            ),
+        ] {
+            sites.push(
+                json!({"candidates":[checkpoint,prior],"path":path,"line":line,"expected":"site"}),
+            );
+            let mut expected = answer;
+            let revisions: &[&String] = match path {
+                "equal" | "empty" => &[],
+                "original" => &[&base],
+                "renamed" => &[&tip],
+                _ => &[&base, &tip],
+            };
+            let mut objects = Vec::new();
+            for revision in revisions {
+                objects.push(git(repo, &["rev-parse", &format!("{revision}:{path}")])?);
+            }
+            objects.sort_unstable();
+            expected["objects"] = json!(objects);
+            expected["commits"] = json!([checkpoint, prior]);
+            answers.push(expected);
+        }
+        let input = json!({"repo":repo,"sites":sites});
+        let expected = json!({"anchors":answers});
+        assert_eq!(
+            finding_anchor::ticket_anchor(&input.to_string())?,
+            expected,
+            "{input}"
+        );
+
+        fs::write(repo.join(OsStr::from_bytes(b"invalid-\xff")), "unrelated")?;
+        let invalid = commit(repo)?;
+        let bad_tree = json!({"repo":repo,"sites":[{"candidates":[invalid,base],
+            "path":"changed","line":1,"expected":"site"}]});
+        let failure = finding_anchor::ticket_anchor(&bad_tree.to_string())?;
+        assert!(
+            failure["git_error"]
+                .as_str()
+                .is_some_and(|message| message.contains(&invalid)),
+            "{failure}"
+        );
+        let missing = git(repo, &["rev-parse", "HEAD:changed"])?;
+        remove_loose_object(repo, &missing);
+        let failure = finding_anchor::ticket_anchor(&input.to_string())?;
+        assert!(
+            failure["git_error"]
+                .as_str()
+                .is_some_and(|message| message.contains(&missing)),
+            "{failure}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_diff_for_a_hundred_sites() -> Result<(), Box<dyn Error>> {
+        const BATCH: &str = "CARGO_STYLE_TEST_ANCHOR_BATCH";
+        if let Some(input) = env::var_os(BATCH) {
+            let request = fs::read_to_string(input)?;
+            let reply = finding_anchor::ticket_anchor(&request)?;
+            assert_eq!(finding_anchor::ANCHOR_SOURCE_READS.get(), 2);
+            let input: Value = serde_json::from_str(&request)?;
+            let commits = &input["sites"][0]["candidates"];
+            let answers = reply["anchors"].as_array().ok_or("missing answers")?;
+            assert_eq!(answers.len(), 100);
+            for answer in answers {
+                assert_eq!(answer["commit"], commits[1]);
+                assert_eq!(&answer["commits"], commits);
+            }
+            return Ok(());
+        }
+        let folder = fixture_tempdir("ticket-anchor-batch-");
+        let repo = folder.path();
+        git(repo, &["init", "-q", "--object-format=sha1"])?;
+        let lines = "site\n".repeat(100);
+        fs::write(repo.join("source"), format!("{lines}before\n"))?;
+        let base = commit(repo)?;
+        fs::write(repo.join("source"), format!("{lines}after\n"))?;
+        let tip = commit(repo)?;
+        let sites: Vec<_> = (1..=100)
+            .map(|line| {
+                json!({
+                    "candidates":[tip,base],"path":"source","line":line,"expected":"site"
+                })
+            })
+            .collect();
+        let request = repo.join("batch.json");
+        fs::write(
+            &request,
+            serde_json::to_vec(&json!({"repo":repo,"sites":sites}))?,
+        )?;
+        let trace = repo.join("events");
+        let output = FixtureCommand::new(env::current_exe()?)
+            .args([
+                "--exact",
+                "ticket::reads::finding_decisions::one_diff_for_a_hundred_sites",
+            ])
+            .env(BATCH, request)
+            .env("GIT_TRACE2_EVENT", &trace)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let events = fs::read_to_string(trace)?;
+        let mut starts = Vec::new();
+        for line in events.lines() {
+            let event: Value = serde_json::from_str(line)?;
+            if event["event"] == "start" {
+                starts.push(event);
+            }
+        }
+        assert_eq!(
+            starts
+                .iter()
+                .filter(|event| event["argv"][3] == "diff")
+                .count(),
+            1,
+            "{events}"
+        );
+        assert_eq!(starts.len(), 1, "{events}");
+        Ok(())
+    }
+
+    #[test]
+    fn rename_answers() -> Result<(), Box<dyn Error>> {
+        let moved = json!({"id":"a","kind":"rename","path":"src/a.rs","before":"a.rs","after":"Rename a.rs to b.rs."});
+        let qualified = json!({"id":"q","kind":"rename","path":"src/lib.rs","before":"m::Type::old","after":"m::Type::new"});
+        for (rows, expected) in [
+            (
+                json!([{"id":"x","kind":"rename","path":"a.rs","before":"a.rs","after":"Rename a.rs"}]),
+                json!({"reason":"x: cannot parse all file renames in a.rs"}),
+            ),
+            (
+                json!([moved,{"id":"b","kind":"rename","path":"src/b.rs","before":"b.rs","after":"Rename b.rs to a.rs."}]),
+                json!({"reason":"paths used in more than one file rename: src/a.rs, src/b.rs"}),
+            ),
+            (
+                json!([{"id":"a","kind":"rename","path":"src/a.rs","before":"a.rs","after":"Rename a.rs to first.rs."},moved]),
+                json!({"findings":[
+                {"id":"a","moves":[{"old":"src/a.rs","new":"src/b.rs"}],"splits":[],"own_file_rename":false},
+                {"id":"a","moves":[{"old":"src/a.rs","new":"src/b.rs"}],"splits":[],"own_file_rename":false}],
+                "pairs":[]}),
+            ),
+            (
+                json!([moved, qualified]),
+                json!({"findings":[
+                {"id":"a","moves":[{"old":"src/a.rs","new":"src/b.rs"}],"splits":[],"own_file_rename":false},
+                {"id":"q","moves":[],"splits":[],"own_file_rename":false}],
+                "pairs":[{"qualifier":["m"],"parent":"Type","old":"old","new":"new"}]}),
+            ),
+            (
+                json!([qualified,{"id":"s","kind":"restructure","path":"src/lib.rs","before":"","after":"Move the function into child.rs."}]),
+                json!({"findings":[{"id":"q","moves":[],"splits":[],"own_file_rename":true},
+                {"id":"s","moves":[],"splits":["src/child.rs"],"own_file_rename":false}],"pairs":[]}),
+            ),
+        ] {
+            assert_eq!(
+                finding_renames(&json!([rows]).to_string())?,
+                expected,
+                "{rows}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fold_family_sources() -> Result<(), Box<dyn Error>> {
+        let folder = fixture_tempdir("ticket-fold-");
+        let repo = folder.path();
+        git(repo, &["init", "-q", "--object-format=sha1"])?;
+        fs::create_dir_all(repo.join("docs/style"))?;
+        fs::write(
+            repo.join("docs/style/move.md"),
+            "---\ntier: D\nfamily: modules\ninput_scope: file\n---\nMove tests.\n",
+        )?;
+        fs::create_dir(repo.join("src"))?;
+        fs::write(
+            repo.join("src/mod.rs"),
+            "mod bin; #[cfg(test)] mod shared_tests;",
+        )?;
+        fs::write(
+            repo.join("src/bin.rs"),
+            b"// \xff\r\n#[cfg(test)] #[path=\"shared_tests.rs\"] mod shared;\r\n\
+            #[cfg(test)] #[path=\"only_tests.rs\"] mod r#type;\r\n\
+            #[cfg(test)] #[path=\"folder_tests.rs\"] mod folder;",
+        )?;
+        fs::create_dir(repo.join("src/folder_tests.rs"))?;
+        fs::write(repo.join("src/folder_tests.rs/child.rs"), "")?;
+        fs::write(repo.join("src/shared_tests.rs"), "")?;
+        fs::write(repo.join("src/only_tests.rs"), "")?;
+        let anchor = commit(repo)?;
+        let rule = "local:docs/style/move.md";
+        let members = ["shared", "only", "folder"].map(|id| {
+            json!({"id":id,"rule":rule,"path":format!("src/{id}_tests.rs"),
+            "description":"Move to bin.rs.","filed":true,"pin":"pin","anchor":anchor})
+        });
+        let mut request = json!({"operation":"fold_members","members":members});
+        let read = |input| {
+            decide(
+                &repo.join("unused"),
+                repo,
+                "checkpoint",
+                checked_request(input)?,
+            )
+        };
+        let catalog = read(request.clone())?;
+        request["families"] = json!({(rule):"modules"});
+        let supplied = read(request.clone())?;
+        assert_eq!(catalog, supplied);
+        assert_eq!(supplied["folds"][0]["members"], json!(["only"]));
+        assert_eq!(supplied["folds"].as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            supplied["folds"][0]["text"],
+            "Move the whole file src/only_tests.rs into the inline r#type module in src/bin.rs."
+        );
+        request["families"] = json!({(rule):null});
+        assert_eq!(read(request)?, json!({"folds":[]}));
+
+        fs::write(repo.join("src/x_tests.rs"), "")?;
+        for (lib, main, sibling, target) in [
+            (
+                "#[cfg(any())] mod main;",
+                "#[cfg(test)] mod x_tests; fn main() {}",
+                "",
+                "main.rs",
+            ),
+            ("#[cfg(test)] mod x_tests;", "", "fn café() {}", "lib.rs"),
+        ] {
+            fs::write(repo.join("src/lib.rs"), lib)?;
+            fs::write(repo.join("src/main.rs"), main)?;
+            fs::write(repo.join("src/mod.rs"), sibling)?;
+            let request = json!({
+                "operation":"fold_members","families":{(rule):"modules"},
+                "members":[{"id":"x","rule":rule,"path":"src/x_tests.rs",
+                    "description":format!("Move into {target}."),"filed":true,
+                    "pin":"pin","anchor":commit(repo)?}]
+            });
+            assert_eq!(read(request)?, json!({"folds":[]}), "{target}");
+        }
+
+        fs::remove_file(repo.join("src/main.rs"))?;
+        fs::remove_file(repo.join("src/mod.rs"))?;
+        fs::write(
+            repo.join("src/lib.rs"),
+            "#[cfg(any())] mod lib; mod widget; #[cfg(test)] mod x_tests;",
+        )?;
+        fs::write(repo.join("src/widget.rs"), "")?;
+        fs::create_dir_all(repo.join("src/lib/widget"))?;
+        fs::write(repo.join("src/lib/widget.rs"), "#[cfg(test)] mod y_tests;")?;
+        fs::write(repo.join("src/lib/widget/y_tests.rs"), "")?;
+        let anchor = commit(repo)?;
+        let members = [
+            ("x", "src/x_tests.rs", "lib.rs"),
+            ("y", "src/lib/widget/y_tests.rs", "widget.rs"),
+        ]
+        .map(|(id, path, target)| {
+            json!({"id":id,"rule":rule,"path":path,"description":format!("Move into {target}."),
+                "filed":true,"pin":"pin","anchor":anchor})
+        });
+        let reply = read(json!({
+            "operation":"fold_members","families":{(rule):"modules"},"members":members
+        }))?;
+        assert_eq!(reply["folds"].as_array().map(Vec::len), Some(1));
+        assert_eq!(reply["folds"][0]["members"], json!(["x"]));
+        Ok(())
+    }
 }

@@ -218,6 +218,39 @@ impl FirstParentChain {
     }
 }
 
+/// How the acting worktree reached the observed HEAD.
+pub(crate) enum HeadArrival {
+    FastForward,
+    Unproven,
+}
+
+impl HeadArrival {
+    /// Only the newest HEAD entry can prove receipt of this commit.
+    pub(crate) fn read(root: &Path, target: &GitObjectId) -> Self {
+        let Ok(RepositoryRead::InProcess(repository)) = read::open(root) else {
+            return Self::Unproven;
+        };
+        let Ok(head) = repository.head() else {
+            return Self::Unproven;
+        };
+        let mut log = head.log_iter();
+        let Ok(Some(mut entries)) = log.rev() else {
+            return Self::Unproven;
+        };
+        let Some(Ok(entry)) = entries.next() else {
+            return Self::Unproven;
+        };
+        if entry.new_oid == target.to_string()
+            && (entry.message.starts_with(b"merge ") || entry.message.starts_with(b"pull"))
+            && entry.message.ends_with(b": Fast-forward")
+        {
+            Self::FastForward
+        } else {
+            Self::Unproven
+        }
+    }
+}
+
 impl PhaseStartTargetFirstParentHistories {
     /// Use retained parent links to decide whether write selection needs path history.
     pub(crate) fn phase_merge_history(&self, phase_start: &GitObjectId) -> PhaseMergeHistory {

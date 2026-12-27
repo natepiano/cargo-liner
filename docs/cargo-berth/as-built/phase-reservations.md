@@ -95,7 +95,25 @@ A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in 
 
 A full checkpoint drift for phase B can see phase A's last commit inside B's phase range after A checkpointed and released. `WideningAdmission::admit` (`src/drift/widening.rs`) keeps B from adopting those paths: a committed-only path widens only when the HEAD commit introduced it and the full comparison does not end at the protected checkpoint of another reservation of the same run and worktree (`ComparisonEnd::SiblingCheckpoint`, from `ObservedDriftChanges::compares_to_checkpoint`, `src/drift/observation.rs`). Dirty edits to those paths, and later commits that change them, still widen B.
 
-A path of a commit before HEAD that no reservation holds widens nothing (`WideningPathAdmission::CommittedEarlier`). `DriftReport::unreserved_files` collects these paths, and the drift message names them. Thus `ReservationDriftResult::Unchanged` does not say that each changed path has a reservation. They are not in the JSON payload, and they change no exit code and no hook answer.
+For a committed-only path that HEAD introduced, `WideningAdmission::admit` also excludes the path when all three conditions hold.
+
+- An open reservation in another worktree declares the path.
+- The newest HEAD reflog entry shows that the acting worktree received HEAD by fast-forward during a merge or pull.
+- HEAD lies on the first-parent line of the holder's claim branch, including its tip.
+
+Drift reads the reflog and the live branch before it takes the lock.
+It can use the live tip before any command records the holder's commit.
+If evidence is missing, drift keeps the previous decision.
+The usual widening rules still apply to uncommitted edits and later local commits.
+
+For work from a commit before HEAD, `WideningAdmission::admit` returns `CommittedEarlier` only if no open reservation declares the path.
+This rule applies even when HEAD already contains the holder's work.
+A reservation is open when `Reservation::is_terminal` returns false.
+Released reservations and checkpoints that protect nothing do not count as open.
+These earlier paths widen no reservation.
+`DriftReport::unreserved_files` collects the `CommittedEarlier` paths, and the drift message names them.
+`ReservationDriftResult::Unchanged` can therefore include a message about unreserved files.
+The paths do not appear in the JSON payload or change the exit code or hook answer.
 
 ### Release beside an active sibling
 

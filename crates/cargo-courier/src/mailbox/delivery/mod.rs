@@ -49,11 +49,10 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
 use crate::process::ProcessIdentity;
-use crate::routing;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
-use crate::routing::Scope;
 use crate::transport::ExpectedText;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
@@ -79,13 +78,9 @@ impl RecipientFacts {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Self, RoutingError> {
-        let recipient = match index_build {
-            IndexBuild::Allowed => routing::resolve_here(address, settings, budget),
-            IndexBuild::Forbidden => {
-                routing::resolve_recipient(address, &Scope::Here, settings, budget)
-            },
-        };
-        recipient.map(Self::from)
+        index_build
+            .resolve_here(address, settings, budget)
+            .map(Self::from)
     }
 
     /// The facts about a staff member that is not in the staff record. Its mail has no
@@ -107,15 +102,6 @@ impl From<Recipient> for RecipientFacts {
             destination: recipient.destination(),
         }
     }
-}
-
-/// Whether a read of the recipient can build a staff index that is absent or stale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum IndexBuild {
-    /// The build can wait for the build of another process, so the caller holds no lock.
-    Allowed,
-    /// The read gives `RoutingError::NoIndex` or `RoutingError::StaleIndex`.
-    Forbidden,
 }
 
 /// Reads the facts about the recipient again at each call.

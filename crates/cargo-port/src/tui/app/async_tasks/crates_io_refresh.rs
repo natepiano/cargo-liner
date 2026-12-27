@@ -182,7 +182,7 @@ mod tests {
         let settings_path = AbsolutePath::from("/rust/bevy/crates/bevy_settings");
         let workspace = Workspace {
             path: root_path.clone(),
-            name: Some("bevy".to_string()),
+            name: Some("bevy".to_string()).into(),
             ..Workspace::default()
         };
         let ecs = Package {

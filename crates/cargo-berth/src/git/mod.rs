@@ -121,6 +121,7 @@ pub(crate) use reachability::CommitTargetReachability;
 pub(crate) use reachability::CommitTargetReachabilityObservation;
 pub(crate) use reachability::EnrollmentMerges;
 pub(crate) use reachability::FirstParentChain;
+pub(crate) use reachability::HeadArrival;
 pub(crate) use reachability::HeadCommitRecord;
 pub(crate) use reachability::PhaseMergeHistory;
 pub(crate) use reachability::PhaseStartTargetFirstParentHistories;

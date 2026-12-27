@@ -7,7 +7,7 @@ use crate::cli::arguments::OptionForm;
 // options
 /// The time of the prompt.
 pub(crate) const AT: &str = "--at";
-pub(super) const DIGEST: &str = "--digest";
+pub(crate) const DIGEST: &str = "--digest";
 pub(super) const HOLD_OPTIONS: [(&str, OptionForm); 4] = [
     (AT, OptionForm::Value),
     (DIGEST, OptionForm::Value),
@@ -20,16 +20,16 @@ pub(super) const RECORD_OPTIONS: [(&str, OptionForm); 2] =
     [(AT, OptionForm::Value), (NATIVE, OptionForm::Value)];
 pub(super) const SETTLE_OPTIONS: [(&str, OptionForm); 2] =
     [(THREAD, OptionForm::Value), (TURN, OptionForm::Value)];
-pub(super) const THREAD: &str = "--thread";
-pub(super) const TURN: &str = "--turn";
+pub(crate) const THREAD: &str = "--thread";
+pub(crate) const TURN: &str = "--turn";
 
 // parts
-pub(super) const HOLD: &str = "hold";
-pub(super) const HOLD_COMMAND: &str = "prompt hold";
+pub(crate) const HOLD: &str = "hold";
+pub(crate) const HOLD_COMMAND: &str = "prompt hold";
 pub(crate) const RECORD: &str = "record";
 pub(super) const RECORD_COMMAND: &str = "prompt record";
-pub(super) const SETTLE: &str = "settle";
-pub(super) const SETTLE_COMMAND: &str = "prompt settle";
+pub(crate) const SETTLE: &str = "settle";
+pub(crate) const SETTLE_COMMAND: &str = "prompt settle";
 
 // reads
 /// Maximum bytes of records from the end of one thread history.

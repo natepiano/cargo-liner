@@ -29,6 +29,7 @@ use crate::message::Timestamp;
 use crate::outcome::Outcome;
 use crate::outcome::Report;
 use crate::routing;
+use crate::routing::IndexBuild;
 use crate::wake::constants::MAILBOX_OPTION;
 
 /// Why the words of the command name no mailbox.
@@ -116,7 +117,9 @@ fn transfer<'a>(root: &'a Path, mailbox: &'a MailboxId, settings: &'a Settings) 
     Transfer {
         root,
         mailbox,
-        find_service: &routing::mail_service,
+        find_service: &|id, settings, budget| {
+            routing::mail_service(id, IndexBuild::Allowed, settings, budget)
+        },
         settings,
         now: Timestamp::now(),
     }

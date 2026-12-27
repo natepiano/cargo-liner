@@ -11,6 +11,7 @@ use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::ADDED_PEAK_BYTES;
 use super::constants::ADDED_READ_BYTES;
+use super::constants::CHECK_TIMES;
 use super::constants::CLAUDE_ON;
 use super::constants::CURSOR_DISTANCE;
 use super::constants::DELIVERY_BYTES;
@@ -55,11 +56,6 @@ use crate::transport::RouteError;
 
 /// Gives an error when a command does not stop at its limit.
 type Proof = fn(&Attempt) -> Result<(), StepError>;
-
-/// Slow file calls must not make a third check due during the second check.
-/// Keep receipts past the last check and all retry delays.
-const CHECK_TIMES: &str = "courier.receipt.check_offsets_seconds=0 1000000 2000000 3000000 4000000\n\
-    courier.receipt.keep_hours=1200\n";
 
 /// What the machine of a group has in its settings.
 enum GroupSettings {

@@ -41,6 +41,7 @@ pub(crate) use self::reads::read as read_snapshot;
 pub(crate) use self::reads::select_search_locale;
 use crate::constants::PROTOCOL_VERSION;
 use crate::facts::line_count;
+use crate::finding_anchor;
 
 pub(crate) const SUBCOMMAND: &str = "ticket";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,6 +98,21 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if let [action, version] = arguments
+        && (action == "decide-finding-renames" || action == "decide-finding-anchor")
+    {
+        if version != env!("CARGO_STYLE_PROGRAM_VERSION") {
+            return Err(ReaderRefusal::OtherBuild.into());
+        }
+        let input = io::read_to_string(io::stdin().lock())?;
+        let reply = if action == "decide-finding-renames" {
+            reads::finding_renames(&input)?
+        } else {
+            finding_anchor::ticket_anchor(&input)?
+        };
+        println!("{reply}");
+        return Ok(());
+    }
     if arguments == ["--protocol", "--version"] {
         println!(
             "{} {}",

@@ -32,7 +32,7 @@ The index (`src/routing/staff_index/`) is a header and blocks of JSON lines. A l
 2. `submit` writes the exact text one time. It calls `before_write` immediately before the first byte.
 3. `check` reads the transcript after the saved position and looks for the text.
 
-`SubmitResult` separates what is known after a submission. `Rejected` proves that the recipient got no byte. `Submitted` proves that the input queue of the recipient has the text, and only the Codex route gives it. `Later` means that nothing went out, and it has the time of the next try. `Uncertain` means that a write is possible.
+`SubmitResult` separates what is known after a submission. `Rejected` means that no message byte left or the server explicitly refused the message. `Submitted` proves that the input queue of the recipient has the text, and only the Codex route gives it. `Later` means that nothing went out, and it has the time of the next try. `Uncertain` means that a write is possible.
 
 `check` gets an `ExpectedText`, which is a checksum and a length. So a stored record can wait for its proof and hold no part of the text.
 
@@ -47,7 +47,7 @@ A Claude session accepts a message only from a Claude process. So one Claude ses
 5. The sender checks the process of the recipient and looks up the duty holder again. It connects, takes a place of the send limit and calls `before_write`.
 6. `VerifiedConnection::write_once` writes the frame and closes its write side. It waits for the close of the recipient, at most `CLOSE_WAIT`.
 
-A failure before step 6 is `Rejected`. When another process has the conversation before the write, nothing is written.
+Before step 6, a full send limit gives `Later`. Other failures give `Rejected`. When another process has the conversation before the write, nothing is written.
 
 ### The receipt check
 
@@ -65,14 +65,14 @@ Stored mail has checks at the times of `courier.receipt.check_offsets_seconds`. 
 
 ### Direct mail with no proof
 
-`src/send/direct.rs` looks for the proof each second (`DIRECT_INTERVAL`) until the deadline of urgent mail. It holds an urgent slot only for the submission.
+`src/send/direct.rs` waits up to one second (`DIRECT_INTERVAL`) between checks. Proof, the urgent deadline, the read limit or a transcript error can end the checks. It takes an urgent slot before route proof and releases it before receipt checks.
 
-When no proof comes, `mailbox::direct` stores a `DirectClaim` in `delivery/` of the recipient's mailbox. This record has the IDs, the names, the reply route, the `ExpectedText` and the route. The normal pass of that mailbox does the later checks.
+When no proof comes, `mailbox::direct` tries to store a `DirectClaim` in `delivery/` of the recipient's mailbox. This record has the IDs, the names, the reply route, the `ExpectedText` and the route. The normal pass of that mailbox does the later checks.
 
 - A proof removes the record, and the sender gets no notice.
-- After the last check, `DirectResult` selects the text of one urgent notice to the sender. Then the record ends.
+- After the last check, `DirectResult` selects the text of one urgent notice to the sender. If the notice or alert fails, the record stays for another pass. Otherwise the pass removes it.
 - When no notice can reach the sender, the owner gets one alert.
-- A damaged record moves to `damaged/`, and the owner gets one alert.
+- The owner gets one alert for a damaged record. The record stays in `delivery/` if it cannot move to `damaged/`.
 
 `DirectContext` takes the mailbox lock and reads the record again before each change. A record that another process changed stays.
 

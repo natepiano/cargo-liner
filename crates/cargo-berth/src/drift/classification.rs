@@ -1,17 +1,19 @@
 //! Classification of observed paths into widening, incursion, and collision effects.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
+use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
 use super::observation::ReservationPhaseHistory;
 use super::ordering;
 use super::provenance;
 use super::provenance::CommittedForeignPathHistory;
 use super::provenance::CoveredPathContribution;
+use super::provenance::FastForwardHolders;
 use super::provenance::PathCommitAuthorship;
-use super::report::DriftComparisonMode;
 use super::report::DriftEffect;
 use super::report::DriftEffectSet;
 use super::report::DriftPathAttributionOutcome;
@@ -113,6 +115,43 @@ pub(super) fn foreign_held_files(
         .collect();
     ordering::normalize_paths(&mut held);
     held
+}
+
+/// Only a committed path that could widen a subject needs proof of a fast-forward.
+pub(super) fn widening_holders(
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
+) -> HashSet<ReservationId> {
+    let mut holders = HashSet::new();
+    let ObservedDriftChanges::Full(full) = changes else {
+        return holders;
+    };
+    if full.head_paths().is_empty() {
+        return holders;
+    }
+    for &id in reporting {
+        let Ok(subject) = reservations.reservation(id) else {
+            continue;
+        };
+        let probe = subject_coverage_probe(reservations, subject, path_case);
+        let admission = WideningAdmission::new(reservations, subject, changes, path_case);
+        for path in full.head_paths() {
+            if !changes.committed_only(id, path)
+                || reservation_covers_path(subject, path, path_case)
+                || !admission.can_widen_at_head()
+                || !matches!(
+                    blocking_coverage(&probe, path),
+                    DriftBlockingCoverage::Unclaimed
+                )
+            {
+                continue;
+            }
+            holders.extend(admission.other_worktree_holders(path));
+        }
+    }
+    holders
 }
 
 /// The first read identifies each foreign holder and supplies history for committed paths.
@@ -690,12 +729,13 @@ fn combine_entering_evidence(
 pub(super) fn classify_locked(
     reservations: &RetainedReservationSet,
     subjects: &ResolvedDriftSubjects,
-    changes: &ObservedDriftChanges,
+    observation: &FingerprintObservation,
     prior: &PreLockForeignPathClassification,
     path_case: PathCase,
-    comparison: DriftComparisonMode,
+    fast_forward_holders: &FastForwardHolders,
     widening_authorization: DriftWideningAuthorization,
 ) -> Result<DriftTransactionDecision, ReservationReplayError> {
+    let changes = &observation.changes;
     let mut operations = Vec::new();
     let mut results = Vec::new();
     let mut unheld_paths = UnheldPaths::default();
@@ -719,7 +759,8 @@ pub(super) fn classify_locked(
         let reservation = reservations.reservation(*reservation_id)?;
         let mut drift_effect_builder = DriftEffectBuilder::default();
         let drift_coverage_probe = subject_coverage_probe(reservations, reservation, path_case);
-        let widening_admission = WideningAdmission::new(reservations, reservation, changes);
+        let widening_admission =
+            WideningAdmission::new(reservations, reservation, changes, path_case);
         changes.visit_paths(*reservation_id, |path| {
             if reservation_covers_path(reservation, path, path_case) {
                 return;
@@ -730,7 +771,11 @@ pub(super) fn classify_locked(
                 DriftBlockingCoverage::NoForeignStanding => {},
                 DriftBlockingCoverage::Unclaimed => {
                     let widened_path = unheld_paths.record(
-                        widening_admission.admit(path, &drift_blocking_coverage),
+                        widening_admission.admit(
+                            path,
+                            &drift_blocking_coverage,
+                            fast_forward_holders,
+                        ),
                         path,
                         *reservation_id,
                         &subjects.widening,
@@ -785,7 +830,7 @@ pub(super) fn classify_locked(
     Ok(DriftTransactionDecision {
         operations,
         report: DriftReport {
-            comparison,
+            comparison: observation.comparison,
             path_attribution,
             results,
             scope_acquisition: DriftScopeAcquisition::Permitted,
@@ -799,7 +844,7 @@ pub(super) fn classify_locked(
 struct UnheldPaths {
     /// Paths that several reservations could take.
     unattributed:     Vec<ReservationScopePath>,
-    /// Files that a commit before `HEAD` changed.
+    /// Files that a commit before `HEAD` changed and no open reservation declares.
     unreserved_files: Vec<ReservationScopePath>,
 }
 

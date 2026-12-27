@@ -36,6 +36,30 @@ use crate::outcome::Outcome;
 use crate::transport::Destination;
 use crate::transport::RouteState;
 
+/// Whether a read of the recipient can build a staff index that is absent or stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexBuild {
+    /// The build can wait for the build of another process, so the caller holds no lock.
+    Allowed,
+    /// The read gives `RoutingError::NoIndex` or `RoutingError::StaleIndex`.
+    Forbidden,
+}
+
+impl IndexBuild {
+    /// Finds a local recipient with the build permission of the caller.
+    pub(crate) fn resolve_here(
+        self,
+        address: &Address,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Recipient, RoutingError> {
+        match self {
+            Self::Allowed => resolve_here(address, settings, budget),
+            Self::Forbidden => resolve_recipient(address, &Scope::Here, settings, budget),
+        }
+    }
+}
+
 /// Which service takes new messages for a recipient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MailService {
@@ -46,10 +70,11 @@ pub(crate) enum MailService {
 
 pub(crate) fn mail_service(
     id: &MailboxId,
+    index_build: IndexBuild,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<MailService, RoutingError> {
-    match resolve_here(&Address::from(id), settings, budget) {
+    match index_build.resolve_here(&Address::from(id), settings, budget) {
         Ok(recipient) => Ok(recipient.mail_service),
         Err(RoutingError::Unknown(_)) => Ok(MailService::NotRecorded),
         Err(error) => Err(error),
