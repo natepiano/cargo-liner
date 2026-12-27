@@ -374,7 +374,6 @@ mod tests {
     use crate::transport::claude::constants::MAX_SEARCH_BYTES;
     use crate::transport::claude::constants::OK;
     use crate::transport::claude::constants::PLACE_INTERVAL;
-    use crate::transport::claude::constants::PLACES_WINDOW;
     use crate::transport::claude::constants::RECORD_EXTENSION;
     use crate::transport::claude::constants::RECORD_LIMITS;
     use crate::transport::claude::constants::REQUEST_SOCKET;
@@ -582,7 +581,7 @@ mod tests {
                 address:   &address,
                 recipient: RECIPIENT,
             };
-            let later = Timestamp::now().plus(2 * PLACES_WINDOW);
+            let later = Timestamp::now().plus(Duration::from_hours(1));
             let place = self
                 .send_limit()
                 .take(pair, || later, &mut tests::ample())

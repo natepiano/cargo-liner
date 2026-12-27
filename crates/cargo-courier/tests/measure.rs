@@ -57,8 +57,8 @@ struct Caller {
 impl Caller {
     fn new() -> io::Result<Self> {
         let caller = Self {
-            folder: folder::in_memory()?,
-            report: folder::in_memory()?,
+            folder: folder::temporary()?,
+            report: folder::temporary()?,
         };
         for (name, content) in CALLER_FILES {
             let path = caller.path(name);
@@ -216,8 +216,8 @@ fn restore_starts_no_timer_for_a_paused_recipient() -> io::Result<()> {
 #[test]
 fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
     const KNOWN: &str = "known";
-    let empty = folder::in_memory()?;
-    let used = folder::in_memory()?;
+    let empty = folder::temporary()?;
+    let used = folder::temporary()?;
     for name in ["other", "work"] {
         let folder = used.path().join(name);
         fs::create_dir(&folder)?;
@@ -236,6 +236,32 @@ fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
         );
         // The refusal keeps each file of the folder.
         assert_eq!(tree::below(out.path())?, before);
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_measurement_refuses_a_still_clock_before_it_writes_a_file() -> io::Result<()> {
+    let out = folder::temporary()?;
+    let folder = out.path().canonicalize()?;
+    let record = folder.join("record");
+    let path = folder.to_string_lossy();
+    let file = record.to_string_lossy();
+    let scenario = ["measure", "startup", "--out", &path];
+    let helper = ["measure", "child", &file, "--", "/bin/sh", "-c", "exit 0"];
+    for words in [scenario.as_slice(), helper.as_slice()] {
+        for clock in ["still", "still-no-flush"] {
+            let output = courier_with(words, b"", &[("COURIER_TEST_CLOCK", Path::new(clock))])?;
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                "cargo-courier measure: remove COURIER_TEST_CLOCK before you measure with the \
+                 machine clock\n",
+                "{output:?}"
+            );
+            assert_eq!(names(out.path())?, Vec::<String>::new());
+        }
     }
     Ok(())
 }

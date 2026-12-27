@@ -16,6 +16,8 @@ use std::thread;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::constants::DIRECT_FAILURES_FOLDER;
@@ -30,16 +32,22 @@ use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::failure_alert::Listing;
 use super::failure_mark::MarkError;
-use crate::budget::Deadline;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::SHUTDOWN_HEADROOM;
 use crate::constants::STAFF_MAILBOX_PREFIX;
 use crate::identity::Family;
 use crate::identity::MailboxId;
+use crate::identity::Priority;
+use crate::mailbox;
+use crate::mailbox::AdmitRefusal;
+use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::SECOND_MAILBOX;
+use crate::message::Hold;
+use crate::message::Protection;
+use crate::message::QuietPeriod;
 use crate::message::Sender;
 use crate::message::StoredMessage;
 use crate::outcome::Outcome;
@@ -291,6 +299,57 @@ fn an_alert_that_is_not_stored_leaves_no_mark() {
     ));
     assert_eq!(scene.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
 
+    // A timer that stops during admission must also leave the next alert free to start.
+    let (timers, programs) = fixture::scripted(tests::STOP);
+    let mailbox = fixture::Fixture::new();
+    let time = Duration::from_secs(1);
+    let deadline = tests::controlled(time);
+    let alerts = FailureAlerts {
+        store: Box::new(|text, budget| {
+            let mut message = fixture::message(&text);
+            message.priority = Priority::Urgent;
+            let now = message.sent_at;
+            let request = AdmitRequest {
+                message,
+                quiet: QuietPeriod::None,
+                hold: Hold::Active,
+                protection: Protection::Protected,
+            };
+            tests::after_signal(programs.path(), deadline, time / 2, || {
+                mailbox::admit_with(
+                    mailbox.root(),
+                    &request,
+                    now,
+                    &timers,
+                    &mailbox.settings,
+                    budget,
+                )
+            })?;
+            Ok(())
+        }),
+        alert_time: AlertTime::Until(deadline),
+        ..scene.failures()
+    };
+    let failed = Err(SlotError::Busy.into());
+    let result = alerts.after_delivery(ConditionChange::after_direct(&scene.message, &failed));
+    assert!(
+        matches!(
+            result,
+            Err(AlertError::Store(NoticeError::Admission(
+                AdmitRefusal::WakeFailed(TimerError::Deadline(_))
+            )))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(scene.marks(DIRECT_FAILURES_FOLDER), BTreeSet::new());
+
+    let folder = mailbox.root().join(fixture::MAILBOX);
+    let [_, pending] = fixture::mail_folders(&folder);
+    assert!(fs::read_dir(pending).unwrap().next().is_none());
+    let schedule: Value =
+        serde_json::from_slice(&fs::read(fixture::schedule_file(&folder)).unwrap()).unwrap();
+    assert_eq!(schedule["reservations"], json!([]));
+
     scene.is_refused.store(false, Ordering::Relaxed);
     scene.fail(&scene.message, SlotError::Busy);
     assert_eq!(scene.count(), 1);
@@ -304,26 +363,23 @@ fn the_alerts_of_one_command_end_at_the_same_time() {
         // This store ends only at the deadline.
         store: Box::new(|_, budget| {
             stores.fetch_add(1, Ordering::Relaxed);
-            loop {
-                thread::sleep(budget.deadline.remaining().map_err(TimerError::from)?);
-            }
+            let left = budget.deadline.remaining().map_err(TimerError::from)?;
+            budget.deadline.clock.advance(left);
+            budget.deadline.remaining().map_err(TimerError::from)?;
+            Ok(())
         }),
-        alert_time: AlertTime::Until(Deadline::after(
+        alert_time: AlertTime::Until(tests::controlled(
             SHUTDOWN_HEADROOM + Duration::from_millis(50),
         )),
         ..scene.failures()
     };
     let failed = Err(SlotError::Busy.into());
     let condition_change = ConditionChange::after_direct(&scene.message, &failed);
-    // On a busy machine, the time can end before the first store.
     let first = failure_alerts.after_search(NEAR_LIMIT);
-    assert!(
-        matches!(first, Err(AlertError::Store(_) | AlertError::Time(_))),
-        "{first:?}"
-    );
+    assert!(matches!(first, Err(AlertError::Store(_))), "{first:?}");
     let second = failure_alerts.after_delivery(condition_change);
     assert!(matches!(second, Err(AlertError::Time(_))), "{second:?}");
-    assert!(stores.load(Ordering::Relaxed) <= 1);
+    assert_eq!(stores.load(Ordering::Relaxed), 1);
     for folder in [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER] {
         assert_eq!(scene.marks(folder), BTreeSet::new());
     }
@@ -334,10 +390,12 @@ fn the_alerts_of_one_command_end_at_the_same_time() {
 
 #[test]
 fn senders_that_fail_at_the_same_time_give_one_alert() {
-    let time_limit = Scene::new().settings.delivery.urgent_total;
+    // The runner ends the test before a current mark can become old.
+    let time_limit = Duration::from_hours(1);
     // Without a mark, with an abandoned one, and with one that a process uses.
     for (age, expected) in [(None, 1), (Some(time_limit), 1), (Some(Duration::ZERO), 0)] {
-        let scene = Scene::new();
+        let mut scene = Scene::new();
+        scene.settings.delivery.urgent_total = time_limit;
         if let Some(age) = age {
             write_mark(&scene.open_mark(), SystemTime::now() - age);
         }

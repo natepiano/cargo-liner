@@ -11,6 +11,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::Error;
@@ -362,7 +363,13 @@ pub(crate) fn append_repair<E>(
 fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Result<(), LogError> {
     let folder = root.join(LOG_FOLDER);
     durable::create_unflushed_folder_below(root, &folder)?;
-    let lock = LockedFile::acquire(&folder, LOCK_FILE, LOG_LOCK_WAIT)?;
+    // A unit test can hold the log lock until this call returns.
+    let wait = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        LOG_LOCK_WAIT
+    };
+    let lock = LockedFile::acquire(&folder, LOCK_FILE, wait)?;
     let changed = work(&folder);
     drop(lock);
     changed

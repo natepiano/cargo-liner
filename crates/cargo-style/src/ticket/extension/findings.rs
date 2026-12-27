@@ -15,6 +15,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks::Marks;
+use super::held;
 use super::write_error::WriteError;
 use super::write_error::WriteError::Refused;
 
@@ -362,13 +363,6 @@ fn fold_moves(db: &Connection, input: &str) -> Result<Value, WriteError> {
     Ok(json!(moves))
 }
 
-fn split_span(text: &str) -> Vec<&str> {
-    text.split_terminator([
-        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
-    ])
-    .collect()
-}
-
 #[derive(Deserialize)]
 struct HoldSite {
     rule:   String,
@@ -413,23 +407,7 @@ fn site_keys(input: &str) -> Result<Value, WriteError> {
         return Err(Refused(format!("{rule}: {path} is outside rule reach")));
     }
     let [kind, before, after] = change;
-    if !matches!(kind.as_str(), "rename" | "type" | "restructure") || *line < 1 {
-        return Err(Refused(
-            "held finding requires a valid kind and positive line".into(),
-        ));
-    }
-    let before = before.replace("\r\n", "\n");
-    let after = after.replace("\r\n", "\n");
-    let span = split_span(&before);
-    let proposed = split_span(&after);
-    if !span.is_empty()
-        && proposed.len() > span.len()
-        && proposed.windows(span.len()).any(|window| window == span)
-    {
-        return Err(Refused(format!(
-            "{rule}: after text must replace the whole before span, not keep it with added lines"
-        )));
-    }
+    held::check_change(rule, *line, kind, before, after)?;
     Ok(site.keys(""))
 }
 
@@ -450,6 +428,18 @@ fn hold(db: &Connection, input: &str) -> Result<Value, WriteError> {
         change,
     } = &site;
     let [kind, before, after] = change;
+    if let Some(id) = db
+        .query_row(
+            "SELECT finding_id FROM held_findings WHERE rule=? AND path=? AND line=? AND text=?
+             AND kind=? AND before=? AND after=? AND rule_blob=? AND state IN ('unfiled','filed','waived')
+             ORDER BY CASE finding_id WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END,finding_id LIMIT 1",
+            params![rule, path, line, text, kind, before, after, blob, ids[0], ids[1]],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(json!({"identity":id,"anchor":anchor,"change":"take_over"}));
+    }
     let mut free = Vec::new();
     let mut query = db.prepare(
         "SELECT kind=? AND before=? AND after=?,state='withdrawn' AND EXISTS(
@@ -614,7 +604,7 @@ fn filing(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
                     )
                     .optional()?
                     .ok_or_else(|| Refused(format!("unknown held finding {duplicate}")))?;
-                if text.starts_with("Move the whole file ") {
+                if held::is_fold(&text) {
                     return Ok(Value::String(duplicate));
                 }
             }
@@ -639,7 +629,7 @@ fn filing(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
             if state != "filed" || &proposal != source {
                 return Err(Refused(format!("{id}: finding is not filed to {source}")));
             }
-            if live_build(db, &build)? {
+            if held::live_build(db, &build)? {
                 return Err(Refused(format!("{id}: live build ticket {build}")));
             }
             Ok(Value::Bool(true))
@@ -657,33 +647,11 @@ fn filing(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
                     "{id}: cannot withdraw a {state} finding as a duplicate"
                 )));
             }
-            refuse_build(db, id, &build)?;
+            held::refuse_build(db, id, &build)?;
             Ok(Value::String(proposal))
         },
         _ => Err(Refused("invalid filing request".into())),
     }
-}
-
-fn live_build(db: &Connection, ticket: &str) -> Result<bool, WriteError> {
-    if ticket.is_empty() {
-        return Ok(false);
-    }
-    db.query_row(
-        "SELECT state NOT IN ('merged','dropped') FROM tickets WHERE id=?",
-        [ticket],
-        |r| r.get(0),
-    )
-    .optional()?
-    .ok_or_else(|| Refused(format!("unknown ticket {ticket}")))
-}
-
-fn refuse_build(db: &Connection, id: &str, ticket: &str) -> Result<(), WriteError> {
-    if live_build(db, ticket)? {
-        return Err(Refused(format!(
-            "{id}: build ticket {ticket} still holds the finding"
-        )));
-    }
-    Ok(())
 }
 
 const NEWEST: &str = r#"SELECT json_array(id,rule,path,"commit",ticket,worker,rule_blob,input_scope,input_fingerprint,declared_scope,read_files,
@@ -803,7 +771,8 @@ fn waiver(db: &Connection, action: &str, args: &[String]) -> Result<Value, Write
         },
         ("decide-finding-replace", [_, person @ ..]) => {
             if state != "waived" {
-                return Err(Refused(format!("{id}: cannot replace a {state} finding")));
+                held::check_open_replacement(db, id, &state, &build, !person.is_empty())?;
+                return Ok(Value::String(format!("corrected finding {id}")));
             }
             match provenance.as_str() {
                 "ledger" => return Err(Refused(format!("{id}: cannot replace a ledger waive"))),
@@ -841,7 +810,7 @@ fn waiver(db: &Connection, action: &str, args: &[String]) -> Result<Value, Write
             Ok(Value::Null)
         },
         ("decide-finding-release", [_]) => {
-            refuse_build(db, id, &build)?;
+            held::refuse_build(db, id, &build)?;
             let judging = db
                 .query_row(
                     "SELECT state FROM tickets WHERE id=? AND state IN ('assigned','checkpointed')",

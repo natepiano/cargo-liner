@@ -9,12 +9,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use super::constants::LOCK_FILE;
 use super::constants::LOCK_RETRY;
 use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
+use crate::budget::Clock;
 
 /// A locked file of a folder. The lock ends with this value or with its process.
 #[derive(Debug)]
@@ -44,6 +44,15 @@ impl LockedFile {
     /// absent file, and a link in the place of the file is an error. With no wait it tries one
     /// time.
     pub(crate) fn acquire(folder: &Path, name: &str, wait: Duration) -> Result<Self, LockError> {
+        Self::with_clock(folder, name, wait, Clock::current())
+    }
+
+    fn with_clock(
+        folder: &Path,
+        name: &str,
+        wait: Duration,
+        clock: Clock,
+    ) -> Result<Self, LockError> {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -51,7 +60,7 @@ impl LockedFile {
             .mode(PRIVATE_FILE_MODE)
             .custom_flags(NO_FOLLOW)
             .open(folder.join(name))?;
-        let start = Instant::now();
+        let start = clock.now();
         loop {
             match file.try_lock() {
                 Ok(()) => {
@@ -63,7 +72,9 @@ impl LockedFile {
                 Err(TryLockError::Error(error)) => return Err(error.into()),
                 Err(TryLockError::WouldBlock) => {},
             }
-            let left = wait.saturating_sub(start.elapsed());
+            #[cfg(test)]
+            clock.signal_wait();
+            let left = wait.saturating_sub(clock.now().duration_since(start));
             if left.is_zero() {
                 return Err(LockError::Busy);
             }
@@ -74,8 +85,17 @@ impl LockedFile {
 
 impl MailboxLock {
     /// Takes the lock of the mailbox in `folder`, or gives `LockError::Busy` after `wait`.
+    #[cfg(test)]
     pub(crate) fn acquire(folder: &Path, wait: Duration) -> Result<Self, LockError> {
         LockedFile::acquire(folder, LOCK_FILE, wait).map(Self)
+    }
+
+    pub(crate) fn with_clock(
+        folder: &Path,
+        wait: Duration,
+        clock: Clock,
+    ) -> Result<Self, LockError> {
+        LockedFile::with_clock(folder, LOCK_FILE, wait, clock).map(Self)
     }
 
     /// The folder of the mailbox.

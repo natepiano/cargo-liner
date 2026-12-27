@@ -229,7 +229,7 @@ mod tests {
     use super::Mailbox;
     use super::MailboxError;
     use crate::budget::Budget;
-    use crate::budget::Deadline;
+    use crate::budget::tests;
     use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::MailboxId;
     use crate::identity::Priority;
@@ -376,16 +376,14 @@ mod tests {
         let mailbox = waiting(&fixture);
         let before = schedule(&mailbox);
         let _lock = mailbox.lock(&fixture.budget).unwrap();
-        // On a busy machine, a deadline can end before the wait for the lock.
-        let is_refused_by_lock = (0..100).any(|_| {
-            let mut budget = Budget {
-                deadline: Deadline::after(SHORT),
-                ..fixture::budget()
-            };
-            let result = prompt::record(&mailbox, fixture::time(PROMPT), &mut budget);
-            matches!(result, Err(MailboxError::Lock(LockError::Busy)))
+        let mut budget = Budget {
+            deadline: tests::controlled(SHORT),
+            ..fixture::budget()
+        };
+        let result = tests::after_wait(budget.deadline, SHORT, || {
+            prompt::record(&mailbox, fixture::time(PROMPT), &mut budget)
         });
-        assert!(is_refused_by_lock);
+        assert!(matches!(result, Err(MailboxError::Lock(LockError::Busy))));
         assert_eq!(schedule(&mailbox), before);
     }
 
@@ -396,14 +394,17 @@ mod tests {
         let other = waiting_with_name(&fixture, OTHER_MAILBOX);
         let _lock = busy.lock(&fixture.budget).unwrap();
         let root = fixture.root().to_owned();
-        let mut limits = [SHORT, WAIT].into_iter();
-        let errors = prompt::record_prompt(
-            &root,
-            vec![busy.id, other.id.clone()],
-            fixture::time(PROMPT),
-            || Deadline::after(limits.next().unwrap()),
-            &mut fixture.budget,
-        );
+        let deadline = tests::controlled(SHORT);
+        let mut limits = [deadline, tests::controlled(WAIT)].into_iter();
+        let errors = tests::after_wait(deadline, SHORT, || {
+            prompt::record_prompt(
+                &root,
+                vec![busy.id, other.id.clone()],
+                fixture::time(PROMPT),
+                || limits.next().unwrap(),
+                &mut fixture.budget,
+            )
+        });
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].0.to_string(), MAILBOX);
         assert_eq!(schedule(&other)["last_user_prompt"], json!(PROMPT));
