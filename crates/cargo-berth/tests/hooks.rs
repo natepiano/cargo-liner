@@ -2128,6 +2128,13 @@ const fn paused_git_wrapper() -> &'static str {
     r#"#!/bin/sh
 should_pause() {
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        first-write-status)
+            [ "$2" = status ] && [ -d .git ] && grep -q short.tmp .git/cargo-berth-bash.json ;;
+        widening-status)
+            [ "$2" = status ] && [ -d .git ] || return 1
+            # The quiet answer reads the first status. Drift reads the second.
+            if mkdir "$CARGO_BERTH_TEST_GIT_READY.digest" 2>/dev/null; then return 1; fi
+            return 0 ;;
         unborn) [ "$2" = status ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
         failed-head) [ "$2" = cat-file ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ] ;;
         claim|failed-claim)
@@ -2144,6 +2151,13 @@ should_pause() {
 }
 if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@" &&
     mkdir "$CARGO_BERTH_TEST_GIT_READY.claim" 2>/dev/null; then
+    case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        first-write-status|widening-status)
+            "$CARGO_BERTH_TEST_REAL_GIT" "$@" || exit $?
+            bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
+            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
+            exit 0 ;;
+    esac
     if [ "$CARGO_BERTH_TEST_GIT_OBSERVATION" = claim ]; then
         bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
     fi
@@ -6997,6 +7011,210 @@ fn post_tool_use_names_the_paths_a_first_touch_reserved() -> TestResult {
     );
     assert_eq!(feedback.system_message, reserved_line);
     assert_eq!(feedback.additional_context, reserved_line);
+    Ok(())
+}
+
+#[test]
+fn bash_skips_a_vanished_file_and_claims_its_next_write() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let start = read_journal(root).len();
+    assert_quiet_post_tool_use(&remove_during_bash_check(root, &payload)?)?;
+    assert_only_merge_observations(root, start);
+
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(&run_post_tool_use(root, &payload)?, "second write")?;
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"short.tmp"}])
+    );
+    Ok(())
+}
+
+fn remove_during_bash_check(root: &Path, payload: &Value) -> TestResult<Output> {
+    remove_after_status(root, payload, "first-write-status")
+}
+
+fn remove_after_status(root: &Path, payload: &Value, observation: &str) -> TestResult<Output> {
+    remove_and_change_after_status(root, payload, observation, || Ok(()))
+}
+
+fn remove_and_change_after_status(
+    root: &Path,
+    payload: &Value,
+    observation: &str,
+    change: impl FnOnce() -> TestResult,
+) -> TestResult<Output> {
+    fs::write(root.join("short.tmp"), "temporary")?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    let mut call = PausedHookCall::spawn_with_signal(
+        root,
+        payload,
+        "post-tool-use",
+        observation,
+        Some(&ready),
+    )?;
+    let mut message = [0; 6];
+    ready.recv(&mut message)?;
+    assert_eq!(&message, b"pause\n");
+    let mutation = File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(MUTATION_LOCK_PATH))?;
+    mutation.lock()?;
+    call.pause_pipe.resume()?;
+    ready.recv(&mut message)?;
+    assert_eq!(&message, b"queued");
+    if observation == "first-write-status" {
+        assert!(bash_fingerprint(root)?["files"]["short.tmp"].is_object());
+    }
+    fs::remove_file(root.join("short.tmp"))?;
+    change()?;
+    drop(mutation);
+    Ok(call.child.wait_with_output()?)
+}
+
+#[test]
+fn bash_claims_only_the_file_that_stays() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("keep.rs"), "work")?;
+    let output = remove_during_bash_check(root, &payload)?;
+    require_success(&output, "mixed first write")?;
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("short.tmp"),
+        "{output:?}"
+    );
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"keep.rs"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_keeps_a_second_write_visible_when_a_temporary_file_vanishes() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HOLDER_SESSION)?;
+    let file = root.join("keep.rs");
+    fs::write(&file, "first write")?;
+    let output = remove_and_change_after_status(root, &payload, "first-write-status", || {
+        fs::write(&file, "second write")?;
+        Ok(())
+    })?;
+    require_success(&output, "first write")?;
+    // Staging changes the path fingerprint. Only the Bash baseline can hide the second write.
+    run_git(root, &["add", "keep.rs"])?;
+    assert_second_run_incursion(root, "keep.rs")
+}
+
+#[test]
+fn bash_claims_a_tracked_deletion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::remove_file(root.join("README.md"))?;
+    require_success(&run_post_tool_use(root, &payload)?, "tracked deletion")?;
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"README.md"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_reports_the_holder_even_when_the_file_vanishes() -> TestResult {
+    for disappears in [false, true] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let (_directory, other) = add_worktree(&repository, "foreign")?;
+        let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+        assert_reservation_open(&run_berth_with_session(
+            root,
+            &["release", &earlier, "--json"],
+            WIDENING_SESSION,
+        )?);
+        existing_dirty_paths(root, &[], &[])?;
+        let holder = claim_path(&other, "short.tmp", HOLDER_SESSION)?;
+        dirty_source(&other, "short.tmp")?;
+        let payload = begin_bash(root, WIDENING_SESSION)?;
+        let output = if disappears {
+            remove_during_bash_check(root, &payload)?
+        } else {
+            fs::write(root.join("short.tmp"), "temporary")?;
+            run_post_tool_use(root, &payload)?
+        };
+        assert_stop_causes(&output, &["incursion"])?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            text.contains(&format!(
+                "found changed paths short.tmp inside foreign reservations {holder}."
+            )),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_claims_an_identical_rewrite_after_an_incursion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, other) = add_worktree(&repository, "foreign")?;
+    let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    assert_reservation_open(&run_berth_with_session(
+        root,
+        &["release", &earlier, "--json"],
+        WIDENING_SESSION,
+    )?);
+    existing_dirty_paths(root, &[], &[])?;
+    let holder = claim_path(&other, "held.rs", HOLDER_SESSION)?;
+    dirty_source(&other, "held.rs")?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let claims = operation_count(root, "claim");
+    fs::write(root.join("held.rs"), "incursion")?;
+    let output = remove_during_bash_check(root, &payload)?;
+    assert_stop_causes(&output, &["incursion"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!(
+            "found changed paths held.rs inside foreign reservations {holder}."
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("short.tmp"), "{text}");
+    assert_eq!(operation_count(root, "claim"), claims);
+
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(
+        &run_post_tool_use(root, &payload)?,
+        "rewrite after incursion",
+    )?;
+    let after = journal_events(root, "claim");
+    assert_eq!(after.len(), claims + 1, "{after:?}");
+    assert_eq!(
+        after[claims]["scopes"],
+        serde_json::json!([{"kind":"file","path":"short.tmp"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_does_not_widen_to_a_vanished_file() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let start = read_journal(root).len();
+    assert_quiet_post_tool_use(&remove_after_status(root, &payload, "widening-status")?)?;
+    assert_only_merge_observations(root, start);
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(&run_post_tool_use(root, &payload)?, "second write")?;
+    assert_single_widen(root, "short.tmp");
     Ok(())
 }
 

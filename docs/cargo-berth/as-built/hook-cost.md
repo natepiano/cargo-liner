@@ -6,6 +6,19 @@
 Reconciliation creates a missing worktree identity before drift observes the files.
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
+When untracked paths and other changes coexist, drift reads the Git configuration to compare paths by the repository’s case policy.
+Tracked changes and changes from phase commits take precedence over an untracked entry.
+During preparation, a post-write claim or widening calls `symlink_metadata` once per remaining free untracked candidate.
+Under the lock, the ledger checks the journal and the session index first.
+If both still agree, drift calls `symlink_metadata` once more per candidate until it finds a changed decision or finishes.
+A changed decision causes another preparation. The final fallback prepares under the lock and needs only one read per candidate.
+These checks skip tracked files and start no Git process.
+
+When drift permits acquisition, the Bash hook removes vanished paths and their marks from the saved baseline.
+This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
+When direct drift publishes a fingerprint, it still refreshes the baseline for the remaining paths.
+A file that disappears after acquisition keeps its reservation until the usual rules remove it.
+
 ### Session selection and file ownership
 
 `ledger::resolve_identity` checks the session index for a mapping when the caller supplies a session key.

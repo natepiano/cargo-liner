@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
@@ -37,6 +38,7 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::reservation::RetainedReservationSet;
+use crate::verb::claim::PostWriteProtection;
 
 macro_rules! changed_path_set {
     ($name:ident) => {
@@ -440,12 +442,42 @@ impl ObservedDriftChanges {
 }
 
 pub(super) struct FingerprintObservation {
+    pub(super) protection:  Arc<PostWriteProtection>,
     pub(super) comparison:  DriftComparisonMode,
     pub(super) changes:     ObservedDriftChanges,
     pub(super) cache_value: WorkingTreeFingerprint,
 }
 
 impl FingerprintObservation {
+    fn new(
+        repository: &RepositorySnapshot,
+        comparison: DriftComparisonMode,
+        changes: ObservedDriftChanges,
+        cache_value: WorkingTreeFingerprint,
+    ) -> Self {
+        let mut protection = PostWriteProtection::new(repository.repository_root(), &cache_value);
+        let tracked = cache_value.tracked_paths.iter();
+        match &changes {
+            ObservedDriftChanges::Cheap(_) => {
+                protection.exclude_git_work(repository.common_directory(), tracked);
+            },
+            ObservedDriftChanges::Full(full) => {
+                let committed = full.committed.values().flat_map(|history| match history {
+                    FullReservationPhaseHistory::Compared(paths) => paths.as_slice(),
+                    FullReservationPhaseHistory::PhaseStartObjectUnknown(_) => &[],
+                });
+                protection
+                    .exclude_git_work(repository.common_directory(), tracked.chain(committed));
+            },
+        }
+        Self {
+            protection: Arc::new(protection),
+            comparison,
+            changes,
+            cache_value,
+        }
+    }
+
     /// Return the `files` that have no change in the folder and, in a full comparison, no
     /// committed change since the start of the reservation.
     ///
@@ -664,11 +696,12 @@ fn observe_cheap(
         )),
         modified:  current.modified_paths().into_iter().cloned().collect(),
     };
-    Ok(FingerprintObservation {
-        comparison:  DriftComparisonMode::CheapDelta,
-        changes:     ObservedDriftChanges::Cheap(changes),
-        cache_value: current,
-    })
+    Ok(FingerprintObservation::new(
+        repository,
+        DriftComparisonMode::CheapDelta,
+        ObservedDriftChanges::Cheap(changes),
+        current,
+    ))
 }
 
 fn observe_full(
@@ -748,32 +781,25 @@ fn observe_full(
             },
         )
         .collect::<Result<HashMap<_, _>, _>>()?;
-    let WorkingTreeChangePartition {
-        staged: staged_paths,
-        unstaged: unstaged_paths,
-        untracked: untracked_paths,
-    } = working_tree_status;
-    let mut tracked_cache_paths = staged_paths.clone();
-    tracked_cache_paths.extend(unstaged_paths.iter().cloned());
-    ordering::normalize_paths(&mut tracked_cache_paths);
     let cache_value = WorkingTreeFingerprint {
-        tracked_paths:   tracked_cache_paths,
-        untracked_paths: untracked_paths.clone(),
+        tracked_paths:   working_tree_status.tracked(),
+        untracked_paths: working_tree_status.untracked.clone(),
     }
     .normalized();
-    Ok(FingerprintObservation {
+    Ok(FingerprintObservation::new(
+        repository,
         comparison,
-        changes: ObservedDriftChanges::Full(FullPhaseStartChanges {
+        ObservedDriftChanges::Full(FullPhaseStartChanges {
             committed,
             authorship: CommittedHistoryAuthorship::Unclassified,
             head_commit,
             history,
-            staged: StagedWorkingTreeChanges(staged_paths),
-            unstaged: UnstagedWorkingTreeChanges(unstaged_paths),
-            untracked: UntrackedWorkingTreeChanges(untracked_paths),
+            staged: StagedWorkingTreeChanges(working_tree_status.staged),
+            unstaged: UnstagedWorkingTreeChanges(working_tree_status.unstaged),
+            untracked: UntrackedWorkingTreeChanges(working_tree_status.untracked),
         }),
         cache_value,
-    })
+    ))
 }
 
 /// Reuse the same staged, unstaged, and untracked status partition for branch protection.
@@ -1043,6 +1069,54 @@ mod tests {
                 root.display()
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn full_drift_keeps_phase_commits_and_respects_the_repository_case_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::verb::claim::FreePathDecision;
+
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let committed: ReservationScopePath = "removed.rs".parse()?;
+        let alias: ReservationScopePath = "DIR/edit.rs".parse()?;
+        for (policy, expected) in [
+            ("false", FreePathDecision::Vanished),
+            ("true", FreePathDecision::Protect),
+        ] {
+            git::query(&root, ["config", "core.ignoreCase", policy])?.success()?;
+            let repository = RepositorySnapshot::discover(&root)?;
+            let status = super::WorkingTreeFingerprint {
+                tracked_paths:   vec!["dir/edit.rs".parse()?],
+                untracked_paths: vec![alias.clone(), committed.clone()],
+            };
+            let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+                committed:   HashMap::from([(
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(vec![
+                        committed.clone(),
+                    ])),
+                )]),
+                authorship:  CommittedHistoryAuthorship::Unclassified,
+                head_commit: HeadCommitOwnAttribution::Read(HeadCommitOwnChanges(vec![
+                    committed.clone(),
+                ])),
+                history:     FullPhaseHistoryObservation::NoReservationAnchor,
+                staged:      StagedWorkingTreeChanges(status.tracked_paths.clone()),
+                unstaged:    UnstagedWorkingTreeChanges(Vec::new()),
+                untracked:   UntrackedWorkingTreeChanges(status.untracked_paths.clone()),
+            });
+            let observation = super::FingerprintObservation::new(
+                &repository,
+                DriftComparisonMode::FullPhaseStart,
+                changes,
+                status,
+            );
+            assert!(observation.protection.decide(&committed) == FreePathDecision::Protect);
+            assert!(observation.protection.decide(&alias) == expected);
+        }
         Ok(())
     }
 

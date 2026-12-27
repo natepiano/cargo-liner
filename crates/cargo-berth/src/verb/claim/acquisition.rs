@@ -19,6 +19,8 @@ use super::failure::ClaimError;
 use super::failure::ClaimRejection;
 use super::incomplete_answer::IncompleteClaimAnswerRejection;
 use super::phase_candidate::PhaseReservationCandidate;
+use super::post_write_protection::FreePathDecision;
+use super::post_write_protection::PostWriteProtection;
 use super::recovery_command::ClaimRecoveryCommand;
 use super::repository_facts;
 use super::repository_facts::ClaimRepositoryFacts;
@@ -497,12 +499,12 @@ pub(crate) struct SiblingHeldScopes {
 }
 
 /// Whether a first-touch transaction may protect the nonconflicting part of a post-write request.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum FirstTouchConflictHandling {
     /// Refuse the complete request when any path has a foreign holder.
     RefuseRequest,
     /// Protect every free path and return the foreign-held subset for reporting.
-    ProtectFreePaths,
+    ProtectFreePaths(Arc<PostWriteProtection>),
 }
 
 /// How a `check` invocation selects an active reservation during locked first-touch validation.
@@ -704,6 +706,8 @@ pub(crate) enum FirstTouchConflictOutcome {
 
 /// The states a first-touch request can produce without permissive authorization.
 pub(crate) enum FirstTouchClaimExecution {
+    /// Every free file vanished before the post-write claim.
+    NotNeeded,
     /// The acting run holds a first-touch reservation over every returned scope.
     Acquired {
         /// The durable reservation identity, baseline, and publication results.
@@ -896,6 +900,7 @@ struct FirstTouchReservationReuseContext<'ledger> {
 }
 
 enum FirstTouchClaimRejection {
+    NoRemainingWork,
     FullReconciliationRequired,
     Blocked {
         scopes:    ReservationScopeSet,
@@ -1395,7 +1400,7 @@ fn execute_prepared_first_touch(
         Some(default_answer),
     ) = (
         &execution,
-        validation_context.conflict_handling,
+        &validation_context.conflict_handling,
         berth_config.default_answer,
     )
     else {
@@ -1521,10 +1526,15 @@ fn transact_first_touch(
     {
         return output;
     }
-    let execution = ledger.transact_with_committed_action_and_consume_locked_outcome(
+    let execution = ledger.transact_with_rechecked_action(
         validation_context.worktree_id,
         coordination_run_id,
         |state| {
+            if let FirstTouchConflictHandling::ProtectFreePaths(protection) =
+                &validation_context.conflict_handling
+            {
+                protection.begin_preparation();
+            }
             let validation = validate_first_touch_transaction(
                 &state,
                 prepared_claim.clone(),
@@ -1540,6 +1550,12 @@ fn transact_first_touch(
                 },
                 validation => validation,
             }
+        },
+        || match &validation_context.conflict_handling {
+            FirstTouchConflictHandling::RefuseRequest => true,
+            FirstTouchConflictHandling::ProtectFreePaths(protection) => {
+                protection.decisions_still_current()
+            },
         },
         Ok::<_, Infallible>,
         |outcome| {
@@ -1706,6 +1722,9 @@ fn first_touch_execution_from_outcome(
                 publish_coordination_run_marker(worktree_context, coordination_run_id),
                 session_mapping_publication,
             ))
+        },
+        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::NoRemainingWork) => {
+            Ok(FirstTouchClaimExecution::NotNeeded)
         },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Blocked {
             scopes,
@@ -2172,7 +2191,7 @@ fn validate_first_touch_reservations(
         worktree_id,
         path_case,
         ref edit_scopes,
-        conflict_handling,
+        ref conflict_handling,
         maximum_reservations,
         ref repository_trunk,
         ..
@@ -2214,9 +2233,12 @@ fn validate_first_touch_reservations(
     let (protected_scopes, conflict_outcome) = match split_first_touch_scopes(
         &requested_scopes,
         conflicts,
-        conflict_handling,
+        conflict_handling.clone(),
         path_case,
     ) {
+        FirstTouchScopeDecision::NotNeeded => {
+            return CommittedActionValidation::Reject(FirstTouchClaimRejection::NoRemainingWork);
+        },
         FirstTouchScopeDecision::Protect { scopes, conflicts } => (scopes, conflicts),
         FirstTouchScopeDecision::Block { scopes, conflicts } => {
             return CommittedActionValidation::Reject(FirstTouchClaimRejection::Blocked {
@@ -3344,6 +3366,7 @@ fn already_held_acquisition(
 }
 
 enum FirstTouchScopeDecision {
+    NotNeeded,
     Protect {
         scopes:    ReservationScopeSet,
         conflicts: FirstTouchConflictOutcome,
@@ -3360,41 +3383,51 @@ fn split_first_touch_scopes(
     conflict_handling: FirstTouchConflictHandling,
     path_case: PathCase,
 ) -> FirstTouchScopeDecision {
-    if conflicts.is_empty() {
-        return FirstTouchScopeDecision::Protect {
-            scopes:    requested_scopes.clone(),
-            conflicts: FirstTouchConflictOutcome::None,
-        };
-    }
-    if matches!(conflict_handling, FirstTouchConflictHandling::RefuseRequest) {
-        return FirstTouchScopeDecision::Block {
-            scopes: requested_scopes.clone(),
-            conflicts,
-        };
-    }
-    let (blocked, free): (Vec<_>, Vec<_>) =
-        requested_scopes
-            .as_slice()
-            .iter()
-            .cloned()
-            .partition(|candidate| {
-                conflicts.iter().any(|conflict| {
-                    conflict
-                        .overlapping_scopes
-                        .as_slice()
-                        .iter()
-                        .any(|held| held.overlaps(candidate, path_case))
-                })
-            });
-    let Ok(scopes) = ReservationScopeSet::try_from(free) else {
+    let FirstTouchConflictHandling::ProtectFreePaths(protection) = conflict_handling else {
+        if conflicts.is_empty() {
+            return FirstTouchScopeDecision::Protect {
+                scopes:    requested_scopes.clone(),
+                conflicts: FirstTouchConflictOutcome::None,
+            };
+        }
         return FirstTouchScopeDecision::Block {
             scopes: requested_scopes.clone(),
             conflicts,
         };
     };
+    let (blocked, mut free): (Vec<_>, Vec<_>) = requested_scopes
+        .as_slice()
+        .iter()
+        .cloned()
+        .partition(|candidate| {
+            conflicts.iter().any(|conflict| {
+                conflict
+                    .overlapping_scopes
+                    .as_slice()
+                    .iter()
+                    .any(|held| held.overlaps(candidate, path_case))
+            })
+        });
+    free.retain(|scope| protection.decide(&scope.path) == FreePathDecision::Protect);
+    let remaining = ReservationScopeSet::try_from(free);
+    if conflicts.is_empty() {
+        return match remaining {
+            Ok(scopes) => FirstTouchScopeDecision::Protect {
+                scopes,
+                conflicts: FirstTouchConflictOutcome::None,
+            },
+            Err(_) => FirstTouchScopeDecision::NotNeeded,
+        };
+    }
     let Ok(blocked_scopes) = ReservationScopeSet::try_from(blocked) else {
         return FirstTouchScopeDecision::Block {
             scopes: requested_scopes.clone(),
+            conflicts,
+        };
+    };
+    let Ok(scopes) = remaining else {
+        return FirstTouchScopeDecision::Block {
+            scopes: blocked_scopes,
             conflicts,
         };
     };

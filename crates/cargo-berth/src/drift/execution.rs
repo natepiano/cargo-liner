@@ -122,6 +122,13 @@ struct PostWritePathAttribution {
 }
 
 impl PostWritePathAttribution {
+    const fn not_needed() -> Self {
+        Self {
+            outcome: DriftPathAttributionOutcome::NotNeeded,
+            results: Vec::new(),
+        }
+    }
+
     fn add_to(self, report: &mut DriftReport) {
         report.path_attribution = self.outcome;
         report.results.extend(self.results);
@@ -1414,17 +1421,25 @@ fn finish_drift_fingerprint(
             fingerprint::mark_unchecked_history(cache_path);
         }
         discard_failed_bash_observation(repository.repository_root());
-    } else if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
-        && !report.has_blocking_effect()
-    {
-        publish_drift_fingerprint(repository, cache_path, observation);
-    } else {
-        // A clean commit can match an old empty fingerprint and hide the refusal on the next call.
-        // The unchanged return in execute_inner precedes the refusal decision.
+        return;
+    }
+    let permitted = matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted);
+    if !permitted || report.has_blocking_effect() {
+        // `execute_inner` returns an unchanged report before it checks for refusal.
+        // After a clean commit, an old empty fingerprint can hide the refusal on the next call.
         fingerprint::invalidate_fingerprint(cache_path);
-        if !matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) {
+        if !permitted {
             discard_failed_bash_observation(repository.repository_root());
+            return;
         }
+    } else {
+        publish_drift_fingerprint(repository, cache_path, observation);
+    }
+    // An incursion skips `publish_drift_fingerprint` but keeps the Bash baseline.
+    // Run `hook::remove_vanished_files` for incursions too.
+    let protection = &observation.protection;
+    if completed_bash_call() && protection.has_vanished_files() {
+        hook::remove_vanished_files(repository, |path| protection.vanished(path));
     }
 }
 
@@ -1433,9 +1448,17 @@ fn publish_drift_fingerprint(
     cache_path: &Path,
     observation: &FingerprintObservation,
 ) {
-    fingerprint::publish_fingerprint(cache_path, &observation.cache_value);
+    let protection = &observation.protection;
+    let mut current = Cow::Borrowed(&observation.cache_value);
+    if protection.has_vanished_files() {
+        current
+            .to_mut()
+            .untracked_paths
+            .retain(|path| !protection.vanished(path));
+    }
+    fingerprint::publish_fingerprint(cache_path, &current);
     if !completed_bash_call() {
-        hook::refresh_baseline(repository, &observation.cache_value);
+        hook::refresh_baseline(repository, &current);
     }
 }
 
@@ -1617,12 +1640,7 @@ fn claim_post_write_paths(
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> Result<PostWritePathAttribution, DriftExecutionError> {
     let paths = match observation.post_write_claim_subject() {
-        PostWriteClaimSubject::NoModifiedPath => {
-            return Ok(PostWritePathAttribution {
-                outcome: DriftPathAttributionOutcome::NotNeeded,
-                results: Vec::new(),
-            });
-        },
+        PostWriteClaimSubject::NoModifiedPath => return Ok(PostWritePathAttribution::not_needed()),
         PostWriteClaimSubject::ModifiedPaths(paths) => paths,
     };
     let authorship = observation.post_write_authorship();
@@ -1632,12 +1650,17 @@ fn claim_post_write_paths(
     let acquisition = claim::acquire_first_touch(
         FirstTouchClaimRequest {
             declared_scopes,
-            conflict_handling: FirstTouchConflictHandling::ProtectFreePaths,
+            conflict_handling: FirstTouchConflictHandling::ProtectFreePaths(Arc::clone(
+                &observation.protection,
+            )),
         },
         recovery_command_line,
         capacity_recovery,
     )?;
     match acquisition {
+        Enrollment::Enrolled(FirstTouchClaimExecution::NotNeeded) => {
+            Ok(PostWritePathAttribution::not_needed())
+        },
         Enrollment::Enrolled(FirstTouchClaimExecution::Acquired {
             acquisition,
             scopes,
@@ -1776,7 +1799,28 @@ fn needs_entry_attribution(
         ))
 }
 
-/// Prepare classification before acquisition, then commit only against its journal generation.
+fn attribute_entry(
+    report: &mut DriftReport,
+    reservations: &RetainedReservationSet,
+    subjects: &ResolvedDriftSubjects,
+    context: &DriftMutationContext<'_>,
+    issuer: IssuingWorktreeRun,
+) {
+    if needs_entry_attribution(&report.scope_acquisition, subjects, context)
+        && let RefusedRunPathEntry::HoldersEntered(attribution) =
+            classification::attribute_refused_run_entry(
+                reservations,
+                &context.observation.changes,
+                context.pre_lock_foreign_path_classification,
+                issuer,
+                context.path_case,
+            )
+    {
+        report.path_attribution = *attribution;
+    }
+}
+
+/// Commit the classification only if the journal, session mappings and file decisions still agree.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
 ) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
@@ -1787,10 +1831,12 @@ fn transact_classification(
     let journal_mutation_actor = context
         .resolved_edit_authorization
         .journal_mutation_actor_for(actor_run);
-    let outcome = context.ledger.transact_reconciliation(
+    let protection = &context.observation.protection;
+    let outcome = context.ledger.transact_with_rechecked_reconciliation(
         journal_mutation_actor.worktree_id,
         journal_mutation_actor.coordination_run_id,
         |state| {
+            protection.begin_preparation();
             let reservations = match state.reservations() {
                 Ok(reservations) => context
                     .pre_lock_reservations
@@ -1848,22 +1894,17 @@ fn transact_classification(
                             .remove_from(&reservations, &mut decision);
                     }
                     let mut report = decision.report;
-                    if needs_entry_attribution(&acquisition, &subjects, context)
-                        && let RefusedRunPathEntry::HoldersEntered(attribution) =
-                            classification::attribute_refused_run_entry(
-                                &reservations,
-                                &context.observation.changes,
-                                context.pre_lock_foreign_path_classification,
-                                IssuingWorktreeRun {
-                                    coordination_run_id: actor_run,
-                                    worktree_id:         journal_mutation_actor.worktree_id,
-                                },
-                                context.path_case,
-                            )
-                    {
-                        report.path_attribution = *attribution;
-                    }
                     report.scope_acquisition = acquisition;
+                    attribute_entry(
+                        &mut report,
+                        &reservations,
+                        &subjects,
+                        context,
+                        IssuingWorktreeRun {
+                            coordination_run_id: actor_run,
+                            worktree_id:         journal_mutation_actor.worktree_id,
+                        },
+                    );
                     ReconciliationValidation::Apply {
                         operations:             decision.operations,
                         cover_actors:           std::collections::HashMap::default(),
@@ -1876,7 +1917,9 @@ fn transact_classification(
                 },
             }
         },
+        || protection.decisions_still_current(),
         |report, _, failures| Ok::<_, Infallible>((report, failures.head_maintenance.clone())),
+        |output, _, _| Ok(output),
     );
     finish_classification(outcome)
 }

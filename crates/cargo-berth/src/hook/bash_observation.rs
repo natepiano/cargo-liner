@@ -246,6 +246,24 @@ pub(crate) fn unchanged_files(
     )
 }
 
+/// Remove vanished paths from `Observation::files` and `Observation::hooked`.
+/// Do not read the other files again.
+/// Keep the contents that Bash observed before the lock, even if another writer changed a file.
+pub(crate) fn remove_vanished_files(
+    repository: &RepositorySnapshot,
+    vanished: impl Fn(&ReservationScopePath) -> bool,
+) {
+    let Some(mut storage) = Storage::open(repository, false) else {
+        return;
+    };
+    let Some(mut saved) = storage.read() else {
+        return;
+    };
+    saved.files.retain(|path, _| !vanished(path));
+    saved.hooked.retain(|path, _| !vanished(path));
+    let _ = storage.save(&saved);
+}
+
 /// Direct drift can refresh an existing baseline after it publishes the drift fingerprint.
 pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &WorkingTreeFingerprint) {
     let Some(mut storage) = Storage::open(repository, false) else {
