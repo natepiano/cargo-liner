@@ -160,7 +160,6 @@ impl Account {
         account.set("calls", "")?;
         account.set("active", "")?;
         account.limits(&(DEFAULT_SLICE * MIB).to_string(), "0")?;
-        fs::create_dir(account.server_group())?;
         account.server_limit(DEFAULT_SERVER)?;
         Ok(account)
     }
@@ -174,10 +173,9 @@ impl Account {
     }
 
     pub(super) fn server_limit(&self, mib: u32) -> io::Result<()> {
-        fs::write(
-            self.server_group().join("memory.max"),
-            format!("{}\n", mib * MIB),
-        )
+        let group = self.server_group();
+        fs::create_dir_all(&group)?;
+        fs::write(group.join("memory.max"), format!("{}\n", mib * MIB))
     }
 
     pub(super) fn limits(&self, bytes: &str, swap: &str) -> io::Result<()> {

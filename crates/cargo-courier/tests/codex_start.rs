@@ -300,11 +300,62 @@ fn wrong_limits_prevent_delivery_and_stop_new_or_existing_units() -> io::Result<
             assert_eq!(last["count"], 1);
             assert_eq!(last["cause"], "wrong memory limit");
         }
-        assert_eq!(server.received("initialize"), [] as [Value; 0]);
-        assert_eq!(server.received(QUEUE_ADD), [] as [Value; 0]);
-        assert_eq!(server.received(DISABLE), [] as [Value; 0]);
+        assert_no_delivery(&server);
         drop(client);
     }
+    Ok(())
+}
+
+fn assert_no_delivery(server: &CodexServer) {
+    assert_eq!(server.received("initialize"), [] as [Value; 0]);
+    assert_eq!(server.received(QUEUE_ADD), [] as [Value; 0]);
+    assert_eq!(server.received(DISABLE), [] as [Value; 0]);
+}
+
+#[test]
+fn a_missing_server_group_leaves_the_cause_for_the_next_start() -> io::Result<()> {
+    let account = Account::new(ON)?;
+    let client = account.client()?;
+    let server = account.server(Behavior::Complete(account.history.clone()))?;
+    fs::remove_dir_all(account.server_group())?;
+    outcome(&account.direct().output()?, 3, NO_SERVER);
+    assert_no_delivery(&server);
+    let stop = format!("systemctl --user stop {}.service", account.unit());
+    let checks = format!("{GROUP}\n{stop}\n");
+    assert!(account.calls()?.replace('\t', " ").ends_with(&checks));
+    assert_eq!(assert_open(&account)?[0]["ends"], "none");
+
+    let before = fs::read(account.record())?;
+    let retry = |expected: &str| -> io::Result<()> {
+        account.set("calls", "")?;
+        outcome(&account.direct().output()?, 3, NO_SERVER);
+        assert_no_delivery(&server);
+        assert_eq!(account.calls()?.replace('\t', " "), expected);
+        assert_eq!(fs::read(account.record())?, before);
+        Ok(())
+    };
+
+    // The socket still accepts connections after the first stop request.
+    retry(&checks)?;
+
+    // Without a socket, prepare reads the state of the active unit.
+    fs::remove_file(account.socket())?;
+    account.set("unit", "LoadState=loaded\nActiveState=active\n")?;
+    retry(&format!("{}\n{checks}", show(&account)))?;
+
+    account.failed("oom-kill", 9, 2_000_000, "54321")?;
+    account.server_limit(DEFAULT_SERVER)?;
+    outcome(&account.direct().output()?, 0, "SENT: ");
+    assert_delivery(&server);
+    let reset = read(&account.machine.root().join("at-reset"))?;
+    assert_eq!(reset[0]["start"], "settled");
+    let last = &reset[0]["ends"]["last"];
+    assert_eq!(last["count"], 1);
+    assert_eq!(last["cause"], "oom-kill, status 9");
+    let launch = read(&account.machine.root().join("at-launch"))?;
+    assert_eq!(launch[0]["start"]["open"]["seconds"], DEFAULT_SECONDS);
+    assert_eq!(launch[0]["ends"], reset[0]["ends"]);
+    drop(client);
     Ok(())
 }
 
