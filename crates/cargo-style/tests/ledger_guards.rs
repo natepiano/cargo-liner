@@ -881,9 +881,7 @@ corrected finding abc at  {"before":"ignore"}"#;
         let path = root.path().join("db");
         let db = waived_ledger(&path)?;
         if ticket == "outside" {
-            db.execute_batch(
-                "UPDATE held_findings SET state='unfiled' WHERE finding_id='waived'",
-            )?;
+            db.execute_batch("UPDATE held_findings SET state='unfiled' WHERE finding_id='waived'")?;
         } else {
             add_ticket(&db)?;
         }
@@ -1188,7 +1186,8 @@ fn decide_finding_replace_checks_the_owner_before_the_write() -> TestResult<()> 
 }
 
 #[test]
-fn replace_held_prefers_the_current_site_and_keeps_a_waive_and_a_binding_rename() -> TestResult<()> {
+fn replace_held_prefers_the_current_site_and_keeps_a_waive_and_a_binding_rename() -> TestResult<()>
+{
     let root = private_directory("guard-hold-order-");
     let path = root.path().join("db");
     let db = ledger(&path)?;
