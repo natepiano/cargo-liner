@@ -1,9 +1,8 @@
 //! Foreign committed work the acting checkout's HEAD already contains.
 //!
-//! A worktree stacked on another branch carries that branch's commits, so their paths are
-//! already part of its history rather than work it could collide with. A foreign holder
-//! therefore protects only what its head would still bring to the acting HEAD, plus its
-//! uncommitted paths.
+//! A stacked worktree already has the paths from its base branch in its history.
+//! A foreign holder protects only the committed changes that its HEAD would still add to the acting
+//! HEAD. Dirty paths and earlier scopes that the current comparison cannot explain stay protected.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -141,8 +140,10 @@ impl<'a> HolderSelection<'a> {
                     && let ReservationProtection::Protected(scopes) =
                         holder.protection_in_worktree(worktree)
                 {
+                    let kept = holder.merge_extent().kept_scopes();
                     for scope in scopes.as_slice() {
-                        if !key.working_tree.tracked_paths.contains(&scope.path)
+                        if !kept.contains(scope)
+                            && !key.working_tree.tracked_paths.contains(&scope.path)
                             && !key.working_tree.untracked_paths.contains(&scope.path)
                             && requested
                                 .as_slice()
@@ -504,7 +505,7 @@ impl ActingHeadContainment {
 
     /// Narrow a foreign holder's extent to paths the acting HEAD does not already contain.
     ///
-    /// A holder whose head was not observed, or whose extent has no key, keeps every scope.
+    /// Keep scopes that the current key cannot explain. Without a key or HEAD, keep all scopes.
     pub(super) fn remaining_protection(
         &self,
         holder: &Reservation,
@@ -548,11 +549,13 @@ impl ActingHeadContainment {
         } else {
             HolderTargetRelation::OtherTarget
         };
+        let kept = holder.merge_extent().kept_scopes();
         scopes
             .as_slice()
             .iter()
             .filter(|scope| {
-                committed_path_remains(observed, &scope.path, holder_target_relation)
+                kept.contains(scope)
+                    || committed_path_remains(observed, &scope.path, holder_target_relation)
                     || left_branch.is_some_and(|(left_scopes, observed)| {
                         left_scopes.as_slice().contains(scope)
                             && observed.is_none_or(|observed| {

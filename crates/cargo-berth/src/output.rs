@@ -134,6 +134,7 @@ use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProofState;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
+use crate::reservation::MergeExtent;
 use crate::reservation::ProtectedReservationTip;
 use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
@@ -1893,6 +1894,11 @@ pub(crate) enum ReleaseDiagnostic {
     Conclusive,
     /// The holder cannot supply the merge extent.
     HolderUnavailable(CanonicalWorktreeRoot),
+    /// The saved commits cannot explain all the work of the removed holder.
+    RemovedHolderWithKeptWork {
+        root:  CanonicalWorktreeRoot,
+        paths: String,
+    },
     /// Another observation failed.
     ExtentUnavailable(PendingPathsUnavailableCause),
     /// The object reader confirmed the missing ID.
@@ -1911,6 +1917,9 @@ impl ReleaseDiagnostic {
             Self::HolderUnavailable(root) => UnjudgedCause::HolderUnavailable {
                 holder_path: root.clone(),
             },
+            Self::RemovedHolderWithKeptWork { paths, .. } => UnjudgedCause::GitInconclusive {
+                detail: MergeExtent::kept_work_detail(paths),
+            },
             Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
                 object_id: oid.clone(),
             },
@@ -1928,6 +1937,14 @@ impl ReleaseDiagnostic {
 
     fn message(&self, id: ReservationId, state: &str) -> String {
         let detail = match self {
+            Self::RemovedHolderWithKeptWork { root, paths } => {
+                let detail = MergeExtent::kept_work_detail(paths);
+                return format!(
+                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} \
+                     If the target contains this work or you no longer need it, run `cargo-berth release {id} --abandon --why <reason>`. \
+                     For a confirmed orphan, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
+                );
+            },
             Self::HolderUnavailable(root) => format!(
                 "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
             ),
@@ -2025,6 +2042,15 @@ impl PendingFiles {
     }
 }
 
+/// Which part of an open release gives the next step.
+#[derive(Clone, Copy)]
+pub(crate) enum ReleaseNextStep {
+    /// Give the usual commands for the outcome and its files.
+    Outcome,
+    /// Keep the facts and let the notice give the commands.
+    Notice,
+}
+
 /// Where the release explains why the reservation stays open.
 pub(crate) enum OpenReservationReason {
     /// The message gives the reason and the next step.
@@ -2045,8 +2071,6 @@ pub(crate) enum JudgedBranch {
         missing: IntegrationTarget,
         commit:  GitObjectId,
     },
-    /// Git cannot read the commit.
-    Unread,
 }
 
 impl JudgedBranch {
@@ -2062,9 +2086,6 @@ impl JudgedBranch {
                 "Reservation {reservation_id} remains outstanding. Its recorded target {} does not exist, so {reference} at {} judges it.",
                 missing.short_name(),
                 short_object_id(commit)
-            ),
-            Self::Unread => format!(
-                "Reservation {reservation_id} remains outstanding: Git cannot read the commit of {reference}, which judges it."
             ),
         }
     }
@@ -2212,6 +2233,19 @@ enum ReleasePayload {
 }
 
 impl ReleasePayload {
+    const fn evidence_revalidated(
+        reservation_id: ReservationId,
+        evidence: IntegrationEvidenceStatus,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        Self::EvidenceRevalidated {
+            reservation_id,
+            evidence,
+            pending_paths: None,
+            marker,
+        }
+    }
+
     const fn reservation_id(&self) -> ReservationId {
         match self {
             Self::Outstanding { reservation_id, .. }
@@ -4179,8 +4213,8 @@ impl OutputEnvelope {
         )
     }
 
-    /// Name the `files` that the target does not have or can lack, and the commands that end the
-    /// reservation. Without such a file, the message stays the same.
+    /// Name the files that the target can lack. Give commands only when no notice gives the step.
+    /// If there are no such files, the message stays the same.
     ///
     /// The `pending_paths` of `not_integrated` evidence come from the same `files`, so the message
     /// and the payload agree.
@@ -4188,6 +4222,7 @@ impl OutputEnvelope {
         mut self,
         reservation_id: ReservationId,
         files: &UnlandedAcceptedFiles,
+        next_step: ReleaseNextStep,
     ) -> Self {
         if let OutputFacts::Release(ReleasePayload::EvidenceRevalidated {
             evidence: IntegrationEvidenceStatus::NotIntegrated,
@@ -4206,21 +4241,27 @@ impl OutputEnvelope {
         let mut sentences = Vec::new();
         if !missing.is_empty() {
             sentences.push(format!(
-                "The integration target does not have these files of reservation {reservation_id}: {}. {}",
-                joined_paths(missing),
-                release_after_landing(reservation_id)
+                "The integration target does not have these files of reservation {reservation_id}: {}.",
+                joined_paths(missing)
             ));
+            if matches!(next_step, ReleaseNextStep::Outcome) {
+                sentences.push(release_after_landing(reservation_id));
+            }
         }
         if !unproved.is_empty() {
+            let introduction = match next_step {
+                ReleaseNextStep::Outcome => "Check these files",
+                ReleaseNextStep::Notice => "Unproved files",
+            };
             sentences.push(format!(
-                "Check these files of reservation {reservation_id}: {}. cargo-berth cannot prove that the integration target has their released work, because the content is different or Git cannot compare it.",
+                "{introduction} of reservation {reservation_id}: {}. cargo-berth cannot prove that the integration target has their released work, because the content is different or Git cannot compare it.",
                 joined_paths(unproved)
             ));
         }
         if sentences.is_empty() {
             return self;
         }
-        if !self.names_unproved_work_exits() {
+        if matches!(next_step, ReleaseNextStep::Outcome) && !self.names_unproved_work_exits() {
             sentences.push(unproved_work_exits(reservation_id));
         }
         self.with_notices(
@@ -4405,6 +4446,7 @@ impl OutputEnvelope {
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
         diagnostic: &ReleaseDiagnostic,
+        next_step: ReleaseNextStep,
     ) -> Self {
         let finished_release = match evidence {
             IntegrationEvidenceStatus::ObjectUnknown => {
@@ -4414,32 +4456,44 @@ impl OutputEnvelope {
             | IntegrationEvidenceStatus::Integrated { .. }
             | IntegrationEvidenceStatus::TrunkRewritten => FinishedRelease::Open,
         };
-        Self::release_evidence_in_state(
+        let message = Self::release_evidence_message(
             reservation_id,
-            evidence,
-            marker,
-            finished_release,
+            &evidence,
             target,
             protected_tip,
             diagnostic,
+            next_step,
+        );
+        Self::release_in_state(
+            ReleasePayload::evidence_revalidated(reservation_id, evidence, marker),
+            finished_release,
+            message,
         )
     }
 
-    fn release_evidence_in_state(
+    fn release_evidence_message(
         reservation_id: ReservationId,
-        evidence: IntegrationEvidenceStatus,
-        marker: CoordinationRunMarkerRetirement,
-        finished_release: FinishedRelease,
+        evidence: &IntegrationEvidenceStatus,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
         diagnostic: &ReleaseDiagnostic,
-    ) -> Self {
+        next_step: ReleaseNextStep,
+    ) -> String {
         let target = target.reference();
-        let message = match &evidence {
-            IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`. {}",
-                unproved_work_exits(reservation_id)
-            ),
+        match evidence {
+            IntegrationEvidenceStatus::NotIntegrated => {
+                let mut message = format!(
+                    "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}."
+                );
+                if matches!(next_step, ReleaseNextStep::Outcome) {
+                    let _ = write!(
+                        message,
+                        " Run `cargo-berth integrate {reservation_id}`. {}",
+                        unproved_work_exits(reservation_id)
+                    );
+                }
+                message
+            },
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
                 "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
             ),
@@ -4449,17 +4503,7 @@ impl OutputEnvelope {
             IntegrationEvidenceStatus::ObjectUnknown => {
                 diagnostic.message(reservation_id, "remains outstanding")
             },
-        };
-        Self::release_in_state(
-            ReleasePayload::EvidenceRevalidated {
-                reservation_id,
-                evidence,
-                pending_paths: None,
-                marker,
-            },
-            finished_release,
-            message,
-        )
+        }
     }
 
     pub(crate) fn release_reconciled_evidence(
@@ -4479,37 +4523,28 @@ impl OutputEnvelope {
             protected_tip.as_ref(),
         ) {
             return Self::release_response(
-                ReleasePayload::EvidenceRevalidated {
-                    reservation_id,
-                    evidence,
-                    pending_paths: None,
-                    marker,
-                },
+                ReleasePayload::evidence_revalidated(reservation_id, evidence, marker),
                 ReleaseReservationState::AlreadyEnded,
                 message,
                 BerthExit::BlockedByOrdering,
             );
         }
-        if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
-            return Self::release_in_state(
-                ReleasePayload::EvidenceRevalidated {
-                    reservation_id,
-                    evidence,
-                    pending_paths: None,
-                    marker,
-                },
-                FinishedRelease::AlreadyEnded,
-                diagnostic.message(reservation_id, "was already released"),
-            );
-        }
-        Self::release_evidence_in_state(
-            reservation_id,
-            evidence,
-            marker,
+        let message = if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+            diagnostic.message(reservation_id, "was already released")
+        } else {
+            Self::release_evidence_message(
+                reservation_id,
+                &evidence,
+                target,
+                protected_tip,
+                diagnostic,
+                ReleaseNextStep::Outcome,
+            )
+        };
+        Self::release_in_state(
+            ReleasePayload::evidence_revalidated(reservation_id, evidence, marker),
             FinishedRelease::AlreadyEnded,
-            target,
-            protected_tip,
-            diagnostic,
+            message,
         )
     }
 
@@ -7995,12 +8030,6 @@ mod tests {
                 "Reservation {id} remains outstanding. Its recorded target integration does not exist, so origin/main at bbbbbbbb judges it."
             )
         );
-        assert_eq!(
-            JudgedBranch::Unread.open_message(id, "origin/main"),
-            format!(
-                "Reservation {id} remains outstanding: Git cannot read the commit of origin/main, which judges it."
-            )
-        );
         Ok(())
     }
 
@@ -8020,6 +8049,7 @@ mod tests {
                 &IntegrationTarget::from_branch_argument("main")?,
                 &"2222222222222222222222222222222222222222".parse()?,
                 &super::ReleaseDiagnostic::Conclusive,
+                super::ReleaseNextStep::Outcome,
             ),
             OutputEnvelope::release_outstanding(
                 id,
@@ -8032,9 +8062,12 @@ mod tests {
                 OpenReservationReason::Inline("Merge the work.".to_owned()),
             ),
         ] {
-            let message = open.with_unlanded_accepted_files(id, &files).message;
+            let message = open
+                .with_unlanded_accepted_files(id, &files, super::ReleaseNextStep::Outcome)
+                .message;
             for text in [
                 "missing.rs",
+                "When the files are there",
                 "Check these files",
                 "--integrated-as",
                 "--abandon",

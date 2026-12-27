@@ -998,6 +998,16 @@ fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
 }
 
 #[test]
+fn a_waiting_rewrite_after_a_merge_names_only_the_repeated_release() {
+    reanchoring::a_waiting_rewrite_after_a_merge_names_only_the_repeated_release();
+}
+
+#[test]
+fn a_waiting_rewrite_names_the_accepted_file_without_other_commands() {
+    reanchoring::a_waiting_rewrite_names_the_accepted_file_without_other_commands();
+}
+
+#[test]
 fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
     reanchoring::a_release_between_two_rewrites_asks_for_the_same_command_again();
 }
@@ -6077,8 +6087,34 @@ mod merge_extent {
         let open = release_orphan(&fixture, &id, RESERVATION_OPEN_EXIT_CODE, "open");
         assert_message_names(&open, &["had uncommitted changes in: branch.rs"]);
         assert_message_line(&open, &unpushed_main_line(&id));
+        let data = &open["payload"]["data"];
+        assert_eq!(data["status"], "evidence_revalidated", "{open}");
+        assert_eq!(data["evidence"]["status"], "not_integrated", "{open}");
+        assert_eq!(
+            data["pending_paths"],
+            serde_json::json!(["branch.rs"]),
+            "{open}"
+        );
         let message = open["message"].as_str().expect("release message");
         assert!(!message.contains("Commit the change"), "{message}");
+        assert!(
+            message.contains("is absent from refs/heads/main"),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "does not have these files of reservation {id}: branch.rs."
+            )),
+            "{message}"
+        );
+        for extra in [
+            "cargo-berth integrate",
+            "--integrated-as",
+            "--abandon",
+            "When the files are there",
+        ] {
+            assert!(!message.contains(extra), "{message}");
+        }
     }
 
     #[test]
@@ -14138,6 +14174,8 @@ mod merge_extent {
         assert_message_names(
             &open,
             &[
+                &format!("Run `cargo-berth integrate {id}`."),
+                &format!("When the files are there, run `cargo-berth release {id}`."),
                 &saved,
                 "is absent from refs/heads/main",
                 &format!("run `cargo-berth resolve {id} --integrated-as <commit>`"),

@@ -27,9 +27,9 @@ pub(super) const PROCESS_BYTES: u64 = process::RECORD_BYTES as u64;
 /// Courier and its request. A route with larger files can end as `RouteError::ReadLimit` or
 /// `RouteError::ReadsTooLarge` before the write.
 pub(crate) const ROUTE_BYTES: u64 = 393_216;
-/// The time for a change of the mailbox after its attempt used the time of its own budget. A `send`
-/// gives less, because its caller waits: `Deadline::settled_within` has its end.
-pub(super) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
+/// The time for one settlement. `receive` also limits all settlements to this time after the
+/// request deadline. `send` sets a shorter limit.
+pub(crate) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
 /// What the transport can read from its permission to write until its end: 64 KiB, and one byte to
 /// show the end of the answer. The limit of a Claude connection is lower: `CLOSE_BYTES` and one
 /// byte.

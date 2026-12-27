@@ -297,7 +297,7 @@ impl Reservation {
     pub(crate) fn absent_holder_checkpoint_refusal(&self) -> String {
         let id = self.id();
         let root = self.worktree_root();
-        let observation = self.merge_extent().last_observed_key().map_or_else(
+        let mut observation = self.merge_extent().last_observed_key().map_or_else(
             || "Berth has no record of the pending path count.".to_owned(),
             |key| {
                 let count =
@@ -306,6 +306,11 @@ impl Reservation {
                 format!("The last observation recorded {count} pending {noun}.")
             },
         );
+        if self.merge_extent().has_kept_scopes() {
+            let paths = self.merge_extent().kept_path_list();
+            observation.push(' ');
+            observation.push_str(&MergeExtent::kept_work_detail(&paths));
+        }
         format!(
             "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {root}. {observation} \
              Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. \
@@ -313,11 +318,17 @@ impl Reservation {
         )
     }
 
-    /// Read the last successful observation instead of the immutable claim head.
+    /// Read HEAD from the last successful observation. The immutable claim head can lack later
+    /// work.
     ///
-    /// The journal records this commit, and each program version reads it again from `head`. The
-    /// work on a left claim branch is a second commit: [`Self::absent_holder_branch_at_target`].
+    /// The journal records this commit. Each program version reads it again from `head`.
+    /// [`Self::absent_holder_branch_at_target`] checks a second commit on a claim branch that
+    /// the holder left. A clean HEAD cannot prove the work in scopes that only an earlier
+    /// comparison observed.
     pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
+        if self.merge_extent().has_kept_scopes() {
+            return RecordedWorkHead::Unverified;
+        }
         let Some(key) = self.merge_extent().last_observed_key() else {
             return RecordedWorkHead::Unverified;
         };
