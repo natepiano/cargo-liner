@@ -1,9 +1,11 @@
 //! Events at the launch of the unit.
 
+use std::fs;
 use std::fs::File;
 use std::fs::TryLockError;
 use std::io;
 use std::io::Write;
+use std::os::fd::AsFd;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::process::Child;
@@ -21,36 +23,56 @@ use rustix::fs::inotify::WatchFlags;
 
 use super::codex_unit::Account;
 
+const LAUNCH_SIGNAL: &[u8] = b"started\n";
+const RELEASE: &str = "release";
+
 fn watch(path: &Path, flags: WatchFlags) -> io::Result<OwnedFd> {
     let events = inotify::init(inotify::CreateFlags::CLOEXEC)?;
     inotify::add_watch(&events, path, flags)?;
     Ok(events)
 }
 
-/// The timeout bounds a broken fixture. Only the file event permits progress.
-fn require_event(events: &OwnedFd) -> io::Result<()> {
+/// The timeout bounds a broken fixture.
+fn require_input(source: &impl AsFd) -> io::Result<()> {
     let limit = Timespec::try_from(Duration::from_secs(30)).map_err(io::Error::other)?;
-    let mut sources = [PollFd::new(events, PollFlags::IN)];
+    let mut sources = [PollFd::new(source, PollFlags::IN)];
     if event::poll(&mut sources, Some(&limit))? == 0 {
         return Err(io::ErrorKind::TimedOut.into());
     }
+    Ok(())
+}
+
+fn require_event(events: &OwnedFd) -> io::Result<()> {
+    require_input(events)?;
     let mut bytes = [0_u8; 4096];
     rustix::io::read(events, &mut bytes[..])?;
     Ok(())
 }
 
+fn require_launch(pipe: &File) -> io::Result<()> {
+    require_input(pipe)?;
+    let mut bytes = [0_u8; LAUNCH_SIGNAL.len()];
+    let count = rustix::io::read(pipe, &mut bytes[..])?;
+    if &bytes[..count] != LAUNCH_SIGNAL {
+        return Err(io::Error::other("invalid launch signal"));
+    }
+    Ok(())
+}
+
 fn launch(account: &Account) -> io::Result<Child> {
-    account.set("launch", "")?;
-    let events = watch(
-        &account.machine.root().join("launch"),
-        WatchFlags::CLOSE_WRITE,
-    )?;
+    let path = account.machine.root().join("launch");
+    let pipe = named_pipe(&path)?;
     let mut sender = account
         .direct()
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?;
-    if let Err(error) = require_event(&events) {
+        .spawn()
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
+    let reported = require_launch(&pipe);
+    let removed = fs::remove_file(path);
+    if let Err(error) = reported.and(removed) {
         let _ = sender.kill();
         let _ = sender.wait();
         return Err(error);
@@ -58,20 +80,27 @@ fn launch(account: &Account) -> io::Result<Child> {
     Ok(sender)
 }
 
-/// Stop the sender after the manager accepts the launch but before the socket exists.
+fn named_pipe(pipe: &Path) -> io::Result<File> {
+    let status = Command::new("mkfifo").arg(pipe).status()?;
+    assert!(status.success(), "{status}");
+    File::options().read(true).write(true).open(pipe)
+}
+
+/// Stop the sender during the launch command, before the socket exists.
 pub(super) fn interrupt(account: &Account) -> io::Result<()> {
+    let path = account.machine.root().join(RELEASE);
+    let release = named_pipe(&path)?;
     let mut sender = launch(account)?;
     sender.kill()?;
     sender.wait()?;
-    Ok(())
+    // Keep the fixture in its read until the sender can no longer start a check.
+    drop(release);
+    fs::remove_file(path)
 }
 
 /// Hold the first launch until the other sender opens the same lock.
 pub(super) fn together(account: &Account, second: &mut Command) -> io::Result<(Output, Output)> {
-    let pipe = account.machine.root().join("release");
-    let status = Command::new("mkfifo").arg(&pipe).status()?;
-    assert!(status.success(), "{status}");
-    let mut release = File::options().read(true).write(true).open(pipe)?;
+    let mut release = named_pipe(&account.machine.root().join(RELEASE))?;
     let lock = account.machine.runtime().join("cargo-courier-codex.lock");
     let probe = File::create(&lock)?;
     let first = launch(account)?;

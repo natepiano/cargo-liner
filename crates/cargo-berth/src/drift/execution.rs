@@ -69,6 +69,7 @@ use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
 use crate::hook;
 use crate::hook::PriorBaseline;
+use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
@@ -889,34 +890,44 @@ fn check_bash_files(
     result
 }
 
-fn filter_bash_writes(
-    observation: &mut FingerprintObservation,
-    repository: &RepositorySnapshot,
-    reservations: &RetainedReservationSet,
-    reporting: &[ReservationId],
+/// The reservations that identify earlier Edit checks and local coverage for a Bash call.
+pub(super) struct BashReservations<'a> {
+    reservations:    &'a RetainedReservationSet,
+    reporting:       &'a [ReservationId],
     acting_identity: DriftActingIdentity,
-    prior_baseline: &mut PriorBaseline,
-) -> Result<(), DriftFingerprintError> {
-    observation.filter_bash_writes(
-        repository,
-        reporting.is_empty(),
-        prior_baseline,
-        |path, checked_run| {
-            if !matches!(acting_identity.acting_run(), DriftActingRun::Identified(run) if run == checked_run) {
-                return false;
-            }
-            reporting.iter().any(|id| {
-                reservations.reservation(*id).is_ok_and(|reservation| {
-                    reservation.actor().run == checked_run
-                        && classification::reservation_covers_path(
-                            reservation,
-                            path,
-                            PathCase::Sensitive,
-                        )
-                })
+}
+
+impl BashReservations<'_> {
+    pub(super) const fn first_touch(&self) -> bool { self.reporting.is_empty() }
+
+    pub(super) fn checked_and_held(
+        &self,
+        path: &ReservationScopePath,
+        checked_run: CoordinationRunId,
+    ) -> bool {
+        if !matches!(self.acting_identity.acting_run(), DriftActingRun::Identified(run) if run == checked_run)
+        {
+            return false;
+        }
+        self.reporting.iter().any(|id| {
+            self.reservations.reservation(*id).is_ok_and(|reservation| {
+                reservation.actor().run == checked_run
+                    && classification::reservation_covers_path(
+                        reservation,
+                        path,
+                        PathCase::Sensitive,
+                    )
             })
-        },
-    )
+        })
+    }
+
+    pub(super) fn worktree_holds(&self, path: &ReservationScopePath) -> bool {
+        self.reservations.iter().any(|reservation| {
+            !reservation.is_terminal()
+                && reservation.actor().worktree == self.acting_identity.worktree()
+                && classification::reservation_covers_path(reservation, path, PathCase::Sensitive)
+        })
+    }
 }
 
 /// Leave explicit selections and stale identities for `validated_drift_identity`.
@@ -1070,9 +1081,12 @@ fn prepare_drift_execution(
         record_bash_observation(
             &mut observation,
             repository,
-            &initial_reservations,
-            initial_subjects.reporting.as_slice(),
-            acting_identity,
+            &cache_path,
+            &BashReservations {
+                reservations: &initial_reservations,
+                reporting: initial_subjects.reporting.as_slice(),
+                acting_identity,
+            },
             resolved_edit_authorization,
             bash_call_observation,
         )?;
@@ -1095,18 +1109,15 @@ fn prepare_drift_execution(
 fn record_bash_observation(
     observation: &mut FingerprintObservation,
     repository: &RepositorySnapshot,
-    reservations: &RetainedReservationSet,
-    reporting: &[ReservationId],
-    acting_identity: DriftActingIdentity,
+    cache_path: &Path,
+    reservations: &BashReservations<'_>,
     authorization: ResolvedEditAuthorization,
     bash_call_observation: &mut BashCallObservation,
 ) -> Result<(), DriftExecutionError> {
-    let filtered = filter_bash_writes(
-        observation,
+    let filtered = observation.filter_bash_writes(
         repository,
+        cache_path,
         reservations,
-        reporting,
-        acting_identity,
         &mut bash_call_observation.prior_baseline,
     );
     bash_call_observation.dirty_files = BashObservation::Observed {
@@ -1117,7 +1128,9 @@ fn record_bash_observation(
             .into_iter()
             .cloned()
             .collect(),
-        scope: if reporting.is_empty() || !observation.changes.has_changes_for(reporting) {
+        scope: if reservations.first_touch()
+            || !observation.changes.has_changes_for(reservations.reporting)
+        {
             ProtectionScope::DirtyFiles
         } else {
             ProtectionScope::AllChanges

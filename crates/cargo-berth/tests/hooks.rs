@@ -13129,6 +13129,180 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum BashWriteHistory {
+    FirstWrite,
+    KeepWork,
+    Abandon,
+    OpenRelease,
+    EditBeforeRelease,
+}
+
+fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, Value)> {
+    let fixture = CommitFixture::new()?;
+    let root = fixture.repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    if matches!(history, BashWriteHistory::FirstWrite) {
+        // A clean call can leave drift without a fingerprint. Give both writers a cheap comparison.
+        let seed = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+        assert_reservation_open(&run_berth_with_session(
+            root,
+            &["release", &seed, "--json"],
+            WIDENING_SESSION,
+        )?);
+        existing_dirty_paths(root, &[], &[])?;
+        return Ok((fixture, payload));
+    }
+
+    fs::write(root.join("a.rs"), "first shell write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "first shell write")?;
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert_eq!(claims[0]["scopes"][0]["path"], "a.rs");
+    let id = required_string(&claims[0], "/reservation_id", "first claim")?;
+    if matches!(history, BashWriteHistory::EditBeforeRelease) {
+        let edit = edit_payload(root, "a.rs", Some(WIDENING_SESSION));
+        let output = run_pre_tool_use(root, &edit)?;
+        require_success(&output, "edit a.rs")?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+        fs::write(root.join("a.rs"), "Edit tool write")?;
+    }
+    if matches!(history, BashWriteHistory::OpenRelease) {
+        assert_reservation_open(&run_berth_with_session(
+            root,
+            &["release", id, "--json"],
+            WIDENING_SESSION,
+        )?);
+    } else {
+        let flag = if matches!(history, BashWriteHistory::Abandon) {
+            "--abandon"
+        } else {
+            "--keep-work"
+        };
+        let release = run_berth_with_session(
+            root,
+            &["release", id, flag, "--why", "test", "--json"],
+            WIDENING_SESSION,
+        )?;
+        require_success(&release, "release a.rs")?;
+    }
+    Ok((fixture, payload))
+}
+
+#[test]
+fn a_shell_edit_after_a_release_claims_a_file_that_was_already_changed() -> TestResult {
+    for history in [BashWriteHistory::KeepWork, BashWriteHistory::Abandon] {
+        let (fixture, payload) = prepare_bash_write(history)?;
+        let root = fixture.repository.path();
+        fs::write(root.join("a.rs"), "second shell write")?;
+        require_success(&run_post_tool_use(root, &payload)?, "second shell write")?;
+        let claims = journal_events(root, "claim");
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert_eq!(
+            claims[1]["scopes"],
+            serde_json::json!([{"kind":"file","path":"a.rs"}])
+        );
+        assert_unchanged_bash_ledger(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let contents = b"second shell write";
+    fs::write(root.join("a.rs"), contents)?;
+    let expected = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, contents)?;
+    let lock = root.join(MUTATION_LOCK_PATH);
+    let saved = lock.with_extension("saved");
+    let result = remove_and_change_after_status(
+        root,
+        &payload,
+        RemovalTime::AfterSecondStatus,
+        HookRun::Unspecified,
+        || {
+            let observed = bash_fingerprint(root)?;
+            assert_eq!(
+                observed["files"]["a.rs"]["Present"]["blob"],
+                expected.to_string()
+            );
+            fs::rename(&lock, &saved)?;
+            fs::create_dir(&lock)?;
+            Ok(())
+        },
+    );
+    if saved.try_exists()? {
+        if lock.is_dir() {
+            fs::remove_dir(&lock)?;
+        }
+        fs::rename(saved, lock)?;
+    }
+    require_success(&result?, "mutation lock open failure")?;
+    assert_discarded_baseline(root)?;
+    assert_eq!(operation_count(root, "claim"), 1);
+
+    require_success(&run_post_tool_use(root, &payload)?, "retry without a write")?;
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), 2, "{claims:?}");
+    assert_eq!(
+        claims[1]["scopes"],
+        serde_json::json!([{"kind":"file","path":"a.rs"}])
+    );
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_reports_a_held_file_once_on_a_first_write_or_a_rewrite_after_release() -> TestResult {
+    for history in [BashWriteHistory::FirstWrite, BashWriteHistory::KeepWork] {
+        let (fixture, payload) = prepare_bash_write(history)?;
+        let root = fixture.repository.path();
+        let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+        dirty_source(&fixture.other, "a.rs")?;
+        fs::write(root.join("a.rs"), "shell write inside another reservation")?;
+        let output = run_post_tool_use(root, &payload)?;
+        assert_stop_causes(&output, &["incursion"])?;
+        assert_foreign_files(&output, &["a.rs"])?;
+        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held file")?;
+        assert!(
+            feedback.additional_context.contains(&format!(
+                "found changed paths a.rs inside foreign reservations {holder}."
+            )),
+            "{feedback:?}"
+        );
+        assert!(
+            feedback
+                .additional_context
+                .contains("cargo-berth board --json"),
+            "{feedback:?}"
+        );
+        assert_unchanged_bash_ledger(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_does_not_claim_a_rewrite_after_an_open_release() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::OpenRelease)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    require_success(
+        &run_post_tool_use(root, &payload)?,
+        "rewrite after plain release",
+    )?;
+    assert_eq!(operation_count(root, "claim"), 1);
+    Ok(())
+}
+
+#[test]
+fn bash_does_not_claim_an_edit_after_keep_work() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::EditBeforeRelease)?;
+    let root = fixture.repository.path();
+    require_success(&run_post_tool_use(root, &payload)?, "Bash after Edit")?;
+    assert_eq!(operation_count(root, "claim"), 1);
+    Ok(())
+}
+
 #[test]
 fn bash_metadata_changes_do_not_report_a_write() -> TestResult {
     for touch in [false, true] {

@@ -17,11 +17,12 @@ pub(crate) mod session_start;
 mod state_digest;
 mod told_record;
 
+pub(crate) use bash_observation::BashWriteComparison;
 pub(crate) use bash_observation::PriorBaseline;
+pub(crate) use bash_observation::compare_bash_writes;
 pub(crate) use bash_observation::discard_baseline;
 pub(crate) use bash_observation::mark_hooked;
 pub(crate) use bash_observation::refresh_baseline;
 pub(crate) use bash_observation::remove_baseline_paths;
-pub(crate) use bash_observation::unchanged_files;
 pub(crate) use told_record::UntoldDetail;
 pub(crate) use told_record::tell_repository_once;
