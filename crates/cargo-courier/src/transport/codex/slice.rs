@@ -1,10 +1,11 @@
-//! The memory and task limits of all servers together.
+//! The slice limits and the kernel memory limits of the slice and each server.
 
 use std::path::Path;
 
 use super::server_constants;
 use super::service_manager;
 use crate::bounded;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::config::ServerMemory;
 use crate::support::regular_file;
@@ -55,7 +56,11 @@ pub(super) fn prepare(server_memory: ServerMemory, budget: &mut Budget) -> Resul
     Ok(())
 }
 
-pub(super) fn verify(server_memory: ServerMemory, budget: &mut Budget) -> Result<(), RouteError> {
+pub(super) fn verify(
+    unit: &str,
+    server_memory: ServerMemory,
+    budget: &mut Budget,
+) -> Result<(), RouteError> {
     let answer = service_manager::control(
         &[
             USER_MANAGER,
@@ -68,13 +73,21 @@ pub(super) fn verify(server_memory: ServerMemory, budget: &mut Budget) -> Result
     let group = service_manager::property(&answer, server_constants::CONTROL_GROUP)?
         .strip_prefix('/')
         .ok_or(RouteError::NoServer)?;
-    let file = regular_file::open(
-        &Path::new(server_constants::CGROUP)
-            .join(group)
-            .join(server_constants::KERNEL_LIMIT),
+    let slice = Path::new(server_constants::CGROUP).join(group);
+    verify_limit(&slice, server_memory.slice_bytes(), budget)?;
+    verify_limit(&slice.join(unit), server_memory.server_bytes(), budget)
+}
+
+fn verify_limit(group: &Path, expected: u64, budget: &mut Budget) -> Result<(), RouteError> {
+    let file = regular_file::open(&group.join(server_constants::KERNEL_LIMIT))
+        .map_err(|_| RouteError::NoServer)?;
+    let bytes = bounded::read_capped(file, server_constants::MAX_BYTES, budget).map_err(
+        |error| match error {
+            ReadError::Io(_) | ReadError::TooLarge => RouteError::NoServer,
+            ReadError::Allowance(_) | ReadError::Deadline(_) => error.into(),
+        },
     )?;
-    let bytes = bounded::read_capped(file, server_constants::MAX_BYTES, budget)?;
-    if bytes.trim_ascii() != server_memory.slice_bytes().to_string().as_bytes() {
+    if bytes.trim_ascii() != expected.to_string().as_bytes() {
         return Err(RouteError::NoServer);
     }
     Ok(())

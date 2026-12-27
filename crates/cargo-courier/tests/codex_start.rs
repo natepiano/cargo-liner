@@ -165,6 +165,7 @@ fn a_start_checks_the_slice_and_uses_the_client_program() -> io::Result<()> {
         let total = slice * MIB;
         let account = Account::new(&format!("{ON}{settings}"))?;
         account.limits(&total.to_string(), "0")?;
+        account.server_limit(mib)?;
         let client = account.client()?;
         let server = account.server(Behavior::Complete(account.history.clone()))?;
         outcome(&account.direct().output()?, 0, "SENT: ");
@@ -237,33 +238,52 @@ fn only_one_proved_client_with_a_program_can_start_a_server() -> io::Result<()> 
 
 #[test]
 fn wrong_limits_prevent_delivery_and_stop_new_or_existing_units() -> io::Result<()> {
+    enum Fault {
+        Manager(String),
+        Slice,
+        Server,
+        MissingServerLimit,
+    }
+
     let bytes = DEFAULT_SLICE * MIB;
-    for (file, answer) in [
+    for (fault, running) in [
         (
-            "limits",
-            format!("MemoryMax={}\nMemorySwapMax=0\n", bytes + 1),
+            Fault::Manager(format!("MemoryMax={}\nMemorySwapMax=0\n", bytes + 1)),
+            false,
         ),
-        ("limits", format!("MemoryMax={bytes}\nMemorySwapMax=1\n")),
-        ("memory.max", "max\n".to_owned()),
-        ("running", "max\n".to_owned()),
+        (
+            Fault::Manager(format!("MemoryMax={bytes}\nMemorySwapMax=1\n")),
+            false,
+        ),
+        (Fault::Slice, false),
+        (Fault::Slice, true),
+        (Fault::Server, false),
+        (Fault::Server, true),
+        (Fault::MissingServerLimit, false),
+        (Fault::MissingServerLimit, true),
     ] {
         let account = Account::new(ON)?;
         let client = account.client()?;
         let server = account.server(Behavior::Complete(account.history.clone()))?;
-        if file == "running" {
+        if running {
             fs::hard_link(account.machine.runtime().join("ready"), account.socket())?;
-            account.set("memory.max", &answer)?;
-        } else {
-            account.set(file, &answer)?;
+        }
+        match &fault {
+            Fault::Manager(answer) => account.set("limits", answer)?,
+            Fault::Slice => account.set("memory.max", "max\n")?,
+            Fault::Server => account.server_limit(DEFAULT_SLICE)?,
+            Fault::MissingServerLimit => {
+                fs::remove_file(account.server_group().join("memory.max"))?;
+            },
         }
         outcome(&account.direct().output()?, 3, NO_SERVER);
         let calls = account.calls()?.replace('\t', " ");
         let lines: Vec<_> = calls.lines().collect();
-        if file == "limits" {
+        if matches!(fault, Fault::Manager(_)) {
             assert_eq!(lines.len(), 4, "{calls}");
             assert_eq!(lines[3], LIMITS);
             assert!(!calls.contains("systemd-run"), "{calls}");
-        } else if file == "running" {
+        } else if running {
             let stop = format!("systemctl --user stop {}.service", account.unit());
             assert_eq!(lines, [GROUP, stop.as_str()]);
         } else {
@@ -274,6 +294,11 @@ fn wrong_limits_prevent_delivery_and_stop_new_or_existing_units() -> io::Result<
                 lines[6],
                 format!("systemctl --user stop {}.service", account.unit())
             );
+            let rows = read(&account.record())?;
+            assert_eq!(rows[0]["start"], "settled");
+            let last = &rows[0]["ends"]["last"];
+            assert_eq!(last["count"], 1);
+            assert_eq!(last["cause"], "wrong memory limit");
         }
         assert_eq!(server.received("initialize"), [] as [Value; 0]);
         assert_eq!(server.received(QUEUE_ADD), [] as [Value; 0]);

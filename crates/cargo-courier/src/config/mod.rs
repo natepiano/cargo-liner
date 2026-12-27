@@ -301,7 +301,8 @@ impl Settings {
             timer: reader.timer_machine(&aliases),
             known,
         };
-        let server_memory = ServerMemory::new(
+        // Read these keys before the other settings to keep the order of faults.
+        let memory = ServerMemory::new(
             reader.read(&SERVER_MEMORY_MIB),
             reader.read(&ALL_SERVERS_MEMORY_MIB),
         );
@@ -316,9 +317,9 @@ impl Settings {
             clock_skew: Duration::from_secs(reader.read(&CLOCK_SKEW_SECONDS)),
             codex_daemon,
             codex_servers: CodexServerSettings {
-                memory:   server_memory.unwrap_or_default(),
+                memory,
                 lifetime: minutes(reader.read(&SERVER_MINUTES)),
-                pause:    hours(reader.read(&SERVER_PAUSE_HOURS)),
+                pause: hours(reader.read(&SERVER_PAUSE_HOURS)),
             },
             delivery: DeliverySettings::from(&mut reader),
             log: LogSettings {
@@ -353,15 +354,13 @@ impl Settings {
             faults: Vec::new(),
         };
         // A reset can break a second rule. The defaults meet each rule, so the loop ends.
-        let mut broken = server_memory.err().or_else(|| settings.broken_rule());
-        while let Some(related_rule) = broken {
+        while let Some(related_rule) = settings.broken_rule() {
             let key = settings.reset(related_rule);
             load.faults.push(SettingFault::Setting {
                 file:   SEND_FILE,
                 key:    key.to_owned(),
                 reason: SettingError::Related(related_rule),
             });
-            broken = settings.broken_rule();
         }
         Self {
             bytes_read: load.budget.reads.used(),
@@ -371,6 +370,9 @@ impl Settings {
     }
 
     fn broken_rule(&self) -> Option<RelatedRule> {
+        if let Err(rule) = self.codex_servers.memory.check_fit() {
+            return Some(rule);
+        }
         let retry_end = self
             .delivery
             .retry_delays
@@ -397,8 +399,10 @@ impl Settings {
     /// Puts each setting of the rule on its default. Gives the first key of the rule.
     fn reset(&mut self, related_rule: RelatedRule) -> &'static str {
         match related_rule {
-            // The checked constructor already selected both defaults on this error.
-            RelatedRule::ServerFitsSlice => ALL_SERVERS_MEMORY_MIB.key,
+            RelatedRule::ServerFitsSlice => {
+                self.codex_servers.memory = ServerMemory::default();
+                ALL_SERVERS_MEMORY_MIB.key
+            },
             RelatedRule::ReceiptCheckFitsAttempt => {
                 self.receipts.check_bytes = RECEIPT_CHECK_BYTES.default;
                 self.delivery.read_bytes = ATTEMPT_READ_BYTES.default;
@@ -780,6 +784,16 @@ max_keys=256
             ("courier.receipt.check_age_seconds=0 30 30", "ascending"),
             ("courier.retry.delays_seconds=", "empty"),
             ("courier.alert.duty=", "empty"),
+            ("courier.codex.server_minutes=0", "not in the range 1.."),
+            ("courier.codex.server_memory_mib=0", "not in the range 1.."),
+            (
+                "courier.codex.all_servers_memory_mib=0",
+                "not in the range 1..",
+            ),
+            (
+                "courier.codex.server_pause_hours=169",
+                "not in the range 1..168",
+            ),
             ("courier.route.codex=yes", "not `off` or `on`"),
             ("courier.timer.machine=other", "no alias"),
             ("courier.timer.machine=a b", "not a machine name"),
@@ -951,6 +965,14 @@ max_keys=256
                 "courier.receipt.keep_hours=1\ncourier.retry.delays_seconds=3000 500\n\
                  courier.receipt.check_age_seconds=0 101",
                 &["courier.receipt.keep_hours"],
+            ),
+            (
+                "courier.codex.all_servers_memory_mib=1\n\
+                 courier.message.body_bytes=16000\ncourier.batch.bytes=15000",
+                &[
+                    "courier.codex.all_servers_memory_mib",
+                    "courier.message.body_bytes",
+                ],
             ),
             // The reset of the batch size breaks the rule for the mailbox size.
             (

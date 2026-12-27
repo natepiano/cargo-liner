@@ -743,11 +743,11 @@ A refusal of this request permits delivery.
 
 The kernel limits each server and the sum of all servers in `cargo_courier_codex.slice`.
 Before each start, the command sets the slice limits. It then checks the memory limit and the swap limit.
-After a start, the command checks the memory limit of the slice in the kernel.
-It also checks this limit before each use of an existing unit socket, including submission.
-A wrong limit prevents delivery.
-The command tries to stop the unit.
-If the stop fails, the next attempt checks the limit again.
+After a start, the command checks two memory limits in the kernel, one for the slice and one for the server.
+It checks both before each use of the unit socket, including submission.
+The command treats a limit it cannot read as a wrong limit.
+With a wrong limit, the command sends nothing and tries to stop the unit.
+If the stop fails, the command repeats the check before the next use of the unit socket.
 The slice has room for its servers and 32 MiB more. This reserve is for file pages of ended servers.
 By default, four servers can run at the same time.
 

@@ -133,8 +133,8 @@ impl Unit {
     }
 
     fn verify(&self, limits: &CodexServerSettings, budget: &mut Budget) -> Result<(), RouteError> {
-        if let Err(error) = slice::verify(limits.memory, budget) {
-            // A later attempt checks the limit again even if the stop fails.
+        if let Err(error) = slice::verify(&self.name, limits.memory, budget) {
+            // A later attempt checks both limits again even if the stop fails.
             let _ = service_manager::control(&[USER_MANAGER, STOP_COMMAND, &self.name], budget);
             return Err(error);
         }
