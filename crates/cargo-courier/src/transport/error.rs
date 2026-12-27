@@ -38,6 +38,22 @@ pub(crate) enum RouteError {
     UnknownAccount,
     #[error("no server is proved to own the conversation")]
     NoServer,
+    #[cfg(target_os = "linux")]
+    #[error("all places for Codex servers are in use")]
+    ServersFull,
+    #[cfg(target_os = "linux")]
+    #[error(
+        "the Codex server of this account ended 3 times; the next start is possible at {until}"
+    )]
+    ThirdEnd {
+        until:   String,
+        account: String,
+        cause:   String,
+        peak:    String,
+    },
+    #[cfg(target_os = "linux")]
+    #[error("the Codex server of this account ended 3 times; the next start is possible at {0}")]
+    ServerPaused(String),
     #[error("more than one server can own the conversation")]
     SeveralOwners,
     #[error("the server refused the connection")]

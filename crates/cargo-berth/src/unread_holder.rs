@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use crate::alert::Alert;
 use crate::constants::NAMED_UNREAD_HOLDER_FILES;
-use crate::edge::JudgedTargetTip;
+use crate::edge::TargetObservation;
 use crate::exit::BerthExit;
+use crate::git::FailedGitRead;
 use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
@@ -27,15 +28,91 @@ use crate::scope::PathCase;
 use crate::scope::ScopeContainmentIndex;
 
 /// A change that stops because of a holder worktree.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UnreadHolderRefusal {
     /// The open reservations of that worktree.
     pub(crate) reservations: Vec<ReservationId>,
     pub(crate) message:      String,
+    cause:                   RefusalCause,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RefusalCause {
+    ReadFailed(FailedGitRead),
+    HeadMoved,
+}
+
+#[derive(Clone, Copy)]
+enum FileSelection {
+    New,
+    IncludeHeld,
+}
+
+#[derive(Clone, Copy)]
+enum ChangeStage {
+    Requested,
+    Written,
+    CommittedOutsideWidening,
+}
+
+impl ChangeStage {
+    const fn outcome(self) -> &'static str {
+        match self {
+            Self::Requested => "cargo-berth did not permit this change.",
+            Self::Written => {
+                "The write is complete. This call reserved no file. If you have a reservation, do not release it before the next check."
+            },
+            Self::CommittedOutsideWidening => {
+                "The write is complete. This call did not reserve these files. The next check compares them again. Do not release a reservation before that check."
+            },
+        }
+    }
+}
+
+impl UnreadHolderRefusal {
+    pub(crate) fn caused_by(&self, failure: &FailedGitRead) -> bool {
+        matches!(&self.cause, RefusalCause::ReadFailed(cause) if cause == failure)
+    }
+}
+
+/// The result of checking the files of one drift call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DriftFileJudgment {
+    /// The call has no notice, alert or refusal.
+    #[default]
+    Clear,
+    /// The call has at least one alert and no shared file.
+    Alerts(UnreadHolderAlerts),
+    /// The call wrote a file that both units hold.
+    SharedFiles {
+        message: String,
+        alerts:  UnreadHolderAlerts,
+    },
+    /// A committed file needs another comparison. Other files can still widen the reservation.
+    Recheck {
+        message: String,
+        alerts:  UnreadHolderAlerts,
+    },
+    /// `RefusalCause::ReadFailed` or `RefusalCause::HeadMoved` blocks acquisition.
+    Withheld(UnreadHolderRefusal),
+}
+
+impl DriftFileJudgment {
+    pub(crate) const fn needs_recheck(&self) -> bool { matches!(self, Self::Recheck { .. }) }
+
+    pub(crate) const fn withheld(&self) -> bool { matches!(self, Self::Withheld(_)) }
+
+    pub(crate) fn notice(&self) -> Option<&str> {
+        match self {
+            Self::Withheld(refusal) => Some(&refusal.message),
+            Self::SharedFiles { message, .. } | Self::Recheck { message, .. } => Some(message),
+            Self::Clear | Self::Alerts(_) => None,
+        }
+    }
 }
 
 /// The alerts of one request, until the answer to that request is known.
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct UnreadHolderAlerts {
     pub(crate) alerts: Vec<Alert>,
     ledger_directory:  PathBuf,
@@ -65,6 +142,7 @@ struct UnjudgedFiles<'facts> {
     /// The open reservations of the holder.
     reservations: Vec<&'facts Reservation>,
     scopes:       Vec<ReservationScope>,
+    shared:       Vec<ReservationScope>,
     path_case:    PathCase,
 }
 
@@ -117,9 +195,10 @@ impl UnjudgedFiles<'_> {
             .collect()
     }
 
-    fn refusal(&self, message: String) -> UnreadHolderRefusal {
+    fn refusal(&self, cause: RefusalCause, message: String) -> UnreadHolderRefusal {
         UnreadHolderRefusal {
             reservations: self.reservation_ids(),
+            cause,
             message,
         }
     }
@@ -155,10 +234,15 @@ pub(crate) fn judge(
             holder,
             requested.as_slice(),
             path_case,
+            FileSelection::New,
         );
-        judged
-            .alerts
-            .extend(judge_holder(report, repository, &files, failure)?);
+        judged.alerts.extend(judge_holder(
+            report,
+            repository,
+            &files,
+            failure,
+            ChangeStage::Requested,
+        )?);
     }
     Ok(judged)
 }
@@ -174,6 +258,7 @@ fn unjudged_files<'facts>(
     (worktree, target): &(WorktreeId, IntegrationTarget),
     requested: &[ReservationScope],
     path_case: PathCase,
+    selection: FileSelection,
 ) -> UnjudgedFiles<'facts> {
     let acting_worktree = report.invoking_worktree();
     let reservations = facts
@@ -202,16 +287,27 @@ fn unjudged_files<'facts>(
     let protected = reservations.first().map_or_else(Vec::new, |holder| {
         facts.scopes_protected_from(holder, acting_worktree, path_case)
     });
-    let scopes = requested
-        .iter()
-        .filter(|scope| !held.contains(scope) && !protects_all(&protected, scope, path_case))
-        .cloned()
-        .collect();
-    UnjudgedFiles {
+    let mut files = UnjudgedFiles {
         reservations,
-        scopes,
+        scopes: Vec::new(),
+        shared: Vec::new(),
         path_case,
+    };
+    for scope in requested {
+        if held.contains(scope) {
+            if matches!(selection, FileSelection::IncludeHeld)
+                && files
+                    .reservations
+                    .iter()
+                    .any(|holder| files.is_declared_by(holder, scope))
+            {
+                files.shared.push(scope.clone());
+            }
+        } else if !protects_all(&protected, scope, path_case) {
+            files.scopes.push(scope.clone());
+        }
     }
+    files
 }
 
 /// Whether these scopes protect each path of `requested`.
@@ -230,40 +326,67 @@ fn judge_holder(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
     files: &UnjudgedFiles<'_>,
-    failure: &str,
+    failure: &FailedGitRead,
+    stage: ChangeStage,
 ) -> Result<Option<Alert>, UnreadHolderRefusal> {
     let Some(holder) = files.reservations.first() else {
-        return Ok(None);
-    };
-    let JudgedTargetTip::Resolved(target) = report.repository_snapshot.target_for(holder.id())
-    else {
         return Ok(None);
     };
     if files.scopes.is_empty() {
         return Ok(None);
     }
     let worktree = holder.worktree_root();
-    let error = match repository.holder_files(&HolderFilesRequest {
-        root: worktree.as_ref(),
-        target,
-        scopes: &files.scopes,
-        claim_branches: &files.claim_branches(),
-        path_case: files.path_case,
-    }) {
+    let outcome = stage.outcome();
+    let snapshot = &report.repository_snapshot;
+    let target_tip = snapshot.holder_extent_target(holder.id());
+    let read = match target_tip {
+        TargetObservation::Missing
+        | TargetObservation::ObjectUnknown
+        | TargetObservation::NotRead(_) => HolderFilesRead::NotReadable(failure.clone()),
+        TargetObservation::Resolved(target) | TargetObservation::ExtentOnly(target) => repository
+            .holder_files(&HolderFilesRequest {
+                root: worktree.as_ref(),
+                target,
+                scopes: &files.scopes,
+                claim_branches: &files.claim_branches(),
+                path_case: files.path_case,
+            }),
+    };
+    let error = match read {
         HolderFilesRead::Clean | HolderFilesRead::Absent => return Ok(None),
         HolderFilesRead::Changed => {
-            return Err(files.refusal(format!(
-                "The worktree {worktree} has work in {}. cargo-berth did not permit this change, because the complete read of that worktree failed: {failure}. Try again. If the error stays, repair that worktree.",
-                named_files(&files.scopes)
+            let names = named_files(&files.scopes);
+            let affected = if files.scopes.len() == 1 {
+                names
+            } else {
+                format!("at least one of these files: {names}")
+            };
+            let reason = match stage {
+                ChangeStage::Requested => format!(
+                    "cargo-berth did not permit this change, because the complete read of that worktree failed: {failure}."
+                ),
+                ChangeStage::Written | ChangeStage::CommittedOutsideWidening => {
+                    format!("The complete read of that worktree failed: {failure}. {outcome}")
+                },
+            };
+            return Err(files.refusal(RefusalCause::ReadFailed(failure.clone()), format!(
+                "The worktree {worktree} has work in {affected}. {reason} Try again. If the error stays, repair that worktree."
             )));
         },
         HolderFilesRead::Moved => {
-            return Err(files.refusal(format!(
-                "The worktree {worktree} changed its HEAD while cargo-berth checked {}. cargo-berth did not permit this change. Try again.",
+            let failed_read = match stage {
+                ChangeStage::Requested => String::new(),
+                ChangeStage::Written | ChangeStage::CommittedOutsideWidening => {
+                    format!(" {failure}.")
+                },
+            };
+            return Err(files.refusal(RefusalCause::HeadMoved, format!(
+                "The worktree {worktree} changed its HEAD while cargo-berth checked {}.{failed_read} {outcome} Try again.",
                 named_files(&files.scopes)
             )));
         },
-        HolderFilesRead::NotReadable(error) => one_line(&error),
+        HolderFilesRead::NotReadable(error) if &error == failure => one_line(&failure.to_string()),
+        HolderFilesRead::NotReadable(error) => one_line(&format!("{failure}. {error}")),
     };
     let declared = files.declared();
     if declared.is_empty() {
@@ -273,10 +396,118 @@ fn judge_holder(
             failure:      error,
         }));
     }
-    Err(files.refusal(format!(
-        "cargo-berth cannot read the worktree {worktree}, which reserved {}: {error}. cargo-berth did not permit this change. Try again. If the error stays, repair that worktree.",
-        named_files(&declared)
-    )))
+    let names = named_files(&declared);
+    let message = match target_tip {
+        TargetObservation::Missing
+        | TargetObservation::ObjectUnknown
+        | TargetObservation::NotRead(_) => format!(
+            "cargo-berth cannot read the target of the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, check the target branch and the branch configuration in Git."
+        ),
+        TargetObservation::Resolved(_) | TargetObservation::ExtentOnly(_) => format!(
+            "cargo-berth cannot read the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, repair that worktree."
+        ),
+    };
+    Err(files.refusal(RefusalCause::ReadFailed(failure.clone()), message))
+}
+
+/// `judge_writes` checks `requested` files for each unread holder, including shared declarations.
+/// A refusal for a requested file returns `DriftFileJudgment::Withheld`.
+/// For `committed` files outside widening, `inherited` identifies files that need no second read.
+/// A refusal for those remaining files alone returns `DriftFileJudgment::Recheck`.
+pub(crate) fn judge_writes(
+    report: &ReconciliationReport,
+    repository: &RepositorySnapshot,
+    facts: &ReservationFacts,
+    requested: &[ReservationScope],
+    committed: &[ReservationScope],
+    path_case: PathCase,
+    inherited: impl Fn(ReservationId, &ReservationScope) -> bool,
+) -> DriftFileJudgment {
+    let mut alerts = Vec::new();
+    let mut notices = Vec::new();
+    let mut rechecks = Vec::new();
+    for (holder, failure) in &report.unread_holders {
+        let files = unjudged_files(
+            report,
+            facts,
+            holder,
+            requested,
+            path_case,
+            FileSelection::IncludeHeld,
+        );
+        if !files.shared.is_empty()
+            && let Some(holder) = files.reservations.first()
+        {
+            notices.push(format!(
+                "cargo-berth cannot verify the shared files {} in {}. {}.",
+                named_files(&files.shared),
+                holder.worktree_root(),
+                one_line(&failure.to_string())
+            ));
+        }
+        if !committed.is_empty() {
+            let mut earlier = unjudged_files(
+                report,
+                facts,
+                holder,
+                committed,
+                path_case,
+                FileSelection::New,
+            );
+            // A file received from one holder can still enter another holder's scope.
+            let mut scopes = std::mem::take(&mut earlier.scopes);
+            scopes.retain(|scope| {
+                let mut declarations = earlier
+                    .reservations
+                    .iter()
+                    .filter(|holder| earlier.is_declared_by(holder, scope))
+                    .peekable();
+                declarations.peek().is_none()
+                    || declarations.any(|holder| !inherited(holder.id(), scope))
+            });
+            earlier.scopes = scopes;
+            match judge_holder(
+                report,
+                repository,
+                &earlier,
+                failure,
+                ChangeStage::CommittedOutsideWidening,
+            ) {
+                Ok(alert) => alerts.extend(alert),
+                Err(refusal) => rechecks.push(refusal.message),
+            }
+        }
+        match judge_holder(report, repository, &files, failure, ChangeStage::Written) {
+            Ok(alert) => alerts.extend(alert),
+            Err(mut refusal) => {
+                notices.extend(rechecks);
+                notices.push(refusal.message);
+                refusal.message = notices.join("\n");
+                return DriftFileJudgment::Withheld(refusal);
+            },
+        }
+    }
+    if notices.is_empty() && alerts.is_empty() && rechecks.is_empty() {
+        return DriftFileJudgment::Clear;
+    }
+    let alerts = UnreadHolderAlerts {
+        alerts,
+        ledger_directory: repository.context().ledger_directory(),
+    };
+    if !rechecks.is_empty() {
+        notices.extend(rechecks);
+        DriftFileJudgment::Recheck {
+            message: notices.join("\n"),
+            alerts,
+        }
+    } else if notices.is_empty() {
+        DriftFileJudgment::Alerts(alerts)
+    } else {
+        DriftFileJudgment::SharedFiles {
+            message: notices.join("\n"),
+            alerts,
+        }
+    }
 }
 
 /// Name some of the files, so that a large request gives a short text.

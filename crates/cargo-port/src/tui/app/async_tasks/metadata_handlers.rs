@@ -129,7 +129,7 @@ impl App {
             .project_list
             .sync_workspace_members_from_metadata(&workspace_metadata, &inline_dirs);
         // Stamp Cargo fields (types / examples / benches /
-        // publishable) from each PackageRecord onto the matching
+        // publish_status) from each PackageRecord onto the matching
         // Package / Workspace / VendoredPackage in the project list.
         // The workspace metadata is authoritative.
         self.project_list

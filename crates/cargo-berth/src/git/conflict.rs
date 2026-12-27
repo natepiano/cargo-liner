@@ -10,7 +10,7 @@ pub(super) enum ScopedMergeConflictCoverage {
     OutsideReservationScopes,
     /// At least one reported conflict path is covered by the reservation.
     CoveredByReservation,
-    /// Git moved a reserved file aside because the target replaced it with a directory.
+    /// Git moved a reserved file aside because one of the two commits replaced it with a directory.
     DisplacedReservedFile,
     /// Git's conflict records did not satisfy the documented `-z` record layout.
     Unreadable,
@@ -19,7 +19,7 @@ pub(super) enum ScopedMergeConflictCoverage {
 pub(super) fn scoped_merge_conflict_coverage(
     merge_tree_output: &[u8],
     reservation_scope_set: &ReservationScopeSet,
-    protected_tip: &GitObjectId,
+    parents: [&GitObjectId; 2],
 ) -> ScopedMergeConflictCoverage {
     let mut records = merge_tree_output.split(|byte| *byte == b'\0');
     let Some(tree_object_id) = records.next() else {
@@ -93,7 +93,7 @@ pub(super) fn scoped_merge_conflict_coverage(
                 &conflict_paths,
                 &message_paths,
                 reservation_scope_set,
-                protected_tip,
+                parents,
             )
         {
             return ScopedMergeConflictCoverage::DisplacedReservedFile;
@@ -112,7 +112,7 @@ fn scoped_merge_displaced_reserved_file(
     conflict_paths: &[&[u8]],
     message_paths: &[&[u8]],
     reservation_scope_set: &ReservationScopeSet,
-    protected_tip: &GitObjectId,
+    parents: [&GitObjectId; 2],
 ) -> bool {
     reservation_scope_set
         .as_slice()
@@ -122,9 +122,11 @@ fn scoped_merge_displaced_reserved_file(
                 return false;
             }
             let reserved_path = reservation_scope.path.to_string();
-            let displaced_path = format!("{reserved_path}~{protected_tip}");
-            conflict_paths.contains(&displaced_path.as_bytes())
-                && message_paths.contains(&reserved_path.as_bytes())
-                && message_paths.contains(&displaced_path.as_bytes())
+            message_paths.contains(&reserved_path.as_bytes())
+                && parents.iter().any(|parent| {
+                    let displaced_path = format!("{reserved_path}~{parent}");
+                    conflict_paths.contains(&displaced_path.as_bytes())
+                        && message_paths.contains(&displaced_path.as_bytes())
+                })
         })
 }

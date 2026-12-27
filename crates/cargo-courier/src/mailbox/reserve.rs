@@ -48,7 +48,7 @@ impl Reserve {
             messages: messages as u64,
             bodies,
             smallest_check: claude::smallest_check(settings.batch.bytes),
-            later_checks: (settings.receipts.check_offsets.len() as u64).saturating_sub(1),
+            later_checks: (settings.receipts.check_ages.len() as u64).saturating_sub(1),
         })
     }
 

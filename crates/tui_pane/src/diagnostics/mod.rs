@@ -9,6 +9,7 @@
 mod constants;
 mod cpu;
 mod disk_reads;
+mod measured_output;
 mod perf_log;
 
 pub use constants::CPU_SMOOTHING_WINDOW_POLLS;
@@ -31,5 +32,6 @@ pub use cpu::filled_cells;
 pub use cpu::severity;
 pub use disk_reads::DiskReadBytes;
 pub use disk_reads::DiskReadMeasurement;
+pub use measured_output::capture_measured_output;
 pub use perf_log::init;
 pub use perf_log::ms;

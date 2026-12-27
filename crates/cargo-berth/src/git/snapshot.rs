@@ -3,6 +3,9 @@
 const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
 
 use std::collections::HashMap;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
@@ -27,6 +30,7 @@ use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
+use super::error;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::failed_merge::FailedMerges;
@@ -89,6 +93,53 @@ impl HolderFilesRequest<'_> {
     }
 }
 
+/// The cause of a failed read. A snapshot can report the same cause to several callers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum FailedGitRead {
+    Command {
+        command: String,
+        stderr:  String,
+    },
+    Repository {
+        activity:   &'static str,
+        diagnostic: String,
+    },
+    Diagnostic(String),
+}
+
+impl From<&GitError> for FailedGitRead {
+    fn from(error: &GitError) -> Self {
+        match error {
+            GitError::SnapshotReadFailed(cause) => Self::from(cause.as_ref()),
+            GitError::CommandFailed { command, stderr } => Self::Command {
+                command: command.clone(),
+                stderr:  stderr.clone(),
+            },
+            GitError::RepositoryReadFailed {
+                activity,
+                diagnostic,
+            } => Self::Repository {
+                activity,
+                diagnostic: diagnostic.clone(),
+            },
+            _ => Self::Diagnostic(error.to_string()),
+        }
+    }
+}
+
+impl Display for FailedGitRead {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command { command, stderr } => error::command_failure(formatter, command, stderr),
+            Self::Repository {
+                activity,
+                diagnostic,
+            } => error::repository_read_failure(formatter, activity, diagnostic),
+            Self::Diagnostic(text) => formatter.write_str(text),
+        }
+    }
+}
+
 /// The state of the requested files in one holder worktree.
 pub(crate) enum HolderFilesRead {
     /// The holder has no work in the requested files.
@@ -99,15 +150,15 @@ pub(crate) enum HolderFilesRead {
     Changed,
     /// The holder changed its HEAD during the read.
     Moved,
-    /// The read failed, or it needs a Git process. The text gives the reason.
-    NotReadable(String),
+    /// The read failed or needs a Git process. `FailedGitRead` gives the reason.
+    NotReadable(FailedGitRead),
 }
 
 /// Who made the files of a merge commit.
 pub(super) enum MergeCommitOrigin {
     /// The files are equal to Git's own merge of the two parents.
     Git,
-    /// At least one file is different from Git's own merge.
+    /// At least one file is different from Git's own merge, or that merge has a conflict.
     Hand,
     /// Git did not repeat the merge.
     Unknown,
@@ -334,9 +385,11 @@ impl RepositorySnapshot {
         match request.root.try_exists() {
             Ok(true) => self
                 .read_holder_files(request)
-                .unwrap_or_else(|error| HolderFilesRead::NotReadable(error.to_string())),
+                .unwrap_or_else(|error| HolderFilesRead::NotReadable(FailedGitRead::from(&error))),
             Ok(false) => HolderFilesRead::Absent,
-            Err(error) => HolderFilesRead::NotReadable(error.to_string()),
+            Err(error) => {
+                HolderFilesRead::NotReadable(FailedGitRead::Diagnostic(error.to_string()))
+            },
         }
     }
 

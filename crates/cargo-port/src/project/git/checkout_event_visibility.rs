@@ -20,8 +20,8 @@ use super::constants::GIT_NULL_ARG;
 use super::constants::GIT_PATH_ARG;
 use super::constants::GIT_SHOW_ORIGIN_ARG;
 use super::constants::GIT_TYPE_BOOL_ARG;
-use super::discovery;
-use super::discovery::CommonGitDirectory;
+use super::directories;
+use super::directories::CommonGitDirectory;
 use super::support;
 use super::support::GitAnswer;
 use crate::project::AbsolutePath;
@@ -81,8 +81,13 @@ impl RuleSourceStamp {
     }
 }
 
+pub(crate) enum CheckoutRetention {
+    Keep,
+    Remove,
+}
+
 #[derive(Debug)]
-struct CheckoutEventVisibility {
+pub(crate) struct CheckoutEventVisibility {
     root:         AbsolutePath,
     tracked:      TrackedGitPaths,
     global:       GitIgnoreRules,
@@ -92,66 +97,8 @@ struct CheckoutEventVisibility {
     rule_sources: HashMap<PathBuf, RuleSourceStamp>,
 }
 
-/// `GitEventVisibilityCache` belongs to one watcher entry. The UI never locks this cache.
-#[derive(Debug, Default)]
-pub(crate) struct GitEventVisibilityCache {
-    checkouts:    HashMap<AbsolutePath, CheckoutEventVisibility>,
-    rule_sources: HashSet<PathBuf>,
-}
-
-impl GitEventVisibilityCache {
-    pub(crate) fn invalidate(&mut self, path: &Path) {
-        self.checkouts.retain(|root, checkout| {
-            checkout
-                .directories
-                .retain(|directory, _| !directory.starts_with(path));
-            !(checkout.rule_sources.contains_key(path)
-                || path.starts_with(root)
-                    && path.file_name().is_some_and(|name| name == ".gitignore")
-                || path == root.join(".git/index"))
-        });
-    }
-
-    pub(crate) fn is_rule_source(
-        &self,
-        root: &AbsolutePath,
-        git_dir: &AbsolutePath,
-        common_git_dir: &AbsolutePath,
-        path: &Path,
-    ) -> bool {
-        path.starts_with(root) && path.file_name().is_some_and(|name| name == ".gitignore")
-            || path == common_git_dir.join("info/exclude")
-            || path == common_git_dir.join("config")
-            || path == git_dir.join("config.worktree")
-            || default_config_paths().iter().any(|source| source == path)
-            || self.rule_sources.contains(path)
-    }
-
-    pub(crate) fn requires_refresh(
-        &mut self,
-        root: &AbsolutePath,
-        git_dir: &AbsolutePath,
-        path: &Path,
-    ) -> GitEventRefresh {
-        if self
-            .checkouts
-            .get(root)
-            .is_some_and(|checkout| !checkout.sources_are_current())
-        {
-            self.checkouts.remove(root);
-        }
-        let checkout = self
-            .checkouts
-            .entry(root.clone())
-            .or_insert_with(|| CheckoutEventVisibility::load(root, git_dir));
-        self.rule_sources
-            .extend(checkout.rule_sources.keys().cloned());
-        checkout.requires_refresh(path)
-    }
-}
-
 impl CheckoutEventVisibility {
-    fn load(root: &AbsolutePath, git_dir: &AbsolutePath) -> Self {
+    pub(crate) fn load(root: &AbsolutePath, git_dir: &AbsolutePath) -> Self {
         let path_case = match support::git_answer_logged(
             root,
             "watcher_ignore_case",
@@ -184,7 +131,7 @@ impl CheckoutEventVisibility {
                     .collect(),
             )
         });
-        let common_git_dir = match discovery::resolve_common_git_dir(root) {
+        let common_git_dir = match directories::resolve_common_git_dir(root) {
             CommonGitDirectory::Resolved(path) => path,
             CommonGitDirectory::CheckoutDirectoryUnavailable
             | CommonGitDirectory::UnreadableCommonPointer => git_dir.clone(),
@@ -237,13 +184,33 @@ impl CheckoutEventVisibility {
         }
     }
 
-    fn sources_are_current(&self) -> bool {
+    pub(crate) fn invalidate(&mut self, path: &Path) -> CheckoutRetention {
+        self.directories
+            .retain(|directory, _| !directory.starts_with(path));
+        if self.rule_sources.contains_key(path)
+            || path.starts_with(&self.root)
+                && path.file_name().is_some_and(|name| name == ".gitignore")
+            || path == self.root.join(".git/index")
+        {
+            CheckoutRetention::Remove
+        } else {
+            CheckoutRetention::Keep
+        }
+    }
+
+    pub(crate) fn rule_sources(&self) -> impl Iterator<Item = &PathBuf> { self.rule_sources.keys() }
+
+    pub(crate) fn is_default_config(path: &Path) -> bool {
+        default_config_paths().iter().any(|source| source == path)
+    }
+
+    pub(crate) fn sources_are_current(&self) -> bool {
         self.rule_sources.iter().all(|(path, stamp)| {
             !matches!(stamp, RuleSourceStamp::Unreadable) && *stamp == RuleSourceStamp::read(path)
         })
     }
 
-    fn requires_refresh(&mut self, path: &Path) -> GitEventRefresh {
+    pub(crate) fn requires_refresh(&mut self, path: &Path) -> GitEventRefresh {
         if matches!(self.path_case, GitPathCase::Unresolved)
             || matches!(self.global, GitIgnoreRules::Unreadable)
             || matches!(self.exclude, GitIgnoreRules::Unreadable)
@@ -375,79 +342,5 @@ fn include_config_sources(root: &Path, sources: &mut Vec<PathBuf>, global: &mut 
             }
         },
         Err(_) => *global = GitIgnoreRules::Unreadable,
-    }
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used, reason = "tests panic on fixture errors")]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_visibility_follows_rule_sources_and_directory_replacement() {
-        for scenario in ["ignored_rule", "external_rule", "replaced_directory"] {
-            let temporary = tempfile::tempdir().expect("fixture");
-            let checkout = temporary.path().join("checkout");
-            std::fs::create_dir_all(checkout.join("d")).expect("directory");
-            crate::test_support::init_git_repo(&checkout);
-            let root = AbsolutePath::from(checkout.as_path());
-            let git_dir = AbsolutePath::from(checkout.join(".git"));
-            let rules = match scenario {
-                "external_rule" => temporary.path().join("external-ignore"),
-                _ => checkout.join("d/.gitignore"),
-            };
-            std::fs::write(&rules, "*.log\n").expect("rules");
-            if scenario == "ignored_rule" {
-                std::fs::write(checkout.join(".gitignore"), "d/.gitignore\n")
-                    .expect("ignored rule source");
-            }
-            if scenario == "external_rule" {
-                let status = std::process::Command::new("git")
-                    .current_dir(&checkout)
-                    .args(["config", "core.excludesfile"])
-                    .arg(&rules)
-                    .status()
-                    .expect("configure excludes");
-                assert!(status.success());
-            }
-            let file = checkout.join("d/a.log");
-            std::fs::write(&file, "new file").expect("file");
-            let mut cache = GitEventVisibilityCache::default();
-            assert_eq!(
-                cache.requires_refresh(&root, &git_dir, &file),
-                GitEventRefresh::Ignored,
-                "{scenario}"
-            );
-            match scenario {
-                "ignored_rule" => {
-                    std::fs::remove_file(&rules).expect("remove rules");
-                    cache.invalidate(&rules);
-                    assert_eq!(
-                        cache.requires_refresh(&root, &git_dir, &rules),
-                        GitEventRefresh::Required,
-                        "ignored rule source"
-                    );
-                },
-                "external_rule" => {
-                    std::fs::write(&rules, "").expect("remove external rule");
-                    assert_eq!(
-                        cache.requires_refresh(&root, &git_dir, &file),
-                        GitEventRefresh::Required,
-                        "external rule changed"
-                    );
-                },
-                _ => {
-                    std::fs::remove_dir_all(checkout.join("d")).expect("remove directory");
-                    cache.invalidate(&checkout.join("d"));
-                    std::fs::create_dir(checkout.join("d")).expect("replace directory");
-                    std::fs::write(&file, "new file").expect("replacement file");
-                    assert_eq!(
-                        cache.requires_refresh(&root, &git_dir, &file),
-                        GitEventRefresh::Required,
-                        "directory rules changed"
-                    );
-                },
-            }
-        }
     }
 }

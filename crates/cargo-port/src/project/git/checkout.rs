@@ -5,25 +5,15 @@ use serde::Deserialize;
 use serde::Serialize;
 use tui_pane::PERF_LOG_TARGET;
 
-use super::branches;
-#[cfg(test)]
-use super::branches::HeadBranch;
-use super::branches::HeadState;
+use super::CheckoutBisect;
+use super::bisect_progress;
 use super::branches::ResolvedBranch;
-use super::branches::TrackedRef;
-use super::constants::GIT_BISECT_BAD_REF;
-use super::constants::GIT_BISECT_GOOD_REF_PREFIX;
-use super::constants::GIT_BISECT_REFS_PREFIX;
-use super::constants::GIT_BISECT_START_FILE;
-use super::constants::GIT_BISECT_VARS_ARG;
 use super::constants::GIT_CHECK_IGNORE_COMMAND;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_DIFF_INDEX_COMMAND;
 use super::constants::GIT_DOUBLE_DASH_ARG;
 use super::constants::GIT_EXCLUDE_STANDARD_ARG;
-use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_FORMAT_ISO8601_ARG;
-use super::constants::GIT_FORMAT_REFNAME_ARG;
 use super::constants::GIT_HEAD;
 use super::constants::GIT_HEAD_REVSPEC_PREFIX;
 use super::constants::GIT_IGNORED_STATUS_CODE;
@@ -33,12 +23,10 @@ use super::constants::GIT_LOG_LAST_COMMIT_ARG;
 use super::constants::GIT_LS_FILES_COMMAND;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NO_EXT_DIFF_ARG;
-use super::constants::GIT_NOT_ARG;
 use super::constants::GIT_NULL_ARG;
 use super::constants::GIT_OTHERS_ARG;
 use super::constants::GIT_QUIET_ARG;
 use super::constants::GIT_QUIET_SHORT_ARG;
-use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_STATUS_COMMAND;
 use super::constants::GIT_STATUS_IGNORED_MATCHING_ARG;
@@ -46,20 +34,28 @@ use super::constants::GIT_STATUS_PORCELAIN_V1_ARG;
 use super::constants::GIT_STATUS_UNTRACKED_ALL_ARG;
 use super::constants::GIT_UNTRACKED_STATUS_CODE;
 use super::constants::GIT_VERIFY_ARG;
-use super::discovery;
-use super::discovery::CheckoutGitDirectory;
-use super::discovery::GitRepositoryRoot;
+use super::directories;
+use super::directories::CheckoutGitDirectory;
+use super::head_state;
+use super::head_state::HeadState;
 use super::probes;
 use super::repo::RemoteInfo;
 use super::repo::RepoInfo;
+use super::repository_root;
+use super::repository_root::GitRepositoryRoot;
 use super::support;
+use super::support::AheadBehind;
 use super::support::GitAnswer;
-use super::support::GitReadError;
+#[cfg(test)]
+use super::support::HeadBranch;
+use super::support::TrackedRef;
+use crate::constants::GIT_DIR;
 use crate::constants::GIT_STATUS_CLEAN;
 use crate::constants::GIT_STATUS_MODIFIED;
 use crate::constants::GIT_STATUS_UNREADABLE;
 use crate::constants::GIT_STATUS_UNTRACKED;
 use crate::constants::GIT_UNREADABLE_LABEL;
+use crate::project::AbsolutePath;
 use crate::project::RemoteList;
 
 /// A commit date keeps an empty history distinct from a failed read.
@@ -69,12 +65,6 @@ pub(crate) enum CommitDate {
     #[default]
     NoCommits,
     Unreadable,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub(crate) struct AheadBehind {
-    pub ahead:  usize,
-    pub behind: usize,
 }
 
 /// A comparison is absent only when git did not need to compare.
@@ -127,22 +117,14 @@ impl GitStatus {
     }
 }
 
-/// Progress of an in-flight `git bisect`.
-///
-/// `git bisect` checks out each candidate in detached `HEAD`, so this is
-/// the only context where the Git pane reports position-in-history rather
-/// than just the detached SHA.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum BisectProgress {
-    /// Bisect started, but a known-good and known-bad commit are not both
-    /// marked yet, so git cannot estimate the remaining work.
-    Awaiting,
-    /// Git could not read or estimate the active bisect.
-    Unreadable,
-    /// Narrowing the range, carrying git's own remaining-work estimate:
-    /// `revisions` left to test and the rough `steps` count.
-    Narrowing { revisions: usize, steps: usize },
+/// What the change probe in `tracked_change` proves about tracked paths.
+enum TrackedChange {
+    /// A tracked path differs from `HEAD`.
+    Found,
+    /// No index entry differs from `HEAD`, and no file stat differs from the index.
+    Absent,
+    /// The probe failed, or its first listed path differs only in its file stat.
+    Unproved,
 }
 
 enum PrimaryRemoteResolution<'a> {
@@ -177,9 +159,8 @@ pub(crate) struct CheckoutInfo {
     /// rewrite cannot silently invalidate a linked checkout's pointer.
     /// `Untracked` when the current branch has no upstream tracking ref.
     pub primary_tracked_ref:  TrackedRef,
-    /// Progress of an in-flight `git bisect`, when one is running for this
-    /// checkout. `None` when no bisect is active.
-    pub bisect:               Option<BisectProgress>,
+    /// The availability and progress of Git bisect in this checkout.
+    pub bisect:               CheckoutBisect,
 }
 
 impl CheckoutInfo {
@@ -238,10 +219,11 @@ impl CheckoutInfo {
     /// which is identical across siblings so probing it once at the
     /// `RepoInfo::get` call avoids redundant work.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+        let GitRepositoryRoot::Detected(repo_root) = repository_root::git_repo_root(probe_path)
+        else {
             return None;
         };
-        let head = branches::resolve_head_state(&repo_root);
+        let head = head_state::resolve_head_state(&repo_root);
         let (status, refs) = std::thread::scope(|scope| {
             let status = scope.spawn(|| get_git_status(probe_path, &repo_root, &head));
             let refs = CheckoutRefs::probe(&repo_root, head.clone(), local_main_branch);
@@ -310,30 +292,31 @@ pub(crate) struct CheckoutRefs {
     ahead_behind_local:   Comparison,
     ahead_behind_primary: Comparison,
     primary_tracked_ref:  TrackedRef,
-    bisect:               Option<BisectProgress>,
+    bisect:               CheckoutBisect,
 }
 
 impl CheckoutRefs {
     /// Probe the fields of `CheckoutInfo` other than `status` for `probe_path`.
     pub(crate) fn get(probe_path: &Path, local_main_branch: &ResolvedBranch) -> Option<Self> {
-        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+        let GitRepositoryRoot::Detected(repo_root) = repository_root::git_repo_root(probe_path)
+        else {
             return None;
         };
-        let head = branches::resolve_head_state(&repo_root);
+        let head = head_state::resolve_head_state(&repo_root);
         Some(Self::probe(&repo_root, head, local_main_branch))
     }
 
     fn probe(repo_root: &Path, head: HeadState, local_main_branch: &ResolvedBranch) -> Self {
         let (primary_tracked_ref, last_commit, bisect, ahead_behind_primary, ahead_behind_local) =
             std::thread::scope(|scope| {
-                let upstream = scope.spawn(|| branches::get_upstream_branch(repo_root, &head));
+                let upstream =
+                    scope.spawn(|| support::get_upstream_branch(repo_root, head.branch_name()));
                 let commit = scope.spawn(|| last_commit_date(repo_root, &head));
-                let bisect = scope.spawn(|| bisect_progress(repo_root));
+                let bisect = scope.spawn(|| bisect_progress::bisect_progress(repo_root));
                 let primary = scope.spawn(|| {
-                    discovery::linked_primary_root(repo_root)
-                        .map_or(Comparison::NotCompared, |primary_root| {
-                            worktree_ahead_behind_primary(repo_root, &primary_root)
-                        })
+                    linked_primary_root(repo_root).map_or(Comparison::NotCompared, |primary_root| {
+                        worktree_ahead_behind_primary(repo_root, &primary_root)
+                    })
                 });
                 let local = local_main_comparison(repo_root, &head, local_main_branch);
                 (
@@ -409,131 +392,21 @@ fn last_commit_date(repo_root: &Path, head: &HeadState) -> CommitDate {
     }
 }
 
-/// `BadBisectBound` records whether `bisect_progress` has seen the bad bound.
-enum BadBisectBound {
-    Missing,
-    Marked,
-}
-
-/// `BisectRefRole` distinguishes the bounds from refs unrelated to bisect progress.
-enum BisectRefRole<'a> {
-    Bad,
-    Good(&'a str),
-    Unrelated,
-}
-
-impl<'a> From<&'a str> for BisectRefRole<'a> {
-    fn from(refname: &'a str) -> Self {
-        if refname == GIT_BISECT_BAD_REF {
-            Self::Bad
-        } else if refname.starts_with(GIT_BISECT_GOOD_REF_PREFIX) {
-            Self::Good(refname)
-        } else {
-            Self::Unrelated
-        }
-    }
-}
-
-/// `BisectVariable` identifies the required revision and step counts in Git output.
-enum BisectVariable<'a> {
-    Revisions(&'a str),
-    Steps(&'a str),
-    Unrelated,
-}
-
-impl<'a> From<&'a str> for BisectVariable<'a> {
-    fn from(line: &'a str) -> Self {
-        line.strip_prefix("bisect_nr=").map_or_else(
-            || {
-                line.strip_prefix("bisect_steps=")
-                    .map_or(Self::Unrelated, Self::Steps)
-            },
-            Self::Revisions,
-        )
-    }
-}
-
-/// Detect an in-flight `git bisect` for `repo_root` and report its
-/// progress. Returns `None` in the common case where no bisect is running.
+/// Resolve the primary worktree root for a linked worktree.
 ///
-/// The `BISECT_START` existence check is a cheap gate that keeps the
-/// non-bisecting path free of any subprocess spawn — git writes the file
-/// on `git bisect start` and removes it on `git bisect reset`.
-fn bisect_progress(repo_root: &Path) -> Option<BisectProgress> {
-    let CheckoutGitDirectory::Resolved(git_dir) = discovery::resolve_git_dir(repo_root) else {
+/// A linked worktree's git dir holds a `commondir` file. The primary root is the
+/// parent of the common `.git` directory. A primary checkout, a submodule and a
+/// bare common directory return `None`.
+fn linked_primary_root(repo_root: &Path) -> Option<AbsolutePath> {
+    let CheckoutGitDirectory::Resolved(git_dir) = directories::resolve_git_dir(repo_root) else {
         return None;
     };
-    if !git_dir.as_path().join(GIT_BISECT_START_FILE).exists() {
+    let contents = std::fs::read_to_string(git_dir.join("commondir")).ok()?;
+    let common_git_dir = AbsolutePath::resolve(contents.trim(), &git_dir);
+    if common_git_dir.as_path().file_name() != Some(std::ffi::OsStr::new(GIT_DIR)) {
         return None;
     }
-
-    let refs = support::git_output_logged(
-        repo_root,
-        "bisect_refs",
-        &[
-            GIT_FOR_EACH_REF_COMMAND,
-            GIT_FORMAT_REFNAME_ARG,
-            GIT_BISECT_REFS_PREFIX,
-        ],
-    );
-    let Ok(refs) = refs else {
-        return Some(BisectProgress::Unreadable);
-    };
-
-    let mut bad_bisect_bound = BadBisectBound::Missing;
-    let mut good = Vec::new();
-    for refname in refs.lines().map(str::trim).filter(|line| !line.is_empty()) {
-        match BisectRefRole::from(refname) {
-            BisectRefRole::Bad => bad_bisect_bound = BadBisectBound::Marked,
-            BisectRefRole::Good(refname) => good.push(refname.to_string()),
-            BisectRefRole::Unrelated => {},
-        }
-    }
-
-    // `BisectProgress::Awaiting` is returned until `bad_bisect_bound` is `BadBisectBound::Marked`
-    // and `good` is nonempty: Git needs both bounds to estimate remaining work.
-    match bad_bisect_bound {
-        BadBisectBound::Missing => return Some(BisectProgress::Awaiting),
-        BadBisectBound::Marked => {},
-    }
-    if good.is_empty() {
-        return Some(BisectProgress::Awaiting);
-    }
-    Some(bisect_vars(repo_root, &good).unwrap_or(BisectProgress::Unreadable))
-}
-
-/// Run `git rev-list --bisect-vars` over the marked range and parse the
-/// `bisect_nr` (revisions left) and `bisect_steps` (rough step count)
-/// fields git emits. `good` must be non-empty.
-fn bisect_vars(repo_root: &Path, good: &[String]) -> Result<BisectProgress, GitReadError> {
-    let mut args: Vec<&str> = vec![
-        GIT_REV_LIST_COMMAND,
-        GIT_BISECT_VARS_ARG,
-        GIT_BISECT_BAD_REF,
-        GIT_NOT_ARG,
-    ];
-    args.extend(good.iter().map(String::as_str));
-    let output = support::git_output_logged(repo_root, "bisect_vars", &args)?;
-    parse_bisect_vars(output.trimmed()).ok_or_else(|| GitReadError::unparsable("bisect_vars"))
-}
-
-/// Parse the `bisect_nr` (revisions left) and `bisect_steps` (rough step
-/// count) fields from `git rev-list --bisect-vars` output. `None` if
-/// either field is absent or unparseable.
-fn parse_bisect_vars(stdout: &str) -> Option<BisectProgress> {
-    let mut revisions = None;
-    let mut steps = None;
-    for line in stdout.lines() {
-        match BisectVariable::from(line) {
-            BisectVariable::Revisions(value) => revisions = value.trim().parse::<usize>().ok(),
-            BisectVariable::Steps(value) => steps = value.trim().parse::<usize>().ok(),
-            BisectVariable::Unrelated => {},
-        }
-    }
-    Some(BisectProgress::Narrowing {
-        revisions: revisions?,
-        steps:     steps?,
-    })
+    common_git_dir.as_path().parent().map(AbsolutePath::from)
 }
 
 /// Compare `HEAD` in `worktree_dir` with `HEAD` in `primary_dir`.
@@ -607,16 +480,6 @@ fn read_git_status(project_dir: &Path, repo_root: &Path, head: &HeadState) -> Gi
         },
         HeadState::Unborn | HeadState::Unreadable => full_git_status(repo_root, &relative_path),
     }
-}
-
-/// What the change probe in `tracked_change` proves about tracked paths.
-enum TrackedChange {
-    /// A tracked path differs from `HEAD`.
-    Found,
-    /// No index entry differs from `HEAD`, and no file stat differs from the index.
-    Absent,
-    /// The probe failed, or its first listed path differs only in its file stat.
-    Unproved,
 }
 
 /// `git diff-index HEAD` lists each path whose index entry differs from `HEAD`
@@ -754,31 +617,6 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn parse_bisect_vars_reads_nr_and_steps() {
-        let stdout = "\
-bisect_rev=abc123
-bisect_nr=6
-bisect_steps=3
-bisect_good=def456
-bisect_bad=789abc
-bisect_all=13
-";
-        assert_eq!(
-            parse_bisect_vars(stdout),
-            Some(BisectProgress::Narrowing {
-                revisions: 6,
-                steps:     3,
-            })
-        );
-    }
-
-    #[test]
-    fn parse_bisect_vars_missing_field_is_none() {
-        assert_eq!(parse_bisect_vars("bisect_nr=6\n"), None);
-        assert_eq!(parse_bisect_vars(""), None);
-    }
-
     #[derive(Clone, Default)]
     struct GitStatusTrace {
         events: Arc<Mutex<Vec<String>>>,
@@ -826,7 +664,7 @@ bisect_all=13
                 get_git_status(
                     &ignored,
                     repo.path(),
-                    &branches::resolve_head_state(repo.path())
+                    &head_state::resolve_head_state(repo.path())
                 ),
                 GitStatus::Ignored
             );
@@ -851,7 +689,7 @@ bisect_all=13
             get_git_status(
                 repo.path(),
                 repo.path(),
-                &branches::resolve_head_state(repo.path())
+                &head_state::resolve_head_state(repo.path())
             ),
             GitStatus::Unreadable
         );
@@ -859,7 +697,7 @@ bisect_all=13
             get_git_status(
                 &repo.path().join("member"),
                 repo.path(),
-                &branches::resolve_head_state(repo.path())
+                &head_state::resolve_head_state(repo.path())
             ),
             GitStatus::Unreadable
         );
@@ -904,7 +742,7 @@ bisect_all=13
         get_git_status(
             project_dir,
             repo_root,
-            &branches::resolve_head_state(repo_root),
+            &head_state::resolve_head_state(repo_root),
         )
     }
 
@@ -1031,17 +869,6 @@ bisect_all=13
         assert_eq!(info.last_commit, CommitDate::Unreadable);
         assert_eq!(info.primary_tracked_ref, TrackedRef::Unreadable);
         assert_eq!(info.ahead_behind_local, Comparison::Unreadable);
-        assert_eq!(
-            super::super::repo::get_first_commit(corrupt.path()),
-            CommitDate::Unreadable
-        );
-        let repo = RepoInfo::get(corrupt.path()).expect("repository");
-        assert!(matches!(
-            repo.remotes,
-            crate::project::RemoteList::Unreadable
-        ));
-        assert_eq!(repo.origin_kind(), crate::project::GitOrigin::Unreadable);
-        assert_eq!(repo.local_main_branch, ResolvedBranch::Unreadable);
 
         let unborn = tempfile::tempdir().expect("fixture");
         assert!(
@@ -1056,10 +883,6 @@ bisect_all=13
         let info = CheckoutInfo::get(unborn.path(), &ResolvedBranch::NotFound).expect("checkout");
         assert_eq!(info.last_commit, CommitDate::NoCommits);
         assert_eq!(info.primary_tracked_ref, TrackedRef::Untracked);
-        assert_eq!(
-            super::super::repo::get_first_commit(unborn.path()),
-            CommitDate::NoCommits
-        );
     }
 
     #[test]
@@ -1124,26 +947,5 @@ bisect_all=13
         let primary_info =
             CheckoutInfo::get(&primary, &ResolvedBranch::NotFound).expect("primary checkout");
         assert_eq!(primary_info.ahead_behind_primary, Comparison::NotCompared);
-    }
-
-    #[test]
-    fn missing_comparison_ref_is_an_error() {
-        let repo = tempfile::tempdir().expect("fixture");
-        crate::test_support::init_git_repo(repo.path());
-        assert!(
-            support::parse_ahead_behind(repo.path(), "HEAD...nope", "missing_ref_test").is_err()
-        );
-    }
-
-    #[test]
-    fn corrupt_bisect_refs_report_unreadable_progress() {
-        let repo = tempfile::tempdir().expect("fixture");
-        crate::test_support::init_git_repo(repo.path());
-        std::fs::write(repo.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
-        std::fs::write(repo.path().join(".git/BISECT_START"), "main\n").expect("bisect marker");
-        assert_eq!(
-            bisect_progress(repo.path()),
-            Some(BisectProgress::Unreadable)
-        );
     }
 }

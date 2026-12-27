@@ -3058,6 +3058,26 @@ mod tests {
     }
 
     #[test]
+    fn an_invalid_merge_ref_on_another_branch_prevents_the_tracking_read() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["branch", "other"])?;
+        fixture.git(&["config", "branch.other.merge", "refs/heads/bad..name"])?;
+        assert!(matches!(
+            super::upstreams(fixture.root()),
+            Err(super::GitError::RepositoryReadFailed {
+                activity: "read tracking reference",
+                ..
+            })
+        ));
+        fixture.git(&[
+            "for-each-ref",
+            "--format=%(refname) %(upstream)",
+            "refs/heads/",
+        ])?;
+        Ok(())
+    }
+
+    #[test]
     fn tracking_reference_reads_preserve_remote_local_and_unconfigured_upstreams() -> FixtureResult
     {
         let fixture = PatchEquivalenceFixture::new()?;

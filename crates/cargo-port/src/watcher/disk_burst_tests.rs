@@ -31,7 +31,7 @@ fn idle_disk_ticks_do_not_schedule_existing_project_walks() -> std::io::Result<(
         root.clone(),
         ProjectEntry {
             git_event_visibility: std::sync::Mutex::new(
-                crate::project::GitEventVisibilityCache::default(),
+                crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
             ),
             git_refresh_demand:   GitRefreshDemand::default(),
             label:                "idle-project".to_string(),
@@ -104,7 +104,7 @@ fn disk_event_bursts_keep_one_pending_entry_and_publish_the_final_size() -> std:
         root.clone(),
         ProjectEntry {
             git_event_visibility: std::sync::Mutex::new(
-                crate::project::GitEventVisibilityCache::default(),
+                crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
             ),
             git_refresh_demand:   GitRefreshDemand::default(),
             label:                "project".to_string(),
@@ -209,7 +209,7 @@ fn shared_disk_changes_publish_every_project() -> Result<(), Box<dyn std::error:
                 path.clone(),
                 ProjectEntry {
                     git_event_visibility: std::sync::Mutex::new(
-                        crate::project::GitEventVisibilityCache::default(),
+                        crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                     ),
                     git_refresh_demand:   GitRefreshDemand::default(),
                     label:                path.display().to_string(),
@@ -310,7 +310,7 @@ fn grouped_deletion_checks_keep_root_and_child_changes() -> Result<(), Box<dyn s
                 path.clone(),
                 ProjectEntry {
                     git_event_visibility: std::sync::Mutex::new(
-                        crate::project::GitEventVisibilityCache::default(),
+                        crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                     ),
                     git_refresh_demand: GitRefreshDemand::default(),
                     label,

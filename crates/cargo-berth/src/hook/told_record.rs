@@ -63,7 +63,22 @@ pub(crate) enum UntoldDetail {
     /// Every line was stated to this reader before.
     NothingNew,
     /// These lines are new to this reader, in the order the response stated them.
-    Untold(String),
+    Untold(UntoldLines),
+}
+
+/// The position of the first new line distinguishes the primary notice from later maintenance.
+pub(crate) struct UntoldLines {
+    pub(crate) first_line: usize,
+    pub(super) text:       String,
+}
+
+impl UntoldLines {
+    fn all(detail: &str) -> Self {
+        Self {
+            first_line: 0,
+            text:       detail.to_owned(),
+        }
+    }
 }
 
 /// The file form of one reader's record, or of the record of the repository.
@@ -140,22 +155,28 @@ impl ToldRecordFile {
     ) -> UntoldDetail {
         let stated_lines = detail
             .split('\n')
-            .filter(|line| !line.is_empty())
+            .enumerate()
+            .filter(|(_, line)| !line.is_empty())
             .collect::<Vec<_>>();
         if stated_lines.is_empty() {
-            return UntoldDetail::Untold(detail.to_owned());
+            return UntoldDetail::Untold(UntoldLines::all(detail));
         }
         let now = SystemTime::now();
         remove_stale_records(ledger_directory, now);
         let mut told_record_file = Self::read_unexpired(record_path, empty, now);
         let untold_lines = stated_lines
             .into_iter()
-            .filter(|line| !told_record_file.lines.contains(*line))
+            .filter(|(_, line)| !told_record_file.lines.contains(*line))
             .collect::<Vec<_>>();
-        if untold_lines.is_empty() {
+        let Some(&(first_line, _)) = untold_lines.first() else {
             return UntoldDetail::NothingNew;
-        }
-        for line in &untold_lines {
+        };
+        let mut text = String::new();
+        for (_, line) in &untold_lines {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
             told_record_file.lines.insert((*line).to_owned());
             told_record_file.stated_at.insert((*line).to_owned(), now);
         }
@@ -163,7 +184,7 @@ impl ToldRecordFile {
             .incursions
             .update(told_incursions, &told_record_file.lines);
         publication::publish_record(record_path, &told_record_file);
-        UntoldDetail::Untold(untold_lines.join("\n"))
+        UntoldDetail::Untold(UntoldLines { first_line, text })
     }
 }
 
@@ -222,7 +243,7 @@ impl HookReader {
     /// no such repository there is nothing to record against, and `detail` is stated whole.
     pub(super) fn tell_once(&self, detail: &str, told_incursions: &ToldIncursions) -> UntoldDetail {
         current_ledger_directory().map_or_else(
-            || UntoldDetail::Untold(detail.to_owned()),
+            || UntoldDetail::Untold(UntoldLines::all(detail)),
             |ledger_directory| self.tell_once_in(&ledger_directory, detail, told_incursions),
         )
     }
@@ -396,7 +417,7 @@ mod tests {
     fn untold(reader: &HookReader, ledger_directory: &TempDir, detail: &str) -> Option<String> {
         match reader.tell_once_in(ledger_directory.path(), detail, &ToldIncursions::default()) {
             UntoldDetail::NothingNew => None,
-            UntoldDetail::Untold(untold) => Some(untold),
+            UntoldDetail::Untold(untold) => Some(untold.text),
         }
     }
 
@@ -417,6 +438,19 @@ mod tests {
             untold(&main_hook_reader, &ledger_directory, "standing\nchanged"),
             Some("changed".to_owned())
         );
+    }
+
+    #[test]
+    fn a_new_maintenance_line_keeps_its_position_after_a_repeated_warning() {
+        let directory = TempDir::new().expect("a scratch ledger directory");
+        let main = reader(None);
+        let warning = "mismatch\nchanged files";
+        assert_eq!(untold(&main, &directory, warning).as_deref(), Some(warning));
+        let detail = format!("{warning}\nmaintenance");
+        assert!(matches!(
+            main.tell_once_in(directory.path(), &detail, &ToldIncursions::default()),
+            UntoldDetail::Untold(lines) if lines.first_line == 2 && lines.text == "maintenance"
+        ));
     }
 
     #[test]

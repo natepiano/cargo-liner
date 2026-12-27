@@ -340,25 +340,21 @@ offset. Reservation rows occur at
 - `freshness.status`: `fresh` or `stale`, both with `last_activity_at`.
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
-- `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection` (no observation yet);
-  `empty` with `key`; `protected` with
-  `key` and `scopes`; or `unavailable` with `retained_evidence` (the
-  `not_derived`, `empty`, or `protected` form) and `failure`. A released row
-  carries `released` with `at_release`, which holds the extent last observed
-  before release. That extent refuses nothing: released rows are always
-  `edit_blocking_status = clear`. The extent is the reservation's share of
-  its holder checkout's observation: the observed paths its own scopes
-  contain, plus every observed path no other unreleased reservation of the
-  same worktree and target contains. A `key` carries `trunk`, `head`,
-  `working_tree`, and, when the reservation shares its holder with other
-  unreleased reservations, `reservation_group`:
-  `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`,
-  ids sorted. A lone reservation's key omits `reservation_group`
-  (`full_holder`) and its extent covers the whole checkout. If the holder left
-  the claim branch of the reservation with unmerged work, the `key` also carries
-  `left_branch` with `tip` and `scopes`: the tip of that branch and the paths of
-  the reservation on it. `head` is still the commit of the holder.
+- `merge_extent.status` identifies the extent of an active or outstanding reservation.
+  - `not_derived` carries `protection` before the first complete observation.
+  - `empty` carries `key`. `protected` carries `key` and `scopes`.
+  - `unavailable` carries `failure` and `retained_evidence` in one of the three forms above.
+    In retained `protected` evidence, `scopes` includes all protected scopes.
+    The optional `kept` array lists earlier scopes that the current key cannot explain.
+    Each entry is a `ReservationScope`. Writers omit empty arrays. Readers treat an absent `kept` as empty.
+  - A released row carries `released` with the last extent in `at_release`. Its `edit_blocking_status` is `clear`.
+
+  Each reservation covers observed paths in its scopes and paths that no other open reservation for that worktree and target covers.
+  A `key` carries `trunk`, `head` and `working_tree`.
+  Shared holders also carry `reservation_group` with sorted IDs in `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`.
+  A lone reservation omits `reservation_group` and defaults to `full_holder`.
+  If the holder left unmerged work on the claim branch, `left_branch` carries its `tip` and `scopes`.
+  The holder's commit remains in `head`.
 
 The remaining row enums are scalar strings:
 `edit_blocking_status = blocking | clear`, `visibility = active_constraint |
@@ -801,11 +797,20 @@ error. Repair that cause first, then repeat the command. For example, the lock
 file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
-`check` and `claim` return `status = "holder_unread"` and `exit_code = 6` when a
-worktree with a reservation could not be read, moved during the check, or has work
-in a requested file that no reservation protects yet. `blocked_by` names the open
-reservations of that worktree, `message` names the folder and the cause, and
-`payload.kind` is `no_facts`. Nothing is reserved. Repeat the command.
+`check`, `claim` and `drift` return `status = "holder_unread"` and `exit_code = 6` when a failed holder read alone prevents acquisition.
+Git can fail to read the worktree or its target branch. The worktree can also move during the check.
+The second read can find work in a requested file that no reservation protects yet.
+`blocked_by` includes the open reservations of the refusing holder. `message` names the folder and the cause.
+A `drift` refusal also says not to release a reservation before the next check.
+The call reserves no files. Repeat the command.
+
+`check` and `claim` return `payload.kind = "no_facts"` for this refusal.
+`drift` keeps its usual `drift` payload unless the comparison itself failed. In that case it returns `no_facts`.
+A collision, an incursion, ambiguous attribution, an unknown phase start or a refused scope acquisition takes priority over `holder_unread` in the drift status.
+An unknown phase start gives `object_unknown` and exit code 1. The message still states the refusal.
+A notice about a file that both units hold leaves the status and exit code unchanged.
+A notice about a committed file outside widening also leaves the status and exit code unchanged.
+The message says that the next check compares the file again, and that no reservation must be released before it.
 
 If the worktree is not readable and did not reserve a requested file, the command
 succeeds. `payload.alerts` then has the alert `holder_unread`, one time in 24 hours
@@ -1079,6 +1084,8 @@ An alert, a widening or a different notice is no cause.
 If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
 The check finds an incursion again only when its file changes again or the check compares the complete phase.
 A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+If a full comparison also gives a refusal or a recheck notice, drift marks the fingerprint instead.
+With a reservation, the next check then also compares the complete phase.
 The check can then find an incursion that came through a commit again, without a file change.
 The line of a cause is then absent if the reader already received it.
 An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.
@@ -1247,6 +1254,8 @@ values:
 - `object_missing`: Git confirmed that a required object is absent. It carries
   `object_id`.
 - `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+  If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
+  In this case, `detail` names the paths that the recorded commits cannot explain.
 
 A checkpoint that cannot list its pending paths has exit code 8. Its status
 ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
@@ -1657,8 +1666,11 @@ These operation fields use the following tagged values:
   The current rules can ignore shared commits between copies of the work.
   Both caches keep the rules through compaction. Older readers ignore the extra field.
   Reconciliation reuses positive verdicts. It rechecks a refusal from older rules
-  once for the same subject and target. A definitive replacement takes precedence
-  in either journal order. Candidate discovery, certification and current-tip
+  once for the same subject and target.
+  Proof in parts has no separate rules value.
+  Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+  A definitive replacement takes precedence in either journal order.
+  Candidate discovery, certification and current-tip
   replay share one budget slot per target tip. If historical proof fails to run
   and current replay finds a difference, reconciliation records an attempt for a later retry.
 - `scoped_patch_equivalence_checked` records the durable content cache. Its

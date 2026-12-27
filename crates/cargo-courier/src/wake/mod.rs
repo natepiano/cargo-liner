@@ -23,7 +23,7 @@ pub(crate) mod pass;
     reason = "tests should panic on unexpected values"
 )]
 mod pass_tests;
-mod program;
+pub(crate) mod program;
 pub(crate) mod repair;
 #[cfg(test)]
 #[allow(

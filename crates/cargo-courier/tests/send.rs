@@ -1015,7 +1015,7 @@ fn a_stored_urgent_message_with_no_receipt_leaves_its_checks_to_a_wake() -> io::
         ("", Recording::Queued, submitted),
         // The check of the command is the last one.
         (
-            "courier.receipt.check_offsets_seconds=0\n",
+            "courier.receipt.check_age_seconds=0\n",
             Recording::Missing,
             (
                 ["PENDING", "the delivery is uncertain"],

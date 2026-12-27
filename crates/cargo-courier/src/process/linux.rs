@@ -118,11 +118,16 @@ fn program_name(pid: Pid, budget: &mut Budget) -> Result<Vec<u8>, ProcessError> 
     Ok(name)
 }
 
-/// The arguments in the first `ARGUMENTS_BYTES` of the command line. The last one can be cut, and
-/// it is empty after a complete command line.
+/// Reads the arguments in the first `ARGUMENTS_BYTES` of the command line.
+/// The limit can cut the last argument. A complete command line ends with an empty part.
+/// An empty command line gives `ProcessError::Empty` for a live process.
+/// A process that ended gives `ProcessError::Gone`.
 pub(crate) fn arguments(pid: Pid, budget: &mut Budget) -> Result<Vec<Vec<u8>>, ProcessError> {
     let text = bounded::read_start(open(pid, "cmdline")?, ARGUMENTS_BYTES, budget)
         .map_err(|error| read_failure(pid, error))?;
+    if text.is_empty() {
+        return Err(empty_text(pid));
+    }
     Ok(text.split(|byte| *byte == 0).map(<[u8]>::to_vec).collect())
 }
 
@@ -207,23 +212,28 @@ fn writable_file(
     Ok((same && (mode == OFlags::WRONLY || mode == OFlags::RDWR)).then_some(metadata))
 }
 
-/// Gives each variable with its value to `visit`, until it stops the read. An environment can be
-/// larger than the other facts of a process.
+/// Gives each variable and its value to `visit` until `visit` stops the read.
+/// An environment can be larger than the other facts of a process.
+/// An empty environment gives `ProcessError::Empty` for a live process.
+/// A process that ended gives `ProcessError::Gone`.
 pub(crate) fn visit_environment(
     pid: Pid,
     budget: &mut Budget,
     mut visit: impl FnMut(&[u8]) -> ControlFlow<()>,
 ) -> Result<(), ProcessError> {
     let mut reader = CountedReader::new(open(pid, "environ")?, budget);
+    let mut read = |buffer: &mut [u8]| {
+        reader
+            .read(buffer)
+            .map_err(|error| read_failure(pid, error.into()))
+    };
     let mut chunk = [0; ENVIRONMENT_CHUNK_BYTES];
+    let mut count = read(&mut chunk)?;
+    if count == 0 {
+        return Err(empty_text(pid));
+    }
     let mut variable = Vec::new();
-    loop {
-        let count = reader
-            .read(&mut chunk)
-            .map_err(|error| read_failure(pid, error.into()))?;
-        if count == 0 {
-            return Ok(());
-        }
+    while count > 0 {
         for part in chunk[..count].split_inclusive(|byte| *byte == 0) {
             variable.extend_from_slice(part);
             if variable.pop_if(|byte| *byte == 0).is_some() {
@@ -233,7 +243,13 @@ pub(crate) fn visit_environment(
                 variable.clear();
             }
         }
+        count = read(&mut chunk)?;
     }
+    Ok(())
+}
+
+fn empty_text(pid: Pid) -> ProcessError {
+    executable(pid).err().unwrap_or(ProcessError::Empty(pid))
 }
 
 fn open(pid: Pid, name: &str) -> Result<File, ProcessError> {

@@ -62,7 +62,7 @@ fn a_late_receipt_needs_one_send_and_four_wakes() -> io::Result<()> {
         .iter()
         .map(|child| child["name"].as_str().unwrap_or_default())
         .collect();
-    // The still clock protects deadlines. Receipt offsets use the time of each command.
+    // The still clock protects deadlines. Check ages use the time of each command.
     let expected = if cfg!(debug_assertions) {
         [
             "send",

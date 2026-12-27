@@ -599,3 +599,27 @@ fn the_read_limit_gives_one_alert_for_direct_and_stored_mail() {
     scene.end_stored(&recipient, Delivered::RouteRefused(READ_LIMIT));
     assert_eq!(scene.count(), 3);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_third_end_opens_one_alert_for_direct_and_stored_mail() {
+    let scene = Scene::new();
+    let message = &scene.message;
+    let recipient = message.mailbox();
+    let third = || RouteError::ThirdEnd {
+        until:   "12:00".to_owned(),
+        account: "/example/account".to_owned(),
+        cause:   "oom-kill, status 9".to_owned(),
+        peak:    "456 bytes".to_owned(),
+    };
+    scene.fail(message, RouteError::ServerPaused("12:00".to_owned()));
+    scene.end_stored(&recipient, Delivered::RouteRefused(third()));
+    scene.fail(message, third());
+    assert_eq!(scene.count(), 1);
+    for fact in ["/example/account", "oom-kill", "456 bytes"] {
+        assert!(scene.last_alert().contains(fact));
+    }
+    scene.confirm(message);
+    scene.fail(message, third());
+    assert_eq!(scene.count(), 2);
+}

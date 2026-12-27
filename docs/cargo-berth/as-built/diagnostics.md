@@ -54,7 +54,6 @@ A second `release` with `payload.data.status` `outstanding` and exit code 8 star
 ```text
 Reservation <id> remains outstanding: its recorded target is <branch>, judged at <ref> (<commit>).
 Reservation <id> remains outstanding. Its recorded target <branch> does not exist, so <ref> at <commit> judges it.
-Reservation <id> remains outstanding: Git cannot read the commit of <ref>, which judges it.
 ```
 
 Then the message lists the files that the reservation holds or accepted. It gives the other files only as a number, because the holder cannot land them with this reservation.
@@ -65,7 +64,9 @@ Pending paths: <paths>. <count> other files differ between <ref> and the holder 
 ```
 
 The table lists the texts that give the reason and the next step. `<target>` is the branch that judges the reservation.
-If the next release can move the reservation to its rewritten commits, the message omits all texts in the table. The rewrite notice then gives the next step.
+If the next release can move the reservation to its rewritten commits, the message omits all texts in the table. The rewrite notice then gives the only next step.
+The message still names accepted files that the target lacks or that Git cannot verify.
+It omits the commands for those files until the reservation moves to the rewritten commits.
 
 | State | Text |
 |---|---|
@@ -87,7 +88,21 @@ If the setting of the claim branch names the recorded target, a text with the `r
 The setting `branch.<name>.cargoBerthTarget` is <target>, so new claims on this branch also use <target>.
 ```
 
-The answer `evidence_revalidated` with `not_integrated` does not start with these texts. If the holder worktree still exists, the last observation determines the next step. If it shows an uncommitted change to a file of the reservation, the notice asks for a commit first. Otherwise, the answer adds a notice about the local target branch or the trunk when applicable. It omits that notice if the next release can move the reservation to its rewritten commits. The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
+`evidence_revalidated` with `not_integrated` says that the reservation stays open and the target lacks the protected tip.
+It names the files that the target lacks or that Git cannot verify.
+A notice about a protected tip that the reservation keeps can add its own command.
+The first applicable rule selects among the other steps.
+
+1. If the next release can move the protected tip, the rewrite notice asks for another release.
+2. If the holder worktree still exists and the last observation shows an uncommitted change in the reservation, the notice asks for a commit.
+3. If the local target has the work and the local copy of its upstream lacks it, the notice asks for a push.
+   If the remote already has the merge, the notice asks for a fetch instead.
+   Otherwise, if the trunk has the work, the notice gives two choices. Merge into the recorded target or change the target to the trunk.
+   If the claim branch is the trunk, the notice gives only the merge into the recorded target.
+   This rule also applies after removal of the holder worktree.
+4. Without such a notice, the message gives `integrate` and the alternatives `resolve --integrated-as` and `release --abandon`.
+
+The answer `evidence_revalidated` with `object_unknown` has exit code 9. It gives the text for the missing copy as a notice, when that text applies.
 
 If only the local target branch has the saved commit, `release` can read the remote before it answers. [Upstream reads](operations.md#upstream-reads) gives the conditions. If that read fails, `payload.data.status` is `target_unread`, and the exit code is 8:
 
@@ -104,9 +119,10 @@ A `release` does not end a reservation because the trunk has the work. If other 
 ## Release after the worktree is removed (List 6218)
 
 This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
-No known folder can hold edits then, so the saved commit decides. Each session can end the reservation in this way, from each worktree.
-If the target has the commit, also through a squash or a rebase, the reservation ends with exit 0.
-If the target does not have it, the reservation stays open with exit 8, and the message names the commit.
+Any session can run `release` from any worktree. Berth checks the saved commit, later work and `kept` paths.
+The target can contain the saved commit through a squash or a rebase.
+If the target has the saved commit and Berth finds no later commit, a reservation without `kept` paths ends with exit 0.
+If the target does not have the saved commit, the reservation stays open with exit 8, and the message names the commit.
 
 The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:
 
@@ -119,6 +135,12 @@ If an amend or a rebase replaced that commit and the target has different conten
 `cargo-berth` keeps the recorded commit at `refs/cargo-berth/heads/<id>/<commit>`, so a garbage collection does not delete it. After the end of the reservation, the ref is `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. After `--keep-work`, the ref can stay below `heads/`. If that ref is lost and Git has no object for the commit, `release` gives exit 9. The same `resolve` command ends this case too, because it compares only the saved commit with `<oid>`.
 A later commit that no `cargo-berth` command recorded and that the claim branch does not have is not found.
 A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
+
+If the target has the saved commit, Berth finds no later commit and `kept` lists paths, the reservation stays open with exit 9.
+
+```text
+Reservation <id> remains outstanding. The holder worktree <path> is gone. An earlier comparison found work in <paths> that the recorded commits do not explain. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+```
 
 If the last read of the worktree found uncommitted files, the message has one more line. These files do not keep the reservation open. This is intended, because their folder is gone:
 
@@ -133,13 +155,15 @@ If the last observation includes pending paths, `release` and `resolve --integra
 Berth counts tracked and untracked paths.
 
 ```text
-Cannot checkpoint reservation <id>. No record confirms a clean HEAD for the holder at <path>. The last observation recorded <count> pending paths. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+Cannot checkpoint reservation <id>. No record confirms a clean HEAD for the holder at <path>. The last observation recorded <count> pending paths. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
 ```
 
 Without an observation, Berth says “Berth has no record of the pending path count.”
+If `kept` lists paths, Berth adds the earlier comparison message after the path count, even for zero pending paths.
 Recovery transfers the active reservation. Retirement ends it.
 
-If the holder is present or has a clean recorded HEAD, the checkpoint refusal for `resolve --integrated-as` still gives the release command.
+If the holder is present, the checkpoint refusal for `resolve --integrated-as` still gives the release command.
+The same applies to a clean recorded HEAD without `kept` paths.
 
 ```text
 Reservation <id> needs a protected checkpoint. Run `cargo-berth release <id>`.

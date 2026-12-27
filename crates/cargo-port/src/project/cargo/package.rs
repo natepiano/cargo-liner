@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
 
+use super::PublishStatus;
 use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
 use crate::lint::LintRuns;
@@ -92,7 +93,10 @@ impl ProjectFields for Package {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> Option<&str> {
-        self.name().filter(|_| self.rust.cargo.publishable())
+        match self.rust.cargo.publish_status() {
+            PublishStatus::Publishable => self.name(),
+            PublishStatus::NotPublishable => None,
+        }
     }
 }
 

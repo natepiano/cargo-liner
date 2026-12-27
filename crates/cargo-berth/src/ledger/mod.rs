@@ -80,6 +80,7 @@ pub(crate) use journal::ClaimHeadSnapshot;
 pub(crate) use journal::ClaimRecordsRead;
 pub(crate) use journal::ClaimSource;
 pub(crate) use journal::CollisionPathSet;
+pub(crate) use journal::EmptyReservationScopeSet;
 pub(crate) use journal::EnteringCommitSet;
 pub(crate) use journal::EnteringWriteProgress;
 pub(crate) use journal::ExplicitWidenReason;

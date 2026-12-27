@@ -17,6 +17,7 @@ use crate::project::AbsolutePath;
 use crate::project::GitRepositoryRoot;
 use crate::project::RootItem;
 use crate::project::RootItem::NonRust;
+use crate::project::RootProjectName;
 use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::scan::CratesIoDetailFetch;
@@ -166,7 +167,10 @@ pub(super) fn probe_new_projects(
             discovered.insert(dir.clone());
             let abs_path = AbsolutePath::from(item.path().to_path_buf());
             outcomes.push(project_probe_outcome(&item));
-            let project_name = item.name().map(str::to_string);
+            let project_name = match item.name() {
+                RootProjectName::Named(name) => Some(name.to_owned()),
+                RootProjectName::Unnamed => None,
+            };
             let layout = ProjectGitLayout::read(abs_path.as_path());
             let disk_entries = scan::disk_usage_batch_for_item(&item);
             let _ = background_tx.send(BackgroundMsg::ProjectDiscovered { item });
