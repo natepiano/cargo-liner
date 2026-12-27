@@ -205,6 +205,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Bash hook claims a changed file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
+  If another worktree holds the file, the hook reports the collision.
+
 - Drift skips free untracked files that vanish before the final check (List 6738).
   The Bash hook now reports incursions when a file disappears between Git status reads.
   It detects a repeated edit when the file became clean between those reads.

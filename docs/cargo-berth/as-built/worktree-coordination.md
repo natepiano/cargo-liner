@@ -499,7 +499,8 @@ With a valid comparison, the hook removes paths with unchanged content.
 A successful `check` records the run for each path.
 Only that run can use the exclusion while its active local reservation covers the path.
 Unknown content alone cannot exclude a path.
-The hook never adds a path because its contents changed.
+For a first claim, the cheap comparison also includes rewrites outside open reservations of this worktree.
+The hook skips this addition if a check marked the file or either version has unknown content.
 The cheap comparison keeps restored paths for incursion checks.
 A restored path cannot widen a reservation, and it leaves an active reservation that drift widened onto it (see [Drift](#drift)).
 For a first claim with a valid comparison, the hook checks that the files remain dirty.
@@ -602,7 +603,7 @@ The reader receives no session mapping.
 This risk also applies after a failed reconciliation, classification or first claim.
 A separate test with a valid Bash baseline confirms that the same read leaves the reservation unchanged.
 The totals count only the original case without either fingerprint.
-The cheap comparison can miss a second edit to an already dirty file.
+Without a Bash baseline, the cheap comparison can miss a second edit to a file that the fingerprint already lists.
 
 The following rows retain the results from `f828a9c82`.
 
@@ -867,9 +868,11 @@ Two cases can hide a collision after the notice.
   It can be a sibling reservation or the only active reservation of the unit.
   Drift does not compare that commit again and gives no warning.
   The holder gets a stop at its next use of the edit tool, `check` or `claim` on the file.
-  After release, a new Bash write by the acting unit still gives a stop if the saved baseline shows the file as clean.
+  After release, a new Bash write by the acting unit gives a stop if the saved baseline shows the file as clean.
+  If the baseline lists the file as dirty, a change in contents also gives a stop under two conditions.
+  The file must have no Edit mark. No open reservation of the acting worktree can cover the file.
   This stop can also name an earlier write of the unit that is still in the working tree.
-  If no saved baseline exists, or it already records the file as dirty, that write gives no stop.
+  Without a saved baseline, that write gives no stop.
   A Bash write of the holder to a declared file gives no stop.
   If neither unit gets one of these stops before the acting unit merges, the collision stays hidden.
 - Drift refuses a first claim and the unit then commits the file.
@@ -2029,8 +2032,21 @@ Check, claim, first touch, drift and enrollment use this policy.
 
 **Drift detects after the write.** Intercepting writes would mean sitting in front of the editor, which is neither possible nor desirable. Comparing what the worktree actually touched against what it claimed catches the same divergence with no interception, and the cheap fingerprint comparison keeps the common case at two git calls so the check can run often.
 
-**Moving and being modified are different questions.** The cheap comparison takes the symmetric difference between the last fingerprint and the current one.
-It includes files that returned to their committed contents. A post-write claim intersects those changes with the current modified paths.
+**Moving and being modified are different questions.** The cheap comparison starts with the symmetric difference between the last fingerprint and the current one.
+It includes files that returned to their committed contents. A post-write claim covers only files that still have changes.
+
+For a first claim, the Bash hook also checks files that both fingerprints list.
+A file counts as changed again if the hook knows both contents and the current contents differ from the saved baseline.
+The hook skips this addition when drift checks an active claim.
+An open reservation in the same worktree prevents a new claim for any file it covers, even across runs.
+A mark from the Edit hook also prevents a new claim for the rewrite.
+
+Two limits apply to writes between Bash hook calls.
+
+- A command can rewrite a changed file and then release it with `--keep-work` or `--abandon`.
+  The hook claims it again after the command, as it would a new file.
+- A shell write to the same file after Edit gets no new claim if it occurs before the next Bash hook call.
+
 Both comparison modes exclude vanished free untracked files from new protection.
 Drift omits free files that the final preparation marked as vanished from the fingerprint it publishes.
 The Bash hook removes their entries and marks from the baseline.

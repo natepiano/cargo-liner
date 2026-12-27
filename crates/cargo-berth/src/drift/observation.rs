@@ -33,6 +33,7 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::hook;
+use crate::hook::BashWriteComparison;
 use crate::hook::PriorBaseline;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -553,7 +554,7 @@ impl FingerprintObservation {
         prior_baseline: &mut PriorBaseline,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
-        let Some(hook::BashWriteComparison {
+        let Some(BashWriteComparison {
             mut excluded,
             rewritten,
         }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
