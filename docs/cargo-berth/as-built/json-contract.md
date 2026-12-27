@@ -1666,8 +1666,11 @@ These operation fields use the following tagged values:
   The current rules can ignore shared commits between copies of the work.
   Both caches keep the rules through compaction. Older readers ignore the extra field.
   Reconciliation reuses positive verdicts. It rechecks a refusal from older rules
-  once for the same subject and target. A definitive replacement takes precedence
-  in either journal order. Candidate discovery, certification and current-tip
+  once for the same subject and target.
+  Proof in parts has no separate rules value.
+  Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+  A definitive replacement takes precedence in either journal order.
+  Candidate discovery, certification and current-tip
   replay share one budget slot per target tip. If historical proof fails to run
   and current replay finds a difference, reconciliation records an attempt for a later retry.
 - `scoped_patch_equivalence_checked` records the durable content cache. Its

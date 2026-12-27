@@ -5889,16 +5889,11 @@ fn cold_proof_subjects_bound_git_evaluation_for_distinct_and_duplicate_reservati
                 &two.target,
             );
 
-            let expected_argv_total = match target_rewrite {
-                TargetRewrite::Equivalent => 6,
-                TargetRewrite::Different => 5,
-            };
             assert_eq!(historical_candidate_queries(&one_trace), 1);
             assert_eq!(historical_candidate_queries(&two_trace), 1);
-            assert_ne!(one_argv, [] as [String; 0]);
-            assert_eq!(one_argv.len(), expected_argv_total, "{one_argv:#?}");
-            assert_eq!(two_argv.len(), expected_argv_total, "{two_argv:#?}");
-            assert_eq!(two_argv.len(), one_argv.len());
+            // A clean replay needs a diff. A conflict needs the parent list instead.
+            assert_eq!(one_argv.len(), 6, "{one_argv:#?}");
+            assert_eq!(two_argv.len(), 6, "{two_argv:#?}");
             assert_eq!(merge_base_ancestor_invocations(&one_trace), 0);
             assert_eq!(
                 merge_base_ancestor_invocations(&two_trace),
