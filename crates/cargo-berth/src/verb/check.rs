@@ -28,6 +28,7 @@ use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
@@ -391,6 +392,10 @@ fn render_acquisition(
     ledger: &Ledger,
 ) -> OutputEnvelope {
     match acquisition {
+        // Only a post-write request can lose all its paths. A check always names a scope.
+        Ok(Enrollment::Enrolled(FirstTouchClaimExecution::NotNeeded)) => {
+            OutputEnvelope::invalid_input(CommandVerb::Check, &EmptyReservationScopeSet.to_string())
+        },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::Acquired {
             acquisition,
             scopes,

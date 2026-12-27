@@ -1466,7 +1466,28 @@ Drift selects only `Active` reservations. An `Outstanding` reservation is past t
 
 **Pending Git operations defer drift.** `git::WorktreeOperation::observe` reads one shared marker set: `rebase-merge` and `rebase-apply` name `Rebase`, `MERGE_HEAD` names `Merge`, `CHERRY_PICK_HEAD` names `CherryPick`, and `REVERT_HEAD` names `Revert`; no marker means `Idle`. `comparable_worktree`, inside `prepare_drift_execution`, returns the unchanged empty report for every pending operation before fingerprint observation, upstream lookup, committed-history attribution, or first-touch acquisition. Enrollment reads the same type. Rewrite reconciliation defers only for `Rebase`. After an abort, a clean tree reports nothing; after a completed merge, committed-origin classification applies. A cherry-pick or revert with `--no-commit` that completes leaves no pending marker, so its dirty paths read as this worktree's edits.
 
-**Acquisition needs a path that carries work; classification does not.** Widening adds a scope, so `ObservedDriftChanges::carries_work` gates it: a cheap comparison reports a symmetric difference, which names a path restored to its committed content alongside one that was edited, and only the fingerprint about to be cached separates them. Incursion and collision classification keep the unfiltered set, where "what moved since the last observation" is the right question. Every component of a full comparison is a positive statement about the present, so none of them can name a restored path.
+**Acquisition needs a path that carries work.** Drift classifies incursions and collisions for all observed changes.
+`ObservedDriftChanges::carries_work` excludes restored files from widening.
+During ledger preparation, drift checks for overlap before it checks free files for new protection.
+`src/verb/claim/post_write_protection.rs` defines `PostWriteProtection` and `FreePathDecision`.
+If Git listed a file only as untracked, `PostWriteProtection` checks that file on disk.
+Before a first claim, the Bash hook checks paths that the second Git status omits.
+It removes files that became clean from the changes, the fingerprint and the Bash baseline.
+It keeps vanished untracked files for the overlap check.
+After the ledger acquires the lock, drift checks the decisions again.
+Only `NotFound` and `NotADirectory` indicate a vanished file. A broken symbolic link counts as present.
+Git can list a file as both tracked and untracked after `git rm --cached`. The tracked change takes precedence.
+In a full comparison, a phase commit also takes precedence. Drift compares these paths with the repository’s case policy.
+If drift cannot read that policy, it keeps possible case aliases.
+
+Three limits apply to file selection and preparation.
+
+- On a case-sensitive disk with `core.ignoreCase=true`, two untracked names can differ only in case.
+  If one vanishes, the first claim can omit the remaining file.
+- A run with two active reservations can get an ambiguous ownership request for a free file that already vanished.
+  The Bash baseline keeps the file entry, so an identical rewrite causes no second request.
+- After eight failed attempts, the ledger runs the full preparation under the lock.
+  A changed file decision, journal or session index can cause an attempt to fail.
 
 **A drift-added file without work leaves the reservation.** Each drift check removes a file from an active reservation when all of these are true:
 
@@ -1750,7 +1771,11 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The overlap answer set is closed. A new answer is a new `ConflictAuthorization` variant, not a flag on an existing one.
 - An overlap answer is bound to the holder it names and to the conflicts recomputed under the lock; any other conflicting holder refuses it.
 - Drift creates no first touch or incursion while `WorktreeOperation` names a pending operation; only recorded Git state supplies this guarantee.
-- A post-write first-touch claim acquires only paths modified at the time of the claim. Drift reporting still classifies every path that moved.
+- A post-write first-touch claim considers only paths that Git reported as modified. It skips free untracked files that disappeared before the disk check.
+  Drift still reports other holders. Another program can remove a file or create it again after the final check under the ledger lock.
+  A file that returns after that check has no protection until the next check or claim.
+  A file that disappears after acquisition keeps its reservation until the usual rules remove it.
+  The edit hook, `check` and explicit `claim` can still reserve files before creation.
 - A path that reached a drift observation only through a commit is classified against the holders whose `claimed_at` does not follow that commit's committer time; a path the working tree holds open is classified against the present. The commits an incursion names are cut the same way. Incursion attribution reads git once, before the lock, and never inside it.
 - Reconciliation raises an alert when it cannot determine whether an orphan's
   work is safe. A user can abandon, retire, or recover the reservation.
@@ -1962,7 +1987,16 @@ Check, claim, first touch, drift and enrollment use this policy.
 
 **Drift detects after the write.** Intercepting writes would mean sitting in front of the editor, which is neither possible nor desirable. Comparing what the worktree actually touched against what it claimed catches the same divergence with no interception, and the cheap fingerprint comparison keeps the common case at two git calls so the check can run often.
 
-**Moving and being modified are different questions.** The cheap comparison is a symmetric difference against the last fingerprint, so it answers "which paths moved since the last observation" — and a path that moved because it was restored to its committed content is in that answer. Reporting drift against a reservation wants exactly that question. Acquiring a new reservation does not: a restored path carries no work to protect, and the first-touch reservation it would take blocks every other worktree until a person resolves it by hand. So the post-write claim intersects the observed paths with the fingerprint it is about to cache, which lists only paths modified at the moment of the call, and both comparison modes reach the same answer for the same working tree.
+**Moving and being modified are different questions.** The cheap comparison takes the symmetric difference between the last fingerprint and the current one.
+It includes files that returned to their committed contents. A post-write claim intersects those changes with the current modified paths.
+Both comparison modes exclude vanished free untracked files from new protection.
+Drift omits free files that the final preparation marked as vanished from the fingerprint it publishes.
+The Bash hook removes their entries and marks from the baseline.
+It also removes entries and marks for files that became clean between status reads. It keeps the earlier contents of other files.
+The hook also removes these entries when an incursion prevents publication but drift permits acquisition.
+Direct drift refreshes the baseline after publication. If either update fails, the caller discards the baseline without waiting for its lock.
+The next Bash hook can then detect a file with the same name and contents.
+If both deletion and truncation fail, the old baseline can still hide the write.
 
 **The commit-time drift check warns and never blocks.** A post-commit hook that fails leaves the user with a commit already made and a tool telling them it should not exist. Warning after the fact, and always exiting 0, keeps the commit valid and puts the finding where the user can act on it.
 

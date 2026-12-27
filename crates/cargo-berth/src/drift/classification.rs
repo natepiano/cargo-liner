@@ -1,5 +1,6 @@
 //! Classification of observed paths into widening, incursion, and collision effects.
 
+use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
@@ -55,6 +56,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::WidenScopeBinding;
 use crate::scope::PathCase;
 use crate::unread_holder::DriftFileJudgment;
+use crate::verb::claim::FreePathDecision;
 
 enum WideningAttempt {
     NotNeeded,
@@ -701,6 +703,18 @@ fn group_blocked_paths_by_holders(
 }
 
 impl DriftEffectBuilder {
+    fn add_widening(
+        &mut self,
+        candidate: Option<UnheldWideningPath>,
+        observation: &FingerprintObservation,
+    ) {
+        if let Some(path) = candidate
+            && observation.protection.decide(path.borrow()) == FreePathDecision::Protect
+        {
+            self.widened_paths.push(path);
+        }
+    }
+
     /// Record a new collision or the evidence for entering an existing holder's path.
     fn observe_foreign_path(
         &mut self,
@@ -925,7 +939,7 @@ pub(super) fn classify_locked(
                         &subjects.widening,
                         widening_authorization,
                     );
-                    drift_effect_builder.widened_paths.extend(widened_path);
+                    drift_effect_builder.add_widening(widened_path, observation);
                 },
                 DriftBlockingCoverage::Foreign(conflicts) => {
                     let blockers = blocking_reservations(
