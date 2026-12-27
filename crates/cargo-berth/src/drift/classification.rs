@@ -54,6 +54,7 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::WidenScopeBinding;
 use crate::scope::PathCase;
+use crate::unread_holder::DriftFileJudgment;
 
 enum WideningAttempt {
     NotNeeded,
@@ -121,6 +122,36 @@ pub(super) fn foreign_held_files(
         .collect();
     ordering::normalize_paths(&mut held);
     held
+}
+
+/// Use the same admission rules for unread holders and for the locked comparison.
+pub(super) fn writes_to_judge(
+    reservations: &RetainedReservationSet,
+    subjects: &ResolvedDriftSubjects,
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
+    fast_forward: &FastForwardHolders,
+) -> Vec<ReservationScopePath> {
+    let mut paths = Vec::new();
+    for &id in subjects.reporting.as_slice() {
+        let Ok(subject) = reservations.reservation(id) else {
+            continue;
+        };
+        let admission = WideningAdmission::new(reservations, subject, changes, path_case);
+        changes.visit_paths(id, |path| {
+            if reservation_covers_path(subject, path, path_case) {
+                if changes.carries_work(path) && !changes.committed_only(id, path) {
+                    paths.push(path.clone());
+                }
+            } else if matches!(&subjects.widening, DriftWideningSelection::Selected(selected) if *selected == id)
+                && let WideningPathAdmission::Admitted(file) =
+                    admission.admit(path, &DriftBlockingCoverage::Unclaimed, fast_forward)
+            {
+                paths.push(file.into_path());
+            }
+        });
+    }
+    paths
 }
 
 /// Only a committed path that could widen a subject needs proof of a fast-forward.
@@ -883,6 +914,7 @@ pub(super) fn classify_locked(
             path_attribution,
             results,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            file_judgment: DriftFileJudgment::Clear,
             unreserved_files,
         },
     })
@@ -929,7 +961,7 @@ impl UnheldPaths {
                 DriftWideningAuthorization::Permitted,
                 DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_),
             )
-            | (DriftWideningAuthorization::WithheldFromRefusedRun, _) => None,
+            | (DriftWideningAuthorization::Withheld, _) => None,
         }
     }
 

@@ -25,6 +25,7 @@ use crate::ledger::ReservationScopeAdditionSet;
 use crate::ledger::ReservationScopeRemovalSet;
 use crate::ledger::ReservationScopeSet;
 use crate::reservation::ReservationConflict;
+use crate::unread_holder::DriftFileJudgment;
 use crate::verb::claim::ReservationAcquisition;
 
 /// A completed comparison and a deferred check carry different facts.
@@ -73,6 +74,9 @@ pub(crate) struct DriftReport {
     /// beside them rather than in place of them: a refused run's report still states every
     /// consequence the commit had, and states the refusal too.
     pub(crate) scope_acquisition: DriftScopeAcquisition,
+    /// `DriftFileJudgment::Withheld` blocks acquisition for this call only.
+    #[serde(skip)]
+    pub(crate) file_judgment:     DriftFileJudgment,
     /// Files that a commit before `HEAD` changed and no open reservation declares.
     ///
     /// Only the message names them. They are no effect, and they stop no run.
@@ -89,6 +93,7 @@ impl DriftReport {
             comparison:        drift_comparison_mode,
             path_attribution:  DriftPathAttributionOutcome::NotNeeded,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            file_judgment:     DriftFileJudgment::Clear,
             unreserved_files:  Vec::new(),
             results:           reservation_ids
                 .iter()
@@ -123,6 +128,7 @@ impl DriftReport {
             path_attribution,
             results,
             scope_acquisition: _,
+            file_judgment: _,
             unreserved_files: _,
         } = self;
         let mut fact_effects = vec![
@@ -238,6 +244,9 @@ impl DriftReport {
             &self.path_attribution
         {
             blocking.extend(conflicts.iter().map(|conflict| conflict.reservation_id));
+        }
+        if let DriftFileJudgment::Withheld(refusal) = &self.file_judgment {
+            blocking.extend_from_slice(&refusal.reservations);
         }
         WireOrderedReservationIds::sorted_and_deduplicated(blocking)
     }

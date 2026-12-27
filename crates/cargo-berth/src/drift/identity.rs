@@ -133,7 +133,7 @@ impl DriftScopeAcquisition {
     pub(super) const fn widening_authorization(&self) -> DriftWideningAuthorization {
         match self {
             Self::Permitted => DriftWideningAuthorization::Permitted,
-            Self::RefusedToSecondRun { .. } => DriftWideningAuthorization::WithheldFromRefusedRun,
+            Self::RefusedToSecondRun { .. } => DriftWideningAuthorization::Withheld,
         }
     }
 }
@@ -150,8 +150,8 @@ impl DriftScopeAcquisition {
 pub(super) enum DriftWideningAuthorization {
     /// Unclaimed paths that carry work may still be attributed to the widening target.
     Permitted,
-    /// A refused second run acquires nothing here, so no observed path is widened into it.
-    WithheldFromRefusedRun,
+    /// The run lacks permission or `DriftFileJudgment::Withheld` blocks acquisition.
+    Withheld,
 }
 
 #[derive(Clone, Copy)]

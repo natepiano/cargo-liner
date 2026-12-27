@@ -599,6 +599,7 @@ mod cost_tests {
     use crate::gate;
     use crate::gate::IssuingCheckout;
     use crate::gate::ReferenceTransactionPhase;
+    use crate::git::FailedGitRead;
     use crate::git::RepositorySnapshot;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
@@ -1241,9 +1242,10 @@ mod cost_tests {
                     .actor()
                     .worktree;
                 let target = report.repository_snapshot.recorded_target(holder).clone();
-                report
-                    .unread_holders
-                    .insert((worktree, target), "the HEAD changed".to_owned());
+                report.unread_holders.insert(
+                    (worktree, target),
+                    FailedGitRead::Diagnostic("the HEAD changed".to_owned()),
+                );
                 let reservations = report.journal_snapshot.reservations().checkpoint();
                 let refusal = |file: &str| -> Result<Option<String>, Box<dyn Error>> {
                     let requested = DeclaredReservationScopeSet::parse(

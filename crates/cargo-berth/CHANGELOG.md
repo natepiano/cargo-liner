@@ -208,6 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The first `drift --full` after a unit merges the work of another unit no longer reports a collision for a file that the unit only received. Before, this occurred when no reservation declared the file and cargo-berth had not yet recorded the commit (List 6690).
 
+- A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds new reservations when it cannot verify a declared file (List 6704).
+
 - `drift --full` no longer lists a file as unreserved when a unit merges an earlier commit from another unit that still reserves the file. The message still names files that no open reservation declares (List 6683).
 
 - cargo-berth now keeps the saved copy of a commit if a file or folder move on the target hides a missing change. Before, it could remove the last saved copy of a commit although a part of the change was on no target commit (List 6663).

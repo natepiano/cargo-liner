@@ -22,7 +22,10 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
+use super::identity::DriftWideningAuthorization;
 use super::observation;
+use super::observation::ComparedHistory;
+use super::observation::FailedComparison;
 use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
 use super::observation::PostWriteAuthorship;
@@ -55,6 +58,7 @@ use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::git;
+use crate::git::FailedGitRead;
 use crate::git::HeadCommitRecord;
 use crate::git::RepositorySnapshot;
 use crate::git::RetentionMaintenance;
@@ -100,6 +104,8 @@ use crate::session;
 use crate::session::EarlierClaimsNotRead;
 use crate::session::LocalSessionClaim;
 use crate::session::SessionClaims;
+use crate::unread_holder;
+use crate::unread_holder::DriftFileJudgment;
 use crate::verb::claim;
 use crate::verb::claim::ClaimCapacityRecovery;
 use crate::verb::claim::ClaimError;
@@ -207,10 +213,7 @@ impl BashObservation {
         reservations: &RetainedReservationSet,
         authorization: ResolvedEditAuthorization,
     ) -> DriftExecutionError {
-        if !matches!(
-            EngineAnswerOccasion::current(),
-            EngineAnswerOccasion::CompletedBashCall
-        ) {
+        if !completed_bash_call() {
             return error;
         }
         let DriftExecutionError::CoordinationIdentity(
@@ -352,6 +355,7 @@ impl From<DriftTransactionRejection> for DriftExecutionError {
 }
 
 struct DriftMutationContext<'observation> {
+    file_judgment:                        DriftFileJudgment,
     request:                              DriftRequest,
     ledger:                               &'observation Ledger,
     worktree_context:                     &'observation WorktreeContext,
@@ -476,6 +480,12 @@ pub(crate) fn execute(
         &mut observation,
     );
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
+    let compared_history = match &observation {
+        Ok(PreparedDriftExecution::Observed(drift)) => drift.observation.changes.compared_history(),
+        Ok(PreparedDriftExecution::CompletedUnchanged(_)) | Err(_) => {
+            ComparedHistory::NoReportingPhase
+        },
+    };
     let result = observation.and_then(|prepared| {
         execute_inner(
             request,
@@ -490,8 +500,43 @@ pub(crate) fn execute(
     if result.is_err() {
         discard_failed_bash_observation(&invocation_directory);
     }
-    let output_envelope = match result {
+    if let Err(DriftExecutionError::Fingerprint(failure)) = &result
+        && (failure.compared_history == ComparedHistory::ReportingPhase
+            || compared_history == ComparedHistory::ReportingPhase)
+    {
+        // A commit can leave the worktree clean. The next call must compare the history.
+        fingerprint::invalidate_fingerprint(&fingerprint::fingerprint_cache_path(
+            repository.common_directory(),
+            reconciliation_report.invoking_worktree(),
+        ));
+    }
+    let output = match &result {
+        Err(DriftExecutionError::Fingerprint(failure))
+            if !reconciliation_report.unread_holders.is_empty() =>
+        {
+            failed_comparison(&failure.error, &repository, &reconciliation_report)
+        },
+        _ => drift_result(result, &ledger, &repository),
+    };
+    finish_drift_output(output, reconciliation_report, capacity_recovery)
+}
+
+fn drift_result(
+    result: Result<Enrollment<DriftReport>, DriftExecutionError>,
+    ledger: &Ledger,
+    repository: &git::RepositorySnapshot,
+) -> OutputEnvelope {
+    match result {
         Ok(Enrollment::Enrolled(report)) => {
+            if let DriftFileJudgment::Alerts(alerts)
+            | DriftFileJudgment::SharedFiles { alerts, .. } = &report.file_judgment
+            {
+                return alerts
+                    .clone()
+                    .show_on(OutputEnvelope::drift(DriftOutcome::Checked(Box::new(
+                        report,
+                    ))));
+            }
             OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)))
         },
         Ok(Enrollment::Unconfigured {
@@ -524,11 +569,97 @@ pub(crate) fn execute(
             OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
         },
         Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
+    }
+}
+
+/// Return `holder_unread` when the same Git read blocks the comparison and the holder.
+/// Otherwise return the original `ledger_unreadable` answer.
+fn failed_comparison(
+    error: &DriftFingerprintError,
+    repository: &git::RepositorySnapshot,
+    report: &ReconciliationReport,
+) -> OutputEnvelope {
+    let original = || OutputEnvelope::ledger_unreadable(CommandVerb::Drift, error);
+    let failure = match error {
+        DriftFingerprintError::GitOperation(_, _, cause) => FailedGitRead::from(cause.as_ref()),
+        DriftFingerprintError::CommandFailed { command, stderr } => FailedGitRead::Command {
+            command: command.clone(),
+            stderr:  stderr.clone(),
+        },
+        _ => return original(),
     };
-    // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
-    // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
-    // every alert.
-    finish_drift_output(output_envelope, reconciliation_report, capacity_recovery)
+    if !report
+        .unread_holders
+        .values()
+        .any(|cause| cause == &failure)
+    {
+        return original();
+    }
+    let Ok(status) = repository.working_tree_status() else {
+        return original();
+    };
+    let Ok(paths) = observation::working_tree_changed_paths(status) else {
+        return original();
+    };
+    let Ok(files) = DeclaredReservationScopeSet::from_file_paths(paths) else {
+        return original();
+    };
+    let path_case = PathCase::read(repository.common_directory()).unwrap_or(PathCase::Insensitive);
+    let files = files.into_exact_file_antichain(path_case);
+    // Containment needs another configuration read and can need a HEAD read.
+    // A stacked checkout keeps the original error if the recorded extent covers the file.
+    let facts = report.journal_snapshot.reservations().checkpoint();
+    let Err(refusal) = unread_holder::judge(report, repository, facts, &files) else {
+        return original();
+    };
+    if !refusal.caused_by(&failure) {
+        return original();
+    }
+    OutputEnvelope::holder_unread(CommandVerb::Drift, refusal.for_drift())
+}
+
+fn judge_drift_files(
+    repository: &git::RepositorySnapshot,
+    report: &ReconciliationReport,
+    context: &DriftMutationContext<'_>,
+    subjects: &ResolvedDriftSubjects,
+) -> DriftFileJudgment {
+    if report.unread_holders.is_empty() {
+        return DriftFileJudgment::Clear;
+    }
+    let prepared = context.pre_lock_reservations;
+    let mut paths = classification::writes_to_judge(
+        &prepared.reservations,
+        subjects,
+        &context.observation.changes,
+        context.path_case,
+        &context.fast_forward_holders,
+    );
+    if matches!(
+        subjects.post_write_first_touch,
+        PostWriteFirstTouchRequirement::Required
+    ) && let PostWriteClaimSubject::ModifiedPaths(dirty) =
+        context.observation.post_write_claim_subject()
+    {
+        paths.extend(dirty);
+    }
+    ordering::normalize_paths(&mut paths);
+    let Ok(files) = DeclaredReservationScopeSet::from_file_paths(paths) else {
+        return DriftFileJudgment::Clear;
+    };
+    let facts = report
+        .journal_snapshot
+        .reservations()
+        .checkpoint()
+        .clone()
+        .with_acting_head_containment(prepared.containment.clone());
+    unread_holder::judge_writes(
+        report,
+        repository,
+        &facts,
+        &files.into_exact_file_antichain(context.path_case),
+        context.path_case,
+    )
 }
 
 fn finish_drift_output(
@@ -562,10 +693,7 @@ fn failed_preflight(
 }
 
 fn discard_failed_bash_observation(directory: &Path) {
-    if matches!(
-        EngineAnswerOccasion::current(),
-        EngineAnswerOccasion::CompletedBashCall
-    ) {
+    if completed_bash_call() {
         hook::discard_baseline(directory);
     }
 }
@@ -736,6 +864,13 @@ fn drift_authorization(
     }
 }
 
+fn completed_bash_call() -> bool {
+    matches!(
+        EngineAnswerOccasion::current(),
+        EngineAnswerOccasion::CompletedBashCall
+    )
+}
+
 fn prepare_drift_execution(
     request: DriftRequest,
     repository: &RepositorySnapshot,
@@ -744,10 +879,7 @@ fn prepare_drift_execution(
     bash_call_observation: &mut BashCallObservation,
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
-    let bash = matches!(
-        EngineAnswerOccasion::current(),
-        EngineAnswerOccasion::CompletedBashCall
-    );
+    let bash = completed_bash_call();
     let comparison = || {
         comparable_worktree(worktree_context, &request)
             .map(|state| prepare_worktree_comparison(state, request.comparison))
@@ -817,7 +949,7 @@ fn prepare_drift_execution(
                 bash_call_observation.dirty_files =
                     BashObservation::from_status(repository, resolved_edit_authorization);
             }
-            return Err(error.into());
+            return Err(DriftExecutionError::Fingerprint(error));
         },
     };
     if bash {
@@ -966,6 +1098,21 @@ fn pre_lock_reservations_and_classification(
     })
 }
 
+fn classify_writes(
+    repository: &git::RepositorySnapshot,
+    reconciliation: &ReconciliationReport,
+    subjects: &ResolvedDriftSubjects,
+    mut context: DriftMutationContext<'_>,
+) -> Result<DriftReport, DriftExecutionError> {
+    context.file_judgment = judge_drift_files(repository, reconciliation, &context, subjects);
+    let (mut report, maintenance) = classify_with_commit_names(&context)?;
+    maintenance.report_new_deletion(&reconciliation.retention_maintenance);
+    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) {
+        report.file_judgment = context.file_judgment;
+    }
+    Ok(report)
+}
+
 fn execute_inner(
     request: DriftRequest,
     repository: &RepositorySnapshot,
@@ -1031,7 +1178,10 @@ fn execute_inner(
         initial_subjects.post_write_first_touch,
         PostWriteFirstTouchRequirement::Required
     );
-    if reporting.is_empty() && first_touch_required {
+    if reporting.is_empty()
+        && first_touch_required
+        && reconciliation_report.unread_holders.is_empty()
+    {
         ledger.discard_retained_replay();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
@@ -1060,6 +1210,7 @@ fn execute_inner(
             &observation.changes,
             path_case,
         ),
+        file_judgment: DriftFileJudgment::Clear,
         request,
         ledger,
         worktree_context,
@@ -1072,20 +1223,15 @@ fn execute_inner(
         pre_lock_reservations: &pre_lock_reservations,
         unchanged_drift_files: &unchanged_drift_files,
     };
-    let (mut report, maintenance) = classify_with_commit_names(&drift_mutation_context)?;
-    maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
-    // A refusal in `report.scope_acquisition` withholds every remaining acquisition: the
-    // post-write first touch below, and the fingerprint publication that would move the
-    // worktree's shared comparison baseline under the run that does occupy it. The previous
-    // fingerprint is invalidated too: a clean commit can otherwise match an older empty
-    // baseline and skip the next full comparison that would report this refusal. Nothing else
-    // above is withheld, so the refused run's report states what its commit did before it
-    // states that it may take nothing here.
-    //
-    // The unchanged early return sits outside that account entirely. An observation that finds
-    // no change for any reporting subject publishes the fingerprint and returns above, before
-    // the lock that decides refusal, so such a run is never refused and never told it was.
-    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) && first_touch_required
+    let mut report = classify_writes(
+        repository,
+        reconciliation_report,
+        &initial_subjects,
+        drift_mutation_context,
+    )?;
+    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
+        && !report.file_judgment.withheld()
+        && first_touch_required
     {
         ledger.discard_retained_replay();
         claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?
@@ -1146,6 +1292,7 @@ fn claim_unassigned_changes(
         path_attribution:  attribution.outcome,
         results:           attribution.results,
         scope_acquisition: DriftScopeAcquisition::Permitted,
+        file_judgment:     DriftFileJudgment::Clear,
         unreserved_files:  Vec::new(),
     })
 }
@@ -1168,11 +1315,19 @@ fn finish_drift_fingerprint(
     cache_path: &Path,
     observation: &FingerprintObservation,
 ) {
-    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
+    if report.file_judgment.withheld() {
+        // A first claim needs the earlier fingerprint to identify the writer.
+        if observation.changes.compared_history() == ComparedHistory::ReportingPhase {
+            fingerprint::invalidate_fingerprint(cache_path);
+        }
+        discard_failed_bash_observation(repository.repository_root());
+    } else if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
         && !report.has_blocking_effect()
     {
         publish_drift_fingerprint(repository, cache_path, observation);
     } else {
+        // A clean commit can match an old empty fingerprint and hide the refusal on the next call.
+        // The unchanged return in execute_inner precedes the refusal decision.
         fingerprint::invalidate_fingerprint(cache_path);
         if !matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) {
             discard_failed_bash_observation(repository.repository_root());
@@ -1186,10 +1341,7 @@ fn publish_drift_fingerprint(
     observation: &FingerprintObservation,
 ) {
     fingerprint::publish_fingerprint(cache_path, &observation.cache_value);
-    if !matches!(
-        EngineAnswerOccasion::current(),
-        EngineAnswerOccasion::CompletedBashCall
-    ) {
+    if !completed_bash_call() {
         hook::refresh_baseline(repository, &observation.cache_value);
     }
 }
@@ -1508,6 +1660,24 @@ fn classify_with_commit_names(
     Ok((report, maintenance))
 }
 
+/// A refused run has no subject for its own writes. A first claim also has no subject.
+/// In both cases, keep the entries into readable holders that this call can prove.
+fn needs_entry_attribution(
+    acquisition: &DriftScopeAcquisition,
+    subjects: &ResolvedDriftSubjects,
+    context: &DriftMutationContext<'_>,
+) -> bool {
+    matches!(
+        acquisition,
+        DriftScopeAcquisition::RefusedToSecondRun { .. }
+    ) || (context.file_judgment.withheld()
+        && subjects.reporting.as_slice().is_empty()
+        && matches!(
+            context.observation.post_write_authorship(),
+            PostWriteAuthorship::ThisCall
+        ))
+}
+
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
@@ -1565,21 +1735,22 @@ fn transact_classification(
                 context.pre_lock_foreign_path_classification,
                 context.path_case,
                 &context.fast_forward_holders,
-                acquisition.widening_authorization(),
+                if context.file_judgment.withheld() {
+                    DriftWideningAuthorization::Withheld
+                } else {
+                    acquisition.widening_authorization()
+                },
             ) {
                 Ok(mut decision) => {
-                    if matches!(acquisition, DriftScopeAcquisition::Permitted) {
+                    if matches!(acquisition, DriftScopeAcquisition::Permitted)
+                        && !context.file_judgment.withheld()
+                    {
                         context
                             .unchanged_drift_files
                             .remove_from(&reservations, &mut decision);
                     }
                     let mut report = decision.report;
-                    // `DriftScopeAcquisition::RefusedToSecondRun` means the run holds nothing here,
-                    // so no subject can carry its entry into the incumbent's own scopes:
-                    // the incumbent is the subject, and a
-                    // reservation never enters its own scopes. The same locked reservation set
-                    // that answered the occupancy question answers this one.
-                    if let DriftScopeAcquisition::RefusedToSecondRun { .. } = acquisition
+                    if needs_entry_attribution(&acquisition, &subjects, context)
                         && let RefusedRunPathEntry::HoldersEntered(attribution) =
                             classification::attribute_refused_run_entry(
                                 &reservations,
@@ -1635,7 +1806,7 @@ enum DriftExecutionError {
     Ledger(LedgerError),
     Replay(ReservationReplayError),
     Selection(DriftSelectionError),
-    Fingerprint(DriftFingerprintError),
+    Fingerprint(FailedComparison),
     PathCase(PathCaseError),
     Transaction(LedgerTransactionError),
     Claim(ClaimError),
@@ -1659,7 +1830,7 @@ impl Display for DriftExecutionError {
             Self::Ledger(error) => error.fmt(formatter),
             Self::Replay(error) => error.fmt(formatter),
             Self::Selection(error) => error.fmt(formatter),
-            Self::Fingerprint(error) => error.fmt(formatter),
+            Self::Fingerprint(failure) => failure.error.fmt(formatter),
             Self::PathCase(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::Claim(error) => error.fmt(formatter),
@@ -1725,7 +1896,12 @@ impl From<DriftSelectionError> for DriftExecutionError {
 }
 
 impl From<DriftFingerprintError> for DriftExecutionError {
-    fn from(error: DriftFingerprintError) -> Self { Self::Fingerprint(error) }
+    fn from(error: DriftFingerprintError) -> Self {
+        Self::Fingerprint(FailedComparison {
+            error,
+            compared_history: ComparedHistory::NoReportingPhase,
+        })
+    }
 }
 
 impl From<PathCaseError> for DriftExecutionError {
@@ -1799,6 +1975,7 @@ mod tests {
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
     use crate::scope::DeclaredReservationScopeSetError;
+    use crate::unread_holder::DriftFileJudgment;
     use crate::verb::claim::ClaimCapacityRecovery;
 
     struct WorktreeComparisonFixture {
@@ -2155,6 +2332,7 @@ mod tests {
                 path_attribution:  DriftPathAttributionOutcome::NotNeeded,
                 results:           Vec::new(),
                 scope_acquisition: DriftScopeAcquisition::Permitted,
+                file_judgment:     DriftFileJudgment::Clear,
                 unreserved_files:  Vec::new(),
             }
         );

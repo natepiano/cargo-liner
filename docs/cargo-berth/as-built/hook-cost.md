@@ -161,7 +161,8 @@ The files of the reservations come from the reservation set of the current prepa
 - no reservation of the holder is integrated;
 - `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
 
-If one of these is false, the comparison reads the complete status and records it.
+If the recorded state differs, the comparison reads the complete status and records it.
+If the status read itself fails, the comparison reports the failure without another Git call.
 A comparison also needs the complete status in these cases:
 
 - an active reservation of a worktree other than the holder contains a folder;
@@ -183,8 +184,14 @@ Known limits of the check for filter drivers:
 ### The second read of a holder
 
 A full pass can have no answer about a holder: the read of its worktree failed, or its `HEAD` moved during the pass. The last extent of the holder then stays, but it does not have the new work.
-`unread_holder::judge` closes this gap for `check`, `claim` and the edit hook. It runs after the pass and holds no lock.
-It reads such a holder one more time, but only for the requested files that no other rule judges. The caller does not hold these files, and the usual overlap rule does not protect them for the holder. That rule permits earlier work of the holder that the `HEAD` of the caller contains, for example in a worktree on top of the holder's branch. The second read judges such a file (`ReservationFacts::scopes_protected_from`).
+`check`, `claim` and the edit hook use `unread_holder::judge`.
+`drift` and the Bash hook use `unread_holder::judge_writes` after a comparison and `unread_holder::judge` if the comparison fails.
+Both functions run after reconciliation without a lock.
+If Git cannot read the target, the holder's declaration determines the answer without a second read.
+Drift checks files that it can add to a reservation. A changed file that both units hold gives only a notice.
+That notice requires no second read and does not prevent drift from adding other files.
+The second read covers files that the caller does not hold and the overlap rule does not protect.
+These include earlier changes that the caller's `HEAD` already contains (`ReservationFacts::scopes_protected_from`).
 It reads `HEAD`, the status of these files and the files in the `HEAD` commit. If the holder reserved one of the files, it also reads them in the claim branch. Then it reads `HEAD` again (`RepositorySnapshot::holder_files`).
 
 | Result | Answer |
@@ -197,6 +204,8 @@ It reads `HEAD`, the status of these files and the files in the `HEAD` commit. I
 | Not readable, and the holder reserved none of the files | The change passes with the alert `holder_unread` |
 
 The second read is in process. It starts no Git process and waits for none. Where a read needs Git, for example for submodules, a filter driver or more than one merge base, the holder counts as not readable. A file that only the target has also counts as not readable, because a rename in the target can move work of the holder to it.
+The answers in the table are for `check`, `claim` and the edit hook. `drift` and the Bash hook add no file to a reservation where the table gives `holder_unread`. See [worktree-coordination.md](worktree-coordination.md).
+
 A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
