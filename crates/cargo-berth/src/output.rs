@@ -134,6 +134,7 @@ use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProofState;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
+use crate::reservation::MergeExtent;
 use crate::reservation::ProtectedReservationTip;
 use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
@@ -1893,6 +1894,11 @@ pub(crate) enum ReleaseDiagnostic {
     Conclusive,
     /// The holder cannot supply the merge extent.
     HolderUnavailable(CanonicalWorktreeRoot),
+    /// The saved commits cannot explain all the work of the removed holder.
+    RemovedHolderWithKeptWork {
+        root:  CanonicalWorktreeRoot,
+        paths: String,
+    },
     /// Another observation failed.
     ExtentUnavailable(PendingPathsUnavailableCause),
     /// The object reader confirmed the missing ID.
@@ -1911,6 +1917,9 @@ impl ReleaseDiagnostic {
             Self::HolderUnavailable(root) => UnjudgedCause::HolderUnavailable {
                 holder_path: root.clone(),
             },
+            Self::RemovedHolderWithKeptWork { paths, .. } => UnjudgedCause::GitInconclusive {
+                detail: MergeExtent::kept_work_detail(paths),
+            },
             Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
                 object_id: oid.clone(),
             },
@@ -1928,6 +1937,14 @@ impl ReleaseDiagnostic {
 
     fn message(&self, id: ReservationId, state: &str) -> String {
         let detail = match self {
+            Self::RemovedHolderWithKeptWork { root, paths } => {
+                let detail = MergeExtent::kept_work_detail(paths);
+                return format!(
+                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} \
+                     If the target contains this work or you no longer need it, run `cargo-berth release {id} --abandon --why <reason>`. \
+                     For a confirmed orphan, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
+                );
+            },
             Self::HolderUnavailable(root) => format!(
                 "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
             ),

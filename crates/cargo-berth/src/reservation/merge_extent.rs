@@ -75,14 +75,13 @@ impl MergeExtentKey {
     }
 }
 
-/// Evidence retained through failure, distinguishing an initial declaration from a successful
-/// observation.
+/// A failed read keeps earlier protection. A partial comparison can add files.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum RetainedMergeEvidence {
-    /// No Git observation has succeeded; keep the acquisition's conservative protection.
+    /// No complete observation has succeeded.
     NotDerived {
-        /// The immutable acquisition scope protects until the first successful observation.
+        /// The declaration and any additional files that partial comparisons found.
         protection: ReservationScopeSet,
     },
     /// A completed observation proved that the branch held no unmerged paths.
@@ -90,12 +89,15 @@ pub(crate) enum RetainedMergeEvidence {
         /// The exact inputs that proved this empty answer.
         key: MergeExtentKey,
     },
-    /// A completed observation established these exact unmerged paths.
+    /// A complete observation supplied a key. Later comparisons can extend protection.
     Protected {
-        /// The exact inputs that established the protected surface.
+        /// The latest comparison key. It can describe only part of the protection.
         key:    MergeExtentKey,
-        /// Net branch and dirty paths, independent of the run's declaration.
+        /// All paths that still need protection.
         scopes: ReservationScopeSet,
+        /// Earlier scopes that the current comparison does not explain.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept:   Vec<ReservationScope>,
     },
 }
 
@@ -120,9 +122,9 @@ pub(crate) enum MergeExtent {
         /// Net branch and dirty paths, independent of the run's declaration.
         scopes: ReservationScopeSet,
     },
-    /// Failure preserves the last answer and explains why no fresh answer is available.
+    /// An incomplete observation retains protection and can add files.
     Unavailable {
-        /// The preceding answer, or explicit evidence that none has yet succeeded.
+        /// Earlier evidence and any additional protection.
         retained_evidence: RetainedMergeEvidence,
         /// Why the current observation could not establish a replacement answer.
         failure:           String,
@@ -171,8 +173,7 @@ impl MergeExtent {
         )
     }
 
-    /// Return `MergeExtentKey.reservation_group` from the last successful `MergeExtent`
-    /// observation.
+    /// Return the group from the latest retained comparison key.
     pub(crate) const fn holder_coverage(&self) -> &HolderMergeExtentCoverage {
         match self.last_observed_key() {
             Some(key) => &key.reservation_group,
@@ -180,7 +181,7 @@ impl MergeExtent {
         }
     }
 
-    /// Return the key of the last successful observation, or `None` before the first one.
+    /// Return the latest comparison key after the first complete observation.
     pub(crate) const fn last_observed_key(&self) -> Option<&MergeExtentKey> {
         match self {
             Self::Empty { key }
@@ -247,6 +248,7 @@ impl MergeExtent {
             Self::Protected { key, scopes } => RetainedMergeEvidence::Protected {
                 key:    key.clone(),
                 scopes: scopes.clone(),
+                kept:   Vec::new(),
             },
             Self::Unavailable {
                 retained_evidence, ..
@@ -258,7 +260,88 @@ impl MergeExtent {
         }
     }
 
-    /// Whether a completed observation last found unmerged paths, including through failure.
+    /// A comparison without a proof target can only add protection.
+    pub(crate) fn grow_protection_without_target(&self, share: Self, failure: String) -> Self {
+        let (key, files) = match share {
+            Self::Empty { key } => (key, Vec::new()),
+            Self::Protected { key, scopes } => (key, scopes.as_slice().to_vec()),
+            Self::NotDerived { .. } | Self::Unavailable { .. } => return self.unavailable(failure),
+        };
+        let has_key = self.last_observed_key().is_some();
+        let mut kept = Vec::new();
+        let scopes = match self.protection() {
+            ReservationProtection::Clear => {
+                let Ok(scopes) = ReservationScopeSet::try_from(files) else {
+                    return self.unavailable(failure);
+                };
+                scopes
+            },
+            ReservationProtection::Protected(recorded) => {
+                if has_key {
+                    let explained = ScopeContainmentIndex::new(files.iter());
+                    kept.extend(
+                        recorded
+                            .as_slice()
+                            .iter()
+                            .filter(|scope| !explained.contains(scope))
+                            .cloned(),
+                    );
+                }
+                let covered = ScopeContainmentIndex::new(recorded.as_slice().iter());
+                let added = files
+                    .into_iter()
+                    .filter(|file| !covered.contains(file))
+                    .collect::<Vec<_>>();
+                recorded.with_added(&added)
+            },
+        };
+        let retained_evidence = if has_key {
+            RetainedMergeEvidence::Protected { key, scopes, kept }
+        } else {
+            RetainedMergeEvidence::NotDerived { protection: scopes }
+        };
+        Self::Unavailable {
+            retained_evidence,
+            failure,
+        }
+    }
+
+    /// Earlier scopes that the latest comparison cannot explain.
+    const fn kept(&self) -> &[ReservationScope] {
+        match self {
+            Self::Unavailable {
+                retained_evidence: RetainedMergeEvidence::Protected { kept, .. },
+                ..
+            } => kept.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Whether any scope still protects work that the latest comparison cannot explain.
+    pub(crate) const fn has_kept_scopes(&self) -> bool { !self.kept().is_empty() }
+
+    /// List the paths that prevent a release after the holder leaves.
+    pub(crate) fn kept_path_list(&self) -> String {
+        self.kept()
+            .iter()
+            .map(|scope| scope.path.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// Explain why the saved commits cannot prove that all work reached the target.
+    pub(crate) fn kept_work_detail(paths: &str) -> String {
+        format!(
+            "An earlier comparison found work in {paths} that the recorded commits do not explain."
+        )
+    }
+
+    /// Containment can exclude only scopes that the current comparison explains.
+    pub(super) fn kept_scopes(&self) -> ScopeContainmentIndex<'_> {
+        ScopeContainmentIndex::new(self.kept().iter())
+    }
+
+    /// Whether the reservation has observed work after its first complete observation.
     ///
     /// An acquisition's declaration is not observed work, so `NotDerived` answers false.
     pub(crate) const fn observed_unmerged_work(&self) -> bool {
@@ -338,6 +421,23 @@ mod tests {
 
     use super::EffectiveMergeExtent;
     use super::MergeExtent;
+    use super::RetainedMergeEvidence;
+
+    #[test]
+    fn old_protected_evidence_round_trips_without_kept_scopes() -> Result<(), serde_json::Error> {
+        let old = json!({
+            "status": "protected",
+            "key": {
+                "head": "1111111111111111111111111111111111111111",
+                "trunk": "2222222222222222222222222222222222222222",
+                "working_tree": {"tracked_paths": [], "untracked_paths": []}
+            },
+            "scopes": [{"kind": "file", "path": "a.rs"}]
+        });
+        let evidence: RetainedMergeEvidence = serde_json::from_value(old.clone())?;
+        assert_eq!(serde_json::to_value(evidence)?, old);
+        Ok(())
+    }
 
     fn not_derived_merge_extent() -> Result<MergeExtent, Box<dyn std::error::Error>> {
         Ok(serde_json::from_value(json!({

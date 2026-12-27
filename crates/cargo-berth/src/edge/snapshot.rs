@@ -156,7 +156,8 @@ pub(crate) enum TargetObservation {
     Resolved(GitObjectId),
     /// The branch ref is absent; its reservations are judged at the repository trunk.
     Missing,
-    /// Only the merge extent can use this recorded trunk commit or local target tip.
+    /// The recorded commit from `MergeExtentKey::trunk` or the local target tip can add protection.
+    /// Neither can prove an empty extent or integration.
     ExtentOnly(GitObjectId),
     /// Git could not classify the branch.
     ObjectUnknown,
@@ -414,7 +415,7 @@ impl RepositorySnapshot {
             .ok_or(MissingReadinessFact::Reservation(reservation_id))
     }
 
-    /// Set the comparisons for reservations whose upstream ref is absent.
+    /// Set the comparisons for holders without a readable proof target.
     pub(crate) fn set_extent_comparisons(
         &mut self,
         comparisons: HashMap<ReservationId, TargetObservation>,

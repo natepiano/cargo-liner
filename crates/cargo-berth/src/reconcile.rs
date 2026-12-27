@@ -4250,8 +4250,7 @@ struct HolderMergeProtection {
 }
 
 impl HolderMergeProtection {
-    /// `MergeExtent::Unavailable` keeps the declaration if an empty first comparison can hide work
-    /// that reached only the local target.
+    /// Include work on a claim branch that the holder left.
     fn reservation_share(
         &self,
         reservation: &Reservation,
@@ -4259,22 +4258,10 @@ impl HolderMergeProtection {
         snapshot: &RepositorySnapshot,
     ) -> MergeExtent {
         let share = reservation_merge_extent(reservation, reservations, snapshot, &self.extent);
-        let share = match self.left_work.get(&reservation.id()) {
+        match self.left_work.get(&reservation.id()) {
             Some(left_branch) => with_left_branch(share, left_branch),
             None => share,
-        };
-        let recorded = reservation.merge_extent();
-        if let MergeExtent::Empty { key } = &share
-            && recorded.last_observed_key().is_none()
-            && matches!(
-                snapshot.holder_extent_target(reservation.id()),
-                TargetObservation::ExtentOnly(_)
-            )
-            && run_did_work(reservation, key)
-        {
-            return recorded.unavailable(unavailable_target(snapshot, reservation.id()));
         }
-        share
     }
 }
 
@@ -4465,6 +4452,7 @@ fn derive_merge_extents_with_observer(
         observe_holder_merge_extents(reservations, snapshot, planned, git_cost, &observe);
     reject_moved(&mut observed_by_worktree);
     let mut changes: Vec<HolderMergeExtentChange> = Vec::new();
+    let mut observed_by_holder = HashMap::new();
     for reservation in reservations.iter().filter(|reservation| {
         !matches!(
             reservation.lifecycle(),
@@ -4478,11 +4466,32 @@ fn derive_merge_extents_with_observer(
         let Some(observed) = observed_by_worktree.get(&holder) else {
             continue;
         };
-        let extent = observed.as_ref().map_or_else(
-            |failure| reservation.merge_extent().unavailable(failure.text()),
-            |observation| observation.reservation_share(reservation, reservations, snapshot),
-        );
-        if extent == *reservation.merge_extent() {
+        let recorded = reservation.merge_extent();
+        let extent = if matches!(
+            snapshot.holder_extent_target(reservation.id()),
+            TargetObservation::ExtentOnly(_)
+        ) {
+            let failure = unavailable_target(snapshot, reservation.id());
+            match observed {
+                Ok(observation) => recorded.grow_protection_without_target(
+                    observation.reservation_share(reservation, reservations, snapshot),
+                    failure,
+                ),
+                Err(_) => recorded.unavailable(failure),
+            }
+        } else {
+            match observed {
+                Err(failure) => recorded.unavailable(failure.text()),
+                Ok(observation) => {
+                    // Only a complete observation counts for cover and HEAD retention.
+                    observed_by_holder
+                        .entry(holder.clone())
+                        .or_insert_with(|| observation.extent.clone());
+                    observation.reservation_share(reservation, reservations, snapshot)
+                },
+            }
+        };
+        if extent == *recorded {
             continue;
         }
         let observed_reservation = ObservedReservation {
@@ -4522,22 +4531,6 @@ fn derive_merge_extents_with_observer(
             });
         }
     }
-    let observed_by_holder = observed_by_worktree
-        .iter()
-        // Only a proof target can establish cover or excuse a missing HEAD record.
-        .filter(|((_, target), _)| {
-            !matches!(
-                snapshot.extent_target(target),
-                TargetObservation::ExtentOnly(_)
-            )
-        })
-        .filter_map(|(key, observation)| {
-            observation
-                .as_ref()
-                .ok()
-                .map(|observation| (key.clone(), observation.extent.clone()))
-        })
-        .collect();
     let unread_by_holder = observed_by_worktree
         .into_iter()
         .filter_map(|(key, observation)| match observation {
@@ -4826,20 +4819,13 @@ fn observed_holder_head<'snapshot>(
     }
 }
 
-/// For each worktree and target, select the first available `MergeExtentKey::trunk` in reservation
-/// ID order. Otherwise, keep the local tip from `TargetObservation::ExtentOnly`.
+/// Without a proof target, use the first available recorded trunk commit in reservation ID order.
+/// If none is available, keep the local tip or the missing or unknown result. Preserve Git errors.
 fn pin_holder_comparisons(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     snapshot: &mut RepositorySnapshot,
 ) {
-    if !snapshot
-        .targets()
-        .values()
-        .any(|target| matches!(target, TargetObservation::ExtentOnly(_)))
-    {
-        return;
-    }
     let mut groups = HashMap::new();
     for holder in reservations.iter() {
         let target = snapshot.recorded_target(holder.id());
@@ -4847,6 +4833,8 @@ fn pin_holder_comparisons(
             && matches!(
                 snapshot.extent_target(target),
                 TargetObservation::ExtentOnly(_)
+                    | TargetObservation::Missing
+                    | TargetObservation::ObjectUnknown
             )
         {
             groups
@@ -7752,7 +7740,7 @@ fn merged_run_integration(
     ))
 }
 
-/// Select the tip for a merged run from its full worktree observation.
+/// Select a tip only when the target resolves and the holder has a complete observation.
 fn merged_run_head<'head>(
     reservation: &Reservation,
     reservations: &RetainedReservationSet,
@@ -7760,7 +7748,6 @@ fn merged_run_head<'head>(
     context: &ReconciliationEvidenceContext<'_>,
     snapshot: &RepositorySnapshot,
 ) -> Option<(&'head MergeExtentKey, GitObjectId)> {
-    // An undo can clear the extent even when the upstream cannot prove integration.
     if matches!(
         snapshot.target_for(reservation.id()),
         JudgedTargetTip::ObjectUnknown

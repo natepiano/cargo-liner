@@ -214,7 +214,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
   In the target checkout, drift checks covers separately (List 6690).
 
-- A missing upstream ref could hide another unit’s changes. cargo-berth now compares files with the last recorded trunk commit or, if unavailable, the local target tip. This comparison never proves a merge (List 6722).
+- When Git cannot read the target commit, comparisons can only add protection (List 6722). Usually the upstream ref is absent.
+  Without a recorded trunk commit or local target tip, cargo-berth can miss later changes.
+  A comparison with only the local tip misses holder commits already on that tip.
+  Even a stacked checkout can lose access to an inherited file.
+  The next pass that can read both target and holder removes excess protection.
+  To end protection earlier, use `release <id> --keep-work --why <reason>` or `release <id> --abandon --why <reason>`.
+  For a confirmed orphan, use `resolve <id> --retire-orphan --why <reason>`.
+  Alternatively, `retarget <id> --target <branch>` selects a readable target for the next pass.
 
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 
