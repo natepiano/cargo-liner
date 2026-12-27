@@ -124,34 +124,62 @@ pub(super) fn foreign_held_files(
     held
 }
 
-/// Use the same admission rules for unread holders and for the locked comparison.
+/// `WritesToJudge` separates files by the effect of a failed holder check.
+#[derive(Default)]
+pub(super) struct WritesToJudge {
+    /// Working tree writes and committed files that the selected reservation can acquire.
+    pub(super) current:   Vec<ReservationScopePath>,
+    /// Committed files outside widening that no reservation put in `current`.
+    pub(super) committed: Vec<ReservationScopePath>,
+}
+
+/// `writes_to_judge` collects files from all reporting reservations for `judge_writes`.
+/// An unresolved file in `current` can cause `DriftFileJudgment::Withheld`.
+/// An unresolved file in `committed` can cause `DriftFileJudgment::Recheck`.
 pub(super) fn writes_to_judge(
     reservations: &RetainedReservationSet,
     subjects: &ResolvedDriftSubjects,
     changes: &ObservedDriftChanges,
     path_case: PathCase,
     fast_forward: &FastForwardHolders,
-) -> Vec<ReservationScopePath> {
-    let mut paths = Vec::new();
+) -> WritesToJudge {
+    let mut writes = WritesToJudge::default();
     for &id in subjects.reporting.as_slice() {
         let Ok(subject) = reservations.reservation(id) else {
             continue;
         };
         let admission = WideningAdmission::new(reservations, subject, changes, path_case);
+        let probe = subject_coverage_probe(reservations, subject, path_case);
         changes.visit_paths(id, |path| {
+            let committed = changes.committed_only(id, path);
             if reservation_covers_path(subject, path, path_case) {
-                if changes.carries_work(path) && !changes.committed_only(id, path) {
-                    paths.push(path.clone());
+                if changes.carries_work(path) && !committed {
+                    writes.current.push(path.clone());
                 }
-            } else if matches!(&subjects.widening, DriftWideningSelection::Selected(selected) if *selected == id)
+                return;
+            }
+            // A working tree write needs a check even when another holder protects the file.
+            let coverage = if committed {
+                blocking_coverage(&probe, path)
+            } else {
+                DriftBlockingCoverage::Unclaimed
+            };
+            if matches!(&subjects.widening, DriftWideningSelection::Selected(selected) if *selected == id)
                 && let WideningPathAdmission::Admitted(file) =
-                    admission.admit(path, &DriftBlockingCoverage::Unclaimed, fast_forward)
+                    admission.admit(path, &coverage, fast_forward)
             {
-                paths.push(file.into_path());
+                writes.current.push(file.into_path());
+            } else if committed {
+                writes.committed.push(path.clone());
             }
         });
     }
-    paths
+    // The selected reservation checks a file for widening even if a sibling only reports it.
+    if !writes.current.is_empty() && !writes.committed.is_empty() {
+        let current = writes.current.iter().collect::<HashSet<_>>();
+        writes.committed.retain(|path| !current.contains(path));
+    }
+    writes
 }
 
 /// Only a committed path that could widen a subject needs proof of a fast-forward.
@@ -356,6 +384,29 @@ impl PreLockForeignPathClassification {
 
     pub(super) const fn committed_history(&self) -> &CommittedForeignPathHistory {
         &self.committed_history
+    }
+
+    /// Skip the second read when the history excludes entry for every reporting phase.
+    pub(super) fn inherited_from(
+        &self,
+        reservations: &RetainedReservationSet,
+        holder: ReservationId,
+        path: &ReservationScopePath,
+    ) -> bool {
+        let mut candidates = self
+            .committed_paths_for_holder(holder)
+            .filter(|(_, candidate)| *candidate == path)
+            .peekable();
+        candidates.peek().is_some()
+            && candidates.all(|(id, _)| {
+                reservations.reservation(id).is_ok_and(|subject| {
+                    matches!(
+                        self.coverage_evidence(subject, path, reservations, holder),
+                        ForeignPathAuthorship::Inherited
+                            | ForeignPathAuthorship::CoveredIntegration
+                    )
+                })
+            })
     }
 
     /// Check claim times only for `ForeignPathWriteOrigin::CommittedOnly` with known history.
@@ -813,7 +864,7 @@ pub(super) fn classify_locked(
     prior: &PreLockForeignPathClassification,
     path_case: PathCase,
     fast_forward_holders: &FastForwardHolders,
-    widening_authorization: DriftWideningAuthorization,
+    widening_authorization: &DriftWideningAuthorization,
 ) -> Result<DriftTransactionDecision, ReservationReplayError> {
     let changes = &observation.changes;
     let mut operations = Vec::new();
@@ -937,7 +988,7 @@ impl UnheldPaths {
         path: &ReservationScopePath,
         subject: ReservationId,
         widening: &DriftWideningSelection,
-        authorization: DriftWideningAuthorization,
+        authorization: &DriftWideningAuthorization,
     ) -> Option<UnheldWideningPath> {
         let admitted_path = match admission {
             WideningPathAdmission::Admitted(admitted_path) => admitted_path,
@@ -947,21 +998,23 @@ impl UnheldPaths {
             },
             WideningPathAdmission::Excluded => return None,
         };
-        match (authorization, widening) {
-            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Selected(selected))
-                if *selected == subject =>
-            {
+        if matches!(authorization, DriftWideningAuthorization::Withheld) {
+            return None;
+        }
+        match widening {
+            DriftWideningSelection::Selected(selected) if *selected == subject => {
+                if let DriftWideningAuthorization::ExcludePendingRecheck(excluded) = authorization
+                    && excluded.contains(path)
+                {
+                    return None;
+                }
                 Some(admitted_path)
             },
-            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Ambiguous(_)) => {
+            DriftWideningSelection::Ambiguous(_) => {
                 self.unattributed.push(path.clone());
                 None
             },
-            (
-                DriftWideningAuthorization::Permitted,
-                DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_),
-            )
-            | (DriftWideningAuthorization::Withheld, _) => None,
+            DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_) => None,
         }
     }
 

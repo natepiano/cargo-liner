@@ -810,8 +810,10 @@ The call reserves no files. Repeat the command.
 `check` and `claim` return `payload.kind = "no_facts"` for this refusal.
 `drift` keeps its usual `drift` payload unless the comparison itself failed. In that case it returns `no_facts`.
 A collision, an incursion, ambiguous attribution or an unknown phase start takes priority over `holder_unread` in the drift status.
-An unknown phase start gives `object_unknown` and exit code 0. The message still states the refusal.
+An unknown phase start gives `object_unknown` and exit code 1. The message still states the refusal.
 A notice about a file that both units hold leaves the status and exit code unchanged.
+A notice about a committed file outside widening also leaves the status and exit code unchanged.
+The message says that the next check will compare the file again.
 
 If the worktree is not readable and did not reserve a requested file, the command
 succeeds. `payload.alerts` then has the alert `holder_unread`, one time in 24 hours

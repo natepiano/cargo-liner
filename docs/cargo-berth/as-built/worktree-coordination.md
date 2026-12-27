@@ -754,29 +754,58 @@ A Git or marker failure that prevents reconciliation gives `ledger_unreadable` a
 The caller must prove that a reservation is dead before it treats the reservation as dead.
 
 **A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
-If Git confirms that a target branch is absent, the trunk still determines protection.
+If Git confirms that a local target branch is absent, the trunk still determines protection.
+If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
 If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
+If the status read for selected files fails, reconciliation reads the complete status. A successful read can prove an overlap immediately.
 After a worktree read fails, cargo-berth checks only the requested files without another Git process.
 Existing protection still applies.
 
 - `check` and `claim` refuse a file that the holder changed or declared when the comparison cannot exclude work.
   They return `holder_unread` and exit code 6. An unreadable holder gives an alert for a file outside its declaration if the comparison fails.
 - The edit hook refuses the same edit with exit code 2.
-- `drift` withholds the first claim and widening for the call. It reports other collisions and incursions.
+- For files that `drift` can reserve, a refusal prevents the first claim and widening for the call. Drift reports other collisions and incursions.
   If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
 - The Bash hook names the file and the failed command. The notice adds no stop cause.
   On refusal, the hook discards the Bash baseline and saves no quiet answer.
-  During a full comparison with a reporting reservation, drift invalidates the fingerprint on refusal or comparison failure.
-  The next comparison must include committed work.
-  Other refusals for unread holders keep the earlier fingerprint so drift can identify the writer on a first claim.
+  A full comparison with a reporting reservation removes the fingerprint on refusal or error. The next comparison includes committed work.
+  This includes a failed first `git worktree list` after a commit.
+  If reconciliation fails before drift knows the reporting reservations, drift removes the fingerprint when it can identify the worktree.
+  If a configuration, ledger or journal failure removes that fingerprint, the next first claim cannot identify the writer.
+  Drift keeps the earlier fingerprint after a refusal during a comparison without full history.
+  It also keeps the fingerprint after a refusal during a known first claim, so that drift can identify the writer.
   If both units hold the file, the failed read gives only a notice for that file.
   Drift still processes other files and publishes the fingerprint under the usual rules.
+
+One Bash call can make two commits. The first changes `taken.rs` and the second changes `seed.rs`.
+If both holder reads fail, the second full comparison still checks `taken.rs`, even though only the first commit changed it.
+The same rule applies to a sibling checkpoint.
+Drift checks the actual protection of a committed file before it considers the file for widening.
+For committed files outside widening, drift skips work that the prepared history identifies as inherited or as a covered integration.
+For a merge with two parents at `HEAD`, drift can prove that the unit received the file without a change.
+The holder must declare the file and use its claim branch. Its `HEAD` must match the branch tip.
+The separate fast-forward proof applies only to the holder with that proof and the files that the `HEAD` commit introduced.
+It requires an in-process read of the latest `HEAD` reflog entry.
+It does not cover a fast-forward before the unit's own commit or a fast-forward with a sibling checkpoint at `HEAD`.
+In those cases, the unit can receive a notice while drift cannot read the holder. The notice adds no stop.
+If the holder changed the file or declared it and the second read cannot verify it, drift reports the failure and removes the fingerprint.
+The next check compares the unresolved file again. Drift can still reserve other files.
+When drift requests another check, it does not reserve the committed files outside widening.
+This rule applies even if another holder releases those files before the lock.
+If the second read proves the holder has no work in that file, drift gives no notice and uses the usual fingerprint rules.
+
+The notice has two limits.
+
+- A received file can get the notice if the holder did not declare it.
+- A file that a sibling reservation holds at a checkpoint can get the notice.
+
+If the sibling that wrote the file takes a checkpoint before the next check, that check is silent even when all Git calls succeed.
 
 Under load, a Git call can fail. An agent can then receive this refusal for an edit, a check or a claim.
 The agent runs the command again.
 
 Known limit: While the failure prevents verification of a declared file, the acting unit cannot reserve that new file.
-Each Bash hook reports the failure.
+Each Bash hook that checks the affected write reports the unresolved failure.
 
 Known limit: If Git cannot read the holder's target, drift cannot compare files outside the holder's declaration.
 If both units changed such a file, drift gives an alert and adds the file to the acting unit's reservation.
