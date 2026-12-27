@@ -417,6 +417,7 @@ impl MergeExtent {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Error;
     use serde_json::json;
 
     use super::EffectiveMergeExtent;
@@ -424,7 +425,7 @@ mod tests {
     use super::RetainedMergeEvidence;
 
     #[test]
-    fn old_protected_evidence_round_trips_without_kept_scopes() -> Result<(), serde_json::Error> {
+    fn old_protected_evidence_round_trips_without_kept_scopes() -> Result<(), Error> {
         let old = json!({
             "status": "protected",
             "key": {

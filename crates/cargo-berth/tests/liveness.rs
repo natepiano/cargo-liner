@@ -3530,7 +3530,7 @@ fn release_keeps_an_absent_holders_work_from_an_earlier_comparison() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
     let history: AbsentHolderHistory = recorded_history::read(root);
-    remove_holder_with_kept_work(root, &history, HOLDER_WORK_PATH);
+    remove_holder_with_kept_work(root, &history);
 
     let id = &history.reservation_id;
     let message = pending_holder_refusal(root, &["release", id, "--json"]);
@@ -3550,7 +3550,7 @@ fn release_keeps_later_work_when_only_the_removed_holders_checkpoint_landed() {
     let history: AbsentHolderHistory = recorded_history::read(root);
     let id = &history.reservation_id;
     assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
-    remove_holder_with_kept_work(root, &history, HOLDER_WORK_PATH);
+    remove_holder_with_kept_work(root, &history);
 
     let release = run_berth(root, &["release", id, "--json"]);
     let answer = json_output(&release);
@@ -3600,7 +3600,7 @@ fn release_reports_later_claim_branch_work_before_kept_paths() {
     let history: AbsentHolderHistory = recorded_history::read(root);
     let id = &history.reservation_id;
     assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
-    remove_holder_with_kept_work(root, &history, "earlier.txt");
+    remove_holder_with_kept_work(root, &history);
     GIT.run_without_hooks(root, ["switch", "--quiet", "absent-holder"]);
     commit_file(
         root,
@@ -3613,16 +3613,26 @@ fn release_reports_later_claim_branch_work_before_kept_paths() {
     let release = run_berth(root, &["release", id, "--json"]);
     assert_reservation_open(&release);
     let answer = json_output(&release);
+    assert_eq!(answer["status"], "outstanding", "{answer}");
     let message = answer["message"].as_str().expect("release message");
     assert!(message.contains(HOLDER_WORK_PATH), "{message}");
+    assert!(
+        message.contains("later work of refs/heads/absent-holder"),
+        "{message}"
+    );
 }
 
 /// The target contains the claim branch. Only the second branch contains the later change.
-fn remove_holder_with_kept_work(root: &Path, history: &AbsentHolderHistory, kept_path: &str) {
+fn remove_holder_with_kept_work(root: &Path, history: &AbsentHolderHistory) {
     let holder = &history.holder;
     let upstream = "refs/heads/base";
     GIT.run_without_hooks(holder, ["switch", "--quiet", "-c", "later-work"]);
-    commit_file(holder, kept_path, "work on another branch\n", "later work");
+    commit_file(
+        holder,
+        HOLDER_WORK_PATH,
+        "work on another branch\n",
+        "later work",
+    );
     GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "absent-holder"]);
     GIT.run_without_hooks(root, ["update-ref", upstream, "main"]);
     git(root, &["config", "branch.main.remote", "."]);
@@ -3641,7 +3651,7 @@ fn remove_holder_with_kept_work(root: &Path, history: &AbsentHolderHistory, kept
     let board = json_output(&run_berth(root, &["board", "--json"]));
     let retained = &reservation_row(&board, id)["merge_extent"]["retained_evidence"];
     assert_eq!(retained["key"]["head"], history.work_head, "{board}");
-    assert_eq!(retained["kept"][0]["path"], kept_path, "{board}");
+    assert_eq!(retained["kept"][0]["path"], HOLDER_WORK_PATH, "{board}");
     remove_integration_holder(root, history);
     GIT.run_without_hooks(root, ["update-ref", upstream, "main"]);
 }

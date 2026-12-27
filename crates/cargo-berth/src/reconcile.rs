@@ -8038,7 +8038,7 @@ enum OrphanBranchWork {
     /// The target has all the work of the branch.
     Landed,
     /// The branch has these paths and the target does not.
-    Unmerged(MergeExtent),
+    Unmerged(Box<MergeExtent>),
     /// Git gave no answer, so the next pass asks again.
     Unknown,
 }
@@ -8075,7 +8075,9 @@ fn orphan_branch_work(
         ..proved_empty.clone()
     };
     match MergeExtent::derived(key, scopes) {
-        merge_extent @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(merge_extent),
+        merge_extent @ MergeExtent::Protected { .. } => {
+            OrphanBranchWork::Unmerged(Box::new(merge_extent))
+        },
         _ if at_phase_start => OrphanBranchWork::NoCommit,
         _ => OrphanBranchWork::Landed,
     }
