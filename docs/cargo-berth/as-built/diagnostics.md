@@ -119,9 +119,10 @@ A `release` does not end a reservation because the trunk has the work. If other 
 ## Release after the worktree is removed (List 6218)
 
 This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
-No known folder can hold edits then, so the saved commit decides. Each session can end the reservation in this way, from each worktree.
-If the target has the commit, also through a squash or a rebase, the reservation ends with exit 0.
-If the target does not have it, the reservation stays open with exit 8, and the message names the commit.
+Any session can run `release` from any worktree. Berth checks the saved commit, later work and `kept` paths.
+The target can contain the saved commit through a squash or a rebase.
+If the target has the saved commit and Berth finds no later commit, a reservation without `kept` paths ends with exit 0.
+If the target does not have the saved commit, the reservation stays open with exit 8, and the message names the commit.
 
 The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:
 
@@ -134,6 +135,12 @@ If an amend or a rebase replaced that commit and the target has different conten
 `cargo-berth` keeps the recorded commit at `refs/cargo-berth/heads/<id>/<commit>`, so a garbage collection does not delete it. After the end of the reservation, the ref is `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. After `--keep-work`, the ref can stay below `heads/`. If that ref is lost and Git has no object for the commit, `release` gives exit 9. The same `resolve` command ends this case too, because it compares only the saved commit with `<oid>`.
 A later commit that no `cargo-berth` command recorded and that the claim branch does not have is not found.
 A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
+
+If the target has the saved commit, Berth finds no later commit and `kept` lists paths, the reservation stays open with exit 9.
+
+```text
+Reservation <id> remains outstanding. The holder worktree <path> is gone. An earlier comparison found work in <paths> that the recorded commits do not explain. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+```
 
 If the last read of the worktree found uncommitted files, the message has one more line. These files do not keep the reservation open. This is intended, because their folder is gone:
 
@@ -148,13 +155,15 @@ If the last observation includes pending paths, `release` and `resolve --integra
 Berth counts tracked and untracked paths.
 
 ```text
-Cannot checkpoint reservation <id>. No record confirms a clean HEAD for the holder at <path>. The last observation recorded <count> pending paths. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+Cannot checkpoint reservation <id>. No record confirms a clean HEAD for the holder at <path>. The last observation recorded <count> pending paths. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
 ```
 
 Without an observation, Berth says “Berth has no record of the pending path count.”
+If `kept` lists paths, Berth adds the earlier comparison message after the path count, even for zero pending paths.
 Recovery transfers the active reservation. Retirement ends it.
 
-If the holder is present or has a clean recorded HEAD, the checkpoint refusal for `resolve --integrated-as` still gives the release command.
+If the holder is present, the checkpoint refusal for `resolve --integrated-as` still gives the release command.
+The same applies to a clean recorded HEAD without `kept` paths.
 
 ```text
 Reservation <id> needs a protected checkpoint. Run `cargo-berth release <id>`.

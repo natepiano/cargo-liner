@@ -3373,6 +3373,84 @@ mod tests {
         Ok(())
     }
 
+    fn integration_events_with_kept_work(
+        work_head: &str,
+        untracked_paths: &[&str],
+    ) -> Result<[JournalEvent; 3], Error> {
+        let scopes = json!([{"kind": "file", "path": "src/lib.rs"}]);
+        Ok([
+            claim_event("presented")?,
+            journal_event(
+                2,
+                &json!({
+                    "op": "merge_extent_observed", "reservation_id": RESERVATION_ID,
+                    "extent": {
+                        "status": "unavailable", "failure": "missing upstream",
+                        "retained_evidence": {
+                            "status": "protected", "scopes": scopes, "kept": scopes,
+                            "key": {
+                                "trunk": TRUNK_OID, "head": PROTECTED_TIP,
+                                "working_tree": {"tracked_paths": [], "untracked_paths": untracked_paths},
+                            },
+                        },
+                    },
+                    "run_status": "editing",
+                }),
+            )?,
+            journal_event(
+                3,
+                &json!({
+                    "op": "integrate_absent_holder", "reservation_id": RESERVATION_ID,
+                    "evidence": {
+                        "work_head": work_head, "target": TRUNK_OID,
+                        "reason": "holder_absent_and_head_integrated",
+                    },
+                }),
+            )?,
+        ])
+    }
+
+    #[test]
+    fn an_older_integration_record_replays_with_kept_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &[])?;
+        RetainedReservationSet::replay(&events)?;
+        Ok(())
+    }
+
+    #[test]
+    fn kept_work_prevents_live_verification_of_a_clean_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &[])?;
+        let replayed = RetainedReservationSet::replay(&events[..2])?;
+        let reservation = replayed.reservation(RESERVATION_ID.parse()?)?;
+        assert!(matches!(
+            reservation.recorded_work_head(),
+            super::RecordedWorkHead::Unverified
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_a_different_head_with_kept_work() -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(SECOND_TRUNK_OID, &[])?;
+        assert!(matches!(
+            RetainedReservationSet::replay(&events),
+            Err(ReservationReplayError::IntegratedReleaseWithoutEvidence(id)) if id == RESERVATION_ID.parse()?
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn replay_rejects_a_pending_path_with_kept_work() -> Result<(), Box<dyn std::error::Error>> {
+        let events = integration_events_with_kept_work(PROTECTED_TIP, &["src/lib.rs"])?;
+        assert!(matches!(
+            RetainedReservationSet::replay(&events),
+            Err(ReservationReplayError::IntegratedReleaseWithoutEvidence(id)) if id == RESERVATION_ID.parse()?
+        ));
+        Ok(())
+    }
+
     fn assert_release_activity(kind: &str) -> Result<(), Box<dyn std::error::Error>> {
         let claim = claim_event("presented")?;
         let release = journal_event(

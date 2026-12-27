@@ -1,4 +1,9 @@
-//! Domain strings for the diagnostics module's perf log.
+//! Constants for performance logging, child output capture, and CPU and GPU sampling.
+
+// `CHILD_OUTPUT_CHUNK_BYTES` configures child output capture.
+/// `read_ready_pipe` reads up to this many bytes from a child output pipe at once.
+#[cfg(target_os = "linux")]
+pub(super) const CHILD_OUTPUT_CHUNK_BYTES: usize = 8192;
 
 // `DEFAULT_PERF_LOG_FILTER`, `PERF_LOG_ENV`, and `PERF_LOG_TARGET` configure performance logging.
 pub(super) const DEFAULT_PERF_LOG_FILTER: &str = "info";

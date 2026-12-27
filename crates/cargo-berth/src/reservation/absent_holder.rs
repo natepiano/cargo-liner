@@ -17,6 +17,7 @@ use crate::git::Reachability;
 use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::scope::PathCase;
 use crate::worktree::HolderIdentityPresence;
@@ -169,7 +170,8 @@ impl HolderIntegration {
         match self.reason {
             HolderIntegrationReason::HolderHeadIntegrated => Ok(()),
             HolderIntegrationReason::HolderAbsentAndHeadIntegrated => {
-                match reservation.recorded_work_head() {
+                // Older programs ignored `kept` when they recorded integration of a clean HEAD.
+                match reservation.last_observed_clean_head() {
                     RecordedWorkHead::Clean(head) if *head == self.work_head => Ok(()),
                     RecordedWorkHead::Clean(_) | RecordedWorkHead::Unverified => Err(
                         ReservationReplayError::IntegratedReleaseWithoutEvidence(reservation.id()),
@@ -221,7 +223,8 @@ fn scoped_clean_live_head(
 pub(crate) enum RecordedWorkHead<'reservation> {
     /// A successful merge extent observation recorded this clean head.
     Clean(&'reservation GitObjectId),
-    /// No clean head is recorded, or the last observation includes uncommitted work.
+    /// Berth has no observation, or the last observation includes uncommitted work or leaves
+    /// earlier scopes unexplained.
     Unverified,
 }
 
@@ -311,9 +314,16 @@ impl Reservation {
             observation.push(' ');
             observation.push_str(&MergeExtent::kept_work_detail(&paths));
         }
+        let steps = Self::absent_holder_recovery_steps(id);
         format!(
-            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {root}. {observation} \
-             Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. \
+            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {root}. {observation} {steps}"
+        )
+    }
+
+    /// Give the recovery and retirement commands for an absent holder.
+    pub(crate) fn absent_holder_recovery_steps(id: ReservationId) -> String {
+        format!(
+            "Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree that contains this work. \
              If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
         )
     }
@@ -329,6 +339,13 @@ impl Reservation {
         if self.merge_extent().has_kept_scopes() {
             return RecordedWorkHead::Unverified;
         }
+        self.last_observed_clean_head()
+    }
+
+    /// Read the clean HEAD of the last observation and ignore `kept`.
+    /// Only `HolderIntegration::validate_replayed_head` uses this result directly.
+    /// Live decisions use [`Self::recorded_work_head`].
+    const fn last_observed_clean_head(&self) -> RecordedWorkHead<'_> {
         let Some(key) = self.merge_extent().last_observed_key() else {
             return RecordedWorkHead::Unverified;
         };

@@ -220,7 +220,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without a recorded trunk commit or local target tip, cargo-berth can miss later changes.
   A comparison with only the local tip misses holder commits already on that tip.
   Even a stacked checkout can lose access to an inherited file.
+  Older programs ignore `kept` and can permit an edit of a kept file.
+  When the target returns, they can mark a removed holder's reservation as integrated.
+  The current program replays that record.
+  Older programs can also record the extent again without `kept`.
+  The current program then loses the check that protects this earlier work.
   The next pass that can read both target and holder removes excess protection.
+  To keep surviving work, run `resolve <id> --recovered` from a replacement worktree that contains this work.
   To end protection earlier, use `release <id> --keep-work --why <reason>` or `release <id> --abandon --why <reason>`.
   For a confirmed orphan, use `resolve <id> --retire-orphan --why <reason>`.
   Alternatively, `retarget <id> --target <branch>` selects a readable target for the next pass.
