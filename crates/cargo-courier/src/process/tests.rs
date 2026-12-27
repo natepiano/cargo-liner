@@ -1,12 +1,18 @@
 use std::env;
 use std::fs;
 #[cfg(target_os = "linux")]
+use std::io::Read;
+#[cfg(target_os = "linux")]
+use std::iter;
+#[cfg(target_os = "linux")]
 use std::ops::ControlFlow;
 use std::os::unix;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::process;
+#[cfg(target_os = "linux")]
+use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
 
@@ -35,6 +41,9 @@ use super::require_own;
 #[cfg(target_os = "linux")]
 use super::visit_environment;
 use crate::bounded::fixture;
+
+#[cfg(target_os = "linux")]
+const WORDS: [&str; 5] = ["-c", "echo; read -r line", "first", "", "last"];
 
 fn own_pid() -> Pid { Pid::from(process::id()) }
 
@@ -147,6 +156,26 @@ fn the_start_is_the_text_of_ps() {
 }
 
 #[cfg(target_os = "linux")]
+fn ready_shell(command: &mut Command) -> Child {
+    let mut child = command
+        .args(WORDS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The shell can write only after the kernel sets the arguments and the environment.
+    let mut ready = [0];
+    child
+        .stdout
+        .as_mut()
+        .unwrap()
+        .read_exact(&mut ready)
+        .unwrap();
+    assert_eq!(ready, *b"\n");
+    child
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn a_program_is_found_by_its_name_with_its_arguments_and_variables() {
     let folder = TempDir::new().unwrap();
@@ -154,16 +183,13 @@ fn a_program_is_found_by_its_name_with_its_arguments_and_variables() {
     let name = format!("scan{}", process::id());
     let program = folder.path().join(&name);
     symlink("/bin/sh", &program).unwrap();
-    let words = ["-c", "read -r line", "first", "", "last"];
-    let mut child = Command::new(&program)
-        .args(words)
-        .env_clear()
-        // This variable is larger than one part of the read, and it comes first.
-        .env("LARGE", "x".repeat(2 * ENVIRONMENT_CHUNK_BYTES))
-        .env("WANTED", "value")
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = ready_shell(
+        Command::new(&program)
+            .env_clear()
+            // This variable is larger than one part of the read, and it comes first.
+            .env("LARGE", "x".repeat(2 * ENVIRONMENT_CHUNK_BYTES))
+            .env("WANTED", "value"),
+    );
     let pid = Pid::from(child.id());
     let budget = &mut fixture::budget(1_048_576);
 
@@ -171,7 +197,7 @@ fn a_program_is_found_by_its_name_with_its_arguments_and_variables() {
     assert_eq!(named(&name[1..], budget).unwrap(), []);
     let found = arguments(pid, budget).unwrap();
     // The text ends with a zero byte, so its last part is empty.
-    let expected = words.into_iter().chain([""]).map(str::as_bytes);
+    let expected = WORDS.into_iter().chain([""]).map(str::as_bytes);
     assert!(found[1..].iter().eq(expected), "{found:?}");
     let mut wanted = Vec::new();
     visit_environment(pid, budget, |variable| {
@@ -185,7 +211,40 @@ fn a_program_is_found_by_its_name_with_its_arguments_and_variables() {
     assert_eq!(wanted, b"WANTED=value");
 
     drop(child.stdin.take());
+    waitid(
+        WaitId::Pid(rustix::process::Pid::from_child(&child)),
+        WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+    )
+    .unwrap();
+    assert!(matches!(arguments(pid, budget), Err(ProcessError::Gone(gone)) if gone == pid));
+    assert!(matches!(
+        visit_environment(pid, budget, |_| ControlFlow::Continue(())),
+        Err(ProcessError::Gone(gone)) if gone == pid
+    ));
+
     child.wait().unwrap();
     assert_eq!(named(&name, budget).unwrap(), []);
     assert!(matches!(arguments(pid, budget), Err(ProcessError::Gone(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_live_process_with_an_empty_environment_still_has_arguments() {
+    let mut child = ready_shell(Command::new("/bin/sh").env_clear());
+    let pid = Pid::from(child.id());
+    let budget = &mut fixture::budget(1_048_576);
+    let mut visits = 0;
+    let result = visit_environment(pid, budget, |_| {
+        visits += 1;
+        ControlFlow::Continue(())
+    });
+    assert!(matches!(result, Err(ProcessError::Empty(empty)) if empty == pid));
+    assert_eq!(visits, 0);
+    let found = arguments(pid, budget).unwrap();
+    let expected = iter::once("/bin/sh")
+        .chain(WORDS)
+        .chain([""])
+        .map(str::as_bytes);
+    assert!(found.iter().eq(expected), "{found:?}");
+    child.wait().unwrap();
 }

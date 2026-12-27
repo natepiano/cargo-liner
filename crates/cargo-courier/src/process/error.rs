@@ -8,6 +8,11 @@ use crate::bounded::ReadError;
 /// Why no fact about a process is known.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ProcessError {
+    /// A live process can give empty text briefly while its program starts.
+    /// This says nothing about the program.
+    #[cfg(target_os = "linux")]
+    #[error("the command line or the environment of process {0} is empty")]
+    Empty(Pid),
     #[error("process {0} does not run")]
     Gone(Pid),
     #[error("process {0} belongs to another user")]
