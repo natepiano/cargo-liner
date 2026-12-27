@@ -1452,21 +1452,30 @@ pub(super) fn incursion_record_format() -> String {
     format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s")
 }
 
-/// Read every selected path's commits for later per-anchor membership filtering.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathLogHistory {
+    Simplified,
+    /// `GIT_FULL_HISTORY_ARG` keeps commits that a merge rejected.
+    AllParents,
+}
+
+/// Read commits for the selected paths before the membership check for each anchor.
 ///
-/// Each record carries the commit, its committer time in whole seconds, and its subject,
-/// then the selected paths it touched. `boundary` limits the walk, see
-/// [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`].
+/// Each record gives the commit, its committer time in whole seconds, its subject and the selected
+/// paths it changed. [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`] supplies
+/// `boundary` to limit the walk.
 ///
-/// Git also leaves out a side of a merge that has no effect on the selected paths. A log with more
-/// paths can thus name more commits for one path, and it cannot replace a log with fewer paths.
+/// With `PathLogHistory::Simplified`, Git can omit a merge side that has no effect on the selected
+/// paths in the merge result, also when that side changed them. A log with more paths can name more
+/// commits for one path and cannot replace a log with fewer paths.
 pub(crate) fn incursion_path_log(
     repository_root: &Path,
     target: &GitObjectId,
     boundary: &[GitObjectId],
     reservation_scope_paths: &[ReservationScopePath],
+    path_log_history: PathLogHistory,
 ) -> Result<GitReply, GitError> {
-    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 9);
+    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 10);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
@@ -1475,8 +1484,11 @@ pub(crate) fn incursion_path_log(
         GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
         GIT_DENSE_COMBINED_ARG.to_owned(),
         incursion_record_format(),
-        target.to_string(),
     ]);
+    if matches!(path_log_history, PathLogHistory::AllParents) {
+        arguments.push(GIT_FULL_HISTORY_ARG.to_owned());
+    }
+    arguments.push(target.to_string());
     arguments.extend(
         boundary
             .iter()

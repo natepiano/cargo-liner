@@ -1161,7 +1161,38 @@ A replay of the journal then gives the correct state.
 
 Successor edges use the same proof on a different axis. `SuccessorIncorporationEvidence` — `ProtectedTipAncestor`, `IntegratedTrunkAncestor`, `ScopedPatchEquivalent`, `NotIncorporated`, `PredecessorUnknown`, `SuccessorUnknown`, `SuccessorWorktreeMissing`, `SuccessorWorktreeUnverified`, `ComparisonFailed` — is reported per predecessor as `PredecessorSuccessorIncorporation`. The subject is the predecessor's checkpoint tip, or the witness commit for a `RewrittenIntegration` release; only a checkpoint tip enters scoped comparison, so a successor holding equivalent content without the witness commit keeps holding. `Edge::readiness` reads only the snapshot; the git work assembles every predecessor's subject into one `descendant_commits` call. Successor verdicts have their own cache, keyed by the predecessor's proof-subject revision and the successor head, with its own retention limit (512, against 2 for trunk targets) because twenty heads are twenty targets. A deferred head keeps reporting `AwaitingSuccessorIncorporation`: a deferral never reads as incorporation.
 
-Git cost is bounded by batching, and the standard is exact argv equality at one subject and at twenty rather than a sublinear trend. Predecessor ancestry and worktree ahead/behind read parent links in process through `history::read_tips`, one walk regardless of count; a repository that needs Git for history (shallow, grafts, replace refs) uses one `rev-list --parents` instead. Retention-ref availability and retention-ref repair are each one invocation regardless of count. Incursion attribution runs the path log over every committed path a present foreign holder covers concurrently with the parent graph giving every anchor's range membership, read in process with the same `rev-list --parents` fallback. The path log reads only the commits that one of the anchors, or the first parent of `HEAD`, does not contain. Its arguments name with `^` each parent that such a commit has outside this range (`PhaseStartTargetFirstParentHistories::path_log_boundary`). Git ignores an excluded parent when it simplifies a merge, but not a parent that `^` names, so the limited log selects the same commits of the range as the complete walk. Without the retained parent graph, with a start that the graph does not name, or with more than 500 such parents (`MAXIMUM_BOUNDARY_COMMITS`), the log reads the complete history. The edge commit of a shallow history shows as a root with no parents, so the limit stays. `CommittedWriteSelection::observe` uses the same limit for its path log. The two logs have different path lists, and Git leaves out merge sides by the complete list, so one log cannot replace the other. One more walk of the same kind reads the checkpoint ranges of all released reservations of the acting worktree whose protected tip is in such a range; no walk runs when there is none. It then looks up the locally available upstream and reads origin membership once per distinct reservation target, using the acting session's reservation or each reporting reservation for run or unidentified identities, and only when some anchor is `UsableAncestor`. They run before the ledger lock, in `provenance::read_committed_foreign_paths`, over the paths `PreLockForeignPathClassification` found, and not at all when it found none; classification under the lock and the report naming after it both read that one batch, so the lock holds no git. `IncursionAttributionAnchorState` (`UsableAncestor` / `NotAncestorOfHead` / `ObjectUnknown`) records each anchor's relation to the target, so an unreadable anchor reports nothing rather than defaulting into a false `Unchanged`.
+The cost standard requires identical Git arguments for one subject and twenty subjects.
+Predecessor ancestry and worktree comparisons use `history::read_tips`.
+Each comparison uses one parent walk for all its subjects.
+Shallow history, grafts or replace refs can require one `rev-list --parents` instead.
+The availability check and the repair of retention refs each use one Git call.
+
+Before the ledger lock, `provenance::read_committed_foreign_paths` reads the candidates from `PreLockForeignPathClassification`.
+It skips attribution when no candidate needs it.
+It reads the path logs in parallel with one parent walk for all anchor ranges.
+This walk has the same `rev-list --parents` fallback.
+Each log includes commits that at least one of its anchors or the first parent of `HEAD` lacks.
+`PhaseStartTargetFirstParentHistories::path_log_boundary` names each parent outside this range with `^`.
+Git considers these parents when it simplifies merges.
+The limited log therefore selects the same commits in the range as the complete walk.
+The log reads the complete history in three cases.
+
+- Drift lacks the parent graph.
+- The graph lacks a start.
+- The boundary exceeds 500 parents (`MAXIMUM_BOUNDARY_COMMITS`).
+
+A shallow boundary acts as a root and keeps the limit.
+`CommittedWriteSelection::observe` uses the same limit.
+It needs its own log because Git simplifies merges according to the entire path list.
+
+One additional walk reads checkpoint ranges for released reservations in the acting worktree whose ranges contain their protected tips.
+Drift skips this walk when no reservation qualifies.
+With a `UsableAncestor`, drift checks the local upstream and reads origin membership once per distinct target.
+It uses the acting session's reservation or each reporting reservation for a run or an unknown identity.
+Classification under the lock and the subsequent report share the batch.
+Neither needs another Git call.
+`IncursionAttributionAnchorState` distinguishes `UsableAncestor`, `NotAncestorOfHead` and `ObjectUnknown`.
+An unreadable anchor yields no report.
 
 ### Answering an overlap
 
@@ -1286,24 +1317,90 @@ reservations.
 
 Full drift reads foreign protection before it applies containment. For committed files, it also
 checks active claims that the merge extent does not yet include. It reads the history of those files
-before it takes the lock. Under the lock, drift checks current protection with containment. A holder
-from the first read can block the file after reconciliation updates its extent. The first read keeps
+before it takes the lock. Reconciliation can record a new merge extent for a holder from the first read.
+Drift can also read history for committed files in that extent.
+The path history starts at the lane's phase start. Write selection can exclude commits from earlier side branches.
+The new extent gives the holder no additional standing at the first read.
+A known holder held the file at the first read, including by declaration.
+Drift reads a simplified log for those files alone.
+It reads a separate `--full-history` log for files with holders that reconciliation first records.
+One reservation can be known for one file and new for another.
+A file with both kinds of holder enters both logs.
+Drift uses the log that fits the holder for classification, claims at the write and the incursion report.
+Under the lock, one reservation represents each foreign worktree for all its files.
+If a new reservation represents a known worktree, drift uses the `--full-history` log for that reservation, also for a file with a known holder.
+
+In the target checkout, drift checks a cover (`ClaimSource::Cover`) through `covered_path_contribution` first.
+For a new holder outside this cover check, one tip must prove both the commits and the file version.
+Drift checks the live claim branch tip and the protected tip separately.
+The first-parent line of that tip must contain every remaining file commit outside the integration target that the lane received.
+The merge at `HEAD` keeps its separate check for a file that matches the first parent and the live holder.
+The unique merge base of `HEAD` and that same tip must also be on the tip's first-parent line.
+Drift then compares the file at `HEAD` with the file at that base.
+The object ID and mode must match. Two absent entries match.
+An unknown tip, a missing or ambiguous base, or a failed read gives no proof for that tip.
+Only holders from the first read can use earlier chains from the reflog.
+Drift uses the same rule to classify the write and list the commits of an incursion.
+For an ordinary new holder, finished work from a sibling or another unit does not prove receipt.
+If no holder held the file at the first read, claim times cannot prevent a collision either.
+Earlier lane work or work that the holder committed before its claim can cause a collision.
+A fast-forward, rebase, cherry-pick or squash of unrecorded work can also cause a collision.
+The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
+If the earlier history read in `select_unit_writes` fails, drift ends with an error.
+If the log for new holders fails or times out, drift keeps their blockers and continues.
+The failure does not remove a stop for a known holder.
+One incident can hold evidence from both logs.
+If the log for new holders fails, that incident can show unavailable history for a known holder too.
+A failure of the simplified log ends drift with an error.
+If shared attribution fails, drift ends with an error only when a committed candidate has a known holder.
+Otherwise, drift keeps the blockers and continues.
+Reconciliation keeps the new extent after this error.
+The next check then finds that holder at its first read, and the collision of the first check can be absent.
+
+Under the lock, drift checks current protection with containment. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
 represent the same worktree under the lock without causing a collision. Drift checks the evidence
-for each blocker. If no holder held the file at the first read, drift has no history for it.
-A new blocker then causes a collision. If a holder held the file, drift checks the history of
-committed changes. A new blocker causes no collision if all changes predate its claim or the
-integration target already contains them. If a write enters a holder's scope, drift reports an
+for each blocker. A new reservation, a new declaration or an extent change after reconciliation
+can leave drift without history for the file. A new blocker then causes a collision.
+With history, a new blocker causes no collision if the integration target already contains all changes.
+If a write enters a holder's scope, drift reports an
 incursion for a holder from the first read. For a new blocker, drift reports a collision even if
 another worktree already held the file.
 
-Known limit: a second reservation of a worktree can block a file for the first time under the lock.
-Drift has no history for that reservation from the first read. Then drift can report an incursion for
-work that the unit received from this worktree. This false stop is rare. No correct stop is lost.
+A second reservation of the same worktree can first block the file under the lock.
+If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
+
+Full drift has seven known limits after a merge.
+
+- Drift can lack proof from a new holder's first-parent line.
+  The holder can rewrite its branch, merge the target or lane, or merge its own topic branch with the change.
+  The holder can leave the claim branch or detach `HEAD` without a protected tip that proves receipt.
+  A shallow repository, multiple merge bases or an octopus merge at `HEAD` can also cause a false stop.
+- Git can combine the holder's change with a change from the target or another unit.
+  The combined file differs from the holder's version, so drift can stop even when the lane wrote nothing.
+  A merge of two new holders of one file can give the same result.
+- In the target checkout, a new cover can account for all listed commits without a file comparison.
+  Drift can miss work before the phase start or a rejection of the cover's change followed by another commit.
+  A fast-forward can also pass this check.
+- If the file matches the holder's version, drift can miss earlier lane work that the lane replaced, reverted or shared with the holder.
+- A merge can reject the holder's change and keep an earlier version from the holder.
+  If another commit follows before the first drift, lane write selection can exclude the file before the comparison.
+  A lane or target checkout can also miss the rejection if the first read already found the holder for that file.
+- When reconciliation first records received work, drift can report no new problem.
+  The next full drift can name the same file as committed and unreserved.
+  Only the next check can use the recorded extent to check containment.
+- A new reservation can represent a worktree that has a known holder of the file.
+  If that worktree merged a side commit on the file and kept its own version, the `--full-history` log lists that commit.
+  Drift can then report a false incursion. The journal keeps the incursion until an answer.
+
+A new file in the call can also correct the result for a known file.
+The new file can make drift read the first-parent chain of the reservation that represents the worktree.
+That chain can prove that the lane only received the known file.
+Without the new file, drift can report a false incursion for the known file.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
-edits. For committed changes alone, it checks holders at the time of the commit.
+edits.
 `DriftPathAttributionOutcome` names six results, including `first_touch_claimed` and
 `post_write_incursion`. `PostWriteFreePathProtection` describes a write to an unclaimed path.
 `DriftEffect` records the result.
@@ -1418,11 +1515,14 @@ cover prevents that proof. Without proof, a commit outside the integration targe
 `phase_authored` states only “on this phase's own line, not on the first-parent line of a named
 holder”.
 
-**Drift checks the claim time of each holder for committed changes.** For each blocker,
-drift finds the latest entering commit on the path that the unit did not receive from that blocker.
-A commit from one holder can still enter another holder's scope. Drift excludes finished work
-and commits that the integration target already contains. It drops a blocker only if its claim
-follows the latest applicable commit. Without a commit time, drift keeps the blocker.
+**Drift checks claim times only for files with a holder at the first read.**
+For committed changes alone, drift uses the file history to check every blocker, including one that claimed the file between reads.
+Drift excludes finished work and commits that the integration target already contains from the claim time check.
+For a holder from the first read, drift also excludes each commit that the lane received from that holder.
+A cover in the target checkout can prove integration before this check.
+For an ordinary new holder with incomplete proof, drift checks claim time without excluding any commits by receipt.
+A commit from one holder can still enter another holder's scope.
+Drift drops a blocker only if its claim follows the latest applicable commit. Without a commit time, drift keeps the blocker.
 `RecordedAt::follows` compares whole seconds, so a claim in the same second as the commit counts.
 Drift uses the original claim time even when the holder added the path later. For staged,
 unstaged or untracked changes, drift checks the current blockers without a time filter.
