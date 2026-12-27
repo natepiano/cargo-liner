@@ -66,10 +66,10 @@ if [ -z "$timer" ]; then
         --quiet)
             file="$XDG_STATE_HOME/cargo-courier/codex-servers.json"
             while IFS= read -r line || [ -n "$line" ]; do echo "$line"; done < "$file" > at-launch
-            if [ -f launch ] && [ -z "$SECOND_SENDER" ]; then
+            if [ -p launch ] && [ -z "$SECOND_SENDER" ]; then
+                exec 3< release || exit 1
                 echo started > launch
-                [ -p release ] || exit 0
-                read -r answer < release || exit 1
+                read -r answer <&3 || exit 1
             fi
             [ ! -f fail ] || exit 1
             for word; do socket=${word#unix://}; done
