@@ -701,6 +701,12 @@ impl<'a> FindingSource<'a> {
         matches!(self.history, HistoryReader::InProcess { .. }) && history_is_stable(self.repo)
     }
 
+    pub(crate) fn observed_inputs(&mut self, unit: &str) -> crate::outside_reads::ObservedInputs {
+        stage_times::during!(Stage::Cache, || {
+            crate::outside_reads::ObservedInputs::open(unit, &mut self.fact_cache)
+        })
+    }
+
     /// Read the stored proposal path text from the document's history.
     pub(crate) fn cached_document_history(&mut self, document: &str, refs: &str) -> CachedFact {
         stage_times::during!(Stage::Cache, || {

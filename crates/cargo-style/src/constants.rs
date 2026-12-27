@@ -200,3 +200,27 @@ pub(crate) const SELECT_CODE_IDENTITY: &str = "SELECT identity FROM blob_code_id
      WHERE blob_id = ?1 AND program_version = ?2";
 pub(crate) const INSERT_CODE_IDENTITY: &str = "INSERT OR REPLACE INTO blob_code_identities \
      (blob_id, program_version, identity) VALUES (?1, ?2, ?3)";
+
+pub(crate) const CREATE_OBSERVATIONS: &str = "CREATE TABLE IF NOT EXISTS observed_input (
+    scope TEXT NOT NULL,
+    program_version TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    path BLOB NOT NULL,
+    stamp BLOB NOT NULL,
+    digest BLOB NOT NULL,
+    value BLOB NOT NULL,
+    PRIMARY KEY (scope, kind, path)
+) WITHOUT ROWID";
+pub(crate) const SELECT_OBSERVATIONS: &str = "SELECT kind, path,
+     CASE WHEN program_version = ?2 THEN stamp ELSE X'' END, digest, value
+     FROM observed_input WHERE scope = ?1";
+pub(crate) const SAVE_OBSERVATION: &str =
+    "INSERT INTO observed_input (scope, kind, path, stamp, digest, value, program_version)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+     ON CONFLICT (scope, kind, path) DO UPDATE SET
+     program_version = excluded.program_version, stamp = excluded.stamp,
+     digest = excluded.digest, value = excluded.value
+     WHERE (program_version, stamp, digest, value) IS NOT
+     (excluded.program_version, excluded.stamp, excluded.digest, excluded.value)";
+pub(crate) const DELETE_OBSERVATION: &str =
+    "DELETE FROM observed_input WHERE scope = ?1 AND kind = ?2 AND path = ?3 AND digest = ?4";

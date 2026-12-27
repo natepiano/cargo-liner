@@ -2693,3 +2693,128 @@ fn read_entries(directory: &Path, entries: &mut BTreeMap<PathBuf, Entry>) -> Tes
     }
     Ok(())
 }
+
+#[test]
+fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
+    let fixture = cargo_berth_test_support::fixture_tempdir("style-decision-observations-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "decision-stores")?
+        .into_iter()
+        .find(|case| case.name == "decision-in-former-store")
+        .ok_or("missing former store")?;
+    let directory = root.join(case.name);
+    let answers = NextFixture {
+        root,
+        directory: &directory,
+        unit: &case.unit,
+        store: &root.join("store"),
+    };
+    let folder = directory.join("former-proposals");
+    let decision = folder.join("decision.md");
+    let text = fs::read_to_string(&decision)?;
+    let registry = directory.join("showrunners/review-folders");
+    let owner = fs::read_dir(&registry)?
+        .next()
+        .ok_or("missing owner")??
+        .path();
+    let registration = owner.join("proposal.json");
+    let original = fs::read(&registration)?;
+    let check = || -> TestResult<()> {
+        let fresh = answers.next_without_store()?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let warm = answers.next(answers.unit)?;
+        assert_eq!(warm, fresh);
+        Ok(())
+    };
+    check()?;
+    answers.check_observation_store()?;
+
+    fs::write(&decision, text.replace("status: open", "status: shut"))?;
+    check()?;
+    let replacement = folder.join("replacement");
+    fs::write(&replacement, &text)?;
+    fs::rename(&replacement, &decision)?;
+    check()?;
+    let added = folder.join("added.md");
+    fs::write(&added, "ordinary text")?;
+    check()?;
+    fs::write(&added, &text)?;
+    check()?;
+    let nested = folder.join("archive/2026/12");
+    fs::create_dir_all(&nested)?;
+    let moved = nested.join("moved.md");
+    fs::rename(&added, &moved)?;
+    check()?;
+    fs::remove_file(&moved)?;
+    check()?;
+    let target = directory.join("target");
+    fs::write(&target, "before")?;
+    symlink(&target, &added)?;
+    check()?;
+    fs::write(&target, "after!")?;
+    check()?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+    check()?;
+    fs::remove_file(&target)?;
+    check()?;
+    fs::write(&registration, "[]")?;
+    check()?;
+    fs::write(&registration, original)?;
+    check()?;
+    let extra = directory.join("extra");
+    fs::create_dir(&extra)?;
+    fs::write(extra.join("extra.md"), text)?;
+    fs::write(
+        root.join("production.md"),
+        format!("- **Proposals:** `{}`", extra.display()),
+    )?;
+    check()?;
+    let database = answers.database()?;
+    for sql in [
+        "UPDATE observed_input SET value = X'ff'",
+        "UPDATE observed_input SET digest = zeroblob(32)",
+        "UPDATE observed_input SET program_version = 'old'",
+    ] {
+        assert!(database.execute(sql, [])? > 0);
+        check()?;
+    }
+    Ok(())
+}
+
+impl NextFixture<'_> {
+    fn check_observation_store(&self) -> TestResult<()> {
+        let database = self.database()?;
+        let count = |table: &str| {
+            database.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        assert!(count("observed_input")? > 0);
+        let cells = count("cell_summaries")?;
+        database.execute_batch(
+            "CREATE TABLE observation_writes (kind TEXT);
+             CREATE TRIGGER added AFTER INSERT ON observed_input BEGIN INSERT INTO observation_writes VALUES ('insert'); END;
+             CREATE TRIGGER changed AFTER UPDATE ON observed_input BEGIN INSERT INTO observation_writes VALUES ('update'); END;
+             CREATE TRIGGER removed AFTER DELETE ON observed_input BEGIN INSERT INTO observation_writes VALUES ('delete'); END;"
+        )?;
+        // More files can pass the stamp margin between requests. Only new rows may appear.
+        assert_eq!(self.next(self.unit)?, self.next_without_store()?);
+        assert_eq!(count("observation_writes WHERE kind != 'insert'")?, 0);
+        database.execute_batch("DELETE FROM observed_input; DELETE FROM observation_writes;")?;
+        let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
+        let first = start(command.env(STATE_DIRECTORY, self.store))?;
+        let second = start(&mut command)?;
+        let fresh = self.next_without_store()?;
+        assert_eq!(first.output_with_input(&[])?, fresh);
+        assert_eq!(second.output_with_input(&[])?, fresh);
+        assert_eq!(count("observation_writes")?, count("observed_input")?);
+        assert!(count("observed_input")? > 0);
+        assert_eq!(count("cell_summaries")?, cells);
+        assert_eq!(self.next(self.unit)?, fresh);
+        Ok(())
+    }
+}

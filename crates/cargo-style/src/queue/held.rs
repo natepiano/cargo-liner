@@ -25,15 +25,11 @@ enum ProposalStatus {
 
 impl ProposalStatus {
     fn read(source: &ProposalSource, path: &Path) -> Self {
-        let proposal = match source.read(path) {
-            Ok(proposal) => proposal,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Self::Absent,
-            Err(_) => return Self::Unreadable,
-        };
-        if proposal.header().values("status") == ["open"] {
-            Self::Open
-        } else {
-            Self::Closed
+        match source.proposal_open(path) {
+            Ok(true) => Self::Open,
+            Ok(false) => Self::Closed,
+            Err(error) if error.kind() == ErrorKind::NotFound => Self::Absent,
+            Err(_) => Self::Unreadable,
         }
     }
 }

@@ -1,10 +1,14 @@
 //! Read inputs outside Git and the ledger. A follow memo cannot reuse these reads.
 
+use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::fs::FileType;
 use std::io;
 use std::io::ErrorKind;
+use std::io::Read as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -13,7 +17,18 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
+use serde::Deserialize;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use sha2::Digest;
+use sha2::Sha256;
+
+use crate::fact_store::FactCache;
+use crate::sites::update_part;
 use crate::tip_reads;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +50,7 @@ pub(crate) enum ProgramKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum PathKind {
     File,
     Folder,
@@ -84,17 +99,33 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
 
 pub(crate) fn read_dir(path: &Path) -> io::Result<Vec<FolderEntry>> {
     tip_reads::outside();
-    fs::read_dir(path)?
-        .map(|entry| {
-            let entry = entry?;
-            let kind = entry.file_type().map_or(PathKind::Other, file_kind);
-            Ok(FolderEntry {
-                name: entry.file_name(),
-                path: entry.path(),
-                kind,
-            })
-        })
-        .collect()
+    Ok(list_folder(fs::read_dir(path)?)?.value)
+}
+
+struct InputRead<T> {
+    value:   T,
+    certain: bool,
+}
+
+fn list_folder(entries: fs::ReadDir) -> io::Result<InputRead<Vec<FolderEntry>>> {
+    let mut certain = true;
+    let mut value = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let kind = match entry.file_type() {
+            Ok(kind) => file_kind(kind),
+            Err(_) => {
+                certain = false;
+                PathKind::Other
+            },
+        };
+        value.push(FolderEntry {
+            name: entry.file_name(),
+            path: entry.path(),
+            kind,
+        });
+    }
+    Ok(InputRead { value, certain })
 }
 
 pub(crate) fn is_file(path: &Path) -> bool { path_kind(path, Links::Follow) == PathKind::File }
@@ -162,4 +193,803 @@ pub(crate) fn run(
     }
     tip_reads::outside();
     execute(command)
+}
+
+/// The file system can give successive writes the same time. Only reuse older reads.
+#[derive(Serialize, PartialEq, Eq)]
+struct FileStamp {
+    mode:     u32,
+    device:   u64,
+    inode:    u64,
+    size:     u64,
+    modified: i128,
+    changed:  i128,
+}
+
+impl From<&fs::Metadata> for FileStamp {
+    fn from(metadata: &fs::Metadata) -> Self {
+        Self {
+            mode:     metadata.mode(),
+            device:   metadata.dev(),
+            inode:    metadata.ino(),
+            size:     metadata.size(),
+            modified: i128::from(metadata.mtime()) * 1_000_000_000
+                + i128::from(metadata.mtime_nsec()),
+            changed:  i128::from(metadata.ctime()) * 1_000_000_000
+                + i128::from(metadata.ctime_nsec()),
+        }
+    }
+}
+
+/// Three seconds cover file systems that round time down by up to two seconds.
+/// A clock that moves backwards can still repeat a stamp.
+const STAMP_MARGIN: Duration = Duration::from_secs(3);
+
+impl FileStamp {
+    fn stable_before(&self, start: SystemTime) -> bool {
+        let Ok(elapsed) = start.duration_since(UNIX_EPOCH) else {
+            return false;
+        };
+        let time = self.changed.max(self.modified);
+        time < 0 || time.unsigned_abs() < elapsed.saturating_sub(STAMP_MARGIN).as_nanos()
+    }
+}
+
+/// Each input uses the same operation on a retry and on the final uncached read.
+trait InputHandle: Sized {
+    fn open(path: &Path) -> io::Result<Self>;
+    fn matches(&self, stamp: &FileStamp) -> io::Result<bool>;
+}
+
+impl InputHandle for fs::File {
+    fn open(path: &Path) -> io::Result<Self> { fs::File::open(path) }
+
+    fn matches(&self, stamp: &FileStamp) -> io::Result<bool> {
+        Ok(FileStamp::from(&self.metadata()?) == *stamp)
+    }
+}
+
+impl InputHandle for fs::ReadDir {
+    fn open(path: &Path) -> io::Result<Self> { fs::read_dir(path) }
+
+    // ReadDir has no portable metadata operation. The scan checks the path before and after.
+    fn matches(&self, _: &FileStamp) -> io::Result<bool> { Ok(true) }
+}
+
+enum Reuse<T> {
+    Found(T),
+    ReadAgain,
+}
+
+#[derive(Eq, Hash, PartialEq)]
+pub(crate) struct InputKey {
+    pub(crate) kind: String,
+    pub(crate) path: Vec<u8>,
+}
+
+pub(crate) struct Observation {
+    pub(crate) stamp:  Vec<u8>,
+    pub(crate) digest: Vec<u8>,
+    pub(crate) value:  Vec<u8>,
+}
+
+impl Observation {
+    fn checksum(scope: &str, key: &InputKey, stamp: &[u8], value: &[u8]) -> Vec<u8> {
+        let mut digest = Sha256::new();
+        for part in [
+            env!("CARGO_STYLE_PROGRAM_VERSION").as_bytes(),
+            scope.as_bytes(),
+            key.kind.as_bytes(),
+            &key.path,
+            stamp,
+            value,
+        ] {
+            update_part(&mut digest, part);
+        }
+        digest.finalize().to_vec()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static READ_START: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
+    static LOADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static HELD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_start() -> SystemTime {
+    #[cfg(test)]
+    {
+        READ_START.get().unwrap_or_else(SystemTime::now)
+    }
+    #[cfg(not(test))]
+    {
+        SystemTime::now()
+    }
+}
+
+/// A scan consumes old rows. Only deleted paths and changed inputs need a write.
+#[derive(Default)]
+pub(crate) struct ObservedInputs {
+    database: Option<PathBuf>,
+    scope:    String,
+    unused:   HashMap<InputKey, Observation>,
+    reused:   HashMap<InputKey, Observation>,
+    changed:  HashMap<InputKey, Observation>,
+}
+
+impl ObservedInputs {
+    pub(crate) fn open(unit: &str, cache: &mut FactCache) -> Self {
+        Self {
+            database: cache.observation_path(),
+            scope: unit.to_owned(),
+            unused: cache.observations(unit),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn save(mut self) {
+        let Some(database) = self.database else {
+            return;
+        };
+        self.unused.retain(|key, _| {
+            fs::metadata(OsStr::from_bytes(&key.path))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        });
+        if !self.changed.is_empty() || !self.unused.is_empty() {
+            FactCache::save_observations(&database, &self.scope, &self.changed, &self.unused);
+        }
+    }
+
+    pub(crate) fn folder(&mut self, folder: &Path) -> io::Result<Vec<FolderEntry>> {
+        let entries = self.observe("folder", folder, read_start(), |_, entries| {
+            // Two parent renames during enumeration can still hide a change.
+            let scan = list_folder(entries)?;
+            Ok(InputRead {
+                certain: scan.certain,
+                value:   scan
+                    .value
+                    .into_iter()
+                    .map(|entry| (entry.name, entry.kind))
+                    .collect::<Vec<_>>(),
+            })
+        })?;
+        Ok(entries
+            .into_iter()
+            .map(|(name, kind)| FolderEntry {
+                path: folder.join(&name),
+                name,
+                kind,
+            })
+            .collect())
+    }
+
+    pub(crate) fn file<T: Serialize + DeserializeOwned>(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        parse: impl Fn(Vec<u8>) -> T,
+    ) -> io::Result<T> {
+        self.observe(kind, path, read_start(), |_, mut file: fs::File| {
+            let mut bytes = Vec::new();
+            let _ = file.read_to_end(&mut bytes)?;
+            Ok(InputRead {
+                value:   parse(bytes),
+                certain: true,
+            })
+        })
+    }
+
+    fn reuse<T: DeserializeOwned>(&mut self, key: &InputKey, stamp: &[u8]) -> Reuse<T> {
+        let Some(row) = self
+            .changed
+            .get(key)
+            .or_else(|| self.reused.get(key))
+            .or_else(|| self.unused.get(key))
+        else {
+            return Reuse::ReadAgain;
+        };
+        if row.stamp != stamp
+            || row.digest != Observation::checksum(&self.scope, key, stamp, &row.value)
+        {
+            return Reuse::ReadAgain;
+        }
+        let Ok(value) = serde_json::from_slice(&row.value) else {
+            return Reuse::ReadAgain;
+        };
+        if let Some((key, row)) = self.unused.remove_entry(key) {
+            let _ = self.reused.insert(key, row);
+        }
+        Reuse::Found(value)
+    }
+
+    fn remember(&mut self, key: InputKey, stamp: Vec<u8>, value: Vec<u8>) {
+        let digest = Observation::checksum(&self.scope, &key, &stamp, &value);
+        let _ = self.unused.remove(&key);
+        let _ = self.changed.insert(
+            key,
+            Observation {
+                stamp,
+                digest,
+                value,
+            },
+        );
+    }
+
+    fn observe<T: Serialize + DeserializeOwned, H: InputHandle>(
+        &mut self,
+        kind: &str,
+        path: &Path,
+        start: SystemTime,
+        load: impl Fn(&Path, H) -> io::Result<InputRead<T>>,
+    ) -> io::Result<T> {
+        #[cfg(test)]
+        let load = |path: &Path, file| {
+            LOADS.with_borrow_mut(|loads| loads.push(kind.to_owned()));
+            load(path, file)
+        };
+        let fallback = || load(path, H::open(path)?).map(|read| read.value);
+        let Ok(absolute) = std::path::absolute(path) else {
+            return fallback();
+        };
+        let key = InputKey {
+            kind: kind.to_owned(),
+            path: absolute.into_os_string().into_encoded_bytes(),
+        };
+        for _ in 0..3 {
+            let resolved = match canonicalize(path) {
+                Ok(resolved) => resolved,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    if matches!(self.reuse::<()>(&key, b"absent"), Reuse::ReadAgain) {
+                        self.remember(key, b"absent".to_vec(), b"null".to_vec());
+                    }
+                    return Err(error);
+                },
+                Err(_) => return fallback(),
+            };
+            let Ok(metadata) = fs::metadata(&resolved) else {
+                continue;
+            };
+            let before = FileStamp::from(&metadata);
+            let handle = match H::open(&resolved)
+                .and_then(|handle| handle.matches(&before).map(|matches| (handle, matches)))
+            {
+                Ok((handle, true)) => handle,
+                Ok((_, false)) => continue,
+                Err(error) => {
+                    if canonicalize(path).is_ok_and(|current| current == resolved)
+                        && fs::metadata(&resolved).is_ok_and(|now| FileStamp::from(&now) == before)
+                    {
+                        return Err(error);
+                    }
+                    continue;
+                },
+            };
+            let Ok(stamp) = serde_json::to_vec(&(resolved.as_os_str().as_bytes(), &before)) else {
+                return fallback();
+            };
+            let result = match self.reuse(&key, &stamp) {
+                Reuse::Found(value) => Ok(InputRead {
+                    value,
+                    certain: false,
+                }),
+                Reuse::ReadAgain => load(&resolved, handle),
+            };
+            if !fs::metadata(&resolved).is_ok_and(|after| before == FileStamp::from(&after)) {
+                continue;
+            }
+            let read = match result {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                other => other?,
+            };
+            if read.certain
+                && before.stable_before(start)
+                && let Ok(value) = serde_json::to_vec(&read.value)
+            {
+                self.remember(key, stamp, value);
+            }
+            return Ok(read.value);
+        }
+        fallback()
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/fixed.rs"]
+mod fixed;
+#[cfg(test)]
+#[path = "../tests/support/search.rs"]
+mod search;
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::error::Error;
+    use std::fs;
+    use std::io;
+    use std::io::ErrorKind;
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+    use std::process::Command;
+    use std::process::ExitCode;
+    use std::time::Duration;
+    use std::time::SystemTime;
+
+    use rusqlite::Connection;
+
+    use super::FileStamp;
+    use super::HELD_CHECKS;
+    use super::InputRead;
+    use super::LOADS;
+    use super::ObservedInputs;
+    use super::READ_START;
+    use super::SAVES;
+    use crate::state_directory::STATE_DIRECTORY;
+    use crate::test_process;
+
+    fn later() -> SystemTime { SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000) }
+
+    fn open_inputs(root: &Path, unit: &str) -> ObservedInputs {
+        let mut cache = crate::fact_store::FactCache::open_existing(&root.join(".git"));
+        ObservedInputs::open(unit, &mut cache)
+    }
+
+    #[test]
+    fn file_stamps_need_more_than_three_seconds() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut stamp = FileStamp {
+            mode:     0,
+            device:   0,
+            inode:    0,
+            size:     0,
+            modified: 6_999_999_999,
+            changed:  6_999_999_999,
+        };
+        assert!(stamp.stable_before(start));
+        stamp.changed = 7_000_000_000;
+        assert!(!stamp.stable_before(start));
+        stamp.changed = 6_999_999_999;
+        stamp.modified = 7_000_000_001;
+        assert!(!stamp.stable_before(start));
+    }
+
+    fn check_stamps(root: &Path) -> Result<(), Box<dyn Error>> {
+        fs::create_dir(root)?;
+        drop(gix::init(root)?);
+        let file = root.join("decision.md");
+        fs::write(&file, "first")?;
+        fs::File::open(&file)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        let tick = file.metadata()?.modified()?;
+        let later = later();
+        let request = |start| {
+            READ_START.set(Some(start));
+            let mut inputs = open_inputs(root, "unit");
+            let value = inputs.file("decision", &file, std::convert::identity)?;
+            inputs.save();
+            Ok::<_, Box<dyn Error>>(value)
+        };
+        let first = request(tick)?;
+        let before = LOADS.take();
+        assert_eq!(request(later)?, first);
+        assert_eq!(LOADS.take(), before);
+        assert_eq!(request(later)?, first);
+        assert!(LOADS.take().is_empty());
+        let ctime =
+            |m: &fs::Metadata| i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec());
+        let previous = file.metadata()?;
+        fs::write(&file, "other")?;
+        fs::File::open(&file)?.set_modified(tick)?;
+        let metadata = file.metadata()?;
+        let edited = FileStamp::from(&metadata);
+        assert_eq!(metadata.modified()?, tick);
+        assert_eq!(edited.changed, ctime(&metadata));
+        if ctime(&previous) == ctime(&metadata) {
+            // A coarse clock cannot distinguish these writes. The real start excludes both.
+            assert!(!edited.stable_before(tick));
+        } else {
+            assert_eq!(request(later)?, fs::read(&file)?);
+        }
+        check_parent_link(root, later)?;
+        check_removal(root)?;
+        check_writers(root)
+    }
+
+    thread_local! {
+        static REDIRECT: std::cell::Cell<Option<ErrorKind>> = const { std::cell::Cell::new(None) };
+    }
+
+    struct Redirect(Vec<u8>);
+
+    impl super::InputHandle for Redirect {
+        fn open(path: &Path) -> io::Result<Self> {
+            if let Some(error) = REDIRECT.take() {
+                let root = path
+                    .ancestors()
+                    .nth(2)
+                    .ok_or_else(|| io::Error::other("missing root"))?;
+                let link = root.join("parent");
+                fs::remove_file(&link)?;
+                symlink(root.join("a"), link)?;
+                return Err(error.into());
+            }
+            fs::read(path).map(Self)
+        }
+
+        fn matches(&self, _: &FileStamp) -> io::Result<bool> { Ok(true) }
+    }
+
+    fn check_parent_link(root: &Path, later: SystemTime) -> Result<(), Box<dyn Error>> {
+        let a = root.join("a");
+        let b = root.join("b");
+        fs::create_dir(&a)?;
+        fs::create_dir(&b)?;
+        fs::write(a.join("proposal"), "original")?;
+        fs::write(b.join("proposal"), "alternate")?;
+        let link = root.join("parent");
+        symlink(&a, &link)?;
+        let path = link.join("proposal");
+        let mut scan = open_inputs(root, "links");
+        let value = scan.observe("decision", &path, later, |resolved, mut file: fs::File| {
+            fs::remove_file(&link)?;
+            symlink(&b, &link)?;
+            let mut value = Vec::new();
+            let _ = file.read_to_end(&mut value)?;
+            assert_eq!(value, fs::read(resolved)?);
+            fs::remove_file(&link)?;
+            symlink(&a, &link)?;
+            Ok(InputRead {
+                value,
+                certain: true,
+            })
+        })?;
+        assert_eq!(value, fs::read(&path)?);
+        scan.save();
+        fs::remove_file(&link)?;
+        symlink(&b, &link)?;
+        let mut scan = open_inputs(root, "links");
+        assert_eq!(
+            scan.file("decision", &path, std::convert::identity)?,
+            fs::read(&path)?
+        );
+        for error in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            REDIRECT.set(Some(error));
+            let value = scan.observe("retry", &path, later, |_, handle: Redirect| {
+                Ok(InputRead {
+                    value:   handle.0,
+                    certain: true,
+                })
+            })?;
+            assert_eq!(value, b"original");
+            fs::remove_file(&link)?;
+            symlink(&b, &link)?;
+        }
+        Ok(())
+    }
+
+    fn check_removal(root: &Path) -> Result<(), Box<dyn Error>> {
+        let archive = root.join("archive");
+        let fifo = test_process::output(Command::new("mkfifo").arg(&archive))?;
+        assert!(fifo.status.success());
+        let mut scan = open_inputs(root, "archive");
+        assert_eq!(
+            scan.folder(&archive).err().map(|error| error.kind()),
+            fs::read_dir(&archive).err().map(|error| error.kind())
+        );
+        fs::remove_file(&archive)?;
+        fs::create_dir(&archive)?;
+        let path = archive.join("new.md");
+        let open = || open_inputs(root, "archive");
+        let mut scan = open();
+        let error = scan
+            .file("decision", &path, std::convert::identity)
+            .err()
+            .ok_or("expected missing file")?;
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        scan.save();
+        fs::write(&path, "decision")?;
+        let mut scan = open();
+        assert_eq!(
+            scan.file("decision", &path, std::convert::identity)?,
+            fs::read(&path)?
+        );
+        let entries = scan.folder(&archive)?;
+        scan.save();
+        let count = open().unused.len();
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0))?;
+        let mut scan = open();
+        assert!(scan.folder(&archive).is_err());
+        scan.save();
+        assert_eq!(open().unused.len(), count);
+        fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(open().folder(&archive)?.len(), entries.len());
+        fs::remove_file(&path)?;
+        open().save();
+        assert_eq!(open().unused.len() + 1, count);
+        fs::write(&path, "parent file")?;
+        let mut scan = open();
+        let child = path.join("child");
+        let failure = scan
+            .file("decision", &child, std::convert::identity)
+            .err()
+            .ok_or("expected parent file error")?;
+        assert_eq!(failure.kind(), ErrorKind::NotADirectory);
+        assert!(scan.changed.is_empty());
+        Ok(())
+    }
+
+    fn check_writers(root: &Path) -> Result<(), Box<dyn Error>> {
+        let path = root.join("conflict");
+        let open = || open_inputs(root, "writers");
+        let read = |scan: &mut ObservedInputs| scan.file("decision", &path, std::convert::identity);
+        let mut older = open();
+        fs::write(&path, "old")?;
+        let old = read(&mut older)?;
+        let mut newer = open();
+        fs::write(&path, "current")?;
+        let current = read(&mut newer)?;
+        assert_ne!(old, current);
+        newer.save();
+        older.save();
+        assert_eq!(read(&mut open())?, fs::read(&path)?);
+
+        let state = open().database.ok_or("missing database path")?;
+        let database = Connection::open(&state)?;
+        database.execute_batch("BEGIN IMMEDIATE")?;
+        let mut scan = open();
+        assert_eq!(read(&mut scan)?, current);
+        scan.save();
+        database.execute_batch("ROLLBACK")?;
+        drop(database);
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o400))?;
+        let mut scan = open();
+        assert_eq!(read(&mut scan)?, current);
+        scan.save();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o600))?;
+        let mut recovered = open();
+        assert_eq!(read(&mut recovered)?, current);
+        assert!(!recovered.changed.is_empty());
+        recovered.save();
+        let _ = LOADS.take();
+        assert_eq!(read(&mut open())?, current);
+        assert!(LOADS.take().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_next_skips_observation_reads_and_writes() -> Result<(), Box<dyn Error>> {
+        const CASE: &str = "decision-in-former-store";
+        if let Some(unit) = env::var_os("CARGO_STYLE_TEST_OBSERVATION_ROOT") {
+            let state = env::var_os(STATE_DIRECTORY).ok_or("missing fixture state")?;
+            let state = Path::new(&state);
+            check_stamps(&state.with_file_name("inputs"))?;
+            let _ = LOADS.take();
+            READ_START.set(Some(later()));
+            let request = || {
+                crate::next::run(
+                    [
+                        "--repo".into(),
+                        "repo".into(),
+                        "--ledger".into(),
+                        "ledger.sqlite".into(),
+                        "--unit".into(),
+                        unit.clone(),
+                        "--state".into(),
+                        "state.json".into(),
+                    ]
+                    .into_iter(),
+                )
+            };
+            assert_eq!(request(), ExitCode::SUCCESS);
+            let first = LOADS.take();
+            for kind in ["decision", "registry", "production", "folder"] {
+                assert!(first.iter().any(|name| name == kind), "{first:?}");
+            }
+            let saves = SAVES.get();
+            let held = HELD_CHECKS.get();
+            assert_eq!(request(), ExitCode::SUCCESS);
+            assert!(HELD_CHECKS.get() > held);
+            assert!(LOADS.take().is_empty());
+            assert_eq!(SAVES.get(), saves);
+            assert!(!state.join("other/selection.sqlite").exists());
+            let database = Connection::open(state.join("repo/selection.sqlite"))?;
+            check_damaged_decision(&database, &request)?;
+            check_changes(&database, &request)?;
+            return Ok(());
+        }
+        let directory = cargo_berth_test_support::fixture_tempdir("style-next-count-");
+        let root = directory.path();
+        let fixture =
+            test_process::output(&mut super::fixed::command(root, "next/decision-stores")?)?;
+        let cases: Vec<serde_json::Value> = serde_json::from_slice(&fixture.stdout)?;
+        let case = cases
+            .iter()
+            .find(|case| case["name"] == CASE)
+            .ok_or("missing former store")?;
+        let folder = root.join(CASE);
+        Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
+            r#"INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",
+                 verdict,verdict_detail,ticket,worker,recorded_at)
+               SELECT rule,rule_blob,'file','prior',path,(SELECT tip FROM sync),
+                 'held','','fixture','fixture','2024-01-01' FROM held_findings"#,
+        )?;
+        let other = root.join("other");
+        // Keep all local branches, including refs/heads/style/main.
+        let copy = test_process::output(
+            Command::new("cp")
+                .arg("-R")
+                .arg(folder.join("repo"))
+                .arg(&other),
+        )?;
+        assert!(
+            copy.status.success(),
+            "{}",
+            String::from_utf8_lossy(&copy.stderr)
+        );
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .env("GIT_DIR", other.join(".git"))
+                .args([
+                    "--exact",
+                    "outside_reads::tests::unchanged_next_skips_observation_reads_and_writes",
+                ])
+                .current_dir(&folder)
+                .env(
+                    "CARGO_STYLE_TEST_OBSERVATION_ROOT",
+                    case["unit"].as_str().ok_or("missing unit")?,
+                )
+                .env(STATE_DIRECTORY, root.join("store"))
+                .env("PATH", super::search::path()?)
+                .env("HOME", root.join("home"))
+                .env("CONF_DIR", root.join("home/.claude/config"))
+                .env("TMPDIR", root.join("temp"))
+                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+                .env("SHOWRUNNER_STATE_DIR", folder.join("showrunners"))
+                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("STAFF_FILE", root.join("staff.json")),
+        )?;
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let replies: Vec<_> = output
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter(|line| line.starts_with(b"{"))
+            .collect();
+        let [cold, warm, repaired, changes @ ..] = replies.as_slice() else {
+            return Err("expected the initial, warm and repaired replies".into());
+        };
+        assert_eq!(cold, warm);
+        assert_eq!(cold, repaired);
+        for pair in changes.chunks(2) {
+            let [stored, fresh] = pair else {
+                return Err("missing fresh reply".into());
+            };
+            assert_eq!(stored, fresh);
+        }
+        Ok(())
+    }
+
+    fn check_damaged_decision(
+        database: &Connection,
+        request: &impl Fn() -> ExitCode,
+    ) -> Result<(), Box<dyn Error>> {
+        let row = || {
+            database.query_row(
+                "SELECT value, digest FROM observed_input
+                 WHERE kind='decision' AND stamp != CAST('absent' AS BLOB)",
+                [],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            )
+        };
+        let original = row()?;
+        let mut content: serde_json::Value = serde_json::from_slice(&original.0)?;
+        content["sha256"] = "0".repeat(64).into();
+        let damaged = serde_json::to_vec(&content)?;
+        assert_ne!(damaged, original.0);
+        let _ = database.execute(
+            "UPDATE observed_input SET value=?1, digest=zeroblob(32) WHERE kind='decision' AND digest=?2",
+            rusqlite::params![damaged, original.1],
+        )?;
+        assert_eq!(row()?.0, damaged);
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert_eq!(LOADS.take(), ["decision"]);
+        assert_eq!(row()?, original);
+        Ok(())
+    }
+
+    fn check_changes(
+        database: &Connection,
+        request: &impl Fn() -> ExitCode,
+    ) -> Result<(), Box<dyn Error>> {
+        let directory = env::current_dir()?;
+        let folder = directory.join("former-proposals");
+        let decision = folder.join("decision.md");
+        let text = fs::read_to_string(&decision)?;
+        let positive = |path: &Path| -> Result<(), Box<dyn Error>> {
+            let stamp: Vec<u8> = database.query_row(
+                "SELECT stamp FROM observed_input WHERE path=?1",
+                [path.as_os_str().as_encoded_bytes()],
+                |row| row.get(0),
+            )?;
+            let (resolved, _): (Vec<u8>, serde_json::Value) = serde_json::from_slice(&stamp)?;
+            assert_eq!(
+                resolved,
+                path.canonicalize()?.as_os_str().as_encoded_bytes()
+            );
+            Ok(())
+        };
+        let mut time = SystemTime::UNIX_EPOCH;
+        let mut compare = |changed: &Path| -> Result<(), Box<dyn Error>> {
+            time += Duration::from_secs(10);
+            fs::File::open(changed)?.set_modified(time)?;
+            assert_eq!(request(), ExitCode::SUCCESS);
+            let _ = database.execute("DELETE FROM observed_input", [])?;
+            assert_eq!(request(), ExitCode::SUCCESS);
+            Ok(())
+        };
+        positive(&decision)?;
+        fs::write(&decision, text.replace("status: open", "status: shut"))?;
+        compare(&decision)?;
+        positive(&decision)?;
+        let replacement = directory.join("replacement");
+        fs::write(&replacement, &text)?;
+        fs::rename(&replacement, &decision)?;
+        compare(&folder)?;
+        positive(&folder)?;
+        let added = folder.join("added.md");
+        fs::write(&added, "ordinary text")?;
+        compare(&folder)?;
+        positive(&added)?;
+        fs::write(&added, &text)?;
+        compare(&added)?;
+        positive(&added)?;
+        let nested = folder.join("archive/2026/12");
+        fs::create_dir_all(&nested)?;
+        let moved = nested.join("moved.md");
+        fs::rename(&added, &moved)?;
+        fs::File::open(&nested)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        compare(&folder)?;
+        positive(&moved)?;
+        fs::remove_file(&moved)?;
+        compare(&nested)?;
+        positive(&folder)?;
+        let target = directory.join("target");
+        fs::write(&target, "before")?;
+        symlink(&target, &added)?;
+        compare(&folder)?;
+        positive(&added)?;
+        fs::write(&target, "after!")?;
+        compare(&target)?;
+        positive(&added)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0))?;
+        compare(&folder)?;
+        let registry = directory.join("showrunners/review-folders");
+        let registration = fs::read_dir(registry)?
+            .next()
+            .ok_or("missing owner")??
+            .path()
+            .join("proposal.json");
+        positive(&registration)?;
+        fs::write(&registration, "[]")?;
+        compare(&registration)?;
+        let production = directory
+            .parent()
+            .ok_or("no fixture root")?
+            .join("production.md");
+        positive(&production)?;
+        fs::write(
+            &production,
+            format!("- **Proposals:** `{}`", folder.display()),
+        )?;
+        compare(&production)
+    }
 }
