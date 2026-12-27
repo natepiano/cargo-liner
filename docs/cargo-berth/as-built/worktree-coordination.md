@@ -1290,8 +1290,17 @@ before it takes the lock. Reconciliation can record a new merge extent for a hol
 Drift also reads history for committed files in that extent.
 This history can prove that the unit only received the file from the holder.
 The new extent gives the holder no additional standing at the first read.
-With this history, and for committed changes alone, drift drops each blocker whose claim follows the latest applicable commit.
-This includes a claim between the reads.
+For a new holder, the lane must have received every applicable commit outside the integration target from that holder.
+Finished work from a sibling or another unit does not prove receipt.
+If the first read found no holder for the file, neither claim times nor finished work can prevent a collision.
+An earlier commit by the lane can therefore cause a collision on this first check.
+Work that the holder committed before its claim does not count as received, so it also causes a collision on this check.
+A fast-forward, rebase, cherry-pick or squash of unrecorded work has the same result.
+The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
+If only newly recorded extents require history, a failed read leaves the blockers in place and drift continues.
+If the first read found a holder for any committed candidate, a failed history read ends drift with an error.
+Reconciliation keeps the new extent after this error.
+The next check then finds that holder at its first read, and the collision of the first check can be absent.
 
 Under the lock, drift checks current protection with containment. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
@@ -1306,9 +1315,19 @@ another worktree already held the file.
 A second reservation of the same worktree can first block the file under the lock.
 If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
 
+Full drift has three known limits after a merge.
+
+- The lane can replace its own work completely with the holder's version.
+  Git can omit the lane's commit from the file history. Drift then gives no stop.
+- In a target checkout, or in a lane that already received an earlier version, the merge can reject the holder's change.
+  If another commit follows before the first drift, drift misses the rejection and gives no stop.
+- When reconciliation first records received work, drift can report no new problem.
+  The next full drift can name the same file as committed and unreserved.
+  Only the next check can use the recorded extent to check containment.
+
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
-edits. For committed changes alone, it checks holders at the time of the commit.
+edits.
 `DriftPathAttributionOutcome` names six results, including `first_touch_claimed` and
 `post_write_incursion`. `PostWriteFreePathProtection` describes a write to an unclaimed path.
 `DriftEffect` records the result.
@@ -1423,11 +1442,13 @@ cover prevents that proof. Without proof, a commit outside the integration targe
 `phase_authored` states only “on this phase's own line, not on the first-parent line of a named
 holder”.
 
-**Drift checks the claim time of each holder for committed changes.** For each blocker,
-drift finds the latest entering commit on the path that the unit did not receive from that blocker.
-A commit from one holder can still enter another holder's scope. Drift excludes finished work
-and commits that the integration target already contains. It drops a blocker only if its claim
-follows the latest applicable commit. Without a commit time, drift keeps the blocker.
+**Drift checks claim times only for files with a holder at the first read.**
+For committed changes alone, drift uses the file history to check every blocker, including one that claimed the file between reads.
+Drift excludes finished work and commits that the integration target already contains from the claim time check.
+For a holder from the first read, drift also excludes each commit that the lane received from that holder.
+For a new holder with incomplete proof, drift checks claim time without excluding any commits by receipt.
+A commit from one holder can still enter another holder's scope.
+Drift drops a blocker only if its claim follows the latest applicable commit. Without a commit time, drift keeps the blocker.
 `RecordedAt::follows` compares whole seconds, so a claim in the same second as the commit counts.
 Drift uses the original claim time even when the holder added the path later. For staged,
 unstaged or untracked changes, drift checks the current blockers without a time filter.

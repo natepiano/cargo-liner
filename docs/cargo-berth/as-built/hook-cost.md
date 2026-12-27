@@ -64,8 +64,14 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 Full drift reads the history of committed files with a foreign holder before it applies containment.
 This includes the first full drift after a merge when the lane already contains the holder's work.
 It also includes full drift in a target checkout that received files from a holder.
+Reconciliation can first record a holder's work on a file that no holder protected at the first read.
+This can start a history read during full drift after a commit.
+It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
 With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
-Drift can also compare merges. The claim time check uses this history without another Git call.
+Drift can use `git rev-list --parents` for ranges and `git rev-list` for commit origins.
+It can also use `git rev-list --first-parent` for each holder's history.
+Merge comparisons can use `git merge-tree` and `git diff-tree`.
+The claim time check uses this history without another Git call.
 
 Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
 This check reads the reflog and the file of each claim branch in process.

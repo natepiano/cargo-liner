@@ -343,6 +343,11 @@ impl PreLockForeignPathClassification {
         })
     }
 
+    pub(super) fn requires_history(&self) -> bool {
+        self.committed_candidates()
+            .any(|candidate| !candidate.holders.is_empty())
+    }
+
     /// The paths a phase committed into a present foreign holder's scope, by subject.
     pub(super) fn committed_foreign_paths(&self) -> Vec<(ReservationId, ReservationScopePath)> {
         self.committed_candidates()
@@ -423,9 +428,10 @@ impl PreLockForeignPathClassification {
             return coverage;
         };
         if let CommittedForeignPathHistory::Read(batch) = &self.committed_history
-            && self.candidates.iter().any(|candidate| {
+            && let Some(candidate) = self.candidates.iter().find(|candidate| {
                 candidate.reservation_id == subject.id()
                     && candidate.path == *path
+                    && !candidate.holders.is_empty()
                     && matches!(
                         candidate.write_origin,
                         ForeignPathWriteOrigin::CommittedOnly
@@ -437,6 +443,7 @@ impl PreLockForeignPathClassification {
                 subject.id(),
                 subject.phase_start_head().as_ref(),
                 path,
+                &candidate.holders,
                 &mut conflicts,
             );
         }
@@ -492,7 +499,8 @@ impl PreLockForeignPathClassification {
             subject.phase_start_head().as_ref(),
             path,
             reservations,
-            &[holder],
+            holder,
+            &candidate.holders,
         ) {
             PathCommitAuthorship::NoEnteringCommits
                 if matches!(

@@ -32,6 +32,7 @@ use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
 use super::ordering;
 use super::provenance;
+use super::provenance::CommittedForeignPathHistory;
 use super::provenance::FastForwardHolders;
 use super::report::DriftNotCheckedReason;
 use super::report::DriftOutcome;
@@ -518,7 +519,7 @@ pub(crate) fn execute(
 fn drift_result(
     result: Result<Enrollment<DriftReport>, DriftExecutionError>,
     ledger: &Ledger,
-    repository: &git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
 ) -> OutputEnvelope {
     match result {
         Ok(Enrollment::Enrolled(report)) => {
@@ -571,7 +572,7 @@ fn drift_result(
 /// Otherwise return the original `ledger_unreadable` answer.
 fn failed_comparison(
     error: &DriftFingerprintError,
-    repository: &git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     report: &ReconciliationReport,
 ) -> OutputEnvelope {
     let original = || OutputEnvelope::ledger_unreadable(CommandVerb::Drift, error);
@@ -622,7 +623,7 @@ fn failed_comparison(
 }
 
 fn judge_drift_files(
-    repository: &git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     report: &ReconciliationReport,
     context: &mut DriftMutationContext<'_>,
     subjects: &ResolvedDriftSubjects,
@@ -1190,7 +1191,7 @@ fn pre_lock_reservations_and_classification(
 }
 
 fn classify_writes(
-    repository: &git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reconciliation: &ReconciliationReport,
     subjects: &ResolvedDriftSubjects,
     mut context: DriftMutationContext<'_>,
@@ -1498,14 +1499,19 @@ fn classify_foreign_paths_before_lock(
         &observation.changes,
         path_case,
     )?;
-    let committed_foreign_path_history = provenance::read_committed_foreign_paths(
+    let committed_foreign_path_history = match provenance::read_committed_foreign_paths(
         repository,
         reservations,
         &observation.changes,
         acting_identity,
         &reconciliation_report.repository_snapshot,
         &classification,
-    )?;
+    ) {
+        Ok(history) => history,
+        Err(error) if classification.requires_history() => return Err(error.into()),
+        // Without proof of receipt, a new blocker still causes a collision.
+        Err(_) => CommittedForeignPathHistory::Unavailable,
+    };
     Ok(classification.with_committed_history(committed_foreign_path_history))
 }
 
@@ -2312,6 +2318,7 @@ mod tests {
         let changes = &observed.observation.changes;
         let path_case = super::PathCase::Sensitive;
         let prior = super::PreLockForeignPathClassification::build(
+            reservations,
             reservations,
             observed.initial_subjects.reporting.as_slice(),
             changes,

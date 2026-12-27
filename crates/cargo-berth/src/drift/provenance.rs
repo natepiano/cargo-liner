@@ -1,7 +1,6 @@
 //! The commits behind the paths a phase committed into a foreign holder's scope.
 //!
-//! Drift reads history before the ledger lock. Classification checks commit times for each
-//! holder. The report uses the same history after the lock without another Git read.
+//! Drift reads history before the ledger lock. The report uses it without another Git read.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -15,6 +14,7 @@ use super::git_output::DriftFingerprintError;
 use super::git_output::IncursionAttributionActivity;
 use super::git_output::IncursionAttributionAnchorState;
 use super::git_output::IncursionPathCommit;
+use super::holder_authorship::CommitEntryRule;
 use super::holder_authorship::HolderAuthorship;
 use super::identity::DriftActingIdentity;
 use super::observation::FullPhaseHistoryObservation;
@@ -682,7 +682,8 @@ pub(super) fn path_commit_authorship(
     phase_start: &GitObjectId,
     path: &ReservationScopePath,
     reservations: &RetainedReservationSet,
-    holders: &[ReservationId],
+    holder: ReservationId,
+    first_holders: &[ReservationId],
 ) -> PathCommitAuthorship {
     let batch = match history {
         CommittedForeignPathHistory::NoCommittedPaths => {
@@ -702,7 +703,7 @@ pub(super) fn path_commit_authorship(
     if anchor.state != IncursionAttributionAnchorState::UsableAncestor {
         return PathCommitAuthorship::HistoryUnavailable;
     }
-    let commits = batch
+    let mut commits = batch
         .commits
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
@@ -711,17 +712,28 @@ pub(super) fn path_commit_authorship(
     if commits.is_empty() {
         return PathCommitAuthorship::HistoryUnavailable;
     }
+    commits.retain(|commit| {
+        origin_for_commit(batch, reservation_id, &commit.commit)
+            != IncursionCommitOrigin::AlreadyOnTrunk
+    });
+    let rule =
+        batch
+            .authorship
+            .entry_rule(&anchor.phase_chain, first_holders, holder, path, &commits);
     let entering = commits
         .iter()
-        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
-            origin_for_commit(batch, reservation_id, &commit.commit)
-                != IncursionCommitOrigin::AlreadyOnTrunk
+            rule == CommitEntryRule::ReceiptOnly || !anchor.finished_work.contains(&commit.commit)
         })
         .filter(|commit| {
-            batch
-                .authorship
-                .enters(reservations, &anchor.phase_chain, holders, commit, path)
+            batch.authorship.enters(
+                reservations,
+                &anchor.phase_chain,
+                &[holder],
+                commit,
+                path,
+                rule,
+            )
         })
         .map(|commit| commit.commit.clone())
         .collect::<Vec<_>>();
@@ -762,6 +774,7 @@ pub(super) fn retain_claims_at_write(
     reservation_id: ReservationId,
     phase_start: &GitObjectId,
     path: &ReservationScopePath,
+    first_holders: &[ReservationId],
     conflicts: &mut Vec<ReservationConflict>,
 ) {
     let Some(anchor) = batch.anchors.get(phase_start) else {
@@ -777,21 +790,32 @@ pub(super) fn retain_claims_at_write(
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
         .filter(|commit| commit.paths.contains(path))
-        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
         })
         .collect::<Vec<_>>();
     conflicts.retain(|conflict| {
+        let rule = batch.authorship.entry_rule(
+            &anchor.phase_chain,
+            first_holders,
+            conflict.reservation_id,
+            path,
+            &writes,
+        );
+        if rule == CommitEntryRule::ReceiptOnly {
+            return true;
+        }
         let latest = writes
             .iter()
+            .filter(|commit| !anchor.finished_work.contains(&commit.commit))
             .filter(|commit| {
-                !batch.authorship.received_from(
+                !batch.authorship.receipt_excludes_commit(
                     &anchor.phase_chain,
                     conflict.reservation_id,
                     &commit.commit,
                     path,
+                    rule,
                 )
             })
             .map(|commit| commit.committed_at)
@@ -1047,6 +1071,7 @@ fn commits_for_paths(
                         holders,
                         commit,
                         path,
+                        CommitEntryRule::FirstRead,
                     )
                 })
                 .cloned()
@@ -1365,6 +1390,7 @@ mod tests {
             &phase_start,
             &path,
             &reservations,
+            reservation,
             &[],
         );
         assert!(matches!(
@@ -1382,7 +1408,8 @@ mod tests {
                     &phase_start,
                     &path,
                     &reservations,
-                    &[]
+                    reservation,
+                    &[],
                 ),
                 super::PathCommitAuthorship::HistoryUnavailable
             ));
