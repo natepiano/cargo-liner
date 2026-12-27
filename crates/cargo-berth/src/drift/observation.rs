@@ -128,7 +128,6 @@ impl CheapDeltaChanges {
         &mut self,
         mut rewritten: HashSet<ReservationScopePath>,
         current: &WorkingTreeFingerprint,
-        reservations: &BashReservations<'_>,
         cache_path: &Path,
     ) {
         if rewritten.is_empty() {
@@ -137,7 +136,6 @@ impl CheapDeltaChanges {
         for path in self.tracked.0.iter().chain(&self.untracked.0) {
             rewritten.remove(path);
         }
-        rewritten.retain(|path| !reservations.worktree_holds(path));
         if rewritten.is_empty() {
             return;
         }
@@ -334,7 +332,7 @@ impl ObservedDriftChanges {
     /// commit left behind.
     ///
     /// A cheap comparison reads no committed history. It includes changes in path lists
-    /// and any rewrites that the Bash baseline identifies for a first claim.
+    /// and any rewrites that the Bash baseline identifies outside local reservations.
     pub(super) fn acting_run_attributable_paths(&self) -> Vec<ReservationScopePath> {
         let mut paths = self.observed_paths();
         if let Self::Full(changes) = self {
@@ -544,7 +542,7 @@ impl FingerprintObservation {
         unchanged
     }
 
-    /// Include Bash rewrites for a first claim and exclude earlier writes.
+    /// Include Bash rewrites outside local reservations and exclude earlier writes.
     /// Remove clean paths from `cache_value` and the saved Bash baseline.
     pub(super) fn filter_bash_writes(
         &mut self,
@@ -556,19 +554,32 @@ impl FingerprintObservation {
         let current = &self.cache_value;
         let Some(BashWriteComparison {
             mut excluded,
-            rewritten,
+            mut rewritten,
         }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
             reservations.checked_and_held(path, run)
         })
         else {
             return Ok(());
         };
-        let first_touch = reservations.first_touch();
-        if first_touch && let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
-            delta.add_bash_rewrites(rewritten, current, reservations, cache_path);
+        rewritten.retain(|path| !reservations.worktree_holds(path));
+        // Keep restored held files in the changes so drift can remove them from the claim.
+        let paths_to_check = if reservations.first_touch() {
+            let paths = current.modified_paths();
+            if paths.len() > excluded.len() {
+                paths
+            } else {
+                HashSet::new()
+            }
+        } else {
+            current
+                .uncommitted_paths()
+                .filter(|path| rewritten.contains(*path))
+                .collect()
+        };
+        if let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
+            delta.add_bash_rewrites(rewritten, current, cache_path);
         }
-        let modified = current.modified_paths();
-        if first_touch && modified.len() > excluded.len() {
+        if !paths_to_check.is_empty() {
             // A checkout can finish while we read the files. Exclude files that became clean.
             // Keep vanished files for the overlap check and the next Bash baseline.
             let fresh = RepositorySnapshot::new(repository.context().clone());
@@ -576,7 +587,7 @@ impl FingerprintObservation {
             let mut dirty = status.tracked();
             dirty.extend(status.untracked);
             let dirty: HashSet<_> = dirty.into_iter().collect();
-            let mut clean = modified
+            let mut clean = paths_to_check
                 .into_iter()
                 .filter(|path| {
                     !dirty.contains(*path) && !self.protection.vanished_after_status(path)

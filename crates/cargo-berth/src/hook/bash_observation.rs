@@ -45,7 +45,14 @@ pub(crate) struct PriorBaseline(BaselineRead);
 
 impl PriorBaseline {
     /// Whether an observation of this call replaced the saved files.
-    pub(crate) const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+    pub(super) const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+
+    /// Keep the old baseline if this call failed before it could replace it.
+    pub(crate) fn discard_if_replaced(&self, directory: &Path) {
+        if self.was_replaced() {
+            discard_baseline(directory);
+        }
+    }
 
     /// Keep the files that the first observation read. An edit hook can add marks between two
     /// observations, so keep the marks of each later read.
@@ -164,9 +171,7 @@ fn baseline_path(administrative_directory: &Path) -> PathBuf {
     administrative_directory.join(BASELINE_FILE)
 }
 
-/// Whether the worktree has a baseline, so that the next call compares only its own files.
-///
-/// A call that discarded its baseline compared nothing, and the next call must check each file.
+/// Check for a nonempty baseline file. A failure before comparison can leave an old file.
 pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
     fs::metadata(baseline_path(administrative_directory))
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
@@ -179,7 +184,7 @@ pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
 ///
 /// If the removal fails, the function empties the file, and an empty file is no baseline. If that
 /// also fails, the old baseline stays, and the next call can miss the files of this call.
-pub(crate) fn discard_baseline(directory: &Path) {
+fn discard_baseline(directory: &Path) {
     if let Ok(repository) = RepositorySnapshot::discover(directory) {
         discard_saved_baseline(&repository);
     }
@@ -236,7 +241,7 @@ pub(crate) fn compare_bash_writes(
 ) -> Option<BashWriteComparison> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
-    let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
+    let next = snapshot(repository, current, saved.as_ref());
     prior_baseline.observe(saved);
     storage.save(&next)?;
     let BaselineRead::Saved(before) = &prior_baseline.0 else {
@@ -276,8 +281,15 @@ pub(crate) fn remove_baseline_paths(
 /// Direct drift can refresh an existing baseline after it publishes the drift fingerprint.
 pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &WorkingTreeFingerprint) {
     update_baseline(repository, |saved| {
-        let hooked = std::mem::take(&mut saved.hooked);
-        *saved = snapshot(repository, current, Some(saved), hooked);
+        // Keep known contents and Edit marks for the next Bash comparison.
+        let paths = current.modified_paths();
+        saved.files.retain(|path, _| paths.contains(path));
+        for path in paths {
+            let content = saved.files.entry(path.clone()).or_insert(Content::Unknown);
+            if matches!(content, Content::Unknown) {
+                *content = read_file_content(repository, path, None);
+            }
+        }
     });
 }
 
@@ -296,20 +308,29 @@ fn update_baseline(repository: &RepositorySnapshot, update: impl FnOnce(&mut Obs
     }
 }
 
+fn read_file_content(
+    repository: &RepositorySnapshot,
+    path: &ReservationScopePath,
+    previous: Option<&Content>,
+) -> Content {
+    Content::read(&repository.repository_root().join(path.as_str()), previous)
+        .unwrap_or(Content::Unknown)
+}
+
 fn snapshot(
     repository: &RepositorySnapshot,
     current: &WorkingTreeFingerprint,
     saved: Option<&Observation>,
-    hooked: HashMap<ReservationScopePath, CoordinationRunId>,
 ) -> Observation {
     let mut files = Files::new();
     for path in current.uncommitted_paths() {
         let previous = saved.and_then(|before| before.files.get(path));
-        let content = Content::read(&repository.repository_root().join(path.as_str()), previous)
-            .unwrap_or(Content::Unknown);
-        files.insert(path.clone(), content);
+        files.insert(path.clone(), read_file_content(repository, path, previous));
     }
-    Observation { hooked, files }
+    Observation {
+        hooked: HashMap::new(),
+        files,
+    }
 }
 
 #[cfg(test)]

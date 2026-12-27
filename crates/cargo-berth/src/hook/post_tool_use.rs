@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::bash_observation;
+use super::PriorBaseline;
 use super::constants::UNFINISHED_CHECK_DETAIL;
 use super::constants::UNFINISHED_CHECK_SUMMARY;
 use super::constants::UNSAVED_STATE_DETAIL;
@@ -229,25 +229,30 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
+        let mut prior_baseline = PriorBaseline::default();
         let (output, rendering, told_incursions) = answer_for(
-            drift::execute(request, &drift_recovery(), foreign_held_files),
+            drift::execute(
+                request,
+                &drift_recovery(),
+                foreign_held_files,
+                &mut prior_baseline,
+            ),
             &reader,
         );
-        // A load of drift or of the incursion check stopped. A stopped load looks like an
-        // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
-        // because the next call does not find it again. That call sees these files again and
-        // states their incursions.
+        // A lock stopped the drift check or the incursion check.
+        // A stopped load looks like an unreadable ledger, so the hook suppresses that error.
+        // The hook reports recorded results now because the next call cannot find them again.
         if Ledger::has_stopped_hook() {
-            discard_current_baseline();
+            discard_current_baseline(&prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
                 .told_once_to(&reader, &told_incursions)
                 .answer
                 .after_stop()
                 .with_holder_notice(&output));
         }
-        // The next call must see these files again, so that it states their incursions.
+        // If this call replaced the baseline, discard it so the next call checks incursions again.
         let Ok(rendering) = rendering else {
-            discard_current_baseline();
+            discard_current_baseline(&prior_baseline);
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
@@ -276,7 +281,7 @@ impl ObservedBashCall {
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
             && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
-                || observed_state.has_baseline())
+                || (prior_baseline.was_replaced() && observed_state.has_baseline()))
         {
             observed_state.remember_quiet_answer(files);
         }
@@ -600,10 +605,10 @@ fn current_worktree() -> Result<WorktreeContext, LedgerError> {
     WorktreeContext::discover(&ledger::current_directory()?)
 }
 
-/// Make the next Bash call compare each file again.
-fn discard_current_baseline() {
+/// Remove this call's replacement baseline so the next call can retry.
+fn discard_current_baseline(prior_baseline: &PriorBaseline) {
     if let Ok(directory) = ledger::current_directory() {
-        bash_observation::discard_baseline(&directory);
+        prior_baseline.discard_if_replaced(&directory);
     }
 }
 
