@@ -205,9 +205,11 @@ pub(in crate::project) fn git_answer_logged(
 )]
 mod tests {
     use super::*;
+    use crate::project::git::branches::AbbreviatedHeadProbe;
+    use crate::project::git::branches::get_current_branch;
 
     #[test]
-    fn git_output_logged_fails_on_a_non_zero_exit() {
+    fn git_output_logged_fails_on_a_non_zero_exit() -> Result<(), &'static str> {
         let tmp = tempfile::tempdir().expect("create runner fixture");
         crate::test_support::init_git_repo(tmp.path());
         let missing = git_output_logged(
@@ -231,7 +233,9 @@ mod tests {
             ),
             Ok(GitAnswer::No)
         ));
-        let head = super::super::branches::get_current_branch(tmp.path()).expect("current branch");
+        let AbbreviatedHeadProbe::SymbolicBranch(head) = get_current_branch(tmp.path()) else {
+            return Err("expected a named branch in the test repository");
+        };
         let reference = format!("refs/heads/{head}");
         assert!(matches!(
             git_answer_logged(
@@ -250,5 +254,6 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
     }
 }
