@@ -15,6 +15,7 @@ use super::server_ends::ServerEnds;
 use super::server_ends::ServerExit;
 use super::service_manager;
 use super::slice;
+use super::slice::Verification;
 use super::socket;
 use crate::budget::Budget;
 use crate::config::CodexServerSettings;
@@ -90,9 +91,9 @@ impl Unit {
         budget: &mut Budget,
     ) -> Result<Availability, RouteError> {
         match socket::at_socket(&self.socket, budget) {
-            Ok((stream, server)) => {
-                self.verify(limits, budget)?;
-                Ok(Availability::Connected(stream, server))
+            Ok((stream, server)) => match self.verify(limits, budget)? {
+                Verification::LimitsCorrect => Ok(Availability::Connected(stream, server)),
+                Verification::ServerEnded => Err(RouteError::NoServer),
             },
             Err(RouteError::NoServer) => Ok(Availability::Absent),
             Err(error) => Err(error),
@@ -111,13 +112,17 @@ impl Unit {
             return Ok((stream, server));
         }
         self.prepare(owner, settings, &mut server_ends, budget)?;
-        self.check_start(
+        let verification = self.check_start(
             self.verify(limits, budget),
             ServerExit::WrongLimit,
             &mut server_ends,
             settings,
             budget,
         )?;
+        if matches!(verification, Verification::ServerEnded) {
+            // Leave the start open. The next attempt reads the cause before the reset.
+            return Err(RouteError::NoServer);
+        }
         // The lock stays until the connection, so no other sender can replace the checked server.
         let connection = loop {
             let left = budget.deadline.remaining()?;
@@ -132,13 +137,17 @@ impl Unit {
         connection
     }
 
-    fn verify(&self, limits: &CodexServerSettings, budget: &mut Budget) -> Result<(), RouteError> {
-        if let Err(error) = slice::verify(&self.name, limits.memory, budget) {
+    fn verify(
+        &self,
+        limits: &CodexServerSettings,
+        budget: &mut Budget,
+    ) -> Result<Verification, RouteError> {
+        let result = slice::verify(&self.name, limits.memory, budget);
+        if !matches!(result, Ok(Verification::LimitsCorrect)) {
             // A later attempt checks both limits again even if the stop fails.
             let _ = service_manager::control(&[USER_MANAGER, STOP_COMMAND, &self.name], budget);
-            return Err(error);
         }
-        Ok(())
+        result
     }
 
     fn prepare(
@@ -195,16 +204,16 @@ impl Unit {
         )
     }
 
-    fn check_start(
+    fn check_start<T>(
         &self,
-        result: Result<(), RouteError>,
+        result: Result<T, RouteError>,
         failure: ServerExit,
         server_ends: &mut ServerEnds,
         settings: &Settings,
         budget: &Budget,
-    ) -> Result<(), RouteError> {
+    ) -> Result<T, RouteError> {
         match result {
-            result @ (Ok(()) | Err(RouteError::Deadline(_) | RouteError::Allowance(_))) => result,
+            result @ (Ok(_) | Err(RouteError::Deadline(_) | RouteError::Allowance(_))) => result,
             // A command that the deadline ended can give a read error.
             Err(error) if budget.deadline.remaining().is_err() => Err(error),
             Err(error) => {

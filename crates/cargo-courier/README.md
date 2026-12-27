@@ -745,7 +745,9 @@ The kernel limits each server and the sum of all servers in `cargo_courier_codex
 Before each start, the command sets the slice limits. It then checks the memory limit and the swap limit.
 After a start, the command checks two memory limits in the kernel, one for the slice and one for the server.
 It checks both before each use of the unit socket, including submission.
-The command treats a limit it cannot read as a wrong limit.
+If the server has no group folder, the server ended and the command sends nothing.
+The next attempt reads the state of the unit and applies the rules for ends below.
+Otherwise, the command treats a limit it cannot read as a wrong limit.
 With a wrong limit, the command sends nothing and tries to stop the unit.
 If the stop fails, the command repeats the check before the next use of the unit socket.
 The slice has room for its servers and 32 MiB more. This reserve is for file pages of ended servers.

@@ -56,11 +56,16 @@ pub(super) fn prepare(server_memory: ServerMemory, budget: &mut Budget) -> Resul
     Ok(())
 }
 
+pub(super) enum Verification {
+    LimitsCorrect,
+    ServerEnded,
+}
+
 pub(super) fn verify(
     unit: &str,
     server_memory: ServerMemory,
     budget: &mut Budget,
-) -> Result<(), RouteError> {
+) -> Result<Verification, RouteError> {
     let answer = service_manager::control(
         &[
             USER_MANAGER,
@@ -74,8 +79,16 @@ pub(super) fn verify(
         .strip_prefix('/')
         .ok_or(RouteError::NoServer)?;
     let slice = Path::new(server_constants::CGROUP).join(group);
-    verify_limit(&slice, server_memory.slice_bytes(), budget)?;
-    verify_limit(&slice.join(unit), server_memory.server_bytes(), budget)
+    let server = slice.join(unit);
+    let limits = verify_limit(&slice, server_memory.slice_bytes(), budget)
+        .and_then(|()| verify_limit(&server, server_memory.server_bytes(), budget));
+    match limits {
+        Ok(()) => Ok(Verification::LimitsCorrect),
+        Err(RouteError::NoServer) if matches!(server.try_exists(), Ok(false)) => {
+            Ok(Verification::ServerEnded)
+        },
+        Err(error) => Err(error),
+    }
 }
 
 fn verify_limit(group: &Path, expected: u64, budget: &mut Budget) -> Result<(), RouteError> {
