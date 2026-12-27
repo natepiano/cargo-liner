@@ -1326,7 +1326,9 @@ Drift reads a simplified log for those files alone.
 It reads a separate `--full-history` log for files with holders that reconciliation first records.
 One reservation can be known for one file and new for another.
 A file with both kinds of holder enters both logs.
-Drift uses each holder's own log for classification, claims at the write and the incursion report.
+Drift uses the log that fits the holder for classification, claims at the write and the incursion report.
+Under the lock, one reservation represents each foreign worktree for all its files.
+If a new reservation represents a known worktree, drift uses the `--full-history` log for that reservation, also for a file with a known holder.
 
 In the target checkout, drift checks a cover (`ClaimSource::Cover`) through `covered_path_contribution` first.
 For a new holder outside this cover check, one tip must prove both the commits and the file version.
@@ -1346,7 +1348,9 @@ A fast-forward, rebase, cherry-pick or squash of unrecorded work can also cause 
 The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
 If the earlier history read in `select_unit_writes` fails, drift ends with an error.
 If the log for new holders fails or times out, drift keeps their blockers and continues.
-The failure leaves results for known holders unchanged.
+The failure does not remove a stop for a known holder.
+One incident can hold evidence from both logs.
+If the log for new holders fails, that incident can show unavailable history for a known holder too.
 A failure of the simplified log ends drift with an error.
 If shared attribution fails, drift ends with an error only when a committed candidate has a known holder.
 Otherwise, drift keeps the blockers and continues.
@@ -1366,7 +1370,7 @@ another worktree already held the file.
 A second reservation of the same worktree can first block the file under the lock.
 If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
 
-Full drift has six known limits after a merge.
+Full drift has seven known limits after a merge.
 
 - Drift can lack proof from a new holder's first-parent line.
   The holder can rewrite its branch, merge the target or lane, or merge its own topic branch with the change.
@@ -1385,6 +1389,14 @@ Full drift has six known limits after a merge.
 - When reconciliation first records received work, drift can report no new problem.
   The next full drift can name the same file as committed and unreserved.
   Only the next check can use the recorded extent to check containment.
+- A new reservation can represent a worktree that has a known holder of the file.
+  If that worktree merged a side commit on the file and kept its own version, the `--full-history` log lists that commit.
+  Drift can then report a false incursion. The journal keeps the incursion until an answer.
+
+A new file in the call can also correct the result for a known file.
+The new file can make drift read the first-parent chain of the reservation that represents the worktree.
+That chain can prove that the lane only received the known file.
+Without the new file, drift can report a false incursion for the known file.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree

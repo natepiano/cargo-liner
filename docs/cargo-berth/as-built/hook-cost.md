@@ -74,7 +74,7 @@ It runs one `git log --full-history` for files with new holders to retain commit
 Only a call with both kinds needs both logs.
 They share the anchors, ranges, target membership, covers and holder chains.
 If the log for new holders fails or times out, drift keeps their blockers and continues.
-The results for known holders stay the same. A failure of the simplified log ends drift with an error.
+Known holders keep their stops, but one incident can hold evidence from both logs. A failure of the simplified log ends drift with an error.
 For ordinary new holders, drift compares versions only for tips whose first-parent lines pass the commit check.
 The tips share one history. A linear phase needs no merge base comparison.
 The version comparison runs in process and starts no Git command.

@@ -210,7 +210,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, drift reported a collision for such a file.
   One live or protected tip must account for the commits and the file version, even through a nested merge.
   A merge that combines changes from the holder and the target or another unit can still cause a false collision.
-  A holder can also cause a false stop if it rewrites its branch or merges the unit's work before drift.
+  A holder can also cause a false stop if it rewrites its branch, or merges the target or the unit's work before drift.
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
   In the target checkout, drift checks covers separately (List 6690).
 
