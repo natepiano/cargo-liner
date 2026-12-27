@@ -22,6 +22,7 @@ use super::cleanup;
 use super::cleanup::CleanupStep;
 use super::cleanup_tests;
 use super::constants::INDEX_FILE;
+use super::constants::MOVE_TIME;
 use super::constants::MOVED_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::delivery::Delivered;
@@ -51,12 +52,16 @@ use super::receipts_tests;
 use super::recovery_tests;
 use super::review;
 use super::schedule::DeliveryNoticeState;
+use super::schedule::Reservation;
 use super::schedule::WriterState;
 use super::settlement::Terms;
 use super::transfer::Started;
 use super::transfer::Stopped;
 use super::transfer::Transfer;
 use crate::address::Address;
+use crate::budget::Deadline;
+use crate::budget::DeadlineError;
+use crate::budget::tests;
 use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -77,13 +82,16 @@ use crate::wake::pass;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::WakeState;
 
-fn transfer(scene: &Scene) -> Transfer<'_> {
+fn transfer(scene: &Scene) -> Transfer<'_> { transfer_until(scene, Deadline::after(MOVE_TIME)) }
+
+fn transfer_until(scene: &Scene, deadline: Deadline) -> Transfer<'_> {
     Transfer {
-        root:         scene.mailbox.folder.parent().unwrap(),
-        mailbox:      scene.mailbox.id(),
+        root: scene.mailbox.folder.parent().unwrap(),
+        mailbox: scene.mailbox.id(),
         find_service: &|_, _, _| Err(RoutingError::NoIndex),
-        settings:     &scene.settings,
-        now:          delivery_tests::due(),
+        settings: &scene.settings,
+        now: delivery_tests::due(),
+        deadline,
     }
 }
 
@@ -190,6 +198,118 @@ fn repeated_moves_flush_the_schedule_folder() {
     assert!(starts > 0);
 }
 
+fn assert_moved(scene: &Scene, ids: &[MessageId; 2], texts: &[Vec<u8>; 2]) {
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.writer_state(), WriterState::Taking);
+    assert_eq!(schedule.counts.routine.messages, 0);
+    assert_eq!(schedule.counts.routine.bytes, 0);
+    for (&id, bytes) in ids.iter().zip(texts) {
+        assert!(!scene.body_file(id).exists());
+        let path = moved_path(scene, id);
+        assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+        assert_eq!(&fs::read(path).unwrap(), bytes);
+    }
+}
+
+fn expire_during_recovery(scene: &Scene) -> Transfer<'_> {
+    let deadline = tests::controlled(MOVE_TIME);
+    let half = MOVE_TIME / 2;
+    fixture::at_read_of(fixture::schedule_file(&scene.mailbox.folder), move || {
+        deadline.clock.advance(half);
+        fixture::at_next_flush(move || deadline.clock.advance(half));
+    });
+    transfer_until(scene, deadline)
+}
+
+#[test]
+fn stop_uses_the_command_deadline_for_recovery() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    scene.settings.wake.cleanup_entries = 1;
+    for _ in 0..2 {
+        scene.reserve_urgent(
+            delivery_tests::WriterState::Stopped,
+            delivery_tests::arrival(),
+        );
+    }
+    let error = expire_during_recovery(&scene).stop().unwrap_err();
+    assert_eq!(error.to_string(), DeadlineError::Passed.to_string());
+    assert_eq!(scene.state().0.reservations.len(), 1);
+}
+
+fn stop_with_two_reservations(scene: &mut Scene, ids: [MessageId; 2]) -> [Vec<u8>; 2] {
+    scene.settings.wake.cleanup_entries = 1;
+    for _ in 0..2 {
+        scene.reserve_urgent(
+            delivery_tests::WriterState::Running,
+            delivery_tests::arrival(),
+        );
+    }
+    assert_eq!(list(scene)[0]["waiting"], ids.len());
+    recovery_tests::stop_writers(scene);
+    ids.map(|id| fs::read(scene.body_file(id)).unwrap())
+}
+
+#[test]
+fn start_uses_the_command_deadline_for_recovery() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    let ids = ["first", "second"].map(|body| scene.add_new(body, delivery_tests::arrival()).id);
+    let texts = stop_with_two_reservations(&mut scene, ids);
+
+    let error = expire_during_recovery(&scene).start().unwrap_err();
+    assert_eq!(error.to_string(), DeadlineError::Passed.to_string());
+    assert_eq!(scene.state().0.reservations.len(), 1);
+    transfer(&scene).start().unwrap();
+    assert_eq!(scene.state().0.reservations, Vec::<Reservation>::new());
+    assert_moved(&scene, &ids, &texts);
+}
+
+fn expire_at_flush(deadline: Deadline, flush: u32) {
+    fixture::at_next_flush(move || {
+        if flush == 1 {
+            deadline.clock.advance(MOVE_TIME);
+        } else {
+            expire_at_flush(deadline, flush - 1);
+        }
+    });
+}
+
+#[test]
+fn a_second_start_finishes_when_the_deadline_passes_at_each_flush() {
+    for flush in 1.. {
+        let fixture = Fixture::new();
+        let mut scene = Scene::open(fixture.root());
+        let ids = [
+            rejected(&scene).id,
+            scene.add_new("waiting", delivery_tests::arrival()).id,
+        ];
+        let texts = stop_with_two_reservations(&mut scene, ids);
+
+        let deadline = tests::controlled(MOVE_TIME);
+        expire_at_flush(deadline, flush);
+        let result = transfer_until(&scene, deadline).start();
+        assert_eq!(deadline.remaining(), Err(DeadlineError::Passed));
+        match result {
+            Ok(started) => {
+                assert!(matches!(started, Started::TakingMail { .. }), "{started:?}");
+                assert!(flush > 1);
+                assert_moved(&scene, &ids, &texts);
+                break;
+            },
+            Err(error) => {
+                let error = anyhow::Error::from(error);
+                assert_eq!(
+                    error.root_cause().to_string(),
+                    DeadlineError::Passed.to_string()
+                );
+                transfer(&scene).start().unwrap();
+                assert_moved(&scene, &ids, &texts);
+            },
+        }
+    }
+}
+
 #[test]
 fn a_second_start_finishes_each_interrupted_move() {
     enum After {
@@ -230,16 +350,7 @@ fn a_second_start_finishes_each_interrupted_move() {
         }
         for count in [ids.len() - removed, 0] {
             start(&scene, count);
-            let (schedule, _) = scene.state();
-            assert_eq!(schedule.writer_state(), WriterState::Taking);
-            assert_eq!(schedule.counts.routine.messages, 0);
-            assert_eq!(schedule.counts.routine.bytes, 0);
-            for (id, bytes) in ids.iter().zip(&texts) {
-                assert!(!scene.body_file(*id).exists());
-                let path = moved_path(&scene, *id);
-                assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
-                assert_eq!(&fs::read(path).unwrap(), bytes);
-            }
+            assert_moved(&scene, &ids, &texts);
         }
     }
 }
