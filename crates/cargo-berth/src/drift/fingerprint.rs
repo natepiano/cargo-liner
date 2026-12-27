@@ -52,6 +52,11 @@ impl WorkingTreeFingerprint {
             && select(&self.untracked_paths) == select(&other.untracked_paths)
     }
 
+    pub(super) fn remove_paths(&mut self, removed: &HashSet<ReservationScopePath>) {
+        self.tracked_paths.retain(|path| !removed.contains(path));
+        self.untracked_paths.retain(|path| !removed.contains(path));
+    }
+
     pub(super) fn normalized(mut self) -> Self {
         ordering::normalize_paths(&mut self.tracked_paths);
         ordering::normalize_paths(&mut self.untracked_paths);
@@ -89,11 +94,33 @@ pub(super) fn read_fingerprint(path: &Path) -> StoredWorkingTreeFingerprint {
     })
 }
 
+/// Remove `rewritten` from the stored `WorkingTreeFingerprint`. The next comparison then reports
+/// these paths again if the first claim fails.
+pub(super) fn remove_rewrites(path: &Path, rewritten: &HashSet<ReservationScopePath>) {
+    let without_rewrites = |mut baseline: WorkingTreeFingerprint| {
+        baseline.remove_paths(rewritten);
+        baseline
+    };
+    match read_fingerprint(path) {
+        StoredWorkingTreeFingerprint::Available(current) => {
+            publish_fingerprint(path, &without_rewrites(current));
+        },
+        StoredWorkingTreeFingerprint::HistoryUnchecked(current) => {
+            publish_unchecked_history(path, without_rewrites(current));
+        },
+        StoredWorkingTreeFingerprint::Unavailable => {},
+    }
+}
+
+fn publish_unchecked_history(path: &Path, baseline: WorkingTreeFingerprint) {
+    publication::publish_record(path, &UncheckedHistory { baseline });
+}
+
 pub(super) fn mark_unchecked_history(path: &Path) {
     match read_fingerprint(path) {
         StoredWorkingTreeFingerprint::HistoryUnchecked(_) => return,
         StoredWorkingTreeFingerprint::Available(baseline) => {
-            publication::publish_record(path, &UncheckedHistory { baseline });
+            publish_unchecked_history(path, baseline);
             // A failed publication can leave the previous file without a mark.
             if matches!(
                 read_fingerprint(path),
