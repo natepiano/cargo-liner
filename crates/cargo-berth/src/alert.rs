@@ -159,7 +159,7 @@ impl Alert {
                 "cargo-berth could not observe the merge extent of reservation {reservation_id}, which keeps its previous protection"
             ),
             Self::HolderUnread { worktree, .. } => {
-                format!("cargo-berth could not read the worktree {worktree}")
+                format!("cargo-berth could not read the work of the worktree {worktree}")
             },
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => format!(
                 "cargo-berth lost the integration evidence of released reservation {}",
@@ -196,7 +196,7 @@ impl Display for Alert {
                 worktree, failure, ..
             } => write!(
                 formatter,
-                "cargo-berth cannot read the worktree {worktree}: {failure}. The files that this worktree changed but did not reserve have no protection. Send this alert to your showrunner."
+                "cargo-berth cannot read the work of the worktree {worktree}: {failure}. The files that this worktree changed but did not reserve have no protection. Send this alert to your showrunner."
             ),
             Self::LostIntegrationEvidence(lost_integration_evidence_alert) => {
                 match &lost_integration_evidence_alert.recovery {

@@ -589,7 +589,7 @@ fn an_unread_holder_alert_reaches_the_agent_one_time() -> TestResult {
         "unread holder notice",
     )?;
     assert!(
-        context.contains("cargo-berth cannot read the worktree")
+        context.contains("cargo-berth cannot read the work of the worktree")
             && context.contains("Send this alert to your showrunner."),
         "{context}"
     );
@@ -2453,6 +2453,8 @@ fn assert_recheck_notice(message: &str, diagnostic: &impl std::fmt::Display) {
 #[derive(Clone, Copy)]
 enum PreflightFailure {
     Configuration,
+    Ledger,
+    Journal,
     MarkerSweep,
     ManualAfterConfiguration,
 }
@@ -2473,6 +2475,22 @@ impl PreflightFailure {
                 let output = command.output()?;
                 fs::write(path, original)?;
                 (output, "ledger_unreadable")
+            },
+            Self::Ledger => {
+                let identity = root.join(".git/cargo-berth/repo-instance-id");
+                let saved = identity.with_extension("saved");
+                fs::rename(&identity, &saved)?;
+                let output = command.output();
+                fs::rename(saved, identity)?;
+                (output?, "ledger_unreadable")
+            },
+            Self::Journal => {
+                let mut journal = File::options().append(true).open(root.join(JOURNAL_PATH))?;
+                let length = journal.metadata()?.len();
+                journal.write_all(CORRUPT_JOURNAL_RECORD)?;
+                let output = command.output();
+                journal.set_len(length)?;
+                (output?, "ledger_unreadable")
             },
             Self::MarkerSweep => {
                 let marker = root.join(RUN_MARKER_PATH);
@@ -2584,6 +2602,16 @@ fn bash_detects_a_committed_incursion_after_a_configuration_error() -> TestResul
 }
 
 #[test]
+fn bash_detects_a_committed_incursion_after_a_ledger_error() -> TestResult {
+    assert_committed_incursion_after_failure(PreflightFailure::Ledger)
+}
+
+#[test]
+fn bash_detects_a_committed_incursion_after_a_journal_error() -> TestResult {
+    assert_committed_incursion_after_failure(PreflightFailure::Journal)
+}
+
+#[test]
 fn bash_detects_a_committed_incursion_after_a_busy_marker_sweep() -> TestResult {
     assert_committed_incursion_after_failure(PreflightFailure::MarkerSweep)
 }
@@ -2617,6 +2645,59 @@ fn bash_detects_a_commit_deferred_during_rebase_after_a_failed_holder_read() -> 
 enum CommitSequence {
     One,
     Two,
+}
+
+#[test]
+fn bash_detects_a_new_write_after_a_refusal_and_release() -> TestResult {
+    assert_incursion_after_release(CommitSequence::One)
+}
+
+#[test]
+fn bash_detects_a_new_write_after_a_recheck_notice_and_release() -> TestResult {
+    assert_incursion_after_release(CommitSequence::Two)
+}
+
+fn assert_incursion_after_release(sequence: CommitSequence) -> TestResult {
+    let (fixture, payload, _) = committed_incursion_with_baseline()?;
+    let root = fixture.repository.path();
+    let claims = journal_events(root, "claim");
+    let actor = required_string(&claims[0], "/reservation_id", "actor claim")?;
+    let refusal = full_drift_with_failed_read(root, FailedRead::Status)?;
+    assert_eq!(refusal.status.code(), Some(6), "{refusal:?}");
+    let answer = json_output(&refusal)?;
+    assert_eq!(answer["status"], "holder_unread", "{answer}");
+    let message = required_string(&answer, "/message", "withheld write")?;
+    if matches!(sequence, CommitSequence::Two) {
+        fs::write(root.join("seed.rs"), "// second commit\n")?;
+        commit_actor_write(root, "seed.rs")?;
+        let notice = full_drift_with_failed_read(root, FailedRead::Status)?;
+        require_success(&notice, "report the earlier write")?;
+        let answer = json_output(&notice)?;
+        assert_recheck_notice(
+            required_string(&answer, "/message", "earlier write")?,
+            &answer,
+        );
+    }
+    let released = run_berth_with_session(root, &["release", actor, "--json"], WIDENING_SESSION)?;
+    assert_reservation_open(&released);
+    assert_eq!(
+        json_output(&released)?["payload"]["data"]["status"],
+        "checkpointed",
+        "{released:?}"
+    );
+    fs::write(root.join("taken.rs"), "// new actor write\n")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["incursion"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("found changed paths taken.rs inside foreign reservations"),
+        "{text}"
+    );
+    assert!(
+        message.contains("If you have a reservation, do not release it before the next check."),
+        "{message}"
+    );
+    Ok(())
 }
 
 #[test]

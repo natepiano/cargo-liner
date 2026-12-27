@@ -805,6 +805,7 @@ See [worktree-coordination.md](worktree-coordination.md).
 Git can fail to read the worktree or its target branch. The worktree can also move during the check.
 The second read can find work in a requested file that no reservation protects yet.
 `blocked_by` includes the open reservations of the refusing holder. `message` names the folder and the cause.
+A `drift` refusal also says not to release a reservation before the next check.
 The call reserves no files. Repeat the command.
 
 `check` and `claim` return `payload.kind = "no_facts"` for this refusal.
@@ -1087,6 +1088,8 @@ An alert, a widening or a different notice is no cause.
 If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
 The check finds an incursion again only when its file changes again or the check compares the complete phase.
 A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+If a full comparison also gives a refusal or a recheck notice, drift marks the fingerprint instead.
+With a reservation, the next check then also compares the complete phase.
 The check can then find an incursion that came through a commit again, without a file change.
 The line of a cause is then absent if the reader already received it.
 An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.
