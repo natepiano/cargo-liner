@@ -193,7 +193,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - Idle reads fell about 70% in three paired natedev traces. The remaining reads are not yet linked to shown events.
 
 **Files:**
-- `crates/cargo-port/src/project/git/event_visibility.rs` — the ignore-rule cache and event visibility
+- `crates/cargo-port/src/watcher/event_visibility_cache.rs` caches checkout rules. `crates/cargo-port/src/project/git/checkout_event_visibility.rs` checks event visibility.
 - `crates/cargo-port/src/project/git/measured_output.rs` — Git output with the per-command read measure
 - `crates/cargo-port/src/project/git/command.rs` — Git command start and the lock test hook
 - `crates/cargo-port/src/process_observation/disk_reads.rs` — process disk-read observation
@@ -201,7 +201,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - `crates/cargo-port/src/watcher/events.rs`, `refresh.rs`, `runtime.rs` — event routing and refresh demand
 - `crates/cargo-port/CHANGELOG.md` — entry
 
-**Binds later work:** the low-load idle-read measurement builds on `event_visibility.rs`, `measured_output.rs` and `process_observation/disk_reads.rs`, and uses `bd55fde2d` as its fixed baseline.
+**Binds later work:** The low-load idle read measurement uses `watcher/event_visibility_cache.rs`, `project/git/checkout_event_visibility.rs`, `measured_output.rs` and `process_observation/disk_reads.rs`. The fixed baseline is `bd55fde2d`.
 
 **Gotchas:**
 - On natedev at high load, swap-ins (`pswpin` about equal to `pgmajfault`) make up many idle reads. They are not app file reads.
@@ -352,7 +352,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 
 - `tree_prefixes` (`project_list/tree_rows.rs`) builds every row's tree prefix in one reverse pass. `LaterSegments` records, per lineage prefix, whether later rows hold another segment. The work grows with rows times depth, not rows squared.
 - Discovery shimmer matching finds the one root entry that holds the shimmer path through the path index (`ProjectList::entry_containing`), in place of a walk of every root item per row.
-- `CheckoutInfo.ahead_behind_primary` holds a linked worktree's comparison with the primary `HEAD`. The background Git probe fills it (`discovery::linked_primary_root` reads the `commondir` file); it is `NotCompared` outside a linked worktree. The Git pane reads the stored value, so render runs no Git. An event on the primary `HEAD` file refreshes the linked checkouts.
+- `CheckoutInfo.ahead_behind_primary` holds the comparison between a linked worktree and the primary `HEAD`. The background Git probe calls `checkout::linked_primary_root` to read `commondir`. Outside a linked worktree, the probe stores `NotCompared`. The Git pane reads the stored value, so rendering runs no Git commands. A primary `HEAD` file event refreshes the linked checkouts.
 - `CiTablePlan` on `Ci` keeps the CI table columns, the `CiDurations` value (`Shown` or `Hidden`) and the widths until the content or the pane width changes. `Ci::set_content` keeps the plan when the new data is equal (`PartialEq` on `CiData`, `CiRun`, `CiJob`, `CiEmptyState`). `Ci::render_parts` splits the borrows for the render.
 - `FrameDraw::Unchanged(Duration)` carries the render time, so the perf log names the draw also when the screen does not change.
 - Proof, paired natedev starts against the Phase 13b build: at load 55-125, slowest frame 3570 ms → 153 ms and frames over 100 ms 35 → 13; at load 17-27, slowest frame 3735 ms → 199 ms, frames over 100 ms 55 → 3, Disk usage done 32.5 s → 11.0 s.
@@ -361,7 +361,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 **Files:**
 - `crates/cargo-port/src/tui/panes/project_list/tree_rows.rs` — `tree_prefixes`, `LaterSegments`
 - `crates/cargo-port/src/tui/app/discovery_shimmer.rs` — path index lookup
-- `crates/cargo-port/src/project/git/checkout.rs`, `discovery.rs` — `ahead_behind_primary`, `linked_primary_root`
+- `crates/cargo-port/src/project/git/checkout.rs` — `ahead_behind_primary`, `linked_primary_root`
 - `crates/cargo-port/src/tui/panes/pane_data/git_data.rs` — reads the stored comparison
 - `crates/cargo-port/src/watcher/refresh.rs` — primary `HEAD` refresh event
 - `crates/cargo-port/src/tui/panes/ci/render.rs`, `src/tui/state/ci.rs` — `CiTablePlan`, `CiDurations`
@@ -390,7 +390,7 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - `crates/cargo-port/src/tui/app/async_tasks/metadata_handlers.rs` — `ManifestChanged` handling
 - `crates/cargo-port/src/scan/cargo_metadata.rs` — worker fingerprint, `drop_changed_manifest`
 - `crates/cargo-port/src/scan/discovery.rs`, `background.rs` — `ProjectGitLayout`, `project_detail_job`, `StartupGitLayouts`
-- `crates/cargo-port/src/project/git/discovery.rs` — `GitRepoPresence::of`
+- `crates/cargo-port/src/project/git/repository_root.rs` — `GitRepoPresence::of`
 - `crates/cargo-port/src/tui/panes/support.rs`, `ci/render.rs`, `lints/render.rs` — draw windows
 - `crates/cargo-port/src/watcher/probe.rs` — layout read for a new project
 - `crates/cargo-port/CHANGELOG.md` — fix entry

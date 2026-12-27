@@ -22,6 +22,7 @@ use super::constants::PREFIX_ROOT_COLLAPSED;
 use super::constants::PROJECT_LIST_LEFT_PADDING;
 use super::constants::TreeRowDepth;
 use crate::project::CheckoutInfo;
+use crate::project::LiveWorktreeSelection;
 use crate::project::MemberGroup;
 use crate::project::Package;
 use crate::project::ProjectEntry;
@@ -166,7 +167,15 @@ fn observe_item_fit_widths(
     );
 
     match item {
-        RootItem::Rust(project) => observe_rust_children_fit_widths(widths, disk_context, project),
+        RootItem::Rust(RustProject::Workspace(workspace)) => observe_rust_children_fit_widths(
+            widths,
+            disk_context,
+            workspace.groups(),
+            workspace.vendored(),
+        ),
+        RootItem::Rust(RustProject::Package(package)) => {
+            observe_rust_children_fit_widths(widths, disk_context, &[], package.vendored());
+        },
         RootItem::NonRust(_) => {},
         RootItem::Worktrees(worktree_group) => {
             observe_worktree_group_fit_widths(
@@ -193,22 +202,11 @@ fn observe_item_fit_widths(
 fn observe_rust_children_fit_widths(
     widths: &mut ProjectListWidths,
     disk_context: ProjectFitContext<'_>,
-    project: &RustProject,
+    groups: &[MemberGroup],
+    vendored: &[VendoredPackage],
 ) {
-    if let RustProject::Workspace(ws) = project {
-        observe_new_member_group_fit_widths(
-            widths,
-            ws.groups(),
-            TreeRowDepth::root_child(),
-            disk_context,
-        );
-    }
-    observe_typed_vendored_fit_widths(
-        widths,
-        &project.rust_info().vendored,
-        TreeRowDepth::root_child(),
-        disk_context,
-    );
+    observe_new_member_group_fit_widths(widths, groups, TreeRowDepth::root_child(), disk_context);
+    observe_typed_vendored_fit_widths(widths, vendored, TreeRowDepth::root_child(), disk_context);
 }
 
 fn observe_path_only_entry_fit_widths(
@@ -396,20 +394,29 @@ fn observe_worktree_group_fit_widths(
     worktree_group: &WorktreeGroup,
     repo_info: OriginSyncRepoContext<'_>,
 ) {
-    // Use `worktree_group.renders_as_group()` just as rendering does: with one live checkout,
-    // `single_live()` is the root itself, so its children have no intervening worktree ancestor.
+    // Width calculations use `renders_as_group()` as rendering does.
+    // When `live_selection()` returns one checkout, that checkout forms the root.
+    // Its children have no intervening worktree ancestor.
     if !worktree_group.renders_as_group() {
-        if let Some(entry) = worktree_group.single_live() {
-            observe_rust_children_fit_widths(
-                widths,
-                ProjectFitContext {
-                    projects,
-                    metadata,
-                    ancestor: entry.path(),
-                },
-                entry,
-            );
-        }
+        let (ancestor, groups, vendored) = match worktree_group.live_selection() {
+            LiveWorktreeSelection::Workspace(workspace) => {
+                (workspace.path(), workspace.groups(), workspace.vendored())
+            },
+            LiveWorktreeSelection::Package(package) => {
+                (package.path(), &[][..], package.vendored())
+            },
+            LiveWorktreeSelection::NoneLive | LiveWorktreeSelection::MultipleLive => return,
+        };
+        observe_rust_children_fit_widths(
+            widths,
+            ProjectFitContext {
+                projects,
+                metadata,
+                ancestor,
+            },
+            groups,
+            vendored,
+        );
         return;
     }
     for (worktree_index, entry) in worktree_group.iter_entries().enumerate() {

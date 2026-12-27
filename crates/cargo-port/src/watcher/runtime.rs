@@ -18,6 +18,7 @@ use notify::RecommendedWatcher;
 use notify::Watcher;
 use tui_pane::PERF_LOG_TARGET;
 
+use super::event_visibility_cache::GitEventVisibilityCache;
 use super::events;
 use super::events::WatcherBackgroundSinks;
 use super::probe;
@@ -44,7 +45,6 @@ use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutGitDirectory;
 use crate::project::CommonGitDirectory;
-use crate::project::GitEventVisibilityCache;
 use crate::project::GitRefreshScope;
 #[cfg(test)]
 use crate::project::ProjectFields;
@@ -289,18 +289,18 @@ thread_local! {
 
 /// Per-project tracking state.
 pub struct ProjectEntry {
-    pub git_event_visibility: Mutex<GitEventVisibilityCache>,
-    pub git_refresh_demand:   GitRefreshDemand,
-    pub label:                String,
-    pub abs_path:             AbsolutePath,
-    pub repo_root:            Option<AbsolutePath>,
+    pub(super) git_event_visibility: Mutex<GitEventVisibilityCache>,
+    pub git_refresh_demand:          GitRefreshDemand,
+    pub label:                       String,
+    pub abs_path:                    AbsolutePath,
+    pub repo_root:                   Option<AbsolutePath>,
     /// The resolved on-disk git directory. For normal repos this is
     /// `repo_root/.git`; for worktrees it follows the `.git` file to the
     /// real directory (e.g. `<main-repo>/.git/worktrees/<name>`).
-    pub git_dir:              Option<AbsolutePath>,
+    pub git_dir:                     Option<AbsolutePath>,
     /// The shared git directory that holds branch refs. For linked worktrees
     /// this points at the primary repo's `.git` directory.
-    pub common_git_dir:       Option<AbsolutePath>,
+    pub common_git_dir:              Option<AbsolutePath>,
 }
 
 impl ProjectEntry {
@@ -725,7 +725,7 @@ fn apply_watch_request(
     state.discovered.insert(req.abs_path.clone());
     let entry = ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(
-            crate::project::GitEventVisibilityCache::default(),
+            crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
         ),
         git_refresh_demand: GitRefreshDemand::default(),
         label: req.project_label,
@@ -1313,7 +1313,7 @@ mod tests {
                 AbsolutePath::from(path.clone()),
                 ProjectEntry {
                     git_event_visibility: std::sync::Mutex::new(
-                        crate::project::GitEventVisibilityCache::default(),
+                        crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                     ),
                     git_refresh_demand:   GitRefreshDemand::default(),
                     label:                path.display().to_string(),
@@ -1882,7 +1882,7 @@ mod tests {
             AbsolutePath::from(abs_path),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                project_label.to_string(),
@@ -1931,7 +1931,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project".to_string(),
@@ -1945,7 +1945,7 @@ mod tests {
             AbsolutePath::from(member_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project/crates/member".to_string(),
@@ -2140,7 +2140,7 @@ mod tests {
             AbsolutePath::from(wt_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo_style_fix".to_string(),
@@ -2391,7 +2391,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project".to_string(),
@@ -2804,7 +2804,7 @@ mod tests {
             AbsolutePath::from(main_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo".to_string(),
@@ -2818,7 +2818,7 @@ mod tests {
             AbsolutePath::from(wt_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo_style_fix".to_string(),
@@ -3534,7 +3534,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                label.clone(),
@@ -3856,7 +3856,7 @@ mod tests {
             AbsolutePath::from(linked_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                label.clone(),

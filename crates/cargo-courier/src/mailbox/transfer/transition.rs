@@ -30,7 +30,6 @@ use crate::mailbox::claim::StoredClaim;
 use crate::mailbox::constants::DELIVERY_FOLDER;
 use crate::mailbox::constants::MAILBOX_MESSAGES;
 use crate::mailbox::constants::MESSAGE_LIMITS;
-use crate::mailbox::constants::MOVE_TIME;
 use crate::mailbox::constants::MOVED_FOLDER;
 use crate::mailbox::constants::PENDING_FOLDER;
 use crate::mailbox::constants::RECORD_SUFFIX;
@@ -116,6 +115,7 @@ pub(in crate::mailbox) struct Transfer<'a> {
     pub(in crate::mailbox) find_service: &'a FindService<'a>,
     pub(in crate::mailbox) settings:     &'a Settings,
     pub(in crate::mailbox) now:          Timestamp,
+    pub(in crate::mailbox) deadline:     Deadline,
 }
 
 impl Transfer<'_> {
@@ -210,6 +210,7 @@ impl Transfer<'_> {
                 moved.push(entry.id);
             }
         }
+        self.deadline.remaining().map_err(MailboxError::from)?;
         keep_texts(&lock, &moved)?;
         books
             .schedule
@@ -227,14 +228,15 @@ impl Transfer<'_> {
             durable::require_folders(lock.folder(), &lock.folder().join(name))?;
         }
         let limit = usize::try_from(self.settings.wake.cleanup_entries).unwrap_or(usize::MAX);
-        let mut budget = self.budget();
-        while recovery::recover_locked(mailbox, lock, self.terms(), limit, &mut budget)?
-            == RecoveryStep::More
-        {
+        loop {
+            let mut budget = self.budget();
             budget.deadline.remaining()?;
-            budget.reads = self.budget().reads;
+            if recovery::recover_locked(mailbox, lock, self.terms(), limit, &mut budget)?
+                == RecoveryStep::Clean
+            {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// The quiet period has no effect, because no waiting mail stays in the mailbox.
@@ -248,7 +250,7 @@ impl Transfer<'_> {
 
     /// The budget of one step. It pays for the largest text of each message that a mailbox can
     /// hold, so no change of a setting makes a list too large.
-    fn budget(&self) -> Budget {
+    const fn budget(&self) -> Budget {
         let texts = MAILBOX_MESSAGES * (MESSAGE_LIMITS.bytes + 1);
         Budget {
             reads:    ReadAllowance::new(
@@ -257,7 +259,7 @@ impl Transfer<'_> {
                     .read_bytes
                     .saturating_add(texts as u64),
             ),
-            deadline: Deadline::after(MOVE_TIME),
+            deadline: self.deadline,
         }
     }
 }

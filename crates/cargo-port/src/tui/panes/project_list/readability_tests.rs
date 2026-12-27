@@ -8,6 +8,7 @@ use tui_pane::ColorMode;
 
 use crate::config::LintIndicator;
 use crate::project::AheadBehind;
+use crate::project::CheckoutBisect;
 use crate::project::CheckoutInfo;
 use crate::project::CiPagination;
 use crate::project::CommitDate;
@@ -55,7 +56,7 @@ fn sync_width_app() -> anyhow::Result<(App, RemoteInfo)> {
         ahead_behind_local:   Comparison::NotCompared,
         ahead_behind_primary: Comparison::NotCompared,
         primary_tracked_ref:  TrackedRef::Named("origin/fleet".to_string()),
-        bisect:               None,
+        bisect:               CheckoutBisect::Inactive,
     }));
     let remote = RemoteInfo {
         name:         "origin".to_string(),
@@ -262,7 +263,7 @@ fn selected_status_glyphs_meet_the_contrast_floor() -> anyhow::Result<()> {
             }),
             ahead_behind_primary: Comparison::NotCompared,
             primary_tracked_ref: TrackedRef::Named("origin/fleet".to_string()),
-            bisect: None,
+            bisect: CheckoutBisect::Inactive,
         }));
         let run = serde_json::from_value(serde_json::json!({
             "run_id": 1, "created_at": "2026-11-05T12:00:00Z", "branch": "fleet",
@@ -473,7 +474,7 @@ fn selected_deleted_name_and_disk_have_readable_contrast() -> anyhow::Result<()>
             ahead_behind_local:   Comparison::NotCompared,
             ahead_behind_primary: Comparison::NotCompared,
             primary_tracked_ref:  TrackedRef::Untracked,
-            bisect:               None,
+            bisect:               CheckoutBisect::Inactive,
         }));
         if deleted {
             info.visibility = Visibility::Deleted;
@@ -791,7 +792,7 @@ fn hovered_clean_git_glyph_uses_the_selected_row_ink() -> anyhow::Result<()> {
         }),
         ahead_behind_primary: Comparison::NotCompared,
         primary_tracked_ref:  TrackedRef::Named("origin/master".to_string()),
-        bisect:               None,
+        bisect:               CheckoutBisect::Inactive,
     }));
     app.project_list
         .select_project_in_tree(Path::new(PROJECT_PATH), true);

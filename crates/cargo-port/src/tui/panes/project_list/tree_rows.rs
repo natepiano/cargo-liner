@@ -10,6 +10,7 @@ use super::ProjectListPane;
 use super::disk;
 use crate::project;
 use crate::project::GitStatus;
+use crate::project::LiveWorktreeSelection;
 use crate::project::Package;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
@@ -284,10 +285,15 @@ fn root_group_is_inline(project_list: &ProjectList, node_index: usize, group_ind
             .groups()
             .get(group_index)
             .is_none_or(|group| !group.is_named()),
-        RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => worktree_group
-            .single_live_workspace()
-            .and_then(|ws| ws.groups().get(group_index))
-            .is_none_or(|group| !group.is_named()),
+        RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
+            match worktree_group.live_selection() {
+                LiveWorktreeSelection::Workspace(workspace) => workspace
+                    .groups()
+                    .get(group_index)
+                    .is_none_or(|group| !group.is_named()),
+                _ => true,
+            }
+        },
         _ => true,
     }
 }
@@ -302,7 +308,7 @@ fn worktree_group_is_inline(
         return true;
     };
     match &item.root_item {
-        RootItem::Worktrees(group) => match group.entry(worktree_index) {
+        RootItem::Worktrees(group) => match group.entry(worktree_index).into_option() {
             Some(RustProject::Workspace(ws)) => ws
                 .groups()
                 .get(group_index)
@@ -787,7 +793,7 @@ fn render_worktree_entry(
 
     let worktree_name = match &item.root_item {
         RootItem::Worktrees(group) => widths::worktree_entry_label(
-            group.entry(wi).unwrap_or(&group.primary),
+            group.entry(wi).into_option().unwrap_or(&group.primary),
             group.visible_entry_count(),
             wi == 0,
         ),
@@ -846,7 +852,10 @@ fn worktree_entry_disk_bytes(item: &RootItem, wi: usize) -> Option<u64> {
     let RootItem::Worktrees(group) = item else {
         return item.disk_usage_bytes();
     };
-    group.entry(wi).and_then(ProjectFields::disk_usage_bytes)
+    group
+        .entry(wi)
+        .into_option()
+        .and_then(ProjectFields::disk_usage_bytes)
 }
 
 fn worktree_health_for_entry(item: &RootItem, wi: usize) -> WorktreeHealth {
@@ -855,6 +864,7 @@ fn worktree_health_for_entry(item: &RootItem, wi: usize) -> WorktreeHealth {
     };
     group
         .entry(wi)
+        .into_option()
         .map_or(Normal, ProjectFields::worktree_health)
 }
 
@@ -867,7 +877,8 @@ fn render_wt_group_header(
 ) -> ProjectRowPresentation {
     let item = &ctx.project_list[ni];
     let (group_name, member_count) = match &item.root_item {
-        RootItem::Worktrees(group) => match group.entry(wi).unwrap_or(&group.primary) {
+        RootItem::Worktrees(group) => match group.entry(wi).into_option().unwrap_or(&group.primary)
+        {
             RustProject::Workspace(ws) => {
                 let g = &ws.groups()[gi];
                 (g.group_name().to_string(), g.members().len())
@@ -896,7 +907,8 @@ fn render_wt_member(
     let item = &ctx.project_list[ni];
 
     let (member, member_name, root_name, sibling_prefix) = match &item.root_item {
-        RootItem::Worktrees(group) => match group.entry(wi).unwrap_or(&group.primary) {
+        RootItem::Worktrees(group) => match group.entry(wi).into_option().unwrap_or(&group.primary)
+        {
             RustProject::Workspace(ws) => {
                 let g = &ws.groups()[gi];
                 let m = &g.members()[mi];
@@ -918,9 +930,13 @@ fn render_wt_member(
         },
         |m| {
             let ancestor_lifecycle = match &item.root_item {
-                RootItem::Worktrees(group) => ctx
-                    .project_list
-                    .row_lifecycle(group.entry(wi).unwrap_or(&group.primary).path()),
+                RootItem::Worktrees(group) => ctx.project_list.row_lifecycle(
+                    group
+                        .entry(wi)
+                        .into_option()
+                        .unwrap_or(&group.primary)
+                        .path(),
+                ),
                 _ => RowLifecycle::Present,
             };
             with_shared_prefix(
@@ -977,7 +993,7 @@ fn render_member_item(
             )
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-            let Some(ws) = worktree_group.single_live_workspace() else {
+            let LiveWorktreeSelection::Workspace(ws) = worktree_group.live_selection() else {
                 return ProjectRowPresentation::plain(columns::build_group_header_cells(
                     prefix, "",
                 ));
@@ -1030,7 +1046,7 @@ fn render_member_vendored_item(
             member.vendored().get(vendored_index)
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-            let Some(ws) = worktree_group.single_live_workspace() else {
+            let LiveWorktreeSelection::Workspace(ws) = worktree_group.live_selection() else {
                 return render_missing_vendored(prefix);
             };
             let group = &ws.groups()[group_index];
@@ -1060,10 +1076,14 @@ fn render_vendored_item(
             (Some(v), v.package_label().into_string())
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-            let entry = worktree_group
-                .single_live()
-                .unwrap_or(&worktree_group.primary);
-            let v = &entry.rust_info().vendored()[vendored_index];
+            let vendored = match worktree_group.live_selection() {
+                LiveWorktreeSelection::Workspace(workspace) => workspace.vendored(),
+                LiveWorktreeSelection::Package(package) => package.vendored(),
+                LiveWorktreeSelection::NoneLive | LiveWorktreeSelection::MultipleLive => {
+                    worktree_group.primary.rust_info().vendored()
+                },
+            };
+            let v = &vendored[vendored_index];
             (Some(v), v.package_label().into_string())
         },
         _ => (None, String::new()),
@@ -1175,6 +1195,7 @@ fn render_wt_vendored_item(
     let vendored_pkg = match &item.root_item {
         RootItem::Worktrees(group) => group
             .entry(worktree_index)
+            .into_option()
             .unwrap_or(&group.primary)
             .rust_info()
             .vendored()
@@ -1191,9 +1212,13 @@ fn render_wt_vendored_item(
         },
         |v| {
             let ancestor_lifecycle = match &item.root_item {
-                RootItem::Worktrees(group) => ctx
-                    .project_list
-                    .row_lifecycle(group.entry(worktree_index).unwrap_or(&group.primary).path()),
+                RootItem::Worktrees(group) => ctx.project_list.row_lifecycle(
+                    group
+                        .entry(worktree_index)
+                        .into_option()
+                        .unwrap_or(&group.primary)
+                        .path(),
+                ),
                 _ => RowLifecycle::Present,
             };
             render_child_item(ctx, v, &name, sorted, prefix, ancestor_lifecycle)
@@ -1219,6 +1244,7 @@ fn render_wt_member_vendored_item(
         RootItem::Worktrees(worktree_group) => {
             let entry = worktree_group
                 .entry(worktree)
+                .into_option()
                 .unwrap_or(&worktree_group.primary);
             let RustProject::Workspace(ws) = entry else {
                 return render_missing_vendored(prefix);
@@ -1627,7 +1653,7 @@ fn render_group_header(
             (group.group_name().to_string(), group.members().len())
         },
         RootItem::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-            let Some(ws) = worktree_group.single_live_workspace() else {
+            let LiveWorktreeSelection::Workspace(ws) = worktree_group.live_selection() else {
                 return ProjectRowPresentation::plain(columns::build_group_header_cells(
                     prefix, "",
                 ));
