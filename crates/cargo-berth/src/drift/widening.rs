@@ -2,15 +2,19 @@
 
 use std::borrow::Borrow;
 
+use super::classification;
 use super::observation::ObservedDriftChanges;
 use crate::ids::ReservationScopePath;
 use crate::reservation::DriftBlockingCoverage;
 use crate::reservation::Reservation;
 use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
+use crate::scope::PathCase;
 
 /// The widening rules for one subject and its `ObservedDriftChanges`.
 pub(super) struct WideningAdmission<'a> {
+    reservations:   &'a RetainedReservationSet,
+    path_case:      PathCase,
     subject:        &'a Reservation,
     changes:        &'a ObservedDriftChanges,
     comparison_end: ComparisonEnd,
@@ -18,9 +22,10 @@ pub(super) struct WideningAdmission<'a> {
 
 impl<'a> WideningAdmission<'a> {
     pub(super) fn new(
-        retained_reservation_set: &RetainedReservationSet,
+        retained_reservation_set: &'a RetainedReservationSet,
         subject: &'a Reservation,
         observed_drift_changes: &'a ObservedDriftChanges,
+        path_case: PathCase,
     ) -> Self {
         let comparison_end = if retained_reservation_set.iter().any(|sibling| {
             sibling.id() != subject.id()
@@ -38,6 +43,8 @@ impl<'a> WideningAdmission<'a> {
             ComparisonEnd::OwnRange
         };
         Self {
+            reservations: retained_reservation_set,
+            path_case,
             subject,
             changes: observed_drift_changes,
             comparison_end,
@@ -51,6 +58,10 @@ impl<'a> WideningAdmission<'a> {
     /// that does not end at a sibling's `protected_checkpoint`. A dirty path, or a commit
     /// the subject makes later, classifies as before: a path B dirties again after A's
     /// checkpoint still widens B.
+    ///
+    /// An earlier commit's path is `CommittedEarlier` only if no open reservation
+    /// declares it. `DriftCoverageProbe` omits work that the acting `HEAD` contains,
+    /// so `Unclaimed` does not prove this.
     pub(super) fn admit(
         &self,
         reservation_scope_path: &ReservationScopePath,
@@ -70,6 +81,16 @@ impl<'a> WideningAdmission<'a> {
                 ComparisonEnd::OwnRange
                     if !self.changes.head_commit_introduced(reservation_scope_path) =>
                 {
+                    if self.reservations.iter().any(|holder| {
+                        !holder.is_terminal()
+                            && classification::reservation_covers_path(
+                                holder,
+                                reservation_scope_path,
+                                self.path_case,
+                            )
+                    }) {
+                        return WideningPathAdmission::Excluded;
+                    }
                     return WideningPathAdmission::CommittedEarlier;
                 },
                 ComparisonEnd::OwnRange => {},
@@ -89,7 +110,7 @@ enum ComparisonEnd {
 
 pub(super) enum WideningPathAdmission {
     Excluded,
-    /// A commit before `HEAD` changed the path, and no reservation holds it.
+    /// A commit before `HEAD` changed the path, and no open reservation declares it.
     CommittedEarlier,
     Admitted(UnheldWideningPath),
 }

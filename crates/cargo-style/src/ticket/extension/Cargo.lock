@@ -55,6 +55,7 @@ name = "cargo-style-ticket"
 version = "0.1.0"
 dependencies = [
  "gix-hash",
+ "libc",
  "regex",
  "rusqlite",
  "serde",

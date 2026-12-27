@@ -7,6 +7,7 @@ use std::error::Error;
 use std::path::Path;
 
 use rusqlite::Connection;
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use sha2::Digest as _;
@@ -39,28 +40,47 @@ pub(super) fn fold(
     id: Option<&str>,
 ) -> Result<Value, Box<dyn Error>> {
     let members = fold::members(db, id)?;
-    let mut reply = from_members(repo, members, |identity| fold::available(db, identity))?;
+    let mut reply = from_members(repo, members, Families::Catalog, |identity| {
+        fold::available(db, identity)
+    })?;
     reply["revision"] = json!(reads::revision(db)?);
     Ok(reply)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Families {
+    Supplied(HashMap<String, RuleFamily>),
+    #[default]
+    Catalog,
+}
+
 pub(super) fn from_members(
     repo: &Path,
-    rows: Vec<Member>,
+    mut rows: Vec<Member>,
+    families: Families,
     available: impl Fn(&str) -> rusqlite::Result<bool>,
 ) -> Result<Value, Box<dyn Error>> {
-    let catalog = Catalog::read(repo)?;
+    match families {
+        Families::Supplied(map) => {
+            rows.retain(|member| {
+                map.get(rule_snapshot::base_rule(&member.rule))
+                    == Some(&RuleFamily::Known(Family::Modules))
+            });
+        },
+        Families::Catalog => {
+            let catalog = Catalog::read(repo)?;
+            rows.retain(|member| {
+                catalog
+                    .rule(rule_snapshot::base_rule(&member.rule))
+                    .is_ok_and(|entry| entry.policy.family == RuleFamily::Known(Family::Modules))
+            });
+        },
+    }
     let mut order = Vec::new();
     let mut groups = HashMap::<_, Vec<Member>>::new();
     for member in rows {
-        let rule = &member.rule;
-        if !catalog
-            .rule(rule_snapshot::base_rule(rule))
-            .is_ok_and(|entry| entry.policy.family == RuleFamily::Known(Family::Modules))
-        {
-            continue;
-        }
-        let key = (rule.clone(), member.path.clone());
+        let key = (member.rule.clone(), member.path.clone());
         let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
             Vec::new()
