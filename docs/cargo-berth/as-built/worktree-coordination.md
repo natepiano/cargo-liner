@@ -1287,17 +1287,27 @@ reservations.
 Full drift reads foreign protection before it applies containment. For committed files, it also
 checks active claims that the merge extent does not yet include. It reads the history of those files
 before it takes the lock. Reconciliation can record a new merge extent for a holder from the first read.
-Drift also reads history for committed files in that extent.
-This history can prove that the unit only received the file from the holder.
+Drift can also read history for committed files in that extent.
+The path history starts at the lane's phase start. Write selection can exclude commits from earlier side branches.
 The new extent gives the holder no additional standing at the first read.
-For a new holder, the lane must have received every applicable commit outside the integration target from that holder.
+For a new holder, one tip must prove both the commits and the file version.
+Drift checks the live claim branch tip and the protected tip separately.
+The first-parent line of that tip must contain every remaining file commit outside the integration target that the lane received.
+The merge at `HEAD` keeps its separate check for a file that matches the first parent and the live holder.
+The unique merge base of `HEAD` and that same tip must also be on the tip's first-parent line.
+Drift then compares the file at `HEAD` with the file at that base.
+The object ID and mode must match. Two absent entries match.
+An unknown tip, a missing or ambiguous base, or a failed read gives no proof for that tip.
+Only holders from the first read can use earlier chains from the reflog.
+Drift uses the same rule to classify the write and list the commits of an incursion.
 Finished work from a sibling or another unit does not prove receipt.
 If the first read found no holder for the file, neither claim times nor finished work can prevent a collision.
 An earlier commit by the lane can therefore cause a collision on this first check.
 Work that the holder committed before its claim does not count as received, so it also causes a collision on this check.
 A fast-forward, rebase, cherry-pick or squash of unrecorded work has the same result.
 The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
-If only newly recorded extents require history, a failed read leaves the blockers in place and drift continues.
+If the earlier history read in `select_unit_writes` fails, drift ends with an error.
+If only newly recorded extents require the later attribution read, drift keeps the blockers and continues when that read fails.
 If the first read found a holder for any committed candidate, a failed history read ends drift with an error.
 Reconciliation keeps the new extent after this error.
 The next check then finds that holder at its first read, and the collision of the first check can be absent.
@@ -1315,12 +1325,16 @@ another worktree already held the file.
 A second reservation of the same worktree can first block the file under the lock.
 If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
 
-Full drift has three known limits after a merge.
+Full drift has four known limits after a merge.
 
-- The lane can replace its own work completely with the holder's version.
-  Git can omit the lane's commit from the file history. Drift then gives no stop.
-- In a target checkout, or in a lane that already received an earlier version, the merge can reject the holder's change.
-  If another commit follows before the first drift, drift misses the rejection and gives no stop.
+- A rewrite of the holder's branch can cause a false stop for a newly recorded holder.
+  The same can occur if the holder merges the target or the lane before the first drift.
+- If the file matches the holder's version, drift can miss earlier lane work that the lane replaced, reverted or shared with the holder.
+- A merge can reject the holder's change and keep an earlier version from the holder.
+  If another commit follows before the first drift, lane write selection can exclude the file before the comparison.
+  A lane or target checkout can also miss the rejection if the first read already found the holder for that file.
+  With a new holder in the batch, drift can also miss a merge that rejects work of an earlier recorded holder.
+  The merge restores a version older than the phase start.
 - When reconciliation first records received work, drift can report no new problem.
   The next full drift can name the same file as committed and unreserved.
   Only the next check can use the recorded extent to check containment.

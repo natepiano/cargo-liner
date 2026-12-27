@@ -29,6 +29,7 @@ use super::patch;
 use super::patch::ScopedPatchComparison;
 use super::paths;
 use super::paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
+use super::paths::PathLogHistory;
 use super::refs;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -253,7 +254,14 @@ pub(crate) fn path_log(
         .iter()
         .map(|path| path.parse())
         .collect::<Result<Vec<ReservationScopePath>, _>>()?;
-    let log = paths::incursion_path_log(checkout, target, boundary, &paths)?.success()?;
+    let log = paths::incursion_path_log(
+        checkout,
+        target,
+        boundary,
+        &paths,
+        PathLogHistory::Simplified,
+    )?
+    .success()?;
     paths::marked_log_records::<3>(&log.output.stdout, INCURSION_ATTRIBUTION_RECORD_MARKER)
         .map_err(|error| error.to_string())?
         .into_iter()

@@ -77,8 +77,10 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;
+pub(crate) use history::matching_holder_paths;
 pub(crate) use history::merge_details;
 pub(crate) use object::OperationObjectReader;
 pub(crate) use patch::HistoricalIntegrationCandidateDiscovery;
@@ -99,6 +101,7 @@ pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;
 pub(crate) use paths::OpenCheckpointOwner;
+pub(crate) use paths::PathLogHistory;
 pub(crate) use paths::UnownedCheckpointPath;
 pub(crate) use paths::UnprovedEndedWork;
 pub(crate) use paths::checkout_imported_linear_candidate;

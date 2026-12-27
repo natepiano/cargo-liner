@@ -14,8 +14,8 @@ use super::git_output::DriftFingerprintError;
 use super::git_output::IncursionAttributionActivity;
 use super::git_output::IncursionAttributionAnchorState;
 use super::git_output::IncursionPathCommit;
-use super::holder_authorship::CommitEntryRule;
 use super::holder_authorship::HolderAuthorship;
+use super::holder_authorship::PathReceipt;
 use super::identity::DriftActingIdentity;
 use super::observation::FullPhaseHistoryObservation;
 use super::observation::FullPhaseStartChanges;
@@ -35,7 +35,9 @@ use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::FirstParentChain;
 use crate::git::HeadArrival;
+use crate::git::HolderTipPaths;
 use crate::git::LocalTargetUpstream;
+use crate::git::PathLogHistory;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::ScopedPatchTargetHistory;
 use crate::ids::GitObjectId;
@@ -112,21 +114,22 @@ struct IncursionAttributionSubjectAnchor {
 }
 
 struct IncursionAttributionSubjects {
-    target:   GitObjectId,
+    path_log_history: PathLogHistory,
+    target:           GitObjectId,
     /// The commits that the path log leaves out.
-    boundary: Vec<GitObjectId>,
-    anchors:  Vec<IncursionAttributionSubjectAnchor>,
-    paths:    Vec<ReservationScopePath>,
-    covers:   CoveredIntegrationAnchors,
+    boundary:         Vec<GitObjectId>,
+    anchors:          Vec<IncursionAttributionSubjectAnchor>,
+    paths:            Vec<ReservationScopePath>,
+    covers:           CoveredIntegrationAnchors,
 }
 
-struct IncursionAnchorAttribution {
-    phase_chain:   FirstParentChain,
-    state:         IncursionAttributionAnchorState,
-    range_commits: HashSet<GitObjectId>,
+pub(super) struct IncursionAnchorAttribution {
+    pub(super) phase_chain:   FirstParentChain,
+    state:                    IncursionAttributionAnchorState,
+    range_commits:            HashSet<GitObjectId>,
     /// Range commits of a checkpointed reservation: a sibling in the subject's worktree, or
     /// another worktree whose complete work the merge at `HEAD` received.
-    finished_work: HashSet<GitObjectId>,
+    pub(super) finished_work: HashSet<GitObjectId>,
 }
 
 /// The commits behind every path a phase committed into a foreign holder's scope.
@@ -147,6 +150,96 @@ pub(super) struct IncursionAttributionBatch {
 }
 
 impl IncursionAttributionBatch {
+    fn path_commits_outside_target(
+        &self,
+        anchor: &IncursionAnchorAttribution,
+        reservation_id: ReservationId,
+        path: &ReservationScopePath,
+    ) -> Vec<&IncursionPathCommit> {
+        self.commits
+            .iter()
+            .filter(|commit| {
+                anchor.range_commits.contains(&commit.commit)
+                    && commit.paths.contains(path)
+                    && origin_for_commit(self, reservation_id, &commit.commit)
+                        != IncursionCommitOrigin::AlreadyOnTrunk
+            })
+            .collect()
+    }
+
+    /// One tip must prove all commits and the file version for each `PathReceipt`.
+    fn record_new_holder_receipts(
+        &mut self,
+        root: &Path,
+        head: &GitObjectId,
+        reservations: &RetainedReservationSet,
+        classification: &PreLockForeignPathClassification,
+    ) {
+        let mut paths_by_tip = HashMap::new();
+        let mut pending = Vec::new();
+        for candidate in classification.new_holder_candidates() {
+            let subject = candidate.reservation_id;
+            let Ok(reservation) = reservations.reservation(subject) else {
+                continue;
+            };
+            let Some(anchor) = self.anchors.get(reservation.phase_start_head().as_ref()) else {
+                continue;
+            };
+            let path = &candidate.path;
+            let commits = self.path_commits_outside_target(anchor, subject, path);
+            let mut eligible = Vec::new();
+            for &holder in &candidate.newly_recorded_holders {
+                for (tip, chain) in self.authorship.current_tips(holder) {
+                    if !commits.is_empty()
+                        && commits.iter().all(|commit| {
+                            self.authorship.received_from(
+                                &anchor.phase_chain,
+                                holder,
+                                chain,
+                                &commit.commit,
+                                path,
+                            )
+                        })
+                    {
+                        paths_by_tip
+                            .entry((holder, tip))
+                            .or_insert_with(|| HolderTipPaths {
+                                chain,
+                                paths: HashSet::new(),
+                            })
+                            .paths
+                            .insert(path);
+                        eligible.push((holder, tip));
+                    }
+                }
+            }
+            pending.push((candidate, eligible));
+        }
+        let matching = git::matching_holder_paths(root, head, paths_by_tip);
+        let mut receipts = HashMap::<_, HashMap<_, _>>::new();
+        for (candidate, eligible) in pending {
+            let received_from = eligible
+                .into_iter()
+                .filter_map(|(holder, tip)| {
+                    matching
+                        .contains(&(holder, tip, &candidate.path))
+                        .then_some(holder)
+                })
+                .collect();
+            receipts
+                .entry(candidate.reservation_id)
+                .or_default()
+                .insert(
+                    candidate.path.clone(),
+                    PathReceipt {
+                        first_holders: candidate.holders.clone(),
+                        received_from,
+                    },
+                );
+        }
+        self.authorship.new_holder_receipts = receipts;
+    }
+
     pub(super) fn received_at_head(
         &self,
         ancestry: &PhaseStartTargetFirstParentHistories,
@@ -548,6 +641,31 @@ pub(super) fn covered_path_contribution(
     }
 }
 
+/// A linear phase starting at its target has no merge or target work to exclude.
+fn linear_phases_at_target(
+    repository: &git::RepositorySnapshot,
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    starts: &[GitObjectId],
+    targets: &BTreeMap<IntegrationTarget, JudgedTargetTip>,
+) -> bool {
+    starts.iter().all(|start| {
+        let ScopedPatchTargetHistory::ProvenFirstParentInterval { commits } =
+            ancestry.after_phase_start(start)
+        else {
+            return false;
+        };
+        commits
+            .iter()
+            .all(|commit| ancestry.known_parents(commit).len() == 1)
+    }) && targets.iter().all(|(target, tip)| {
+        matches!(tip, JudgedTargetTip::Resolved(base) if starts.iter().all(|start| start == base))
+            && matches!(
+                target.local_upstream(&repository.object_reader()),
+                Ok(LocalTargetUpstream::Unavailable)
+            )
+    })
+}
+
 /// Read the commits behind the paths a phase committed into a foreign holder's scope.
 ///
 /// [`PreLockForeignPathClassification::committed_foreign_paths`] pairs each path with the
@@ -600,6 +718,14 @@ pub(super) fn read_committed_foreign_paths(
     else {
         return Ok(CommittedForeignPathHistory::Unavailable);
     };
+    let covers = CoveredIntegrationAnchors::observe(repository, reservations, repository_snapshot);
+    // A linear phase cannot prove receipt. Keep the read for covers and target evidence.
+    if !classification.requires_history()
+        && covers.holders.is_empty()
+        && linear_phases_at_target(repository, ancestry, &anchors, &distinct_targets)
+    {
+        return Ok(CommittedForeignPathHistory::Unavailable);
+    }
     let anchors = anchors
         .into_iter()
         .map(|object_id| IncursionAttributionSubjectAnchor {
@@ -611,11 +737,16 @@ pub(super) fn read_committed_foreign_paths(
         })
         .collect::<Vec<_>>();
     let subjects = IncursionAttributionSubjects {
+        path_log_history: if classification.new_holder_candidates().next().is_some() {
+            PathLogHistory::AllParents
+        } else {
+            PathLogHistory::Simplified
+        },
         target: observed_tip.clone(),
         boundary: attribution_boundary(ancestry, &anchors),
         anchors,
         paths,
-        covers: CoveredIntegrationAnchors::observe(repository, reservations, repository_snapshot),
+        covers,
     };
     let mut batch = attribution_batch(repository_root, &subjects)?;
     batch.select_phase_commits(ancestry, full_changes);
@@ -642,6 +773,7 @@ pub(super) fn read_committed_foreign_paths(
         batch.unnamed_merge_paths = unnamed_paths;
     }
     batch.origin_targets = origin_targets;
+    batch.record_new_holder_receipts(repository_root, observed_tip, reservations, classification);
     Ok(CommittedForeignPathHistory::Read(Box::new(batch)))
 }
 
@@ -683,7 +815,6 @@ pub(super) fn path_commit_authorship(
     path: &ReservationScopePath,
     reservations: &RetainedReservationSet,
     holder: ReservationId,
-    first_holders: &[ReservationId],
 ) -> PathCommitAuthorship {
     let batch = match history {
         CommittedForeignPathHistory::NoCommittedPaths => {
@@ -716,24 +847,13 @@ pub(super) fn path_commit_authorship(
         origin_for_commit(batch, reservation_id, &commit.commit)
             != IncursionCommitOrigin::AlreadyOnTrunk
     });
-    let rule =
-        batch
-            .authorship
-            .entry_rule(&anchor.phase_chain, first_holders, holder, path, &commits);
+    let rule = batch.authorship.entry_rule(reservation_id, holder, path);
     let entering = commits
         .iter()
         .filter(|commit| {
-            rule == CommitEntryRule::ReceiptOnly || !anchor.finished_work.contains(&commit.commit)
-        })
-        .filter(|commit| {
-            batch.authorship.enters(
-                reservations,
-                &anchor.phase_chain,
-                &[holder],
-                commit,
-                path,
-                rule,
-            )
+            batch
+                .authorship
+                .enters(reservations, anchor, holder, commit, path, rule)
         })
         .map(|commit| commit.commit.clone())
         .collect::<Vec<_>>();
@@ -774,7 +894,6 @@ pub(super) fn retain_claims_at_write(
     reservation_id: ReservationId,
     phase_start: &GitObjectId,
     path: &ReservationScopePath,
-    first_holders: &[ReservationId],
     conflicts: &mut Vec<ReservationConflict>,
 ) {
     let Some(anchor) = batch.anchors.get(phase_start) else {
@@ -785,27 +904,11 @@ pub(super) fn retain_claims_at_write(
     {
         return;
     }
-    let writes = batch
-        .commits
-        .iter()
-        .filter(|commit| anchor.range_commits.contains(&commit.commit))
-        .filter(|commit| commit.paths.contains(path))
-        .filter(|commit| {
-            origin_for_commit(batch, reservation_id, &commit.commit)
-                != IncursionCommitOrigin::AlreadyOnTrunk
-        })
-        .collect::<Vec<_>>();
+    let writes = batch.path_commits_outside_target(anchor, reservation_id, path);
     conflicts.retain(|conflict| {
-        let rule = batch.authorship.entry_rule(
-            &anchor.phase_chain,
-            first_holders,
-            conflict.reservation_id,
-            path,
-            &writes,
-        );
-        if rule == CommitEntryRule::ReceiptOnly {
-            return true;
-        }
+        let rule = batch
+            .authorship
+            .entry_rule(reservation_id, conflict.reservation_id, path);
         let latest = writes
             .iter()
             .filter(|commit| !anchor.finished_work.contains(&commit.commit))
@@ -970,6 +1073,7 @@ fn attribution_batch(
                 &subjects.target,
                 &subjects.boundary,
                 &subjects.paths,
+                subjects.path_log_history,
             ))?;
             git_output::parse_incursion_path_log(&path_log.output.stdout)
                 .map_err(|error| error.output_at(&path_log.source))
@@ -1054,7 +1158,6 @@ fn commits_for_paths(
         .commits
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
-        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
@@ -1065,14 +1168,12 @@ fn commits_for_paths(
                 .iter()
                 .filter(|path| selected_paths.contains(path))
                 .filter(|path| {
-                    batch.authorship.enters(
-                        reservations,
-                        &anchor.phase_chain,
-                        holders,
-                        commit,
-                        path,
-                        CommitEntryRule::FirstRead,
-                    )
+                    holders.iter().any(|&holder| {
+                        let rule = batch.authorship.entry_rule(reservation_id, holder, path);
+                        batch
+                            .authorship
+                            .enters(reservations, anchor, holder, commit, path, rule)
+                    })
                 })
                 .cloned()
                 .collect::<Vec<_>>();
@@ -1391,7 +1492,6 @@ mod tests {
             &path,
             &reservations,
             reservation,
-            &[],
         );
         assert!(matches!(
             authorship,
@@ -1409,7 +1509,6 @@ mod tests {
                     &path,
                     &reservations,
                     reservation,
-                    &[],
                 ),
                 super::PathCommitAuthorship::HistoryUnavailable
             ));
