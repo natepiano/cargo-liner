@@ -216,6 +216,7 @@ const STALE_DRIFT_SESSION: &str = "stale-drift-session";
 const UNCONFIGURED_DRIFT_SESSION: &str = "unconfigured-drift-session";
 const UNMAPPED_DRIFT_SESSION: &str = "unmapped-drift-session";
 const UNREADABLE_DRIFT_SESSION: &str = "unreadable-drift-session";
+const WARNING_COMMIT_CHARACTERS: usize = 12;
 const WIDENING_SESSION: &str = "widening-session";
 /// The session the frozen corpus payload carried.
 const AMBIGUITY_SESSION: &str = "fixture-session";
@@ -6353,7 +6354,110 @@ fn the_first_commit_states_the_mismatch() -> TestResult {
     workless.answer_quietly()?;
     commit_nothing(&workless.issuing);
 
-    workless.stated_mismatch().map(drop)
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!("Berth found commit {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation.")),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mismatch_names_the_claim_and_work_of_a_covered_file() -> TestResult {
+    let named = NamedClaims::new(&[("file:added.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let context = stated_mismatch(&named.answer)?;
+    let id = &named.reservation_ids[0];
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (work {PHASE_WORK_NAME:?}) covers this changed file: \"added.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_selection_keeps_the_original_work_name() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let id = claim_path(&workless.issuing, "local.rs", PHASE_WORK_NAME)?;
+    let selected = run_berth_with_session(
+        &workless.issuing,
+        &["check", "file:local.rs", "--reservation", &id, "--json"],
+        "another-session",
+    )?;
+    require_success(&selected, "select the claim under an earlier name")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (work {PHASE_WORK_NAME:?}) covers this changed file: \"local.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mismatch_names_both_the_commit_and_the_covered_file() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &[
+            "claim",
+            "file:local.rs",
+            "--plan",
+            "README.md",
+            "--phase",
+            "repair",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim under a plan phase")?;
+    let id = claimed_reservation_id(&claimed)?;
+    commit_nothing(&workless.issuing);
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!("Berth found commit {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation.")),
+        "{context}"
+    );
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (phase \"repair\") covers this changed file: \"local.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_commit_does_not_repeat_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_nothing(&workless.issuing);
+    workless.stated_mismatch()?;
+    commit_nothing(&workless.issuing);
+
+    workless.answer_quietly()
+}
+
+#[test]
+fn a_second_covered_file_does_not_repeat_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &["claim", "file:first.rs", "file:second.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim of both files")?;
+    fs::write(workless.issuing.join("first.rs"), "// first\n")?;
+    workless.stated_mismatch()?;
+    fs::write(workless.issuing.join("second.rs"), "// second\n")?;
+
+    assert_quiet_post_tool_use(&run_post_tool_use(&workless.issuing, &workless.payload)?)
 }
 
 /// Merge `main` without a fast-forward, and return whether Git merged each file by itself.
@@ -6378,13 +6482,58 @@ fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult 
 }
 
 #[test]
+fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let root = workless.repository.path();
+    commit_fixture_file(root, "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+    let trace = root.join(".git/dirty-merge-trace");
+    let output = capture_git_trace(&mut workless.hook()?, &trace)?;
+    let context = stated_mismatch(&output)?;
+    assert!(context.contains(&format!(
+        "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. Berth did not check the merge results because a changed file already causes this warning."
+    )), "{context}");
+    let commands = fs::read_to_string(trace)?;
+    assert_eq!(
+        commands
+            .lines()
+            .filter(|line| line.starts_with("rev-list ")
+                && line.contains("--parents")
+                && line.contains("--max-count="))
+            .count(),
+        1,
+        "{commands}"
+    );
+    assert!(
+        !commands.lines().any(|line| line.starts_with("merge-tree ")),
+        "{commands}"
+    );
+    assert!(
+        !root
+            .join(".git/cargo-berth/merge-failures.json")
+            .try_exists()?
+    );
+    Ok(())
+}
+
+#[test]
 fn a_merge_with_an_added_change_states_the_mismatch() -> TestResult {
     let workless = WorklessMismatch::new()?;
     commit_fixture_file(workless.repository.path(), "next.rs")?;
     assert!(merge_main(&workless.issuing, "--no-commit")?);
     commit_fixture_file(&workless.issuing, "added.rs")?;
 
-    workless.stated_mismatch().map(drop)
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!(
+            "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. It differs from Git's own merge of its parents or needed a conflict resolution."
+        )),
+        "{context}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -8722,10 +8871,14 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
     }
     let changed = run_post_tool_use(&issuing.root, &issuing.payload)?;
     let refusal = notice(&changed)?;
+    let local_id = claimed_reservation_id(&local)?;
+    let covered = format!(
+        "Reservation {local_id} (work \"local-holder-session\") covers this changed file: \"local.rs\"."
+    );
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     assert!(
         refusal.ends_with(&format!(
-            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
+            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".\n{covered}",
             issuing.folder.display()
         )),
         "{refusal}"
@@ -8742,7 +8895,7 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
     assert_eq!(
         notice(&run_post_tool_use(&issuing.root, &issuing.payload)?)?,
         format!(
-            "No active claim in {} covers this changed file: \"new.rs\".",
+            "No active claim in {} covers this changed file: \"new.rs\".\n{covered}",
             issuing.folder.display()
         )
     );
@@ -13167,7 +13320,7 @@ fn bash_retries_a_rewrite_without_a_quiet_note_after_a_busy_baseline_lock() -> T
     let output = run_post_tool_use(root, &payload)?;
     assert_quiet_post_tool_use(&output)?;
     assert_foreign_files(&output, &[])?;
-    assert!(quiet_notes(root)?.is_empty());
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
     drop(baseline);
     assert_second_shell_claim(root, &payload)
 }

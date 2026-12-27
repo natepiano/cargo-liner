@@ -52,6 +52,7 @@ use super::unchanged_files::UnchangedDriftFiles;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
+use crate::coordination_identity::ClaimedChanges;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
@@ -59,6 +60,7 @@ use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::git;
+use crate::git::CheckoutChanges;
 use crate::git::FailedGitRead;
 use crate::git::HeadCommitRecord;
 use crate::git::RepositorySnapshot;
@@ -234,21 +236,28 @@ impl BashObservation {
         *self = Self::from_status(repository, authorization);
         let issuing_work = match &*self {
             Self::Unavailable => IssuingWorktreeWork::UncheckedFiles,
-            Self::Observed { paths, .. } if paths.is_empty() => {
-                committed_work(repository, reservations)
-            },
             Self::Observed { paths, .. } => {
-                PathCase::read(repository.context().common_git_directory()).map_or(
-                    IssuingWorktreeWork::UncheckedFiles,
-                    |path_case| IssuingWorktreeWork::Present {
-                        unclaimed_files: unclaimed_files(
+                if paths.is_empty() {
+                    match committed_work(repository, reservations, CheckoutChanges::Clean) {
+                        HeadCommitRecord::Complete => IssuingWorktreeWork::Nothing,
+                        HeadCommitRecord::Incomplete(missing) => {
+                            IssuingWorktreeWork::Commits(missing)
+                        },
+                        HeadCommitRecord::Unknown => IssuingWorktreeWork::UncheckedCommits,
+                    }
+                } else {
+                    let commits = committed_work(repository, reservations, CheckoutChanges::Dirty);
+                    match PathCase::read(repository.context().common_git_directory()) {
+                        Ok(path_case) => changed_files(
                             paths,
                             authorization.worktree_id,
                             reservations,
                             path_case,
+                            commits,
                         ),
-                    },
-                )
+                        Err(_) => IssuingWorktreeWork::UncheckedCoverage(commits),
+                    }
+                }
             },
         };
         DriftExecutionError::CoordinationIdentity(
@@ -259,20 +268,19 @@ impl BashObservation {
     }
 }
 
-/// The work of a worktree without a dirty file: the commits of `HEAD` that are neither on an
-/// integration branch nor in the checkpoint of an open reservation. A merge that Git makes by
-/// itself is not work.
+/// Check the commits even when changed files already require a warning.
 fn committed_work(
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
-) -> IssuingWorktreeWork {
+    changes: CheckoutChanges,
+) -> HeadCommitRecord {
     let Ok(Enrollment::Enrolled(berth_config)) =
         BerthConfig::read(&repository.context().configuration_lookup())
     else {
-        return IssuingWorktreeWork::UncheckedCommits;
+        return HeadCommitRecord::Unknown;
     };
     let Ok(trunk) = berth_config.repository_trunk() else {
-        return IssuingWorktreeWork::UncheckedCommits;
+        return HeadCommitRecord::Unknown;
     };
     let open_reservations = || {
         reservations
@@ -289,39 +297,51 @@ fn committed_work(
             RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
             RetainedProtectedTip::NotCheckpointed => None,
         });
-    match git::head_commit_record(repository, &branches, checkpoints) {
-        Ok(HeadCommitRecord::Complete) => IssuingWorktreeWork::Nothing,
-        Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
-            unclaimed_files: Vec::new(),
-        },
-        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::UncheckedCommits,
-    }
+    git::head_commit_record(repository, &branches, checkpoints, changes)
+        .unwrap_or(HeadCommitRecord::Unknown)
 }
 
-fn unclaimed_files(
+fn changed_files(
     paths: &[ReservationScopePath],
     worktree_id: WorktreeId,
     reservations: &RetainedReservationSet,
     path_case: PathCase,
-) -> Vec<ReservationScopePath> {
-    let local_claims = reservations
+    commits: HeadCommitRecord,
+) -> IssuingWorktreeWork {
+    let mut local_claims = reservations
         .iter()
         .filter(|reservation| {
             reservation
                 .is_active_for_coordination_run_and_worktree(reservation.actor().run, worktree_id)
         })
         .collect::<Vec<_>>();
-    let mut unclaimed_files = paths
-        .iter()
-        .filter(|path| {
-            !local_claims
-                .iter()
-                .any(|claim| classification::reservation_covers_path(claim, path, path_case))
-        })
-        .cloned()
-        .collect();
+    local_claims.sort_by_cached_key(|claim| claim.id().wire_ordering_key());
+    let mut unclaimed_files = paths.to_vec();
     ordering::normalize_paths(&mut unclaimed_files);
-    unclaimed_files
+    let mut covered_files = Vec::new();
+    for claim in local_claims {
+        let mut files = Vec::new();
+        unclaimed_files.retain(|path| {
+            if classification::reservation_covers_path(claim, path, path_case) {
+                files.push(path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !files.is_empty() {
+            covered_files.push(ClaimedChanges {
+                reservation_id: claim.id(),
+                phase: claim.claim_phase(),
+                files,
+            });
+        }
+    }
+    IssuingWorktreeWork::ChangedFiles {
+        unclaimed_files,
+        covered_files,
+        commits,
+    }
 }
 
 enum DriftTransactionRejection {
@@ -2080,6 +2100,7 @@ impl From<CoordinationIdentityValidationError> for DriftExecutionError {
     reason = "tests should panic on unexpected fixture and preparation states"
 )]
 mod tests {
+    use std::error::Error;
     use std::fs;
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt as _;
@@ -2094,9 +2115,15 @@ mod tests {
     use super::BashObservation;
     use super::DriftExecutionError;
     use super::DriftSelectionError;
+    use super::HeadCommitRecord;
+    use super::IssuingWorktreeWork;
+    use super::PathCase;
     use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::PriorBaseline;
+    use super::RetainedReservationSet;
+    use super::WorktreeId;
+    use super::changed_files;
     use super::execute_inner;
     use super::prepare_drift_execution;
     use crate::config::Enrollment;
@@ -2345,6 +2372,48 @@ mod tests {
     }
 
     #[test]
+    fn the_first_reservation_id_wins_when_two_claims_cover_one_file() -> Result<(), Box<dyn Error>>
+    {
+        let fixture = ChangedFileFixture::new()?;
+        let path = ChangedFileFixture::NEW_FILE;
+        let first = fixture.append_foreign_file_claim(path)?;
+        let second = fixture.append_foreign_file_claim(path)?;
+        let mut events = Ledger::open(fixture.root())?.journal_events_for_test()?;
+        // Replay both claims in one checkout, with the larger ID first.
+        let worktree = WorktreeId::new();
+        let mut ids = [first.max(second), first.min(second)].into_iter();
+        for event in &mut events {
+            if let JournalOperation::Claim { reservation_id, .. } = &mut event.operation
+                && [first, second].contains(reservation_id)
+            {
+                event.actor.worktree = worktree;
+                *reservation_id = ids.next().expect("each claim has one ID");
+            }
+        }
+        let reservations = RetainedReservationSet::replay(&events)?;
+        let work = changed_files(
+            &[path.parse()?],
+            worktree,
+            &reservations,
+            PathCase::Sensitive,
+            HeadCommitRecord::Complete,
+        );
+        let IssuingWorktreeWork::ChangedFiles {
+            unclaimed_files,
+            covered_files,
+            ..
+        } = work
+        else {
+            panic!("the file changed");
+        };
+        assert_eq!(unclaimed_files, Vec::new());
+        assert_eq!(covered_files.len(), 1);
+        assert_eq!(covered_files[0].reservation_id, first.min(second));
+        assert_eq!(covered_files[0].files[0].as_str(), path);
+        Ok(())
+    }
+
+    #[test]
     fn a_changed_drift_call_decodes_the_complete_checkpoint_once() {
         let fixture = ChangedFileFixture::new().expect("fixture should be created");
         let ledger = Ledger::open(fixture.root()).expect("ledger should open");
@@ -2371,7 +2440,7 @@ mod tests {
         };
         let reservations = &observed.initial_reservations;
         let changes = &observed.observation.changes;
-        let path_case = super::PathCase::Sensitive;
+        let path_case = PathCase::Sensitive;
         let prior = super::PreLockForeignPathClassification::build(
             reservations,
             reservations,

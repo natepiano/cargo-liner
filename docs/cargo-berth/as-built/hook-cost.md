@@ -152,10 +152,17 @@ If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
 It also runs `git rev-parse` if the ref exists.
 The reflog and earlier tips of a rewritten claim branch never start Git.
 
-The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
+With no changed files, the `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`).
+The first check of a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
 `drift` and the post-commit hook do not use this record. They ask Git each time. Without an answer, they count each listed file as a write. At `HEAD`, they also check omitted files against the second parent.
-Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
+Without a merge commit to judge, this check starts one `git rev-list`, as before. With or without changed files, an unusual repository can also need a Git process for a reference or an object that berth cannot read in process.
+
+With a changed file, the refused check now reads the configuration, the `HEAD` attachment, the integration references, their upstreams and the commit objects (List 6158).
+It starts one `git rev-list`.
+The check starts no merge comparison and saves no merge failure.
+The warning reads the work name from the claim, so the name needs no additional read of the session index.
+
 `the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
