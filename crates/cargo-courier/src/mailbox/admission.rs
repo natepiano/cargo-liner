@@ -214,11 +214,11 @@ fn open_and_admit(
 }
 
 /// Stores one message, or refuses it and leaves the mailbox without it. After
-/// `AdmitRefusal::Unsettled` the mailbox has the message.
+/// `AdmitRefusal::Unsettled` the mailbox can have the message.
 ///
-/// A refusal can come up to `SETTLEMENT_TIME` after the deadline of `budget`, and never after the
-/// end of `Deadline::settled_within`, because the message must leave the records first. A
-/// reservation that stays is no message, and the next pass removes it.
+/// Each removal gets up to `SETTLEMENT_TIME` from its start. A caller can limit all removals with
+/// `Deadline::settled_within`. A step in progress can delay the refusal past that end.
+/// A later pass removes a reservation that a stopped writer left without a message.
 pub(super) fn admit(
     mailbox: &Mailbox,
     request: &AdmitRequest,
@@ -367,7 +367,7 @@ pub(super) fn reserve(
                 schedule.commit(&lock, version, budget)?;
                 // The commit also stores the end of an earlier reservation, so no later repair
                 // takes the copy back.
-                repeat::take_back(&lock, message.id, settings);
+                repeat::take_back(&lock, message.id, settings, budget.deadline);
                 drop(lock);
                 if let Some(wake) = wake {
                     // The refusal is the result. A later pass sends the notice after an error here.
@@ -400,7 +400,7 @@ pub(super) fn reserve(
     let due = schedule.reserve(reservation, (*quiet).into(), now);
     let schedule = schedule
         .commit(&lock, version, budget)
-        .inspect_err(|_| repeat::take_back(&lock, message.id, settings))?;
+        .inspect_err(|_| repeat::take_back(&lock, message.id, settings, budget.deadline))?;
     Ok(Reserved::Place(Box::new(Place {
         entry,
         bytes,
@@ -542,6 +542,8 @@ pub(super) fn store(
             budget,
         )?);
     }
+    // An earlier wake can cover the message, so no timer checks the time after the reservation.
+    budget.deadline.remaining()?;
     let temporary = pending::write_temporary(&mailbox.folder, id, &place.bytes)?;
     loop {
         let lock = mailbox.lock(budget)?;
@@ -613,7 +615,7 @@ pub(super) fn withdraw(
         return Ok(Withdrawn::Published);
     }
     // The steps after this one can fail, and the count needs none of them.
-    repeat::take_back(&lock, id, settings);
+    repeat::take_back(&lock, id, settings, budget.deadline);
     let (mut schedule, index) = Mailbox::read(&lock, budget)?;
     schedule.require_generation(place.schedule.writer_generation)?;
     let version = schedule.version;

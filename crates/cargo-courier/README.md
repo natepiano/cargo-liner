@@ -152,6 +152,10 @@ A question for the result never gives `kept` or `in_progress`.
 The answer to a `retry` request never says that the message was refused or failed because of the repeated request itself.
 A header that the command cannot read gives `unknown`.
 The sender can reduce the time and the read limit of a request. It cannot increase them above the settings of the receiver.
+The time limit of a request starts when the command has read the header. The wait for the header has the limit `delivery_timeout`.
+The creation of a mailbox and a store of its files continue to their end when they began before the limit.
+A request that stores nothing has 5 more seconds to remove what it began. After that it changes no record of the mailbox. It can still remove its own temporary file and write its log line.
+A step that already runs can end later, such as a slow disk write, or the last read of a record and the change that follows it.
 To store a message, the programs of both machines need the same settings version, and their clocks can differ by `courier.clock.skew_seconds` at most. A question for the result needs neither.
 A login shell that prints text for a command without a terminal stops each request.
 
