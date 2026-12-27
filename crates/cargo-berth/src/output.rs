@@ -140,6 +140,7 @@ use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
+use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
@@ -1939,10 +1940,9 @@ impl ReleaseDiagnostic {
         let detail = match self {
             Self::RemovedHolderWithKeptWork { root, paths } => {
                 let detail = MergeExtent::kept_work_detail(paths);
+                let steps = Reservation::absent_holder_recovery_steps(id);
                 return format!(
-                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} \
-                     If the target contains this work or you no longer need it, run `cargo-berth release {id} --abandon --why <reason>`. \
-                     For a confirmed orphan, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
+                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} {steps}"
                 );
             },
             Self::HolderUnavailable(root) => format!(

@@ -3570,18 +3570,7 @@ fn release_keeps_later_work_when_only_the_removed_holders_checkpoint_landed() {
     assert!(detail.contains(HOLDER_WORK_PATH), "{answer}");
     let message = answer["message"].as_str().expect("release message");
     assert!(message.contains(HOLDER_WORK_PATH), "{message}");
-    assert!(
-        message.contains(&format!(
-            "cargo-berth release {id} --abandon --why <reason>"
-        )),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!(
-            "cargo-berth resolve {id} --retire-orphan --why <reason>"
-        )),
-        "{message}"
-    );
+    assert_absent_holder_recovery_steps(message, id);
     assert_eq!(
         answer["payload"]["data"]["evidence"]["status"], "object_unknown",
         "{answer}"
@@ -3590,6 +3579,40 @@ fn release_keeps_later_work_when_only_the_removed_holders_checkpoint_landed() {
     assert_eq!(
         reservation_row(&board, id)["lifecycle"]["stage"],
         "outstanding"
+    );
+}
+
+#[test]
+fn recovery_after_release_refusal_protects_later_work_in_the_replacement_worktree() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let id = &history.reservation_id;
+    assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
+    remove_holder_with_kept_work(root, &history);
+    let release = run_berth(root, &["release", id, "--json"]);
+    assert_eq!(release.status.code(), Some(RESERVATION_UNJUDGED_EXIT_CODE));
+    let answer = json_output(&release);
+    assert_absent_holder_recovery_steps(answer["message"].as_str().expect("release message"), id);
+
+    let parent = tempdir().expect("create the worktree parent");
+    let replacement = parent.path().join("replacement");
+    let path = replacement.to_str().expect("replacement path");
+    GIT.run_without_hooks(root, ["worktree", "add", path, "later-work"]);
+    let recovered = run_berth(&replacement, &["resolve", id, "--recovered", "--json"]);
+    assert_success(&recovered);
+    assert_eq!(json_output(&recovered)["status"], "recovered");
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    let row = reservation_row(&board, id);
+    assert_eq!(row["lifecycle"]["stage"], "outstanding", "{board}");
+    assert_eq!(row["merge_extent"]["status"], "protected", "{board}");
+    assert!(
+        row["merge_extent"]["scopes"]
+            .as_array()
+            .expect("protected scopes")
+            .iter()
+            .any(|scope| scope["path"] == HOLDER_WORK_PATH),
+        "{board}"
     );
 }
 
@@ -4061,7 +4084,11 @@ fn pending_holder_refusal(root: &Path, args: &[&str]) -> String {
 
 fn assert_pending_holder_guidance(message: &str, id: &str) {
     assert!(message.contains("2 pending paths"), "{message}");
-    assert!(message.contains(&format!("Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`.")), "{message}");
+    assert_absent_holder_recovery_steps(message, id);
+}
+
+fn assert_absent_holder_recovery_steps(message: &str, id: &str) {
+    assert!(message.contains(&format!("Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`.")), "{message}");
     assert!(!message.contains("cargo-berth release"), "{message}");
 }
 
