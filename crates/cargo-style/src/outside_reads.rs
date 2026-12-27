@@ -1,5 +1,6 @@
 //! Read inputs outside Git and the ledger. A follow memo cannot reuse these reads.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ffi::OsString;
@@ -30,6 +31,9 @@ use sha2::Sha256;
 use crate::fact_store::FactCache;
 use crate::sites::update_part;
 use crate::tip_reads;
+use crate::tip_view;
+use crate::tip_view::WorkspaceMember;
+use crate::tip_view::WorkspaceReadFailure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Links {
@@ -292,6 +296,8 @@ impl Observation {
 
 #[cfg(test)]
 thread_local! {
+    pub(crate) static WRITERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static GIT_COMMANDS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static READ_START: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
     static LOADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -309,20 +315,31 @@ fn read_start() -> SystemTime {
     }
 }
 
+pub(crate) enum WorkspaceSource<'a> {
+    Checkout,
+    Committed { commit: &'a str, tree: &'a str },
+}
+
 /// A scan consumes old rows. Only deleted paths and changed inputs need a write.
 #[derive(Default)]
 pub(crate) struct ObservedInputs {
-    database: Option<PathBuf>,
-    scope:    String,
-    unused:   HashMap<InputKey, Observation>,
-    reused:   HashMap<InputKey, Observation>,
-    changed:  HashMap<InputKey, Observation>,
+    database:        Option<PathBuf>,
+    database_folder: Option<PathBuf>,
+    scope:           String,
+    unused:          HashMap<InputKey, Observation>,
+    reused:          HashMap<InputKey, Observation>,
+    changed:         HashMap<InputKey, Observation>,
 }
 
 impl ObservedInputs {
     pub(crate) fn open(unit: &str, cache: &mut FactCache) -> Self {
+        let database = cache.observation_path();
         Self {
-            database: cache.observation_path(),
+            database_folder: database
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(|path| path.canonicalize().ok()),
+            database,
             scope: unit.to_owned(),
             unused: cache.observations(unit),
             ..Self::default()
@@ -343,6 +360,9 @@ impl ObservedInputs {
     }
 
     pub(crate) fn folder(&mut self, folder: &Path) -> io::Result<Vec<FolderEntry>> {
+        if self.scope.is_empty() {
+            return read_dir(folder);
+        }
         let entries = self.observe("folder", folder, read_start(), |_, entries| {
             // Two parent renames during enumeration can still hide a change.
             let scan = list_folder(entries)?;
@@ -371,6 +391,9 @@ impl ObservedInputs {
         path: &Path,
         parse: impl Fn(Vec<u8>) -> T,
     ) -> io::Result<T> {
+        if self.scope.is_empty() {
+            return read(path).map(parse);
+        }
         self.observe(kind, path, read_start(), |_, mut file: fs::File| {
             let mut bytes = Vec::new();
             let _ = file.read_to_end(&mut bytes)?;
@@ -379,6 +402,49 @@ impl ObservedInputs {
                 certain: true,
             })
         })
+    }
+
+    /// The caller checks every manifest object before it can reuse the workspace layout.
+    pub(crate) fn workspace(
+        &mut self,
+        root: &Path,
+        source: WorkspaceSource<'_>,
+        manifests: &BTreeMap<String, String>,
+    ) -> Result<Vec<WorkspaceMember>, WorkspaceReadFailure> {
+        let Ok(root) = std::path::absolute(root) else {
+            return tip_view::workspace_members(manifests);
+        };
+        if self.scope.is_empty() {
+            return tip_view::workspace_members(manifests);
+        }
+        let mut digest = Sha256::new();
+        let kind = match source {
+            WorkspaceSource::Committed { commit, tree } => {
+                update_part(&mut digest, commit.as_bytes());
+                update_part(&mut digest, tree.as_bytes());
+                "committed_workspace"
+            },
+            WorkspaceSource::Checkout => "checkout_workspace",
+        };
+        for (directory, text) in manifests {
+            update_part(&mut digest, directory.as_bytes());
+            update_part(&mut digest, text.as_bytes());
+        }
+        let stamp = digest.finalize().to_vec();
+        let key = InputKey {
+            kind: kind.to_owned(),
+            path: root.into_os_string().into_encoded_bytes(),
+        };
+        if let Reuse::Found(members) = self.reuse(&key, &stamp) {
+            return Ok(members);
+        }
+        #[cfg(test)]
+        LOADS.with_borrow_mut(|loads| loads.push(kind.to_owned()));
+        let members = tip_view::workspace_members(manifests)?;
+        if let Ok(value) = serde_json::to_vec(&members) {
+            self.remember(key, stamp, value);
+        }
+        Ok(members)
     }
 
     fn reuse<T: DeserializeOwned>(&mut self, key: &InputKey, stamp: &[u8]) -> Reuse<T> {
@@ -448,6 +514,10 @@ impl ObservedInputs {
                 },
                 Err(_) => return fallback(),
             };
+            // SQLite changes this directory when it creates or removes its WAL files.
+            if kind == "folder" && self.database_folder.as_deref() == Some(resolved.as_path()) {
+                return fallback();
+            }
             let Ok(metadata) = fs::metadata(&resolved) else {
                 continue;
             };
@@ -522,12 +592,15 @@ mod tests {
     use rusqlite::Connection;
 
     use super::FileStamp;
+    use super::GIT_COMMANDS;
     use super::HELD_CHECKS;
     use super::InputRead;
     use super::LOADS;
     use super::ObservedInputs;
     use super::READ_START;
     use super::SAVES;
+    use super::WRITERS;
+    use crate::finding_source::FindingSource;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
 
@@ -560,6 +633,22 @@ mod tests {
     fn check_stamps(root: &Path) -> Result<(), Box<dyn Error>> {
         fs::create_dir(root)?;
         drop(gix::init(root)?);
+        let rules = root.join("rules");
+        fs::create_dir(&rules)?;
+        fs::write(rules.join("rule.md"), "rule")?;
+        let state = open_inputs(root, "rules")
+            .database
+            .ok_or("missing database path")?;
+        let parent = state.parent().ok_or("missing database folder")?;
+        fs::create_dir_all(parent.parent().ok_or("missing state directory")?)?;
+        symlink(&rules, parent)?;
+        assert!(!state.exists());
+        READ_START.set(Some(later()));
+        let mut inputs = open_inputs(root, "rules");
+        assert_eq!(inputs.folder(&rules)?.len(), 1);
+        assert_eq!(LOADS.take(), ["folder"]);
+        assert!(inputs.changed.is_empty());
+        fs::remove_file(parent)?;
         let file = root.join("decision.md");
         fs::write(&file, "first")?;
         fs::File::open(&file)?.set_modified(SystemTime::UNIX_EPOCH)?;
@@ -655,6 +744,20 @@ mod tests {
             scan.file("decision", &path, std::convert::identity)?,
             fs::read(&path)?
         );
+        let retried = scan.observe("load", &path, later, |resolved, handle: Redirect| {
+            if resolved == b.join("proposal").canonicalize()? {
+                fs::remove_file(&link)?;
+                symlink(&a, &link)?;
+                return Err(ErrorKind::NotFound.into());
+            }
+            Ok(InputRead {
+                value:   handle.0,
+                certain: true,
+            })
+        })?;
+        assert_eq!(retried, b"original");
+        fs::remove_file(&link)?;
+        symlink(&b, &link)?;
         for error in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
             REDIRECT.set(Some(error));
             let value = scan.observe("retry", &path, later, |_, handle: Redirect| {
@@ -765,8 +868,13 @@ mod tests {
         if let Some(unit) = env::var_os("CARGO_STYLE_TEST_OBSERVATION_ROOT") {
             let state = env::var_os(STATE_DIRECTORY).ok_or("missing fixture state")?;
             let state = Path::new(&state);
-            check_stamps(&state.with_file_name("inputs"))?;
-            let _ = LOADS.take();
+            if let Some(objects) = env::var_os("GIT_OBJECT_DIRECTORY") {
+                return check_history(Some(Path::new(&objects)));
+            }
+            if env::var_os("GIT_DIR").is_some() {
+                check_stamps(&state.with_file_name("inputs"))?;
+                let _ = LOADS.take();
+            }
             READ_START.set(Some(later()));
             let request = || {
                 crate::next::run(
@@ -783,82 +891,142 @@ mod tests {
                     .into_iter(),
                 )
             };
+            let database = state.join("repo/selection.sqlite");
+            if env::var_os("STAFF_FILE").is_none() {
+                return check_owner(&database, &request);
+            }
             assert_eq!(request(), ExitCode::SUCCESS);
             let first = LOADS.take();
-            for kind in ["decision", "registry", "production", "folder"] {
+            for kind in [
+                "decision",
+                "registry",
+                "production",
+                "folder",
+                "global_rule",
+                "local_rule",
+                "committed_workspace",
+            ] {
                 assert!(first.iter().any(|name| name == kind), "{first:?}");
             }
             let saves = SAVES.get();
+            assert!(WRITERS.take() > 0);
+            let _ = GIT_COMMANDS.take();
             let held = HELD_CHECKS.get();
             assert_eq!(request(), ExitCode::SUCCESS);
             assert!(HELD_CHECKS.get() > held);
             assert!(LOADS.take().is_empty());
             assert_eq!(SAVES.get(), saves);
+            assert_eq!(WRITERS.take(), 0);
+            let commands = GIT_COMMANDS.take();
             assert!(!state.join("other/selection.sqlite").exists());
-            let database = Connection::open(state.join("repo/selection.sqlite"))?;
-            check_damaged_decision(&database, &request)?;
-            check_changes(&database, &request)?;
-            return Ok(());
+            check_damaged_decision(&Connection::open(&database)?, &request)?;
+            if env::var_os("GIT_DIR").is_none() {
+                assert!(
+                    !commands.contains(&"diff") && !commands.contains(&"log"),
+                    "{commands:?}"
+                );
+                check_history(None)?;
+            }
+            return check_changes(&database, &request);
         }
-        let directory = cargo_berth_test_support::fixture_tempdir("style-next-count-");
-        let root = directory.path();
-        let fixture =
-            test_process::output(&mut super::fixed::command(root, "next/decision-stores")?)?;
+        for override_dir in [true, false] {
+            let directory = cargo_berth_test_support::fixture_tempdir("style-next-count-");
+            let root = directory.path();
+            let mut child = fixture_child(root, "next/decision-stores", CASE)?;
+            let folder = root.join(CASE);
+            Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
+                r#"INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",
+                     verdict,verdict_detail,ticket,worker,recorded_at)
+                   SELECT rule,rule_blob,'file','prior',path,(SELECT tip FROM sync),
+                     'held','','fixture','fixture','2024-01-01' FROM held_findings;
+                   INSERT INTO held_findings (finding_id, rule, path, line, text, kind, before, after,
+                        rule_blob, ticket, state, proposal, created_at, updated_at, anchor_commit)
+                   SELECT 'closed',rule,path,line,text,kind,before,after,rule_blob,ticket,
+                        'waived',proposal,created_at,updated_at,anchor_commit FROM held_findings"#,
+            )?;
+            let other = root.join("other");
+            // Keep all local branches, including refs/heads/style/main.
+            let _ = successful(
+                Command::new("cp")
+                    .arg("-R")
+                    .arg(folder.join("repo"))
+                    .arg(&other),
+            )?;
+            let _ = child.env("STAFF_FILE", root.join("staff.json"));
+            if override_dir {
+                check_replies(child.env("GIT_DIR", other.join(".git")))?;
+            } else {
+                let state = folder.join("repo/state");
+                fs::create_dir_all(state.join("repo"))?;
+                check_replies(child.env(STATE_DIRECTORY, state))?;
+                let _ = successful(child.env("GIT_OBJECT_DIRECTORY", other.join(".git/objects")))?;
+            }
+        }
+        let remote = cargo_berth_test_support::fixture_tempdir("style-owner-");
+        let root = remote.path();
+        let case = "legacy-decision-from-natedev";
+        let mut child = fixture_child(root, "next/remote-staff", case)?;
+        let folder = root.join(case);
+        let paths = super::search::path()?;
+        let path =
+            env::join_paths(std::iter::once(folder.join("bin")).chain(env::split_paths(&paths)))?;
+        check_replies(
+            child
+                .env_remove("STAFF_FILE")
+                .env_remove("STAFF_CONFIG")
+                .env("PATH", path)
+                .env("HOME", folder.join("home"))
+                .env("CONF_DIR", folder.join("config")),
+        )
+    }
+
+    fn fixture_child(root: &Path, group: &str, name: &str) -> Result<Command, Box<dyn Error>> {
+        let fixture = successful(&mut super::fixed::command(root, group)?)?;
         let cases: Vec<serde_json::Value> = serde_json::from_slice(&fixture.stdout)?;
         let case = cases
             .iter()
-            .find(|case| case["name"] == CASE)
-            .ok_or("missing former store")?;
-        let folder = root.join(CASE);
-        Connection::open(folder.join("ledger.sqlite"))?.execute_batch(
-            r#"INSERT INTO judgments (rule,rule_blob,input_scope,input_fingerprint,path,"commit",
-                 verdict,verdict_detail,ticket,worker,recorded_at)
-               SELECT rule,rule_blob,'file','prior',path,(SELECT tip FROM sync),
-                 'held','','fixture','fixture','2024-01-01' FROM held_findings"#,
-        )?;
-        let other = root.join("other");
-        // Keep all local branches, including refs/heads/style/main.
-        let copy = test_process::output(
-            Command::new("cp")
-                .arg("-R")
-                .arg(folder.join("repo"))
-                .arg(&other),
-        )?;
-        assert!(
-            copy.status.success(),
-            "{}",
-            String::from_utf8_lossy(&copy.stderr)
-        );
-        let output = test_process::output(
-            Command::new(env::current_exe()?)
-                .env("GIT_DIR", other.join(".git"))
-                .args([
-                    "--exact",
-                    "outside_reads::tests::unchanged_next_skips_observation_reads_and_writes",
-                ])
-                .current_dir(&folder)
-                .env(
-                    "CARGO_STYLE_TEST_OBSERVATION_ROOT",
-                    case["unit"].as_str().ok_or("missing unit")?,
-                )
-                .env(STATE_DIRECTORY, root.join("store"))
-                .env("PATH", super::search::path()?)
-                .env("HOME", root.join("home"))
-                .env("CONF_DIR", root.join("home/.claude/config"))
-                .env("TMPDIR", root.join("temp"))
-                .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-                .env("SHOWRUNNER_STATE_DIR", folder.join("showrunners"))
-                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("STAFF_FILE", root.join("staff.json")),
-        )?;
+            .find(|case| case["name"] == name)
+            .ok_or("missing decision case")?;
+        let folder = root.join(name);
+        let mut child = Command::new(env::current_exe()?);
+        let _ = child
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .args([
+                "--exact",
+                "outside_reads::tests::unchanged_next_skips_observation_reads_and_writes",
+            ])
+            .current_dir(&folder)
+            .env(
+                "CARGO_STYLE_TEST_OBSERVATION_ROOT",
+                case["unit"].as_str().ok_or("missing unit")?,
+            )
+            .env(STATE_DIRECTORY, root.join("store"))
+            .env("PATH", super::search::path()?)
+            .env("HOME", root.join("home"))
+            .env("CONF_DIR", root.join("home/.claude/config"))
+            .env("TMPDIR", root.join("temp"))
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("SHOWRUNNER_STATE_DIR", folder.join("showrunners"))
+            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        Ok(child)
+    }
+
+    fn successful(child: &mut Command) -> io::Result<std::process::Output> {
+        let output = test_process::output(child)?;
         assert!(
             output.status.success(),
             "{} {}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+        Ok(output)
+    }
+
+    fn check_replies(child: &mut Command) -> Result<(), Box<dyn Error>> {
+        let output = successful(child)?;
         let replies: Vec<_> = output
             .stdout
             .split(|byte| *byte == b'\n')
@@ -867,6 +1035,23 @@ mod tests {
         let [cold, warm, repaired, changes @ ..] = replies.as_slice() else {
             return Err("expected the initial, warm and repaired replies".into());
         };
+        if child
+            .get_envs()
+            .any(|(key, value)| key == "STAFF_FILE" && value.is_none())
+        {
+            let starts = |reply: &[u8]| -> Result<bool, Box<dyn Error>> {
+                let reply: serde_json::Value = serde_json::from_slice(reply)?;
+                Ok(reply["effects"]
+                    .as_array()
+                    .ok_or("missing effects")?
+                    .iter()
+                    .any(|effect| effect["kind"] == "start"))
+            };
+            assert!(starts(cold)?);
+            assert!(!starts(warm)?);
+            assert_eq!(warm, repaired);
+            return Ok(());
+        }
         assert_eq!(cold, warm);
         assert_eq!(cold, repaired);
         for pair in changes.chunks(2) {
@@ -874,6 +1059,98 @@ mod tests {
                 return Err("missing fresh reply".into());
             };
             assert_eq!(stored, fresh);
+        }
+        Ok(())
+    }
+
+    fn check_owner(database: &Path, request: &impl Fn() -> ExitCode) -> Result<(), Box<dyn Error>> {
+        assert_eq!(request(), ExitCode::SUCCESS);
+        let decision = env::current_dir()?.join("registered-proposals/decision.md");
+        let row: Vec<u8> = Connection::open(database)?.query_row(
+                    "SELECT value FROM observed_input WHERE kind='decision' AND path=?1 AND stamp!=CAST('absent' AS BLOB)",
+                    [decision.as_os_str().as_encoded_bytes()], |row| row.get(0))?;
+        let parsed: serde_json::Value = serde_json::from_slice(&row)?;
+        assert!(parsed["sha256"].is_string());
+        let snapshot = Path::new("bin/staff-snapshot.json");
+        let mut staff: serde_json::Value = serde_json::from_slice(&fs::read(snapshot)?)?;
+        let rows = staff["rows"].as_array_mut().ok_or("no staff")?;
+        let parent = rows
+            .iter()
+            .find(|row| row["kind"] == "showrunner" && row["name"] != "sample-style")
+            .ok_or("no former owner")?["id"]
+            .clone();
+        let proposer = rows
+            .iter_mut()
+            .find(|row| row["name"] == "moved-names")
+            .ok_or("missing proposer")?;
+        assert_ne!(proposer["parent"], parent);
+        proposer["parent"] = parent;
+        fs::write(snapshot, serde_json::to_vec(&staff)?)?;
+        let changed = request();
+        fs::remove_file(database)?;
+        assert_eq!(changed, request());
+        Ok(())
+    }
+
+    fn check_history(alternate: Option<&Path>) -> Result<(), Box<dyn Error>> {
+        let repo = Path::new("repo");
+        let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let output = successful(test_process::git_command().arg("-C").arg(repo).args(args))?;
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        let tip = git(&["rev-parse", "HEAD"])?;
+        let tree = git(&["rev-parse", "HEAD^{tree}"])?;
+        let check = |expected: usize| -> Result<(), Box<dyn Error>> {
+            let mut source = FindingSource::open(repo)?;
+            assert_eq!(source.tree_id(&tip)?, tree);
+            let ranges = |source: &FindingSource<'_>| {
+                (
+                    source
+                        .paths_deleted_since(&tip, &tip)
+                        .map_err(|error| error.to_string()),
+                    source
+                        .changes_since(&tip, &tip)
+                        .map_err(|error| error.to_string()),
+                )
+            };
+            let original = ranges(&source);
+            if alternate.is_some() {
+                assert!(original.0.is_err(), "{original:?}");
+            } else {
+                assert!(original.0.is_ok() && original.1.is_ok(), "{original:?}");
+            }
+            source.observe_tip(&tip);
+            let _ = GIT_COMMANDS.take();
+            assert_eq!(ranges(&source), original);
+            let commands = GIT_COMMANDS.take();
+            for name in ["diff", "log"] {
+                assert_eq!(
+                    commands.iter().filter(|&&command| command == name).count(),
+                    expected,
+                    "{commands:?}"
+                );
+            }
+            Ok(())
+        };
+        if let Some(objects) = alternate {
+            let (prefix, suffix) = tree.split_at(2);
+            let object = objects.join(prefix).join(suffix);
+            fs::remove_file(&object)?;
+            check(1)?;
+            fs::write(object, b"damaged tree")?;
+            return check(1);
+        }
+        check(0)?;
+        let replacement = git(&["commit-tree", &tree, "-m", "Replacement"])?;
+        for (path, id) in [
+            (repo.join(".git/shallow"), &tip),
+            (repo.join(".git/info/grafts"), &tip),
+            (repo.join(".git/refs/replace").join(&tip), &replacement),
+        ] {
+            fs::create_dir_all(path.parent().ok_or("missing parent")?)?;
+            fs::write(&path, format!("{id}\n"))?;
+            check(1)?;
+            fs::remove_file(path)?;
         }
         Ok(())
     }
@@ -907,7 +1184,7 @@ mod tests {
     }
 
     fn check_changes(
-        database: &Connection,
+        database: &Path,
         request: &impl Fn() -> ExitCode,
     ) -> Result<(), Box<dyn Error>> {
         let directory = env::current_dir()?;
@@ -915,7 +1192,7 @@ mod tests {
         let decision = folder.join("decision.md");
         let text = fs::read_to_string(&decision)?;
         let positive = |path: &Path| -> Result<(), Box<dyn Error>> {
-            let stamp: Vec<u8> = database.query_row(
+            let stamp: Vec<u8> = Connection::open(database)?.query_row(
                 "SELECT stamp FROM observed_input WHERE path=?1",
                 [path.as_os_str().as_encoded_bytes()],
                 |row| row.get(0),
@@ -932,10 +1209,98 @@ mod tests {
             time += Duration::from_secs(10);
             fs::File::open(changed)?.set_modified(time)?;
             assert_eq!(request(), ExitCode::SUCCESS);
-            let _ = database.execute("DELETE FROM observed_input", [])?;
+            fs::remove_file(database)?;
             assert_eq!(request(), ExitCode::SUCCESS);
             Ok(())
         };
+        let docs = directory.join("repo/docs");
+        let rules = docs.join("style");
+        let names = rules.join("names.md");
+        positive(&names)?;
+        fs::write(
+            &names,
+            fs::read_to_string(&names)?.replace("fixture", "updated"),
+        )?;
+        compare(&names)?;
+        positive(&rules)?;
+        fs::write(rules.join("extra.md"), "---\ntier: E\n---\n# Extra rule\n")?;
+        compare(&rules)?;
+        positive(&docs)?;
+        let member = docs.join("alpha/style");
+        fs::create_dir_all(&member)?;
+        fs::write(
+            member.join("member.md"),
+            "---\ntier: E\n---\n# Member rule\n",
+        )?;
+        compare(&docs)?;
+        let _ = WRITERS.take();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert_eq!(WRITERS.take(), 0);
+        assert_eq!(request(), ExitCode::SUCCESS);
+        let link = member.join("linked.md");
+        let extra = rules.join("extra.md");
+        positive(&member)?;
+        positive(&extra)?;
+        symlink(&extra, &link)?;
+        compare(&member)?;
+        let repo = directory.join("repo");
+        let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
+        let catalog = || crate::sites::Catalog::observed(&repo, &mut open_inputs(&repo, &unit));
+        let shared = catalog()?;
+        let scopes: Vec<_> = shared
+            .discoveries("local:docs/style/extra.md")
+            .map(|rule| rule.catalog_entry()["directory"].clone())
+            .collect();
+        assert_eq!(
+            scopes,
+            [serde_json::Value::Null, serde_json::json!("crates/alpha")]
+        );
+        positive(&extra)?;
+        let target = docs.join("redirect.md");
+        fs::write(&target, "---\ntier: E\n---\n# Redirect\n")?;
+        fs::remove_file(&link)?;
+        symlink(&target, &link)?;
+        compare(&member)?;
+        assert_eq!(
+            catalog()?.rule("local:docs/redirect.md")?.catalog_entry()["directory"],
+            "crates/alpha"
+        );
+        positive(&extra)?;
+        fs::remove_file(&extra)?;
+        compare(&rules)?;
+        assert!(catalog()?.rule("local:docs/style/extra.md").is_err());
+        let workspace = repo.join("Cargo.toml");
+        positive(&workspace)?;
+        positive(&docs)?;
+        let beta = repo.join("crates/beta");
+        fs::create_dir(&beta)?;
+        fs::write(
+            beta.join("Cargo.toml"),
+            "[package]\nname='beta'\nversion='1.0.0'\n",
+        )?;
+        fs::write(
+            &workspace,
+            "[workspace]\nmembers=['crates/alpha','crates/beta']\n",
+        )?;
+        fs::File::open(repo.join("crates"))?.set_modified(SystemTime::UNIX_EPOCH)?;
+        fs::File::open(&workspace)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        let beta_rules = docs.join("beta/style");
+        fs::create_dir_all(&beta_rules)?;
+        fs::write(beta_rules.join("beta.md"), "---\ntier: E\n---\n# Beta\n")?;
+        compare(&docs)?;
+        assert_eq!(
+            catalog()?
+                .rule("local:docs/beta/style/beta.md")?
+                .catalog_entry()["directory"],
+            "crates/beta"
+        );
+        let manifest = directory.join("repo/crates/alpha/Cargo.toml");
+        positive(&manifest)?;
+        fs::write(
+            &manifest,
+            fs::read_to_string(&manifest)? + "\n# New manifest\n",
+        )?;
+        compare(&manifest)?;
         positive(&decision)?;
         fs::write(&decision, text.replace("status: open", "status: shut"))?;
         compare(&decision)?;

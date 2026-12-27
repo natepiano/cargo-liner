@@ -111,6 +111,27 @@ struct PendingMemo {
 impl PendingMemos {
     pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.removals.is_empty() }
 
+    pub(crate) fn needs_writer(&self, cache: &mut FactCache, unit: &str) -> bool {
+        if self.rows.keys().any(|id| !self.removals.contains(id)) {
+            return true;
+        }
+        // Keep all removal IDs for the transaction, including any late insertions.
+        !self.removals.is_empty()
+            && cache.lookup(true, |store| {
+                if store.tables.memos == StoreTable::Present {
+                    let mut query = store.database.prepare(
+                        "SELECT 1 FROM follow_memos WHERE unit = ?1 AND finding_id = ?2",
+                    )?;
+                    for id in &self.removals {
+                        if query.exists(params![unit, id])? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            })
+    }
+
     pub(crate) fn discard(&mut self, id: &str) { let _ = self.rows.remove(id); }
 
     pub(crate) fn keep(&mut self, memo: MemoUpdate) -> Result<(), FollowSpoolFailure> {
@@ -295,6 +316,22 @@ mod tests {
         assert!(cache.lookup_memo("names", "first").is_none());
         assert!(cache.lookup_memo("names", "second").is_some());
         assert!(cache.lookup_memo("types", "first").is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_removal_lookup_requires_a_writer() -> Result<(), Box<dyn Error>> {
+        let mut cache = FactCache::memo_fixture()?;
+        let mut pending = PendingMemos::default();
+        pending.keep(MemoUpdate::Remove("closed".to_owned()))?;
+        assert!(!pending.needs_writer(&mut cache, "names"));
+        let FactCache::Open(store) = &cache else {
+            return Err("missing memo store".into());
+        };
+        store.database.execute_batch("DROP TABLE follow_memos")?;
+        assert!(pending.needs_writer(&mut cache, "names"));
+        assert!(matches!(cache, FactCache::Unavailable(_)));
+        assert!(pending.removals.contains("closed"));
         Ok(())
     }
 

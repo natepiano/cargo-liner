@@ -254,11 +254,15 @@ impl<'a> DecisionStore<'a> {
         })
     }
 
-    fn decisions(&self, configured: &Path, observations: ObservedInputs) -> DecisionFiles {
+    fn decisions(
+        &self,
+        configured: &Path,
+        observations: Rc<RefCell<ObservedInputs>>,
+    ) -> DecisionFiles {
         let mut current = BTreeSet::from([canonical_folder(configured.to_owned())]);
         current.extend(self.folders.get(&self.owner).into_iter().flatten().cloned());
         let mut scan = StoreScan::default();
-        scan.documents.observations = Rc::new(RefCell::new(observations));
+        scan.documents.observations = observations;
         for folder in &current {
             self.read_store(folder, &self.owner, StoreLocation::Current, &mut scan);
         }
@@ -391,21 +395,21 @@ impl DecisionFiles {
         if let ProposalSource::Supplied(proposals) = &state.queue.proposals {
             return Self::supplied(proposals, state, catalog);
         }
-        let mut observations = source.observed_inputs(&state.queue.unit.staff_id);
+        let observations = Rc::clone(&source.observations);
         match &state.proposals_folder {
             ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => {
-                Ok(DecisionStore::read(
+                let store = DecisionStore::read(
                     state,
                     catalog,
                     &state.queue.families,
                     source,
-                    &mut observations,
-                )?
-                .decisions(folder, observations))
+                    &mut observations.borrow_mut(),
+                )?;
+                Ok(store.decisions(folder, observations))
             },
             _ => Ok(Self::new(
                 DecisionDocuments::Files(FileDocuments {
-                    observations: Rc::new(RefCell::new(observations)),
+                    observations,
                     ..FileDocuments::default()
                 }),
                 Vec::new(),
@@ -516,9 +520,6 @@ impl FileDocuments {
                     let _ = entry.insert(read);
                 },
             }
-        }
-        if let Some(inputs) = Rc::into_inner(self.observations) {
-            inputs.into_inner().save();
         }
         Ok(reads.into_values().collect())
     }

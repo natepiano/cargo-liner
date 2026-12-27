@@ -1103,7 +1103,42 @@ fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
 }
 
 #[test]
-fn next_reads_staff_from_the_remote_authority() -> TestResult<()> { compare_group("remote-staff") }
+fn next_reads_staff_from_the_remote_authority() -> TestResult<()> {
+    compare_group("remote-staff")?;
+    let fixture = cargo_berth_test_support::fixture_tempdir("style-remote-change-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "remote-staff")?
+        .into_iter()
+        .find(|case| case.name == "legacy-decision-from-natedev")
+        .ok_or("missing remote case")?;
+    let directory = root.join(case.name);
+    let store = root.join("store");
+    let request = || -> TestResult<Output> {
+        let mut command = next_command(root, &directory, &case.unit, StaffSource::Remote)?;
+        Ok(start(command.env(STATE_DIRECTORY, &store))?.output_with_input(&[])?)
+    };
+    assert!(request()?.status.success());
+    let database = Connection::open(store.join("repo/selection.sqlite"))?;
+    check_stored_workspace(&database)?;
+    fs::remove_file(directory.join("bin/staff-snapshot.json"))?;
+    let changed = request()?;
+    assert!(!changed.status.success());
+    assert_eq!(
+        changed,
+        run_next(root, &directory, &case.unit, StaffSource::Remote)?
+    );
+    Ok(())
+}
+
+fn check_stored_workspace(database: &Connection) -> TestResult<()> {
+    let members: Vec<u8> = database.query_row(
+        "SELECT value FROM observed_input WHERE kind='committed_workspace' AND length(stamp)=32",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!serde_json::from_slice::<Vec<Value>>(&members)?.is_empty());
+    Ok(())
+}
 
 #[test]
 fn next_refuses_an_unsupported_staff_schema() -> TestResult<()> {
@@ -1255,6 +1290,7 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
             let _ = answers.next(answers.unit)?;
             answers.mark_follow_memo()?;
             answers.add_memo_read(read)?;
+            check_stored_workspace(&answers.database()?)?;
             let tip = answers.commit_after(&baseline, "Change a memo input", &[change])?;
             answers.sync_to(&tip)?;
             answers.check_follow_memo(FollowMemoResult::Replaced)?;
@@ -1262,6 +1298,7 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
         answers.sync_to(&baseline)?;
         let _ = answers.next(answers.unit)?;
         answers.mark_follow_memo()?;
+        check_stored_workspace(&answers.database()?)?;
         let manifest = answers.directory.join("repo/Cargo.toml");
         let manifest = fs::read_to_string(manifest)? + "\n# Change the manifest.\n";
         let tip = answers.commit_after(
@@ -1466,6 +1503,7 @@ fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
         let repo = answers.directory.join("repo");
         let tip = answers.memo_tip()?;
         let shallow = repo.join(".git/shallow");
+        check_stored_workspace(&answers.database()?)?;
         fs::write(
             &shallow,
             format!(
@@ -2782,6 +2820,20 @@ fn decision_observations_match_a_fresh_scan() -> TestResult<()> {
         assert!(database.execute(sql, [])? > 0);
         check()?;
     }
+    let repo = directory.join("repo");
+    let manifest = git(&repo, &["rev-parse", "HEAD:Cargo.toml"])?;
+    let (prefix, suffix) = manifest.split_at(2);
+    let object = repo.join(".git/objects").join(prefix).join(suffix);
+    check_stored_workspace(&database)?;
+    fs::remove_file(&object)?;
+    let missing = answers.next(answers.unit)?;
+    assert!(!missing.status.success());
+    assert_eq!(missing, answers.next_without_store()?);
+    check_stored_workspace(&database)?;
+    fs::write(object, b"damaged")?;
+    let damaged = answers.next(answers.unit)?;
+    assert!(!damaged.status.success());
+    assert_eq!(damaged, answers.next_without_store()?);
     Ok(())
 }
 
@@ -2804,7 +2856,8 @@ impl NextFixture<'_> {
         // More files can pass the stamp margin between requests. Only new rows may appear.
         assert_eq!(self.next(self.unit)?, self.next_without_store()?);
         assert_eq!(count("observation_writes WHERE kind != 'insert'")?, 0);
-        database.execute_batch("DELETE FROM observed_input; DELETE FROM observation_writes;")?;
+        let removed = database.execute("DELETE FROM observed_input", [])?;
+        database.execute_batch("DELETE FROM observation_writes;")?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
         let first = start(command.env(STATE_DIRECTORY, self.store))?;
         let second = start(&mut command)?;
@@ -2812,6 +2865,7 @@ impl NextFixture<'_> {
         assert_eq!(first.output_with_input(&[])?, fresh);
         assert_eq!(second.output_with_input(&[])?, fresh);
         assert_eq!(count("observation_writes")?, count("observed_input")?);
+        assert!(count("observed_input")? >= i64::try_from(removed)?);
         assert!(count("observed_input")? > 0);
         assert_eq!(count("cell_summaries")?, cells);
         assert_eq!(self.next(self.unit)?, fresh);

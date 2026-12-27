@@ -108,6 +108,9 @@ pub(crate) struct FindingSource<'a> {
     pending_code:  HashMap<String, BlobCodeIdentity>,
     follow_memos:  FollowMemoWrites,
     cell_reads:    CellReadRecord,
+
+    pub(crate) observations: Rc<RefCell<outside_reads::ObservedInputs>>,
+    observed_tip:            Option<String>,
 }
 
 /// The Git reads that a fresh cell calculation must confirm on a later hit.
@@ -307,6 +310,8 @@ impl<'a> FindingSource<'a> {
             blob_reader,
             history,
             fact_cache,
+            observations: Rc::default(),
+            observed_tip: None,
             commits: HashMap::new(),
             trees: RetainedReads::new(TREE_BYTES),
             sources: RetainedReads::new(PROOF_SOURCE_BYTES),
@@ -701,10 +706,10 @@ impl<'a> FindingSource<'a> {
         matches!(self.history, HistoryReader::InProcess { .. }) && history_is_stable(self.repo)
     }
 
-    pub(crate) fn observed_inputs(&mut self, unit: &str) -> crate::outside_reads::ObservedInputs {
-        stage_times::during!(Stage::Cache, || {
-            crate::outside_reads::ObservedInputs::open(unit, &mut self.fact_cache)
-        })
+    pub(crate) fn start_observations(&mut self, unit: &str) {
+        self.observations = Rc::new(RefCell::new(stage_times::during!(Stage::Cache, || {
+            outside_reads::ObservedInputs::open(unit, &mut self.fact_cache)
+        })));
     }
 
     /// Read the stored proposal path text from the document's history.
@@ -825,13 +830,24 @@ impl<'a> FindingSource<'a> {
                 read(&mut self, connection)
             })
         });
+        if result.is_ok() {
+            self.observations.take().save();
+        }
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
         let store_cells = store_history && !self.pending_cells.is_empty();
-        let store_memos = store_history
-            && matches!(&follow_memos, FollowMemoWrites::Collecting { rows, .. }
-                if !rows.is_empty() || stage_times::during!(Stage::Cache, || self.fact_cache.has_old_answers()));
-        if store_cells || store_memos || !self.pending_code.is_empty() {
+        let other_writes = store_cells || !self.pending_code.is_empty();
+        let store_memos =
+            if store_history && let FollowMemoWrites::Collecting { unit, rows } = &follow_memos {
+                stage_times::during!(Stage::Cache, || {
+                    other_writes
+                        || rows.needs_writer(&mut self.fact_cache, unit)
+                        || self.fact_cache.has_old_answers()
+                })
+            } else {
+                false
+            };
+        if other_writes || store_memos {
             stage_times::during!(Stage::Cache, || {
                 let mut writer = self.blob_reader.writable_fact_cache();
                 if store_memos && let FollowMemoWrites::Collecting { unit, rows } = follow_memos {
@@ -1025,6 +1041,32 @@ impl<'a> FindingSource<'a> {
         })
     }
 
+    /// Other tips must not replace the synced workspace on each request.
+    pub(crate) fn observe_tip(&mut self, commit: &str) {
+        self.observed_tip = Some(commit.to_owned());
+    }
+
+    pub(crate) fn workspace_members(
+        &self,
+        commit: &str,
+        manifests: &BTreeMap<String, String>,
+    ) -> Result<Vec<tip_view::WorkspaceMember>, WorkspaceReadFailure> {
+        if self.observed_tip.as_deref() == Some(commit)
+            && self.blob_reader.has_stable_objects()
+            && let Some(tree) = self.trees.get(commit)
+        {
+            return self.observations.borrow_mut().workspace(
+                self.repo,
+                outside_reads::WorkspaceSource::Committed {
+                    commit,
+                    tree: &tree.id,
+                },
+                manifests,
+            );
+        }
+        tip_view::workspace_members(manifests)
+    }
+
     pub(crate) fn tip(&mut self, commit: &str) -> Result<Rc<RepositoryTip>, FindingSourceFailure> {
         if let Some(tip) = self.tips.get(commit) {
             return Ok(Rc::clone(tip));
@@ -1118,6 +1160,16 @@ impl<'a> FindingSource<'a> {
         Ok(paths)
     }
 
+    /// Equal trees alone do not prove an empty history range.
+    fn same_tip(&self, synced: &str, base: &str) -> bool {
+        synced == base
+            && self.observed_tip.as_deref() == Some(synced)
+            && self.trees.get(synced).is_some()
+            && !BlobReader::has_git_overrides()
+            && self.can_memo_history()
+            && self.blob_reader.is_commit_id(synced)
+    }
+
     pub(crate) fn changes_since(
         &self,
         synced: &str,
@@ -1125,6 +1177,9 @@ impl<'a> FindingSource<'a> {
     ) -> Result<HashMap<String, String>, FindingSourceFailure> {
         tip_reads::whole(synced);
         tip_reads::whole(base);
+        if self.same_tip(synced, base) {
+            return Ok(HashMap::new());
+        }
         let range = format!("{synced}..{base}");
         let output = git(
             self.repo,
@@ -1256,6 +1311,9 @@ impl<'a> FindingSource<'a> {
     ) -> Result<HashSet<String>, FindingSourceFailure> {
         tip_reads::whole(synced);
         tip_reads::whole(base);
+        if self.same_tip(synced, base) {
+            return Ok(HashSet::new());
+        }
         let range = format!("{synced}...{base}");
         let output = git(
             self.repo,
@@ -1584,6 +1642,8 @@ pub(crate) fn git(
     command: &'static str,
     arguments: &[&str],
 ) -> Result<Output, FindingSourceFailure> {
+    #[cfg(test)]
+    outside_reads::GIT_COMMANDS.with_borrow_mut(|commands| commands.push(command));
     git_objects::output(
         Command::new("git")
             .arg("-C")

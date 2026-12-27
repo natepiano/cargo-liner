@@ -377,6 +377,8 @@ impl FactStore {
     }
 
     fn connect(path: &Path, timeout: Duration) -> Result<Connection, CacheFailure> {
+        #[cfg(test)]
+        crate::outside_reads::WRITERS.set(crate::outside_reads::WRITERS.get() + 1);
         if let Some(directory) = path.parent() {
             fs::create_dir_all(directory)?;
         }

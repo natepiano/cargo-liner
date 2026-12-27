@@ -115,7 +115,14 @@ impl PhaseRequest<'_, '_> {
             projection,
         } = self;
         let rules = ticket.work.rules();
-        let rule_texts = PinnedRuleText::read(connection, catalog, id, rules, origin)?;
+        let rule_texts = PinnedRuleText::read(
+            connection,
+            catalog,
+            id,
+            rules,
+            origin,
+            &mut source.observations.borrow_mut(),
+        )?;
         let tree = BaseTree::read(source, base)?;
         let crate_targets = CrateTargets::read(source, &tree, &ticket.member)?;
         let mut windows = BTreeMap::new();
