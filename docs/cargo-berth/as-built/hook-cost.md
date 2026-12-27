@@ -6,6 +6,25 @@
 Reconciliation creates a missing worktree identity before drift observes the files.
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
+When untracked paths and other changes coexist, drift reads the Git configuration to compare paths by the repository’s case policy.
+Tracked changes and changes from phase commits take precedence over an untracked entry.
+Before a first claim, the Bash hook compares two Git status results.
+For each solely untracked path missing from the second result, it calls `symlink_metadata` to distinguish a vanished file from a clean file.
+If any files became clean, the hook removes them from the fingerprint and updates the saved baseline once for those files.
+It reads no other working files for this update.
+During preparation, a post-write claim or widening calls `symlink_metadata` once per remaining free untracked candidate.
+Under the lock, the ledger checks the journal and the session index first.
+If both still agree, drift calls `symlink_metadata` once more per candidate until it finds a changed decision or finishes.
+The metadata checks skip tracked files and start no Git process.
+A changed decision causes another preparation. After eight failed attempts, the ledger runs the full preparation under the lock.
+This preparation can run Git. Each request for more journal history repeats validation and the candidate reads.
+
+When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
+This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
+When direct drift publishes a fingerprint, it refreshes the baseline for the remaining paths.
+If a baseline update fails, the caller discards the baseline without waiting for its lock.
+A file that disappears after acquisition keeps its reservation until the usual rules remove it.
+
 ### Session selection and file ownership
 
 `ledger::resolve_identity` checks the session index for a mapping when the caller supplies a session key.

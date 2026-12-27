@@ -205,6 +205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Drift skips free untracked files that vanish before the final check (List 6738).
+  The Bash hook now reports incursions when a file disappears between Git status reads.
+  It detects a repeated edit when the file became clean between those reads.
+  If a baseline update fails, drift discards the baseline so an identical write stays visible.
 - `drift --full` no longer adds a file to the reservation of a unit when the unit takes a commit of another unit by fast-forward and that unit still reserves the file. Before, two open reservations then held the same file (List 6690).
 
 - After a two-parent merge, the first `drift --full` can accept an undeclared file that matches the version from an ordinary new holder.
@@ -214,6 +218,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A holder can also cause a false stop if it rewrites its branch, or merges the target or the unit's work before drift.
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
   In the target checkout, drift checks covers separately (List 6690).
+
+- When Git cannot read the target commit, comparisons can only add protection (List 6722). Usually the upstream ref is absent.
+  Without a recorded trunk commit or local target tip, cargo-berth can miss later changes.
+  A comparison with only the local tip misses holder commits already on that tip.
+  Even a stacked checkout can lose access to an inherited file.
+  Older programs ignore `kept` and can permit an edit of a kept file.
+  When the target returns, they can mark a removed holder's reservation as integrated.
+  The current program replays that record.
+  Older programs can also record the extent again without `kept`.
+  The current program then loses the check that protects this earlier work.
+  The next pass that can read both target and holder removes excess protection.
+  To keep surviving work, run `resolve <id> --recovered` from a replacement worktree that contains this work.
+  To end protection earlier, use `release <id> --keep-work --why <reason>` or `release <id> --abandon --why <reason>`.
+  For a confirmed orphan, use `resolve <id> --retire-orphan --why <reason>`.
+  Alternatively, `retarget <id> --target <branch>` selects a readable target for the next pass.
 
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 

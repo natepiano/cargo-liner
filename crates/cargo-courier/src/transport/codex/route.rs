@@ -1,7 +1,6 @@
 //! The proof that one server owns a Codex thread.
 
 use std::io::Error;
-use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,22 +14,33 @@ use super::client::Client;
 use super::client::ClientError;
 #[cfg(target_os = "linux")]
 use super::client_process;
+#[cfg(target_os = "linux")]
+use super::client_process::AccountServer;
 use super::constants::CONTROL_SOCKET;
 use super::constants::LOADED_THREADS;
 use super::constants::READ_THREAD;
 use super::constants::USER_SOURCE;
 use super::history;
+use super::owners::PossibleOwner;
+use super::owners::StandaloneOwners;
+#[cfg(target_os = "linux")]
+use super::server_constants::DISABLE;
+use super::socket;
+#[cfg(target_os = "linux")]
+use super::unit::Availability;
+#[cfg(target_os = "linux")]
+use super::unit::Unit;
 use crate::bounded::file_tail;
 use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
+#[cfg(target_os = "linux")]
+use crate::config::Settings;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
-use crate::process;
 use crate::process::Liveness;
 use crate::process::ProcessError;
 use crate::process::ProcessIdentity;
 use crate::routing::DutyHolder;
-use crate::stream;
 use crate::transport::RouteError;
 
 /// The ID of a Codex thread. A conversation of another family has no such value.
@@ -109,78 +119,124 @@ impl From<ProcessError> for RouteError {
     }
 }
 
-/// Connects to the server of the account `home`, and gives its process.
+/// The socket that took the connection determines which record can change.
+pub(super) enum Endpoint {
+    Account,
+    #[cfg(target_os = "linux")]
+    Unit(Unit),
+}
+
+pub(super) enum ServerSearch {
+    Connected(UnixStream, ProcessIdentity, Endpoint),
+    #[cfg(target_os = "linux")]
+    Absent(Unit),
+}
+
+/// Search both sockets. A failed kernel check never permits a second start.
 pub(super) fn connect(
     home: &Path,
+    #[cfg(target_os = "linux")] settings: &Settings,
     budget: &mut Budget,
-) -> Result<(UnixStream, ProcessIdentity), RouteError> {
-    let stream =
-        stream::connect(&home.join(CONTROL_SOCKET)).map_err(|error| match error.kind() {
-            // A server that ended can leave its socket.
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused => RouteError::NoServer,
-            _ => error.into(),
-        })?;
-    let pid = process::peer(&stream)?;
-    // Another user can put a socket at a path that has no server now. A program of this user can
-    // read the mailboxes, so its name proves no more.
-    process::require_own(pid).map_err(|error| match error {
-        ProcessError::OtherUser(_) => RouteError::NoServer,
-        error => error.into(),
-    })?;
-    let start = process::process_start(pid, budget)?;
-    Ok((stream, ProcessIdentity { pid, start }))
+) -> Result<ServerSearch, RouteError> {
+    match socket::at_socket(&home.join(CONTROL_SOCKET), budget) {
+        Ok((stream, server)) => Ok(ServerSearch::Connected(stream, server, Endpoint::Account)),
+        #[cfg(target_os = "linux")]
+        Err(RouteError::NoServer) => {
+            let unit = Unit::of(home)?;
+            match unit.existing(&settings.codex_servers, budget)? {
+                Availability::Absent => Ok(ServerSearch::Absent(unit)),
+                Availability::Connected(stream, server) => Ok(ServerSearch::Connected(
+                    stream,
+                    server,
+                    Endpoint::Unit(unit),
+                )),
+            }
+        },
+        Err(error) => Err(error),
+    }
 }
 
 /// Saves the history cursor and finds the owner of `thread` and its queue server.
 ///
-/// This starts no server and loads no thread. A standalone client can own a thread that the server
+/// This loads no thread. A standalone client can own a thread that the server
 /// has not loaded. A client that starts after the search can escape the check for two owners.
 pub(super) fn find_owner(
     thread: &CodexThread,
     home: &Path,
+    #[cfg(target_os = "linux")] settings: &Settings,
     budget: &mut Budget,
 ) -> Result<(Cursor, ProcessIdentity, ThreadOwner), RouteError> {
     let file = history::history_file(home, &thread.0, budget)?;
     let cursor = file_tail::cursor_at_end(&file, budget)?;
-    let (stream, server) = connect(home, budget)?;
-    #[cfg(target_os = "linux")]
-    let standalone = client_process::standalone(&cursor, home, server.pid, budget)?;
-    #[cfg(not(target_os = "linux"))]
-    let standalone = StandaloneOwners::default();
-    let mut client = Client::connect(stream, budget)?;
+    let server_search = connect(
+        home,
+        #[cfg(target_os = "linux")]
+        settings,
+        budget,
+    )?;
+    let (stream, server, endpoint, standalone_owners) = match server_search {
+        ServerSearch::Connected(stream, server, endpoint) => {
+            #[cfg(target_os = "linux")]
+            let standalone_owners = client_process::standalone(
+                &cursor,
+                home,
+                AccountServer::Connected(server.pid),
+                budget,
+            )?;
+            #[cfg(not(target_os = "linux"))]
+            let standalone_owners = StandaloneOwners::default();
+            (stream, server, endpoint, standalone_owners)
+        },
+        #[cfg(target_os = "linux")]
+        ServerSearch::Absent(unit) => {
+            let standalone_owners =
+                match client_process::standalone(&cursor, home, AccountServer::Absent, budget) {
+                    Err(RouteError::SeveralOwners) => return Err(RouteError::NoServer),
+                    result => result?,
+                };
+            let ([owner], PossibleOwner::Absent) = (
+                standalone_owners.proven.as_slice(),
+                standalone_owners.possible,
+            ) else {
+                return Err(RouteError::NoServer);
+            };
+            let (stream, server) = unit.start(owner, settings, budget)?;
+            (stream, server, Endpoint::Unit(unit), standalone_owners)
+        },
+    };
+    let mut client = match endpoint {
+        Endpoint::Account => Client::connect(stream, budget)?,
+        #[cfg(target_os = "linux")]
+        Endpoint::Unit(_) => {
+            let mut client = Client::connect(stream, budget)?;
+            match client.call(DISABLE, &json!({"ephemeral":true}), budget) {
+                Ok(_) | Err(ClientError::Refused) => {},
+                Err(error) => return Err(error.into()),
+            }
+            client
+        },
+    };
     let thread_presence = thread_presence(&mut client, &thread.0, budget)?;
     if thread_presence == ThreadPresence::Loaded {
         require_user_thread(&mut client, &thread.0, budget)?;
     }
-    Ok((cursor, server, only_owner(thread_presence, standalone)?))
-}
-
-/// Whether a client writes both this history and another history.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum PossibleOwner {
-    #[default]
-    Absent,
-    #[cfg(any(target_os = "linux", test))]
-    Present,
-}
-
-/// Clients that write this history outside the account server.
-#[derive(Default)]
-pub(super) struct StandaloneOwners {
-    pub(super) proven:   Vec<ProcessIdentity>,
-    pub(super) possible: PossibleOwner,
+    Ok((
+        cursor,
+        server,
+        only_owner(thread_presence, standalone_owners)?,
+    ))
 }
 
 fn only_owner(
     thread_presence: ThreadPresence,
-    standalone: StandaloneOwners,
+    standalone_owners: StandaloneOwners,
 ) -> Result<ThreadOwner, RouteError> {
-    let mut clients = standalone.proven.into_iter();
+    let mut clients = standalone_owners.proven.into_iter();
     match (
         thread_presence,
         clients.next(),
         clients.next(),
-        standalone.possible,
+        standalone_owners.possible,
     ) {
         (ThreadPresence::Loaded, None, _, PossibleOwner::Absent) => Ok(ThreadOwner::Daemon),
         (ThreadPresence::NotLoaded, Some(client), None, PossibleOwner::Absent) => {

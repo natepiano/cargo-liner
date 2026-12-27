@@ -20,8 +20,6 @@ impl GitRepoPresence {
             GitRepositoryRoot::NotDetected => Self::OutsideRepo,
         }
     }
-
-    pub(crate) const fn is_in_repo(self) -> bool { matches!(self, Self::InRepo) }
 }
 
 pub(crate) enum GitRepositoryRoot {

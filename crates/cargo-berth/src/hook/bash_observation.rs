@@ -181,10 +181,14 @@ pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
 /// also fails, the old baseline stays, and the next call can miss the files of this call.
 pub(crate) fn discard_baseline(directory: &Path) {
     if let Ok(repository) = RepositorySnapshot::discover(directory) {
-        let path = baseline_path(repository.context().administrative_directory());
-        if fs::remove_file(&path).is_err() {
-            std::mem::drop(File::options().write(true).truncate(true).open(path));
-        }
+        discard_saved_baseline(&repository);
+    }
+}
+
+fn discard_saved_baseline(repository: &RepositorySnapshot) {
+    let path = baseline_path(repository.context().administrative_directory());
+    if fs::remove_file(&path).is_err() {
+        std::mem::drop(File::options().write(true).truncate(true).open(path));
     }
 }
 
@@ -246,17 +250,40 @@ pub(crate) fn unchanged_files(
     )
 }
 
+/// Remove clean or vanished paths from `Observation::files` and `Observation::hooked`.
+/// Do not read the other files again.
+/// Keep the contents that Bash observed before the lock, even if another writer changed a file.
+pub(crate) fn remove_baseline_paths(
+    repository: &RepositorySnapshot,
+    remove: impl Fn(&ReservationScopePath) -> bool,
+) {
+    update_baseline(repository, |saved| {
+        saved.files.retain(|path, _| !remove(path));
+        saved.hooked.retain(|path, _| !remove(path));
+    });
+}
+
 /// Direct drift can refresh an existing baseline after it publishes the drift fingerprint.
 pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &WorkingTreeFingerprint) {
-    let Some(mut storage) = Storage::open(repository, false) else {
-        return;
-    };
-    let Some(mut saved) = storage.read() else {
-        return;
-    };
-    let hooked = std::mem::take(&mut saved.hooked);
-    let next = snapshot(repository, current, Some(&saved), hooked);
-    let _ = storage.save(&next);
+    update_baseline(repository, |saved| {
+        let hooked = std::mem::take(&mut saved.hooked);
+        *saved = snapshot(repository, current, Some(saved), hooked);
+    });
+}
+
+/// Update the saved `Observation`. If the update fails, call `discard_saved_baseline`.
+///
+/// Old contents in `Observation::files` can hide an identical write after `WorkingTreeFingerprint`
+/// drops a path.
+fn update_baseline(repository: &RepositorySnapshot, update: impl FnOnce(&mut Observation)) {
+    let result = Storage::open(repository, false).and_then(|mut storage| {
+        let mut saved = storage.read()?;
+        update(&mut saved);
+        storage.save(&saved)
+    });
+    if result.is_none() {
+        discard_saved_baseline(repository);
+    }
 }
 
 fn snapshot(

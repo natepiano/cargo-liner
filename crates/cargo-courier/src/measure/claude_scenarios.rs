@@ -324,10 +324,10 @@ pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
     let submitted = Instant::now();
     step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
     let settings = attempt.settings();
-    // `send` did the check at the offset zero.
-    for offset in settings.receipts.check_offsets.iter().skip(1) {
-        thread::sleep(offset.saturating_sub(submitted.elapsed()));
-        let name = format!("wake after {} seconds", offset.as_secs());
+    // `send` did the check at age zero.
+    for age in settings.receipts.check_ages.iter().skip(1) {
+        thread::sleep(age.saturating_sub(submitted.elapsed()));
+        let name = format!("wake after {} seconds", age.as_secs());
         let output = attempt.run(&name, &WAKE, b"")?;
         step::require_success(&name, &output)?;
     }

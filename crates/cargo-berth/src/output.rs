@@ -135,11 +135,13 @@ use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProofState;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
+use crate::reservation::MergeExtent;
 use crate::reservation::ProtectedReservationTip;
 use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
+use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
@@ -1894,6 +1896,11 @@ pub(crate) enum ReleaseDiagnostic {
     Conclusive,
     /// The holder cannot supply the merge extent.
     HolderUnavailable(CanonicalWorktreeRoot),
+    /// The saved commits cannot explain all the work of the removed holder.
+    RemovedHolderWithKeptWork {
+        root:  CanonicalWorktreeRoot,
+        paths: String,
+    },
     /// Another observation failed.
     ExtentUnavailable(PendingPathsUnavailableCause),
     /// The object reader confirmed the missing ID.
@@ -1912,6 +1919,9 @@ impl ReleaseDiagnostic {
             Self::HolderUnavailable(root) => UnjudgedCause::HolderUnavailable {
                 holder_path: root.clone(),
             },
+            Self::RemovedHolderWithKeptWork { paths, .. } => UnjudgedCause::GitInconclusive {
+                detail: MergeExtent::kept_work_detail(paths),
+            },
             Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
                 object_id: oid.clone(),
             },
@@ -1929,6 +1939,13 @@ impl ReleaseDiagnostic {
 
     fn message(&self, id: ReservationId, state: &str) -> String {
         let detail = match self {
+            Self::RemovedHolderWithKeptWork { root, paths } => {
+                let detail = MergeExtent::kept_work_detail(paths);
+                let steps = Reservation::absent_holder_recovery_steps(id);
+                return format!(
+                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} {steps}"
+                );
+            },
             Self::HolderUnavailable(root) => format!(
                 "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
             ),
@@ -2055,8 +2072,6 @@ pub(crate) enum JudgedBranch {
         missing: IntegrationTarget,
         commit:  GitObjectId,
     },
-    /// Git cannot read the commit.
-    Unread,
 }
 
 impl JudgedBranch {
@@ -2072,9 +2087,6 @@ impl JudgedBranch {
                 "Reservation {reservation_id} remains outstanding. Its recorded target {} does not exist, so {reference} at {} judges it.",
                 missing.short_name(),
                 short_object_id(commit)
-            ),
-            Self::Unread => format!(
-                "Reservation {reservation_id} remains outstanding: Git cannot read the commit of {reference}, which judges it."
             ),
         }
     }
@@ -8037,12 +8049,6 @@ mod tests {
             missing.open_message(id, "origin/main"),
             format!(
                 "Reservation {id} remains outstanding. Its recorded target integration does not exist, so origin/main at bbbbbbbb judges it."
-            )
-        );
-        assert_eq!(
-            JudgedBranch::Unread.open_message(id, "origin/main"),
-            format!(
-                "Reservation {id} remains outstanding: Git cannot read the commit of origin/main, which judges it."
             )
         );
         Ok(())

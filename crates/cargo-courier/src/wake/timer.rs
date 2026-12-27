@@ -230,15 +230,9 @@ impl Timers {
 
     /// Finds the programs in `folders`, which has the form of `PATH`.
     pub(crate) fn in_folders(folders: &OsStr) -> Result<Self, TimerError> {
-        let find = |program| {
-            env::split_paths(folders)
-                .map(|folder| folder.join(program))
-                .find(|path| path.is_file())
-                .ok_or(TimerError::ProgramMissing(program))
-        };
         Ok(Self {
-            systemd_run: find(SYSTEMD_RUN)?,
-            systemctl:   find(SYSTEMCTL)?,
+            systemd_run: program::find(folders, SYSTEMD_RUN)?,
+            systemctl:   program::find(folders, SYSTEMCTL)?,
         })
     }
 

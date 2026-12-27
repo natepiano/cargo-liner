@@ -306,12 +306,12 @@ A damaged receipt page stays. The cleanup continues with the other pages, and th
 A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. Each later cleanup fails in the same way until a person removes the entry. The next start of `wake` has no cleanup to do, so it succeeds and removes the repair request. Thus this error opens no alert. In `tmp/`, `pending/` and `delivery/`, only a file with the name of a temporary file, a message or a claim is mail. Any other entry there also keeps the files and gives the same error. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
 
 No command changes or removes a file through a symbolic link in a mailbox. When `mailboxes/` of the state folder, the folder of a mailbox, a folder in it, a temporary file or the `.lock` file is a link, the change stops with an error. The state folder itself can be a link.
-The same rule applies to the folders `repairs/`, `slots/`, `send_limit/`, `direct-failures/`, `machine-failures/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets are in `run/` of the state folder, and `run/` can be no link. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
+The same rule applies to the folders `repairs/`, `slots/`, `send_limit/`, `direct-failures/`, `machine-failures/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets of the Claude Courier are in `run/` of the state folder, and `run/` can be no link. The Codex servers have no such folder: without an absolute `XDG_RUNTIME_DIR`, no server starts. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
 
 ### Notices and alerts
 
 A notice goes to the sender of a message. An alert goes to the staff member that holds the duty in `courier.alert.duty`. An alert is urgent.
-Both are normal messages from `delivery service` in the mailbox of their receiver. They name the messages and never have their text.
+Both are normal messages from `delivery service` in the mailbox of their receiver. They name the messages and never have their text. The alert about a Codex server names the account and the recipient, and no message.
 
 | Condition | Notice to the sender | Alert to the owner |
 | --- | --- | --- |
@@ -327,6 +327,7 @@ Both are normal messages from `delivery service` in the mailbox of their receive
 | A direct message failed | no | yes, with the exceptions below |
 | The files that a delivery must read before its write are too large | no | yes |
 | The session records of Claude have more than 98,304 bytes | no | yes |
+| A Codex server fails three times in sequence | no | yes, once for the recipient |
 
 Each open condition gives one notice to each sender and one alert, as the table shows. A part that was sent is not sent again, also when another part cannot be stored for a long time. When a condition ends and starts again, it gives new ones. A hold of the recipient and a route that is `off` do not keep them back.
 A sender on another machine, a sender with no reply route and a sender that the staff record does not know get no notice. The same is true for the sender of a message whose file cannot be read. The alert about a delivery or about due mail names these senders and the reason.
@@ -358,6 +359,7 @@ The sender of a direct message gets the result of the submission from `send`. Th
 - no Courier has the route, or its endpoint is stale
 - the transcript of the conversation is absent, or there is more than one
 - no server, more than one server, or a server that refuses the connection
+- all places for Codex servers are in use
 - the account of the conversation is not known
 - the proof of the route needs more reads than its limit permits
 - the server refuses the message
@@ -373,6 +375,11 @@ These causes are no fault and give no alert:
 
 A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A confirmed delivery of stored mail ends it too. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
 Direct mail and stored mail both give the alert about files that are too large, and they share the one alert of the recipient. The alert has the cause with its numbers.
+The delivery that finds the third failure of a Codex server opens an alert for direct or stored mail.
+The alert names the account, the cause and the peak memory use.
+It says when the peak is unknown.
+An open alert for the recipient covers this failure.
+A start that the pause refuses gives no alert.
 An alert about a delivery to the owner is stored too. It waits in `pending/` of the owner until a delivery there works, and a failure of its own delivery gives no second alert.
 
 One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
@@ -687,14 +694,21 @@ The Courier then gets no approval from the check, and the sender refuses the req
 
 ## Receipt from a Codex conversation
 
-The account server must run before delivery. The command starts no server.
+The command first tries the server in the account folder.
+On macOS, a missing server stops delivery.
+On Linux, the command then tries the socket of the account in `$XDG_RUNTIME_DIR`.
+If neither socket answers, only one proven client with no other possible owner permits a start.
+The command uses the executable of this client.
+A removed executable stops the start.
+
 The staff record must name the account, also for a `codex:<id>` address.
 The server proves ownership when it has the thread loaded.
 On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
 A client of this account that writes only this thread’s history proves ownership.
 A client that also writes another history is a possible owner.
 
-The command reports several owners and writes nothing in these cases.
+After it connects to a server, the command reports several owners and writes nothing in these cases.
+If neither socket answers, the command reports no server in these cases.
 
 - Another app server writes this history.
 - A client of another account writes only this history.
@@ -718,6 +732,56 @@ The event must have the delivery ID and the exact text that the command sent.
 A queue reply proves only that the queue accepted the message. The queue keeps it after the process ends.
 If a file moves to the archive during a check, the check stops. The command never repeats a possible write.
 
+### Codex servers on Linux
+
+The command needs `systemctl`, `systemd-run` and `timeout` in `PATH`.
+Each account has one user unit.
+The unit name uses a hash of the real path of the account folder.
+The unit has a private network and a private socket folder.
+Each proof asks the server of the unit to disable remote control before it checks the thread.
+A refusal of this request permits delivery.
+
+The kernel limits each server and the sum of all servers in `cargo_courier_codex.slice`.
+Before each start, the command sets the slice limits. It then checks the memory limit and the swap limit.
+After a start, the command checks two memory limits in the kernel, one for the slice and one for the server.
+It checks both before each use of the unit socket, including submission.
+If the server has no group folder, the server ended and the command sends nothing.
+The next attempt reads the state of the unit and applies the rules for ends below.
+Otherwise, the command treats a limit it cannot read as a wrong limit.
+With a wrong limit, the command sends nothing and tries to stop the unit.
+If the stop fails, the command repeats the check before the next use of the unit socket.
+The slice has room for its servers and 32 MiB more. This reserve is for file pages of ended servers.
+By default, four servers can run at the same time.
+
+The command records the start time and the lifetime before it starts a unit.
+A start error or an early end counts once, even if the server reports success.
+For a unit that is inactive or absent, the command uses the time of its next check as the end.
+If that check comes after the lifetime, an early end without an error does not count.
+A failed reset cannot count the same end twice.
+An end at or after the original lifetime does not count.
+A change to the lifetime affects only new starts.
+A server that still runs when the request expires can answer the next request.
+The third consecutive failure pauses starts for this account.
+After the pause, the command can start one server.
+Another failure starts a new pause.
+When the server of the unit accepts a message, the command clears the count and keeps the open start.
+A delivery through the account socket leaves the record unchanged.
+
+Direct mail can give either result below.
+
+- `FAILED: all places for Codex servers are in use`
+- `FAILED: the Codex server of this account ended 3 times; the next start is possible at <time>`
+
+In both cases, stored mail waits without a try.
+All commands of the user share the lock `$XDG_RUNTIME_DIR/cargo-courier-codex.lock`, even with different state folders.
+A start holds this lock until the server accepts the connection, so other starts wait.
+The state folder holds `codex-servers.json`.
+The record holds up to 32 accounts and 16 KiB.
+A write keeps the newest accounts and drops entries older than 14 days.
+The command treats a damaged or oversized record as empty.
+The next write replaces it.
+A file system error during the read prevents a start.
+
 ## Receipt from a Claude conversation
 
 A message is `confirmed` only when the transcript of the conversation has its complete text.
@@ -726,7 +790,7 @@ An idle conversation records the message as a `user` record. A conversation at w
 A record of the input queue never makes a message `confirmed`. For direct mail it proves `submitted`, and the checks continue. A notice about direct mail also uses it. For stored mail it changes nothing.
 A conversation with no transcript, or with two different ones, gets no delivery.
 
-`courier.receipt.check_offsets_seconds` gives the times of the checks after the submission. Direct mail uses the times that come after the end of `send`. More numbers give more checks.
+`courier.receipt.check_age_seconds` lists the check ages in seconds. Each age measures the time from submission to the check. The first check comes directly after the submission and uses the first age, also when this age is not 0. Direct mail uses only the ages that fall after `send` ends. More numbers give more checks.
 The default for both Claude and Codex is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a message up to 15 minutes later, and the last check can still find it.
 During `send`, direct mail has one check each second until its time limit `courier.urgent.total_seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
 
@@ -826,6 +890,21 @@ Routine mail leaves the places of `courier.mailbox.urgent_messages` free.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
 A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
+
+These settings in `send.conf` control the servers that the command starts on Linux.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| `courier.codex.server_minutes` | 15 | Time until the server stops, even if mail still arrives |
+| `courier.codex.server_memory_mib` | 128 | Memory limit of one server in MiB |
+| `courier.codex.all_servers_memory_mib` | 544 | Memory limit of the slice in MiB |
+| `courier.codex.server_pause_hours` | 6 | Hours before the next start after three failures |
+
+Use positive whole numbers.
+The number of servers that can run at the same time is the slice memory less 32 MiB, divided by the memory of one server.
+The pause can last up to 168 hours.
+The slice must hold at least one server and 32 MiB.
+Otherwise, both memory settings take their defaults.
 
 ## `measure`
 

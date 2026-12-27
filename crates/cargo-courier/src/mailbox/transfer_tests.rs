@@ -1045,7 +1045,7 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
         }
     }
     assert!(recovered_move);
-    let last = delivery_tests::due().plus(*scene.settings.receipts.check_offsets.last().unwrap());
+    let last = delivery_tests::due().plus(*scene.settings.receipts.check_ages.last().unwrap());
     let transport = ScriptedTransport::new();
     machine.pass(&scene, &transport, last);
     assert_eq!(transport.count(), 0);

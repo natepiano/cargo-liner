@@ -248,7 +248,7 @@ fn all_processes_of_an_attempt_stay_in_its_bytes() {
         let left = scene.sent().read_bytes_left;
         assert!(total + left <= limit, "{total} and {left}");
     }
-    let checks = scene.settings.receipts.check_offsets.len();
+    let checks = scene.settings.receipts.check_ages.len();
     assert_eq!(check_reads.lock().unwrap().len(), checks);
     // The last check also reads the records for its notice.
     assert_eq!(doubts(&scene), 1);
@@ -962,7 +962,7 @@ fn a_group_with_only_the_bytes_of_its_checks_starts_each_of_them() {
 }
 
 #[test]
-fn only_a_group_keeps_bytes_for_each_check_offset() {
+fn only_a_group_keeps_bytes_for_each_check_age() {
     let fixture = Fixture::new();
     let mut scene = open_scene(&fixture);
     let messages = add_group(&scene, 2);
@@ -970,9 +970,9 @@ fn only_a_group_keeps_bytes_for_each_check_offset() {
         [&messages[..], &messages[..1]].map(|group| reserve_of(scene, group).at_write())
     };
     let [group, single] = required(&scene);
-    let last = *scene.settings.receipts.check_offsets.last().unwrap();
-    let offset = last + Duration::from_mins(1);
-    scene.settings.receipts.check_offsets.push(offset);
+    let last = *scene.settings.receipts.check_ages.last().unwrap();
+    let age = last + Duration::from_mins(1);
+    scene.settings.receipts.check_ages.push(age);
     let start = reserve_of(&scene, &messages).start();
     assert_eq!(required(&scene), [group + start, single]);
 }

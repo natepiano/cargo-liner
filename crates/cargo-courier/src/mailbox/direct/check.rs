@@ -175,12 +175,12 @@ impl DirectContext<'_> {
             .saturating_sub(budget.reads.used())
             .saturating_sub(settings.bytes_read);
         let bytes = settings.receipts.check_bytes.min(left);
-        let offsets = &settings.receipts.check_offsets;
+        let ages = &settings.receipts.check_ages;
         let elapsed = now.since(claim.sent.submitted_at);
-        let passed = offsets.iter().filter(|offset| **offset <= elapsed).count();
+        let passed = ages.iter().filter(|age| **age <= elapsed).count();
         let checks_done = passed.max(claim.sent.checks_done.saturating_add(1));
         // A check with no bytes finds nothing, and no later check has more.
-        let check_position = if bytes == 0 || checks_done >= offsets.len() {
+        let check_position = if bytes == 0 || checks_done >= ages.len() {
             CheckPosition::Last
         } else {
             CheckPosition::Earlier

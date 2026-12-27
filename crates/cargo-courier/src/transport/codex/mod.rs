@@ -13,6 +13,7 @@ mod constants;
 )]
 mod fixture;
 mod history;
+mod owners;
 mod receipt;
 #[cfg(test)]
 #[allow(
@@ -21,6 +22,17 @@ mod receipt;
 )]
 mod receipt_tests;
 mod route;
+#[cfg(target_os = "linux")]
+mod server_constants;
+#[cfg(target_os = "linux")]
+mod server_ends;
+#[cfg(target_os = "linux")]
+mod service_manager;
+#[cfg(target_os = "linux")]
+mod slice;
+mod socket;
+#[cfg(target_os = "linux")]
+mod unit;
 mod websocket;
 
 pub(super) use codex_transport::CodexTransport;

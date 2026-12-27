@@ -494,8 +494,8 @@ fn an_uncertain_delivery_keeps_its_mail_after_48_hours() {
     scene
         .deliver(&transport, &selection, delivery_tests::due())
         .unwrap();
-    for offset in &scene.settings.receipts.check_offsets[1..] {
-        let at = delivery_tests::due().plus(*offset);
+    for age in &scene.settings.receipts.check_ages[1..] {
+        let at = delivery_tests::due().plus(*age);
         scene.check(&transport, scene.delivery(), at).unwrap();
     }
     let claims = scene.claims();

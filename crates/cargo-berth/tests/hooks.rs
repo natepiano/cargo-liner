@@ -1978,6 +1978,12 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum HookRun {
+    Unspecified,
+    Presented(&'static str),
+}
+
 struct PausedHookCall {
     child:             cargo_berth_test_support::TestProcessGroup,
     pause_pipe:        PausePipe,
@@ -2001,6 +2007,24 @@ impl PausedHookCall {
         event: &str,
         observation: &str,
         signal: Option<&UdpSocket>,
+    ) -> TestResult<Self> {
+        Self::spawn_for_run(
+            repository_root,
+            payload,
+            event,
+            observation,
+            signal,
+            HookRun::Unspecified,
+        )
+    }
+
+    fn spawn_for_run(
+        repository_root: &Path,
+        payload: &Value,
+        event: &str,
+        observation: &str,
+        signal: Option<&UdpSocket>,
+        run: HookRun,
     ) -> TestResult<Self> {
         let wrapper_directory = TempDir::new()?;
         let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
@@ -2035,6 +2059,9 @@ impl PausedHookCall {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let HookRun::Presented(id) = run {
+            command.env("CARGO_BERTH_RUN", id);
+        }
         let mut child = TestProcessGroup::spawn(&mut command)?;
         let mut stdin = child
             .child_mut()
@@ -2128,6 +2155,9 @@ const fn paused_git_wrapper() -> &'static str {
     r#"#!/bin/sh
 should_pause() {
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        protection) return 1 ;;
+        before-second-status|first-write-status)
+            [ "$2" = status ] && [ -d .git ] && grep -q short.tmp .git/cargo-berth-bash.json ;;
         unborn) [ "$2" = status ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
         failed-head) [ "$2" = cat-file ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ] ;;
         claim|failed-claim)
@@ -2144,9 +2174,17 @@ should_pause() {
 }
 if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@" &&
     mkdir "$CARGO_BERTH_TEST_GIT_READY.claim" 2>/dev/null; then
-    if [ "$CARGO_BERTH_TEST_GIT_OBSERVATION" = claim ]; then
-        bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
-    fi
+    case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        first-write-status)
+            "$CARGO_BERTH_TEST_REAL_GIT" "$@" || exit $?
+            bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
+            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
+            exit 0 ;;
+    esac
+    case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
+        claim|before-second-status)
+            bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT' ;;
+    esac
     : > "$CARGO_BERTH_TEST_GIT_READY"
     IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in failed-*) exit 1 ;; esac
@@ -2163,6 +2201,8 @@ enum FailedRead {
     Configuration,
     /// Fail the batch object check.
     CatFile,
+    /// Fail only the availability check for the recorded comparison commit.
+    RecordedCommit,
     /// Fail the first status read in the holder worktree.
     Status,
     /// Fail every holder status read with the Git configuration override.
@@ -2187,6 +2227,7 @@ impl FailedRead {
             Self::Upstream => "for-each-ref",
             Self::Configuration => "config",
             Self::CatFile => "cat-file",
+            Self::RecordedCommit => "recorded-commit",
             Self::Status => "status",
             Self::AllStatus | Self::SplitIndexStatus => "all-status",
             Self::TransientStatus => "transient-status",
@@ -2222,6 +2263,17 @@ fn run_with_failed_holder_read(
         r#"#!/bin/sh
 selected() {
     case "$FAIL_READ" in
+        recorded-commit)
+            [ "$2" = cat-file ] || return 1
+            case "$3" in --batch-check*) ;; *) return 1 ;; esac
+            while IFS= read -r expression; do
+                if [ "$expression" = "$FAIL_COMMIT^{commit}" ]; then
+                    echo "fatal: injected recorded commit failure" >&2
+                    exit 128
+                fi
+                printf '%s\n' "$expression" | "$REAL_GIT" "$@" || exit 1
+            done
+            exit 0 ;;
         first-worktree) [ "$2" = worktree ] && [ "$3" = list ]; return ;;
         all-status|transient-status) [ "$2" = status ] && [ "${PWD##*/}" = other ]; return ;;
     esac
@@ -2256,6 +2308,9 @@ exec "$REAL_GIT" "$@"
         GIT.run_without_hooks(root, ["config", "core.splitIndex", "true"]);
     } else {
         cargo_berth_test_support::use_git_read_subprocess(&mut command);
+    }
+    if call == FailedRead::RecordedCommit {
+        command.env("FAIL_COMMIT", git_revision(root, "refs/test/recorded")?);
     }
     command
         .current_dir(root)
@@ -3309,67 +3364,665 @@ fn drift_withholds_files_after_failed_holder_reads() -> TestResult {
 #[derive(Clone, Copy)]
 enum UpstreamOperation {
     Claim,
+    ClaimAfterRemoval,
     Edit,
     Drift,
 }
 
+#[derive(Clone, Copy)]
+enum UpstreamTarget {
+    Main,
+    Feature,
+    LocalFollower,
+}
+
+fn with_missing_upstream(
+    verb: UpstreamOperation,
+    target: UpstreamTarget,
+    exercise: impl FnOnce(&Path, &Path, &str) -> TestResult,
+) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    commit_fixture_file(root, "a.rs")?;
+    let branch = match target {
+        UpstreamTarget::Main => "main",
+        UpstreamTarget::Feature => "feature",
+        UpstreamTarget::LocalFollower => "local-follower",
+    };
+    if !matches!(target, UpstreamTarget::Main) {
+        run_git(root, &["branch", branch])?;
+    }
+    let (remote, upstream, tracking) = match target {
+        UpstreamTarget::LocalFollower => (
+            ".",
+            "refs/heads/base".to_owned(),
+            "refs/heads/base".to_owned(),
+        ),
+        UpstreamTarget::Main | UpstreamTarget::Feature => (
+            "origin",
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/origin/{branch}"),
+        ),
+    };
+    for arguments in [
+        ["config", &format!("branch.{branch}.remote"), remote],
+        ["config", &format!("branch.{branch}.merge"), &upstream],
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        ["update-ref", &tracking, "HEAD"],
+    ] {
+        run_git(root, &arguments)?;
+    }
+    let (_directory, other) = add_worktree(&repository, "other")?;
+    if matches!(verb, UpstreamOperation::ClaimAfterRemoval) {
+        run_git(root, &["update-ref", "-d", &tracking])?;
+    }
+    if matches!(verb, UpstreamOperation::Drift) {
+        claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    }
+    let holder = if matches!(target, UpstreamTarget::Main) {
+        claim_path(&other, "a.rs", HOLDER_SESSION)?
+    } else {
+        let claim = run_berth_with_session(
+            &other,
+            &["claim", "file:a.rs", "--target", branch, "--json"],
+            HOLDER_SESSION,
+        )?;
+        require_success(&claim, "claim against feature")?;
+        claimed_reservation_id(&claim)?
+    };
+    if !matches!(verb, UpstreamOperation::ClaimAfterRemoval) {
+        observe_clean_holder(root)?;
+        run_git(root, &["update-ref", "-d", &tracking])?;
+    }
+    exercise(root, &other, &holder)
+}
+
 #[test]
-fn a_missing_upstream_allows_a_file_that_the_holder_did_not_change() -> TestResult {
+fn a_missing_upstream_keeps_the_previous_protection_of_an_unchanged_file() -> TestResult {
     for verb in [
         UpstreamOperation::Claim,
+        UpstreamOperation::ClaimAfterRemoval,
         UpstreamOperation::Edit,
         UpstreamOperation::Drift,
     ] {
-        let repository = CONFIGURED_REPOSITORY.instantiate();
-        let root = repository.path();
-        for arguments in [
-            ["config", "branch.main.remote", "origin"],
-            ["config", "branch.main.merge", "refs/heads/main"],
-            [
-                "config",
-                "remote.origin.fetch",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-            ["update-ref", "refs/remotes/origin/main", "HEAD"],
-        ] {
-            run_git(root, &arguments)?;
-        }
-        let (_directory, other) = add_worktree(&repository, "other")?;
-        if matches!(verb, UpstreamOperation::Drift) {
-            claim_path(root, "seed.rs", WIDENING_SESSION)?;
-        }
-        claim_path(&other, "a.rs", HOLDER_SESSION)?;
-        observe_clean_holder(root)?;
-        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"])?;
-        match verb {
-            UpstreamOperation::Claim => {
+        with_missing_upstream(verb, UpstreamTarget::Main, |root, _, holder| {
+            match verb {
+                UpstreamOperation::ClaimAfterRemoval => {
+                    assert_missing_upstream_overlap(root, holder)?;
+                },
+                UpstreamOperation::Claim => {
+                    require_success(
+                        &run_berth_with_session(
+                            root,
+                            &["check", "file:a.rs", "--json"],
+                            WIDENING_SESSION,
+                        )?,
+                        "check a.rs",
+                    )?;
+                    claim_path(root, "a.rs", WIDENING_SESSION)?;
+                },
+                UpstreamOperation::Edit => {
+                    require_success(
+                        &run_pre_tool_use(
+                            root,
+                            &edit_payload(root, "a.rs", Some(WIDENING_SESSION)),
+                        )?,
+                        "edit a.rs",
+                    )?;
+                },
+                UpstreamOperation::Drift => {
+                    dirty_source(root, "a.rs")?;
+                    require_success(
+                        &run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?,
+                        "reserve a.rs",
+                    )?;
+                    assert_single_widen(root, "a.rs");
+                },
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn assert_missing_upstream_overlap(root: &Path, holder: &str) -> TestResult {
+    for verb in ["check", "claim"] {
+        let answer = blocked_file_answer(root, holder, verb, "a.rs")?;
+        assert!(
+            required_string(&answer, "/message", verb)?.contains(&format!("Reservation {holder}")),
+            "{answer}"
+        );
+        assert!(
+            required_array(&answer, "/presentation/blocks", verb)?
+                .iter()
+                .any(|block| {
+                    block["detail"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("a.rs") && text.contains(holder))
+                }),
+            "{answer}"
+        );
+    }
+    Ok(())
+}
+
+fn changed_holder_without_upstream(verb: UpstreamOperation, target: UpstreamTarget) -> TestResult {
+    for committed in [false, true] {
+        with_missing_upstream(verb, target, |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            if committed {
+                commit_actor_write(other, "a.rs")?;
+            }
+            match verb {
+                UpstreamOperation::Claim | UpstreamOperation::ClaimAfterRemoval => {
+                    assert_missing_upstream_overlap(root, holder)?;
+                },
+                UpstreamOperation::Edit => {
+                    let output = run_pre_tool_use(
+                        root,
+                        &edit_payload(root, "a.rs", Some(WIDENING_SESSION)),
+                    )?;
+                    assert_eq!(output.status.code(), Some(2), "{output:?}");
+                    assert_eq!(output.stdout, [] as [u8; 0]);
+                    let refusal = String::from_utf8(output.stderr)?;
+                    assert!(
+                        refusal.contains("a.rs") && refusal.contains(&format!("--before {holder}")),
+                        "{refusal}"
+                    );
+                },
+                UpstreamOperation::Drift => {
+                    dirty_source(root, "a.rs")?;
+                    let output =
+                        run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?;
+                    assert_eq!(output.status.code(), Some(1), "{output:?}");
+                    let answer = json_output(&output)?;
+                    assert_eq!(answer["status"], "drift_collision", "{answer}");
+                    let message = required_string(&answer, "/message", "drift")?;
+                    assert!(
+                        message.contains(&format!(
+                            "could not widen to a.rs because foreign reservation(s) {holder} acquired an edit-blocking overlap"
+                        )),
+                        "{message}"
+                    );
+                },
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_upstream_blocks_check_and_claim_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Claim, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_blocks_edit_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Edit, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_reports_drift_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Drift, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_of_a_feature_branch_protects_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Claim, UpstreamTarget::Feature)?;
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::LocalFollower,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            assert_missing_upstream_overlap(root, holder)
+        },
+    )
+}
+
+#[test]
+fn an_undo_frees_the_file_only_when_the_upstream_returns() -> TestResult {
+    let upstream = "refs/remotes/origin/main";
+    for committed in [false, true] {
+        with_missing_upstream(
+            UpstreamOperation::Claim,
+            UpstreamTarget::Main,
+            |root, other, holder| {
+                dirty_source(other, "a.rs")?;
+                if committed {
+                    GIT.run_without_hooks(root, ["update-ref", upstream, "HEAD"]);
+                    commit_actor_write(other, "a.rs")?;
+                }
+                assert_missing_upstream_overlap(root, holder)?;
+                if committed {
+                    GIT.run_without_hooks(root, ["update-ref", "-d", upstream]);
+                    GIT.run_without_hooks(other, ["reset", "--hard", "main"]);
+                } else {
+                    GIT.run_without_hooks(other, ["restore", "a.rs"]);
+                }
+                dirty_source(other, "b.rs")?;
+                assert_missing_upstream_overlap(root, holder)?;
+                assert_file_blocked_by_holder(root, holder, "b.rs")?;
+                GIT.run_without_hooks(root, ["update-ref", upstream, "HEAD"]);
                 require_success(
                     &run_berth_with_session(
                         root,
                         &["check", "file:a.rs", "--json"],
                         WIDENING_SESSION,
                     )?,
-                    "check a.rs",
+                    "check the restored file",
                 )?;
                 claim_path(root, "a.rs", WIDENING_SESSION)?;
+                Ok(())
             },
-            UpstreamOperation::Edit => {
-                require_success(
-                    &run_pre_tool_use(root, &edit_payload(root, "a.rs", Some(WIDENING_SESSION)))?,
-                    "edit a.rs",
-                )?;
-            },
-            UpstreamOperation::Drift => {
-                dirty_source(root, "a.rs")?;
-                require_success(
-                    &run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?,
-                    "reserve a.rs",
-                )?;
-                assert_single_widen(root, "a.rs");
-            },
-        }
+        )?;
     }
     Ok(())
+}
+
+#[test]
+fn a_stacked_unit_can_edit_a_file_that_the_current_comparison_explains() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Main,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            let directory = TempDir::new()?;
+            let stacked = directory.path().join("stacked");
+            GIT.add_worktree_without_hooks(root, &stacked, "stacked", "other");
+            hook_repository::copy_configuration(root, &stacked)?;
+            GIT.run_without_hooks(other, ["reset", "--hard", "main"]);
+            assert_file_blocked_by_holder(&stacked, holder, "a.rs")?;
+            GIT.run_without_hooks(other, ["reset", "--hard", "stacked"]);
+            require_success(
+                &run_berth_with_session(
+                    &stacked,
+                    &["check", "file:a.rs", "--json"],
+                    WIDENING_SESSION,
+                )?,
+                "check the inherited commit after the holder returns to it",
+            )
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_the_declaration_and_adds_later_files() -> TestResult {
+    for (observe_first, return_to_start) in [(false, false), (true, false), (false, true)] {
+        with_missing_upstream(
+            UpstreamOperation::ClaimAfterRemoval,
+            UpstreamTarget::Feature,
+            |root, other, holder| {
+                dirty_source(other, "a.rs")?;
+                commit_actor_write(other, "a.rs")?;
+                GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+                if observe_first {
+                    assert_file_blocked_by_holder(root, holder, "a.rs")?;
+                }
+                if return_to_start {
+                    GIT.run_without_hooks(other, ["reset", "--hard", "main"]);
+                }
+                dirty_source(other, "b.rs")?;
+                assert_file_blocked_by_holder(root, holder, "a.rs")?;
+                assert_file_blocked_by_holder(root, holder, "b.rs")
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Give the upstream a commit outside the history of both local branches.
+fn record_separate_upstream(root: &Path) -> TestResult<String> {
+    let commit = GIT.output(
+        root,
+        ["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "upstream"],
+    );
+    require_success(&commit, "create the upstream commit")?;
+    let commit = String::from_utf8(commit.stdout)?.trim().to_owned();
+    let upstream = "refs/remotes/origin/feature";
+    GIT.run_without_hooks(root, ["update-ref", upstream, &commit]);
+    require_success(
+        &run_berth(root, &["board", "--json"])?,
+        "record the upstream commit",
+    )?;
+    GIT.run_without_hooks(root, ["update-ref", "-d", upstream]);
+    let events = journal_events(root, "holder_merge_extent_observed");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["extent"]["key"]["trunk"] == commit),
+        "{events:?}"
+    );
+    Ok(commit)
+}
+
+#[test]
+fn a_missing_recorded_commit_keeps_old_files_and_protects_new_files() -> TestResult {
+    for recorded_change in [true, false] {
+        with_missing_upstream(
+            UpstreamOperation::Claim,
+            UpstreamTarget::Feature,
+            |root, other, holder| {
+                if recorded_change {
+                    dirty_source(other, "a.rs")?;
+                    commit_actor_write(other, "a.rs")?;
+                }
+                let commit = record_separate_upstream(root)?;
+                let (directory, object) = commit.split_at(2);
+                fs::remove_file(root.join(".git/objects").join(directory).join(object))?;
+                if recorded_change {
+                    GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+                } else {
+                    dirty_source(other, "a.rs")?;
+                }
+                assert_file_blocked_by_holder(root, holder, "a.rs")
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_holder_read_keeps_protection_after_an_undo() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Main,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(other, ["restore", "a.rs"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            let output = fail_holder_read(
+                root,
+                FailedRead::AllStatus,
+                &["check", "file:a.rs", "--json"],
+                &Value::Null,
+            )?;
+            assert_overlap_with_holder(&output, holder)?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_failed_recorded_commit_read_stops_check() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, _| {
+            let commit = record_separate_upstream(root)?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/test/recorded", &commit]);
+            dirty_source(other, "a.rs")?;
+            let output = fail_holder_read(
+                root,
+                FailedRead::RecordedCommit,
+                &["check", "file:a.rs", "--json"],
+                &Value::Null,
+            )?;
+            assert_eq!(output.status.code(), Some(6), "{output:?}");
+            let answer = json_output(&output)?;
+            assert_eq!(answer["status"], "holder_unread", "{answer}");
+            assert!(
+                answer
+                    .to_string()
+                    .contains("injected recorded commit failure"),
+                "{answer}"
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_missing_local_and_remote_trunk_use_the_recorded_commit() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Main,
+        |root, other, holder| {
+            GIT.run_without_hooks(root, ["checkout", "--detach", "HEAD"]);
+            GIT.run_without_hooks(root, ["update-ref", "-d", "refs/heads/main"]);
+            dirty_source(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn an_unresolved_target_records_one_extent_for_two_passes() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            let before = operation_count(root, "holder_merge_extent_observed");
+            assert_board_alert(root, "merge_extent_unavailable", holder)?;
+            let output = run_berth(root, &["board", "--json"])?;
+            require_success(&output, "repeat the board observation")?;
+            let board = json_output(&output)?;
+            let targets = required_array(&board, "/payload/data/targets", "board")?;
+            let target = targets
+                .iter()
+                .find(|target| target["ref"] == "refs/heads/feature")
+                .ok_or_else(|| failure("the board needs the feature target"))?;
+            assert_eq!(target["commit"], "unresolved", "{board}");
+            assert_eq!(
+                target["reservations"],
+                serde_json::json!([holder]),
+                "{board}"
+            );
+            assert_eq!(operation_count(root, "release"), 0);
+            assert_eq!(
+                operation_count(root, "holder_merge_extent_observed"),
+                before + 1
+            );
+            GIT.run_without_hooks(root, ["update-ref", "refs/remotes/origin/feature", "main"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn a_run_without_work_stays_open_when_the_upstream_returns() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::ClaimAfterRemoval,
+        UpstreamTarget::Feature,
+        |root, _, holder| {
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/remotes/origin/feature", "main"]);
+            let output = run_berth(root, &["board", "--json"])?;
+            require_success(&output, "observe the restored upstream")?;
+            let board = json_output(&output)?;
+            assert!(
+                required_array(&board, "/payload/data/targets", "board")?
+                    .iter()
+                    .any(|target| target["ref"] == "refs/heads/feature"
+                        && target["reservations"] == serde_json::json!([holder])),
+                "{board}"
+            );
+            assert_eq!(operation_count(root, "release"), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn an_undo_during_an_upstream_outage_keeps_the_incursion_open() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Main,
+        |root, other, _| {
+            dirty_source(other, "a.rs")?;
+            claim_path(root, "seed.rs", WIDENING_SESSION)?;
+            let payload = begin_bash(root, WIDENING_SESSION)?;
+            dirty_source(root, "a.rs")?;
+            assert_states_an_incursion(&run_post_tool_use(root, &payload)?)?;
+            assert_eq!(operation_count(root, "incursion"), 1);
+            GIT.run_without_hooks(other, ["restore", "a.rs"]);
+            GIT.run_without_hooks(root, ["restore", "a.rs"]);
+            let output = run_berth(root, &["board", "--json"])?;
+            require_success(&output, "check the open incursion")?;
+            let board = json_output(&output)?;
+            assert_eq!(
+                required_array(
+                    &board,
+                    "/payload/data/outstanding_incursions/entries",
+                    "board"
+                )?
+                .len(),
+                1,
+                "{board}"
+            );
+            assert_eq!(operation_count(root, "resolve_incursion"), 0);
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_both_files_after_a_partial_local_merge() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            commit_fixture_file(other, "b.rs")?;
+            assert_missing_upstream_overlap(root, holder)?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other^"]);
+            assert_missing_upstream_overlap(root, holder)?;
+            assert_file_blocked_by_holder(root, holder, "b.rs")
+        },
+    )
+}
+
+fn blocked_file_answer(root: &Path, holder: &str, verb: &str, file: &str) -> TestResult<Value> {
+    let output = run_berth_with_session(
+        root,
+        &[verb, &format!("file:{file}"), "--json"],
+        WIDENING_SESSION,
+    )?;
+    assert_overlap_with_holder(&output, holder)
+}
+
+fn assert_overlap_with_holder(output: &Output, holder: &str) -> TestResult<Value> {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer = json_output(output)?;
+    assert_eq!(answer["status"], "blocked_by_overlap", "{answer}");
+    let blockers = serde_json::json!([holder]);
+    assert_eq!(answer["blocked_by"], blockers, "{answer}");
+    Ok(answer)
+}
+
+fn assert_file_blocked_by_holder(root: &Path, holder: &str, file: &str) -> TestResult {
+    blocked_file_answer(root, holder, "check", file)?;
+    Ok(())
+}
+
+#[test]
+fn a_missing_upstream_keeps_protection_after_a_local_merge() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_missing_upstream_overlap(root, holder)?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_missing_upstream_overlap(root, holder)?;
+            dirty_source(other, "b.rs")?;
+            assert_file_blocked_by_holder(root, holder, "b.rs")?;
+            assert_missing_upstream_overlap(root, holder)
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_the_cache_valid_when_the_ref_returns() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "feature"]);
+            commit_fixture_file(other, "c.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "other"]);
+            GIT.run_without_hooks(other, ["merge", "--no-edit", "feature"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/remotes/origin/feature", "main"]);
+            assert_file_blocked_by_holder(root, holder, "c.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_retained_work_after_a_failed_read() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            let board = fail_holder_read(
+                root,
+                FailedRead::AllStatus,
+                &["board", "--json"],
+                &Value::Null,
+            )?;
+            require_success(&board, "record the failed holder read")?;
+            let events = journal_events(root, "holder_merge_extent_observed");
+            assert!(
+                events.iter().any(|event| {
+                    event["extent"]["status"] == "unavailable"
+                        && event["extent"]["retained_evidence"]["status"] == "protected"
+                        && event["reservations"][0]["reservation_id"] == holder
+                }),
+                "{events:?}"
+            );
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_protects_a_claim_branch_the_holder_left() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "--detach", "main"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_protects_a_commit_merged_before_the_next_pass() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
 }
 
 #[test]
@@ -7024,6 +7677,408 @@ fn post_tool_use_names_the_paths_a_first_touch_reserved() -> TestResult {
     );
     assert_eq!(feedback.system_message, reserved_line);
     assert_eq!(feedback.additional_context, reserved_line);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RemovalTime {
+    BeforeSecondStatus,
+    AfterSecondStatus,
+    DuringLockWait,
+}
+
+#[test]
+fn bash_skips_a_vanished_file_and_claims_its_next_write() -> TestResult {
+    check_identical_rewrite(RemovalTime::DuringLockWait)
+}
+
+#[test]
+fn bash_claims_an_identical_rewrite_after_removal_before_second_status() -> TestResult {
+    check_identical_rewrite(RemovalTime::BeforeSecondStatus)
+}
+
+fn check_identical_rewrite(removal: RemovalTime) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let start = read_journal(root).len();
+    assert_quiet_post_tool_use(&remove_after_status(root, &payload, removal)?)?;
+    assert_only_merge_observations(root, start);
+
+    assert_rewrite_claim(root, &payload)
+}
+
+fn assert_rewrite_claim(root: &Path, payload: &Value) -> TestResult {
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(&run_post_tool_use(root, payload)?, "second write")?;
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"short.tmp"}])
+    );
+    Ok(())
+}
+
+fn remove_during_bash_check(root: &Path, payload: &Value) -> TestResult<Output> {
+    remove_after_status(root, payload, RemovalTime::DuringLockWait)
+}
+
+fn remove_after_status(root: &Path, payload: &Value, removal: RemovalTime) -> TestResult<Output> {
+    remove_and_change_after_status(root, payload, removal, HookRun::Unspecified, || Ok(()))
+}
+
+fn remove_and_change_after_status(
+    root: &Path,
+    payload: &Value,
+    removal: RemovalTime,
+    run: HookRun,
+    change: impl FnOnce() -> TestResult,
+) -> TestResult<Output> {
+    fs::write(root.join("short.tmp"), "temporary")?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    let remove = || -> TestResult {
+        assert!(bash_fingerprint(root)?["files"]["short.tmp"].is_object());
+        fs::remove_file(root.join("short.tmp"))?;
+        change()
+    };
+    let observation = match removal {
+        RemovalTime::BeforeSecondStatus => "before-second-status",
+        RemovalTime::AfterSecondStatus => "first-write-status",
+        RemovalTime::DuringLockWait => {
+            return remove_while_protection_waits(root, payload, run, &ready, remove);
+        },
+    };
+    let mut call = PausedHookCall::spawn_for_run(
+        root,
+        payload,
+        "post-tool-use",
+        observation,
+        Some(&ready),
+        run,
+    )?;
+    let mut message = [0; 6];
+    ready.recv(&mut message)?;
+    assert_eq!(&message, b"pause\n");
+    remove()?;
+    call.pause_pipe.resume()?;
+    Ok(call.child.wait_with_output()?)
+}
+
+/// Only this test and one hook use the fixture ledger. Each request opens the lock path again.
+fn remove_while_protection_waits(
+    root: &Path,
+    payload: &Value,
+    run: HookRun,
+    ready: &UdpSocket,
+    remove: impl FnOnce() -> TestResult,
+) -> TestResult<Output> {
+    let reconciliation = hold_mutation_lock(root)?;
+    let call = PausedHookCall::spawn_for_run(
+        root,
+        payload,
+        "post-tool-use",
+        "protection",
+        Some(ready),
+        run,
+    )?;
+    let acquisitions = call.wrapper_directory.path().join("lock.acquisitions");
+    let expect_wait = |expected: &str| -> TestResult {
+        let mut message = [0; 7];
+        let count = ready.recv(&mut message)?;
+        assert_eq!(&message[..count], b"queued");
+        assert_eq!(fs::read_to_string(&acquisitions)?, expected);
+        Ok(())
+    };
+
+    // A missing or active marker needs no sweep. Reconciliation queues first.
+    expect_wait("acquire\n")?;
+    // Its worker already owns a descriptor for the old file. It can still be starting.
+    // Install a locked file for the next request before the first worker can proceed.
+    let path = root.join(MUTATION_LOCK_PATH);
+    let next = path.with_extension("next");
+    let protection = File::create_new(&next)?;
+    protection.try_lock()?;
+    fs::rename(next, path)?;
+    drop(reconciliation);
+
+    expect_wait("acquire\nacquire\n")?;
+    remove()?;
+    drop(protection);
+    let output = call.child.wait_with_output()?;
+    // The changed answer must cause a third acquisition. An early removal needs no retry.
+    assert_eq!(
+        fs::read_to_string(acquisitions)?,
+        "acquire\nacquire\nacquire\n",
+        "{output:?}"
+    );
+    Ok(output)
+}
+
+#[test]
+fn bash_claims_only_the_file_that_stays() -> TestResult {
+    check_mixed_first_write(RemovalTime::DuringLockWait)
+}
+
+#[test]
+fn bash_widens_to_a_rewrite_after_removal_before_second_status() -> TestResult {
+    check_mixed_first_write(RemovalTime::BeforeSecondStatus)
+}
+
+fn check_mixed_first_write(removal: RemovalTime) -> TestResult {
+    check_rewrite_beside_keep("short.tmp", "temporary", |root, payload| {
+        remove_after_status(root, payload, removal)
+    })
+}
+
+#[test]
+fn bash_widens_to_an_identical_edit_after_restore_before_second_status() -> TestResult {
+    const EDIT: &str = "changed contents\n";
+    check_rewrite_beside_keep("README.md", EDIT, |root, payload| {
+        let readme = root.join("README.md");
+        let original = fs::read(&readme)?;
+        fs::write(&readme, EDIT)?;
+        remove_and_change_after_status(
+            root,
+            payload,
+            RemovalTime::BeforeSecondStatus,
+            HookRun::Unspecified,
+            || {
+                assert!(bash_fingerprint(root)?["files"]["README.md"].is_object());
+                fs::write(&readme, original)?;
+                Ok(())
+            },
+        )
+    })
+}
+
+fn check_rewrite_beside_keep(
+    path: &str,
+    contents: &str,
+    first_write: impl FnOnce(&Path, &Value) -> TestResult<Output>,
+) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("keep.rs"), "work")?;
+    let output = first_write(root, &payload)?;
+    require_success(&output, "mixed first write")?;
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("short.tmp"),
+        "{output:?}"
+    );
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"keep.rs"}])
+    );
+    fs::write(root.join(path), contents)?;
+    require_success(
+        &run_post_tool_use(root, &payload)?,
+        "rewrite beside keep.rs",
+    )?;
+    assert_single_widen(root, path);
+    Ok(())
+}
+
+#[test]
+fn bash_claims_an_identical_rewrite_after_a_locked_baseline() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let baseline = File::open(root.join(".git/cargo-berth-bash.json"))?;
+    let start = read_journal(root).len();
+    let output = remove_and_change_after_status(
+        root,
+        &payload,
+        RemovalTime::AfterSecondStatus,
+        HookRun::Unspecified,
+        || {
+            baseline.lock()?;
+            Ok(())
+        },
+    )?;
+    drop(baseline);
+    assert_quiet_post_tool_use(&output)?;
+    assert_only_merge_observations(root, start);
+    assert_rewrite_claim(root, &payload)
+}
+
+#[test]
+fn direct_drift_discards_a_locked_baseline_before_an_identical_rewrite() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let id = claim_seed(root)?;
+    fs::write(root.join("short.tmp"), "temporary")?;
+    existing_dirty_paths(root, &[], &["short.tmp"])?;
+    let payload = begin_bash(root, HOLDER_SESSION)?;
+    assert!(bash_fingerprint(root)?["files"]["short.tmp"].is_object());
+    let baseline = File::open(root.join(".git/cargo-berth-bash.json"))?;
+    baseline.lock()?;
+    fs::remove_file(root.join("short.tmp"))?;
+    let output = run_berth_with_session(
+        root,
+        &["drift", "--reservation", &id, "--json"],
+        HOLDER_SESSION,
+    )?;
+    drop(baseline);
+    require_success(&output, "direct drift after removal")?;
+    assert_discarded_baseline(root)?;
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(&run_post_tool_use(root, &payload)?, "rewrite after drift")?;
+    assert_single_widen(root, "short.tmp");
+    Ok(())
+}
+
+#[test]
+fn bash_keeps_a_second_write_visible_when_a_temporary_file_vanishes() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HOLDER_SESSION)?;
+    let file = root.join("keep.rs");
+    fs::write(&file, "first write")?;
+    // Only a presented run occupies this worktree against SECOND_RUN.
+    let output = remove_and_change_after_status(
+        root,
+        &payload,
+        RemovalTime::DuringLockWait,
+        HookRun::Presented(FIRST_RUN),
+        || {
+            fs::write(&file, "second write")?;
+            Ok(())
+        },
+    )?;
+    require_success(&output, "first write")?;
+    let events = read_journal(root);
+    assert!(
+        events.iter().any(|claim| {
+            claim["op"] == "claim"
+                && claim["actor"]["run"] == FIRST_RUN
+                && claim["coordination_identity_provenance"] == "presented"
+                && claim["scopes"] == serde_json::json!([{"kind":"file","path":"keep.rs"}])
+                && !events.iter().any(|event| {
+                    event["op"] == "release" && event["reservation_id"] == claim["reservation_id"]
+                })
+        }),
+        "FIRST_RUN needs an open claim on keep.rs. Output {output:?}. Journal {events:?}"
+    );
+    // Staging changes the path fingerprint. Only the Bash baseline can hide the second write.
+    run_git(root, &["add", "keep.rs"])?;
+    assert_second_run_incursion(root, "keep.rs")
+}
+
+#[test]
+fn bash_claims_a_tracked_deletion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::remove_file(root.join("README.md"))?;
+    require_success(&run_post_tool_use(root, &payload)?, "tracked deletion")?;
+    assert_eq!(
+        last_journal_event(root)["scopes"],
+        serde_json::json!([{"kind":"file","path":"README.md"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_reports_the_holder_even_when_the_file_vanishes() -> TestResult {
+    check_holder_incursion(|root, payload| {
+        fs::write(root.join("short.tmp"), "temporary")?;
+        run_post_tool_use(root, payload)
+    })?;
+    // A foreign path never enters the free file recheck.
+    check_holder_incursion(|root, payload| {
+        remove_after_status(root, payload, RemovalTime::AfterSecondStatus)
+    })
+}
+
+#[test]
+fn bash_reports_the_holder_after_removal_before_second_status() -> TestResult {
+    check_holder_incursion(|root, payload| {
+        remove_after_status(root, payload, RemovalTime::BeforeSecondStatus)
+    })
+}
+
+fn check_holder_incursion(write: impl FnOnce(&Path, &Value) -> TestResult<Output>) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, other) = add_worktree(&repository, "foreign")?;
+    let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    assert_reservation_open(&run_berth_with_session(
+        root,
+        &["release", &earlier, "--json"],
+        WIDENING_SESSION,
+    )?);
+    existing_dirty_paths(root, &[], &[])?;
+    let holder = claim_path(&other, "short.tmp", HOLDER_SESSION)?;
+    dirty_source(&other, "short.tmp")?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let output = write(root, &payload)?;
+    assert_stop_causes(&output, &["incursion"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!(
+            "found changed paths short.tmp inside foreign reservations {holder}."
+        )),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_claims_an_identical_rewrite_after_an_incursion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, other) = add_worktree(&repository, "foreign")?;
+    let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    assert_reservation_open(&run_berth_with_session(
+        root,
+        &["release", &earlier, "--json"],
+        WIDENING_SESSION,
+    )?);
+    existing_dirty_paths(root, &[], &[])?;
+    let holder = claim_path(&other, "held.rs", HOLDER_SESSION)?;
+    dirty_source(&other, "held.rs")?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let claims = operation_count(root, "claim");
+    fs::write(root.join("held.rs"), "incursion")?;
+    let output = remove_during_bash_check(root, &payload)?;
+    assert_stop_causes(&output, &["incursion"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains(&format!(
+            "found changed paths held.rs inside foreign reservations {holder}."
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("short.tmp"), "{text}");
+    assert_eq!(operation_count(root, "claim"), claims);
+
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(
+        &run_post_tool_use(root, &payload)?,
+        "rewrite after incursion",
+    )?;
+    let after = journal_events(root, "claim");
+    assert_eq!(after.len(), claims + 1, "{after:?}");
+    assert_eq!(
+        after[claims]["scopes"],
+        serde_json::json!([{"kind":"file","path":"short.tmp"}])
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_does_not_widen_to_a_vanished_file() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let start = read_journal(root).len();
+    assert_quiet_post_tool_use(&remove_during_bash_check(root, &payload)?)?;
+    assert_only_merge_observations(root, start);
+    fs::write(root.join("short.tmp"), "temporary")?;
+    require_success(&run_post_tool_use(root, &payload)?, "second write")?;
+    assert_single_widen(root, "short.tmp");
     Ok(())
 }
 

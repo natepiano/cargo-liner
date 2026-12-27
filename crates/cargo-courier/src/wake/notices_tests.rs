@@ -195,7 +195,7 @@ impl Office {
     /// sends the notice.
     fn end_delivery(&self, transport: &ScriptedTransport<'_>) -> Timestamp {
         let mut now = delivery_tests::due();
-        for _ in 0..=self.scene.settings.receipts.check_offsets.len() {
+        for _ in 0..=self.scene.settings.receipts.check_ages.len() {
             self.pass(transport, now);
             now = self.next_pass(now);
             if !self.states().is_empty() {

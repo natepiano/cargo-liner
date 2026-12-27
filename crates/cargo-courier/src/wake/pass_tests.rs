@@ -565,14 +565,14 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             let first = admit("first", delivery_tests::arrival());
             let submitted_at = delivery_tests::arrival().plus(quiet);
             let transport = ScriptedTransport::with(&[WRITTEN], &[]);
-            let offsets = &scene.settings.receipts.check_offsets;
-            let checks_done = offsets.len() - checks_left;
+            let ages = &scene.settings.receipts.check_ages;
+            let checks_done = ages.len() - checks_left;
             let mut now = submitted_at;
-            for offset in &offsets[..checks_done] {
-                now = submitted_at.plus(*offset);
+            for age in &ages[..checks_done] {
+                now = submitted_at.plus(*age);
                 machine.pass(&scene, &transport, now);
             }
-            let next_check = submitted_at.plus(offsets[checks_done]);
+            let next_check = submitted_at.plus(ages[checks_done]);
             assert_eq!(scene.next_checks(), [(vec![first], next_check)]);
 
             let arrival = now.plus(Duration::from_secs(10));
@@ -585,7 +585,7 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             assert_eq!(submitted.len(), 1, "{priority:?}");
             assert!(submitted[0].text.contains("second"));
             assert!(!submitted[0].text.contains("first"));
-            let second_check = due.plus(offsets[1]);
+            let second_check = due.plus(ages[1]);
             assert_eq!(
                 scene.next_checks(),
                 [(vec![second], second_check), (vec![first], next_check)]
@@ -646,7 +646,7 @@ fn a_pass_reads_more_claims_than_its_own_bytes_permit() {
     assert_eq!(scene.next_checks().len(), claims);
 
     scene.settings.delivery.read_bytes = scene.pad_claims() - 1;
-    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_offsets[1]);
+    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_ages[1]);
     // No work is due, so this pass only reads the claims and leaves the wake.
     machine.pass(&scene, &transport, delivery_tests::after(1));
     assert_eq!(wake(&scene), Some(first_check));
@@ -890,7 +890,7 @@ fn a_pass_stops_a_timer_that_has_no_use() {
     // The next receipt check comes before the routine mail.
     assert_eq!(
         wake(&scene),
-        Some(now.plus(scene.settings.receipts.check_offsets[1]))
+        Some(now.plus(scene.settings.receipts.check_ages[1]))
     );
     assert_eq!(machine.calls().last(), Some(&stop));
 }
