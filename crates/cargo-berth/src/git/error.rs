@@ -716,6 +716,30 @@ mod tests {
     use crate::output::PostToolUseRendering;
 
     #[test]
+    fn invalid_names_and_ambiguous_or_non_commit_targets_give_clear_answers() {
+        let source = GitOutputSource::Child("git cat-file --batch-check");
+        for (expression, reply) in [
+            (
+                "refs/heads/topic",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa blob",
+            ),
+            ("abcd", "abcd ambiguous"),
+        ] {
+            let read = crate::git::object::commit_object_resolution(source, reply)
+                .and_then(|answer| answer.required(Path::new("/repo"), expression));
+            assert!(
+                read.is_err_and(|error| error.is_clear_target_answer()),
+                "{reply}"
+            );
+        }
+        assert!(
+            GitOutputSource::Child("git for-each-ref")
+                .reference("refs/heads/bad..name")
+                .is_err_and(|error| error.is_clear_target_answer())
+        );
+    }
+
+    #[test]
     fn worker_and_write_errors_name_the_repository() -> Result<(), Box<dyn std::error::Error>> {
         let error = GitError::ConcurrentReadWorkerPanicked {
             root:     "/repo".into(),

@@ -58,19 +58,49 @@ impl WorkingTreeFingerprint {
     }
 }
 
-pub(super) enum StoredWorkingTreeFingerprint {
+// Older readers require both path lists at the top level. They reject this wrapper.
+#[derive(Deserialize, Serialize)]
+struct UncheckedHistory {
+    baseline: WorkingTreeFingerprint,
+}
+
+pub(crate) enum StoredWorkingTreeFingerprint {
     Available(WorkingTreeFingerprint),
+    /// A reporting reservation needs full history. A first claim can use this baseline.
+    HistoryUnchecked(WorkingTreeFingerprint),
     Unavailable,
 }
 
+impl StoredWorkingTreeFingerprint {
+    pub(crate) fn decode(bytes: &[u8]) -> Self {
+        if let Ok(previous) = serde_json::from_slice(bytes) {
+            return Self::Available(previous);
+        }
+        serde_json::from_slice::<UncheckedHistory>(bytes).map_or(Self::Unavailable, |history| {
+            Self::HistoryUnchecked(history.baseline)
+        })
+    }
+}
+
 pub(super) fn read_fingerprint(path: &Path) -> StoredWorkingTreeFingerprint {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .map_or(
-            StoredWorkingTreeFingerprint::Unavailable,
-            StoredWorkingTreeFingerprint::Available,
-        )
+    fs::read(path).map_or(StoredWorkingTreeFingerprint::Unavailable, |bytes| {
+        StoredWorkingTreeFingerprint::decode(&bytes)
+    })
+}
+
+pub(super) fn mark_unchecked_history(path: &Path) {
+    match read_fingerprint(path) {
+        StoredWorkingTreeFingerprint::HistoryUnchecked(_) => return,
+        StoredWorkingTreeFingerprint::Available(baseline) => {
+            if let Ok(bytes) = serde_json::to_vec(&UncheckedHistory { baseline })
+                && fs::write(path, bytes).is_ok()
+            {
+                return;
+            }
+        },
+        StoredWorkingTreeFingerprint::Unavailable => {},
+    }
+    invalidate_fingerprint(path);
 }
 
 pub(super) fn publish_fingerprint(path: &Path, working_tree_fingerprint: &WorkingTreeFingerprint) {
@@ -89,4 +119,35 @@ pub(crate) fn fingerprint_cache_path(
     common_git_directory.join("cargo-berth").join(format!(
         "{DRIFT_CACHE_FILE_PREFIX}{worktree_id}{DRIFT_CACHE_FILE_SUFFIX}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::StoredWorkingTreeFingerprint;
+    use super::WorkingTreeFingerprint;
+
+    #[test]
+    fn older_readers_reject_unchecked_history() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("fingerprint");
+        let baseline = WorkingTreeFingerprint {
+            tracked_paths:   vec!["taken.rs".parse()?],
+            untracked_paths: Vec::new(),
+        };
+        super::publish_fingerprint(&path, &baseline);
+        super::mark_unchecked_history(&path);
+        assert!(serde_json::from_slice::<WorkingTreeFingerprint>(&fs::read(&path)?).is_err());
+        assert!(matches!(
+            super::read_fingerprint(&path),
+            StoredWorkingTreeFingerprint::HistoryUnchecked(saved) if saved == baseline
+        ));
+        super::publish_fingerprint(&path, &baseline);
+        assert_eq!(
+            serde_json::from_slice::<WorkingTreeFingerprint>(&fs::read(path)?)?,
+            baseline
+        );
+        Ok(())
+    }
 }

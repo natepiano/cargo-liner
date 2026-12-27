@@ -540,19 +540,15 @@ impl FingerprintObservation {
         )
     }
 
-    /// Whether this comparison can name the call it ran for as the author of the paths it observed.
+    /// Whether drift can identify this call as the writer.
     ///
-    /// [`DriftComparisonMode::FullPhaseStartFallback`] is recorded when a caller asked for a cheap
-    /// comparison and [`fingerprint::read_fingerprint`] had no cached fingerprint to answer it
-    /// with, so [`observe`] substituted a phase-start comparison. That reports every path
-    /// uncommitted since the phase began, whoever wrote it and however long ago, so it cannot
-    /// support the statement a post-write incursion makes: that this call entered a foreign
-    /// reservation. Protecting a free path rests on no such statement -- an unreserved path dirty
-    /// in this worktree is this worktree's to protect whenever it was written -- so the first-touch
-    /// claim still runs and only the accusation is withheld.
+    /// A cheap request uses [`DriftComparisonMode::FullPhaseStartFallback`] when no usable
+    /// fingerprint exists or a reporting reservation needs a check of marked history.
+    /// This comparison includes earlier writes. A first claim can protect a free file,
+    /// but it cannot attribute an incursion to this call without a baseline.
+    /// Without a reporting reservation, a marked fingerprint still supplies that baseline.
     ///
-    /// [`DriftComparisonMode::FullPhaseStart`] is a deliberate `--full` request rather than a
-    /// substitution, and the post-commit hook making it is naming its own phase's commits.
+    /// The post-commit hook requests [`DriftComparisonMode::FullPhaseStart`] for its own commits.
     pub(super) const fn post_write_authorship(&self) -> PostWriteAuthorship {
         match self.comparison {
             DriftComparisonMode::FullPhaseStartFallback => PostWriteAuthorship::Indeterminate,
@@ -567,7 +563,7 @@ impl FingerprintObservation {
 pub(super) enum PostWriteAuthorship {
     /// The comparison carries a baseline taken for this call, so its paths are this call's writes.
     ThisCall,
-    /// The comparison stood in for a missing baseline, so its paths may predate this call.
+    /// With a missing or marked baseline, the full comparison can include earlier writes.
     Indeterminate,
 }
 
@@ -619,16 +615,23 @@ pub(super) fn observe(
     cache_path: &Path,
 ) -> Result<FingerprintObservation, FailedComparison> {
     let comparison = match choice {
-        DriftComparisonChoice::CheapDelta => match fingerprint::read_fingerprint(cache_path) {
-            StoredWorkingTreeFingerprint::Available(previous) => {
-                return observe_cheap(repository, &previous).map_err(|error| FailedComparison {
-                    error,
-                    compared_history: ComparedHistory::NoReportingPhase,
-                });
-            },
-            StoredWorkingTreeFingerprint::Unavailable => {
-                DriftComparisonMode::FullPhaseStartFallback
-            },
+        DriftComparisonChoice::CheapDelta => {
+            match (fingerprint::read_fingerprint(cache_path), reservation_ids) {
+                (StoredWorkingTreeFingerprint::Available(previous), _)
+                | (StoredWorkingTreeFingerprint::HistoryUnchecked(previous), []) => {
+                    return observe_cheap(repository, &previous).map_err(|error| {
+                        FailedComparison {
+                            error,
+                            compared_history: ComparedHistory::NoReportingPhase,
+                        }
+                    });
+                },
+                (
+                    StoredWorkingTreeFingerprint::HistoryUnchecked(_)
+                    | StoredWorkingTreeFingerprint::Unavailable,
+                    _,
+                ) => DriftComparisonMode::FullPhaseStartFallback,
+            }
         },
         DriftComparisonChoice::FullPhaseStart => DriftComparisonMode::FullPhaseStart,
     };

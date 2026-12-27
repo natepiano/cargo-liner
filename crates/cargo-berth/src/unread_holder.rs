@@ -61,7 +61,7 @@ impl ChangeStage {
             Self::Requested => "cargo-berth did not permit this change.",
             Self::Written => "The write is complete. This call reserved no file.",
             Self::CommittedOutsideWidening => {
-                "The write is complete. This call did not reserve these files. The next check will compare them again."
+                "The write is complete. This call did not reserve these files. The next check compares them again. Do not release a reservation before that check."
             },
         }
     }
@@ -335,7 +335,8 @@ fn judge_holder(
     }
     let worktree = holder.worktree_root();
     let outcome = stage.outcome();
-    let read = match report.repository_snapshot.target_for(holder.id()) {
+    let target_tip = report.repository_snapshot.target_for(holder.id());
+    let read = match target_tip {
         JudgedTargetTip::ObjectUnknown => HolderFilesRead::NotReadable(failure.clone()),
         JudgedTargetTip::Resolved(target) => repository.holder_files(&HolderFilesRequest {
             root: worktree.as_ref(),
@@ -389,10 +390,16 @@ fn judge_holder(
             failure:      error,
         }));
     }
-    Err(files.refusal(RefusalCause::ReadFailed(failure.clone()), format!(
-        "cargo-berth cannot read the worktree {worktree}, which reserved {}: {error}. {outcome} Try again. If the error stays, repair that worktree.",
-        named_files(&declared)
-    )))
+    let names = named_files(&declared);
+    let message = match target_tip {
+        JudgedTargetTip::ObjectUnknown => format!(
+            "cargo-berth cannot read the target of the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, check the target branch and the branch configuration in Git."
+        ),
+        JudgedTargetTip::Resolved(_) => format!(
+            "cargo-berth cannot read the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, repair that worktree."
+        ),
+    };
+    Err(files.refusal(RefusalCause::ReadFailed(failure.clone()), message))
 }
 
 /// `judge_writes` checks `requested` files for each unread holder, including shared declarations.

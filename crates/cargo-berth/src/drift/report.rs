@@ -54,7 +54,7 @@ pub(super) enum DriftComparisonMode {
     CheapDelta,
     /// The caller selected the complete phase-start comparison.
     FullPhaseStart,
-    /// An absent or unreadable cache required the complete comparison.
+    /// An absent, unreadable or marked cache required the complete comparison.
     FullPhaseStartFallback,
 }
 
