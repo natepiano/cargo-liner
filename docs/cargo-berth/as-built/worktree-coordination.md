@@ -368,12 +368,31 @@ The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the l
 For each incursion line, the file also keeps its facts (`ToldIncursions`): the reservation, the incident id, the paths and the holders. The hook compares these facts and not the text, because a file name can contain any text of the line.
 A notice has the original summary with new lines only.
 A stop with a new line states each of its lines again, so the reader finds in that answer what stops the run (List 6143).
-A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
-The hook states no `session_worktree_mismatch` while the worktree has no work to protect (List 6158, `head_commit_record`): no file is dirty, and each commit of `HEAD` is on the trunk, on the target of an open reservation, on an upstream of these, or in the checkpoint of an open reservation.
-When the worktree has such a branch checked out, only the upstream of that branch counts, because the branch moves with each new commit. When Git cannot answer, the hook states the mismatch and names the check that failed: the changed files or the commits (List 6282).
-A merge commit on none of these is no work when its files are equal to Git's own merge of its two parents, for example a clean merge of the target. A resolved conflict, a merge with another strategy and an added change are work.
-More than eight merge commits (`MAXIMUM_JUDGED_MERGES`) also give the statement.
-The first dirty file or commit brings the statement back to a reader that did not receive it. The edit hook, the gate and the `drift` command refuse as before.
+The Bash hook omits `session_worktree_mismatch` when the folder has no changed files and no commits that need protection (List 6158).
+The hook checks the trunk, the targets of open reservations, their upstreams and the checkpoints of open reservations.
+When the worktree has one of these branches checked out, only its upstream counts for that branch.
+The local branch moves with each new commit.
+The first changed file or commit that needs protection brings the warning back to a reader who did not receive it.
+The hook names the check that failed when it cannot check the files or commits (List 6282).
+
+The hook states the mismatch and the line for files without a local claim once per reader.
+That line names up to 20 files.
+A change to that line can cause another warning.
+The hook adds reasons when it states the mismatch, the file list or a new failure to check the files.
+A reason alone never causes a warning. A maintenance notice alone gets no reason.
+
+- The hook groups up to five changed files by local reservation ID. It includes the phase or work name from the claim when available.
+  The first ID in sorted order takes a file that two claims cover. The hook counts all other covered files.
+- The hook names up to three ordinary commits outside the records above, newest first. It shows the first 12 characters of each ID.
+  It counts other ordinary commits in the list. At the limit of nine commits, it says that it read only the newest commits.
+- When the list contains only two-parent merges, a changed file or more than eight merges (`MAXIMUM_JUDGED_MERGES`) already requires a warning.
+  The hook names up to three merges, counts the others in the list and explains why it did not check them.
+- With no changed files and only one to eight two-parent merges, the hook compares them with Git's own results.
+  A clean merge of the target needs no protection.
+  A resolved conflict counts as work. Another merge strategy or an added change counts as work when the result differs from Git's merge.
+  The hook names the first merge that differs or needed a conflict resolution.
+
+A warning can include both changed files and commits. The edit hook, the gate and the `drift` command still refuse the mismatch.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
 

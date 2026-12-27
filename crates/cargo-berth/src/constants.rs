@@ -78,5 +78,11 @@ pub(crate) const REVIEW_ORDER: &str =
 pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
 
 // session and worktree mismatch
-/// The most files that one mismatch line names. The line gives the number of the other files.
+/// The number of characters in a commit ID in a mismatch warning.
+pub(crate) const COMMIT_ID_CHARACTERS: usize = 12;
+/// The most commits that one warning names.
+pub(crate) const MAXIMUM_NAMED_COMMITS: usize = 3;
+/// One warning shares this limit across all local claims.
+pub(crate) const MAXIMUM_NAMED_COVERED_FILES: usize = 5;
+/// The most changed files that one warning names without a claim.
 pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
