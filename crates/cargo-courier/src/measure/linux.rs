@@ -100,7 +100,7 @@ pub(super) fn remove_from_cache(path: &Path) -> io::Result<()> {
     if rustix::fs::fstatfs(&file)?.f_type == TMPFS_MAGIC {
         return Err(ErrorKind::Unsupported.into());
     }
-    // A page that the disk does not have stays in the cache.
+    // A cold start needs a real flush because unwritten pages stay in the cache.
     file.sync_all()?;
     rustix::fs::fadvise(&file, 0, None, Advice::DontNeed)?;
     Ok(())

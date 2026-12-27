@@ -49,6 +49,7 @@ use uuid::Uuid;
 const CODEX_ON: &str = "courier.route.codex=on\n";
 const PAST: &str = "2026-01-01T00:00:00.000000Z";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
+const QUIET_MINUTES: u64 = 20_000;
 const STARTED: &str = include_str!("fixtures/codex_history/started.jsonl");
 const TEXT: &str = "Read \"one\".\n\nDelivery ID: 00000000-0000-7000-8000-000000000001";
 const TURN: &str = "turn-1";
@@ -61,7 +62,11 @@ struct Scene {
 
 impl Scene {
     fn new(settings: &str) -> io::Result<Self> {
-        let machine = recorded_machine::new(PROGRAM, settings)?;
+        // Slow file calls must not make routine mail due or end a prompt hold.
+        let settings = format!(
+            "producer_batch_minutes={QUIET_MINUTES}\nsession_batch_minutes={QUIET_MINUTES}\n{settings}"
+        );
+        let machine = recorded_machine::new(PROGRAM, &settings)?;
         let thread = Uuid::now_v7().to_string();
         let home = machine.runtime().join(".codex");
         fs::create_dir_all(home.join("archived_sessions"))?;
@@ -96,7 +101,7 @@ impl Scene {
 
     fn waiting(settings: &str) -> io::Result<Self> {
         let scene = Self::new(settings)?;
-        Request::new("Routine report").assert_reply(&scene.machine, "kept")?;
+        mail("Routine report").assert_reply(&scene.machine, "kept")?;
         Ok(scene)
     }
 
@@ -160,11 +165,13 @@ impl Scene {
     }
 
     fn urgent(&self) -> io::Result<()> {
-        Request::new("Urgent report")
+        mail("Urgent report")
             .with("/message/priority", json!("urgent"))
             .assert_reply(&self.machine, "kept")
     }
 }
+
+fn mail(body: &str) -> Request { Request::new(body).with("/quiet/minutes", json!(QUIET_MINUTES)) }
 
 fn hold(thread: &str, turn: &str, at: &str) -> Value {
     json!({"thread":thread, "turn":turn, "at":at, "digest":request::checksum(TEXT.as_bytes())})
@@ -174,11 +181,14 @@ fn hold(thread: &str, turn: &str, at: &str) -> Value {
 fn a_pass_delays_routine_mail_for_an_open_hold() -> io::Result<()> {
     let scene = Scene::waiting("")?;
     let now = SystemTime::now();
-    let at = request::time(now - Duration::from_mins(1));
-    let earlier = request::time(now + Duration::from_mins(5));
-    let later = request::time(now + Duration::from_mins(14));
+    let batch_start = now - Duration::from_mins(10);
+    let prompt = now - Duration::from_mins(1);
+    let quiet = Duration::from_mins(QUIET_MINUTES);
+    let at = request::time(prompt);
+    let earlier = request::time(batch_start + quiet);
+    let later = request::time(prompt + quiet);
     let mut schedule = scene.schedule()?;
-    schedule["batch_start"] = json!(request::time(now - Duration::from_mins(10)));
+    schedule["batch_start"] = json!(request::time(batch_start));
     schedule["deadlines"]["delivery"] = json!(earlier);
     scene.store(&schedule)?;
     scene.hold(TURN, &at, TEXT)?;

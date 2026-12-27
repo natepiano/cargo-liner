@@ -44,6 +44,7 @@ use two_machines::STAFF_INDEX;
 use two_machines::TwoMachines;
 use uuid::Uuid;
 
+const CLOCK_DIFFERENCE: Duration = Duration::from_hours(30 * 24);
 const MAILBOX_INDEX: &str = "index.json";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
@@ -145,11 +146,10 @@ fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
 fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let now = SystemTime::now();
-    let hour = Duration::from_hours(1);
     for request in [
         Request::new("text").with("/settings_version", json!(2)),
-        Request::new("text").with("/sender_clock", json!(time(now - hour))),
-        Request::new("text").with("/sender_clock", json!(time(now + hour))),
+        Request::new("text").with("/sender_clock", json!(time(now - CLOCK_DIFFERENCE))),
+        Request::new("text").with("/sender_clock", json!(time(now + CLOCK_DIFFERENCE))),
         Request::new("text").with("/body_checksum", json!(checksum(b"other"))),
         Request::new("text").with("/v", json!(2)),
         Request::new("text").with("/message/body", json!("text")),
@@ -330,11 +330,11 @@ fn a_retry_never_says_that_a_stored_message_is_not_there() -> io::Result<()> {
             .with("/kind", json!("retry"))
             .with("/message/id", json!(id))
     };
-    let an_hour_ago = SystemTime::now() - Duration::from_hours(1);
+    let old_time = SystemTime::now() - CLOCK_DIFFERENCE;
     for (pointer, value) in [
         ("/settings_version", json!(2)),
         ("/v", json!(2)),
-        ("/sender_clock", json!(time(an_hour_ago))),
+        ("/sender_clock", json!(time(old_time))),
         ("/body_checksum", json!(checksum(b"other"))),
         ("/message/to", json!("twin")),
         ("/message/body", json!("text")),
@@ -395,11 +395,10 @@ fn a_question_needs_no_equal_settings_and_no_equal_clocks() -> io::Result<()> {
     let request = Request::new("text");
     request.assert_reply(&machines.there, "kept")?;
     let now = SystemTime::now();
-    let hour = Duration::from_hours(1);
     for (pointer, value) in [
         ("/settings_version", json!(2)),
-        ("/sender_clock", json!(time(now - hour))),
-        ("/sender_clock", json!(time(now + hour))),
+        ("/sender_clock", json!(time(now - CLOCK_DIFFERENCE))),
+        ("/sender_clock", json!(time(now + CLOCK_DIFFERENCE))),
     ] {
         request
             .question("staff:s00000000009")

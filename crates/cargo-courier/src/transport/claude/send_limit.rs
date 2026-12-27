@@ -145,9 +145,10 @@ impl SendLimit {
     /// Takes the lock of the folder. A link in the place of the folder is an error.
     fn lock(&self, budget: &Budget) -> Result<MailboxLock, LimitError> {
         durable::create_record_folder_below(&self.state_root, &self.folder)?;
-        Ok(MailboxLock::acquire(
+        Ok(MailboxLock::with_clock(
             &self.folder,
             budget.deadline.remaining()?,
+            budget.deadline.clock,
         )?)
     }
 

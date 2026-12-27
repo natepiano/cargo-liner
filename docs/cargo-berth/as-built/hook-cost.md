@@ -266,19 +266,41 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 - In a repository that needs a Git process for this read, the hook always makes the complete pass while a holder exists. Examples are replacement references, `reftable`, SHA-256 objects, a changed Git configuration environment, and a branch that is a symbolic reference.
 - One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
 
+## The cost of checking shared history
+
+The position check reads merge parents when at least two target commits changed affected files and one was a merge.
+This adds one `git rev-list --parents` per such comparison, even without a copy.
+
+The coverage check runs when the position check would ignore shared target commits or exclude holder merges from unmatched work.
+It skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
+It also skips coverage for a rename within the reservation.
+Coverage can run even when the replay from the phase start already reports missing work.
+
+1. A replay from the real merge base starts up to two processes, `git merge-tree` and `git diff`.
+2. If the replay finds no change or conflict, one `git rev-list --full-history` lists holder commits that changed reserved files during the phase.
+   The check excludes commits on the target's first-parent line.
+3. Each of the N remaining commits costs up to two replay processes.
+   The check stops at the first replay that does not confirm the work.
+
+Coverage adds up to `2 + 1 + 2N` Git processes per comparison.
+N has no limit.
+One evaluation can compare a historical candidate and then the current target.
+If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
+The parent reads cost up to two more processes in that evaluation.
+
 ## The cost of a stopped rewrite
 
 A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for example because a file name is not valid. The edit hook then makes a complete pass, and that pass has more Git work until a person corrects the cause.
 
 | Work in one pass | Before List 6407 | Now |
 | --- | --- | --- |
-| Scoped comparisons for each target commit | 1 | 2: one from `budget`, and one from `stopped_budget` only for stopped rewrites |
+| Evaluation slots for each target commit | 1 | 2, one from `budget` and one from `stopped_budget` only for stopped rewrites |
 | Checkpoint reads (`rewritten_checkpoint`) | at most 1 for each target commit | at most 1 for each stopped reservation |
 
 - One comparison of a stopped rewrite starts at most 4 Git processes: one `merge-base`, one `diff --name-status`, one `merge-tree` and one `diff --name-only`.
 - If this comparison gives `Equivalent` and the checkpoint has accepted files, `rewritten_accepted_files` starts 2 more `diff` processes. Each accepted file that differs adds at most 4.
 - A checkpoint read reads the files of the new commits, and starts one `rev-list` for each sibling that holds such a file.
-- A pass without a stopped rewrite has no second comparison.
+- A pass without a stopped rewrite uses only the ordinary evaluation slot.
 - The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation.
 - Before List 6407, a pass stopped early if each marker was from a worktree with a rebase in progress. Now it also reads the reservations. This starts no Git process.
 - For ready markers, the pass reads each candidate phase in the process. It follows the tips to commits that the start reaches, even after a merge of target work.
@@ -397,6 +419,7 @@ Measured for List 6407 and List 6510: a release build on natedev, one `board` co
 `crates/cargo-berth/src/git/read.rs`:
 
 - `CommitRepositoryReader<'root> { root, repository: OnceCell<Result<RepositoryRead<Repository>, Arc<GitError>>> }` opens the gix repository on first use and keeps it. `commit(expression)` resolves exact object ids, full refs and `HEAD` through it. Other expressions return `GitRequired(RevisionExpression)` and open nothing.
+- In a repository that only Git can read, `OperationObjectReader::resolve` (`git/object.rs`) starts one more `git show-ref` for each full ref name (List 6503).
 - Each worker makes its own reader and drops it with its batch: `history::read` makes one per history read, and `OperationObjectReader::resolve` (`git/object.rs`) makes one per batch of candidates. A batch of N candidates opens the repository once, not N times.
 
 `crates/cargo-berth/src/git/work.rs`:

@@ -54,7 +54,8 @@ use crate::wake::timer::Timers;
 
 /// The bytes that the reads of one scenario can use.
 const READ_BYTES: u64 = 64 * 1_024 * 1_024;
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+/// A positive wait on the still clock. Only the test runner limits the wait.
+pub(super) const WAIT: Duration = Duration::MAX;
 
 /// The folder with one file for each unit that the service manager does not know.
 const ABSENT_UNITS: &str = "absent";
@@ -147,31 +148,20 @@ pub(super) fn write_at(path: &Path, at: Timestamp) {
     file.set_modified(UNIX_EPOCH + since_1970).unwrap();
 }
 
-/// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
-/// while another program flushes that disk.
-pub(crate) fn folder() -> TempDir {
-    if cfg!(target_os = "linux") {
-        TempDir::new_in("/dev/shm").unwrap()
-    } else {
-        TempDir::new().unwrap()
-    }
-}
+/// Creates a folder in the system temporary directory.
+pub(crate) fn folder() -> TempDir { TempDir::new().unwrap() }
 
 /// A mailbox in its own state folder.
 pub(crate) struct Fixture {
     state:               TempDir,
     root:                PathBuf,
-    pub(super) settings: Settings,
+    pub(crate) settings: Settings,
     pub(super) budget:   Budget,
 }
 
 impl Fixture {
-    pub(crate) fn new() -> Self { Self::in_folder(folder()) }
-
-    /// A mailbox on the disk, for a test that measures the disk.
-    pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
-
-    fn in_folder(state: TempDir) -> Self {
+    pub(crate) fn new() -> Self {
+        let state = folder();
         let root = state.path().join(MAILBOXES_FOLDER);
         fs::create_dir(&root).unwrap();
         Self {

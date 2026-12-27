@@ -38,10 +38,14 @@ fn an_output_that_nobody_reads_gives_an_exit_code() -> io::Result<()> {
 /// Runs the program while the other end of its stdout and of its stderr is closed.
 fn without_a_reader(words: &str) -> io::Result<ExitStatus> {
     let home = TempDir::new()?;
-    Command::new(env!("CARGO_BIN_EXE_cargo-courier"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-courier"));
+    command
         .args(words.split(' '))
         .current_dir(home.path())
-        .env_clear()
+        .env_clear();
+    #[cfg(debug_assertions)]
+    support::set_clock(&mut command);
+    command
         .env("HOME", home.path())
         .env("CONF_DIR", home.path())
         .stdout(closed_pipe()?)

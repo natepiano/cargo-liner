@@ -1498,9 +1498,9 @@ The operation union is:
 | `integrate_absent_holder` | `reservation_id`, `evidence` |
 | `replace_release_disposition` | `reservation_id`, `superseded`, `replacement` |
 | `evidence_revalidated` | `reservation_id`, `status`, `edit_blocking_status` |
-| `scoped_patch_equivalence_checked` | `reservation_id`, `subject`, `target`, `verdict`, optional `witness`, optional `evaluator_version` |
+| `scoped_patch_equivalence_checked` | `reservation_id`, `subject`, `target`, `verdict`, optional `witness`, optional `evaluator_version`, optional `position_rules` |
 | `scoped_patch_comparison_attempted` | `reservation_id`, `subject`, `target` |
-| `successor_scoped_patch_equivalence_checked` | `predecessor_reservation_id`, `subject`, `successor_head`, `verdict`, optional `evaluator_version` |
+| `successor_scoped_patch_equivalence_checked` | `predecessor_reservation_id`, `subject`, `successor_head`, `verdict`, optional `evaluator_version`, optional `position_rules` |
 | `successor_scoped_patch_comparison_attempted` | `predecessor_reservation_id`, `subject`, `successor_head` |
 | `answer` | optional `reservation_id`, optional `selected_session` for a bound answer, `scopes`, `authorizations` |
 | `overlap_refused` | `verb`, `scopes`, `holders` |
@@ -1648,16 +1648,19 @@ These operation fields use the following tagged values:
   decode as `evaluated_trunk`. Revalidating a rewritten integration retains
   its historical commit and uses `rewritten_witness_ancestor`, even after the
   protected checkpoint is collected.
-- Both scoped verdict records accept optional `evaluator_version`. Absence decodes
-  as `legacy` and is omitted when serialized again. New evaluations write
-  `historical_candidate`, which includes historical candidate certification and
-  contiguity over commits touching protected paths. A legacy negative permits
-  reevaluation; a current-version verdict replaces it, and replay in either order
-  preserves the newer evaluator's verdict. Legacy positive verdicts remain usable.
-  Candidate discovery, certification, and the current-tip fallback share one
-  budget admission per observed judged-branch tip. An unavailable historical
-  proof followed by a negative current-tip replay records an attempt, allowing a
-  later pass to retry.
+- Both verdict records accept optional `evaluator_version` and `position_rules`.
+  Missing fields mean `legacy` and `all_commits`, respectively.
+  The program omits both fields when they have their default value.
+  New verdicts use `historical_candidate` and `shared_history`.
+  The `scoped_patch_position_rules` schema describes the position check.
+  The older rules count every target commit that changes a protected file.
+  The current rules can ignore shared commits between copies of the work.
+  Both caches keep the rules through compaction. Older readers ignore the extra field.
+  Reconciliation reuses positive verdicts. It rechecks a refusal from older rules
+  once for the same subject and target. A definitive replacement takes precedence
+  in either journal order. Candidate discovery, certification and current-tip
+  replay share one budget slot per target tip. If historical proof fails to run
+  and current replay finds a difference, reconciliation records an attempt for a later retry.
 - `scoped_patch_equivalence_checked` records the durable content cache. Its
   positive integer `subject` identifies the reservation's current baseline,
   protected content, and scopes; `target` is the checked tip of the judged

@@ -10,7 +10,7 @@ use super::support;
 
 /// Runs the scenario once and checks the report of each command that completed.
 pub(super) fn measure(scenario: &str, completed: impl Fn(&Value) -> bool) -> io::Result<Value> {
-    let out = folder::in_memory()?;
+    let out = folder::temporary()?;
     let path = out.path().to_string_lossy();
     let words = ["measure", scenario, "--out", &path, "--runs", "1"];
     let output = support::courier(&words, b"")?;

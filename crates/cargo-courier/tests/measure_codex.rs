@@ -62,16 +62,25 @@ fn a_late_receipt_needs_one_send_and_four_wakes() -> io::Result<()> {
         .iter()
         .map(|child| child["name"].as_str().unwrap_or_default())
         .collect();
-    assert_eq!(
-        commands,
+    // The still clock protects deadlines. Receipt offsets use the time of each command.
+    let expected = if cfg!(debug_assertions) {
+        [
+            "send",
+            "wake after 1000000 seconds",
+            "wake after 2000000 seconds",
+            "wake after 3000000 seconds",
+            "wake after 4000000 seconds",
+        ]
+    } else {
         [
             "send",
             "wake after 30 seconds",
             "wake after 90 seconds",
             "wake after 300 seconds",
-            "wake after 900 seconds"
+            "wake after 900 seconds",
         ]
-    );
+    };
+    assert_eq!(commands, expected);
     assert_eq!(single_run::fact(&run, "receipt checks")?, 5);
     Ok(())
 }
@@ -85,7 +94,7 @@ fn the_prompt_report_includes_hold_and_settle() -> io::Result<()> {
     assert_eq!(send["name"], "send");
     assert_eq!(hold["name"], "prompt hold");
     assert_eq!(settle["name"], "prompt settle");
-    // A busy machine can give 0. The unit tests prove the settlement.
-    single_run::fact(&run, "settled prompt holds")?;
+    // The command must prove the user turn and settle the hold.
+    assert_eq!(single_run::fact(&run, "settled prompt holds")?, 1);
     Ok(())
 }

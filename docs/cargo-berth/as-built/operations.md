@@ -275,9 +275,23 @@ Known limits:
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
-`resolve <id> --integrated-as <commit>` requires the named commit to be reachable
-from the reservation's target proof commit. See [Recovery](#recovery) for the
-additional checks on an active reservation without a checkpoint.
+For `resolve <id> --integrated-as <commit>`, the target proof commit must reach
+the named commit. See [Recovery](#recovery) for active reservations without a checkpoint.
+
+With a checkpoint, the named commit must contain the protected tip or the complete
+change to the protected files. Automatic release uses the same comparison.
+For a rewritten change, Git must replay the whole change without a conflict or
+a difference in those files. The target commits that brought the work must
+follow each other among commits that changed those files. The check ignores
+target commits that the protected tip already contains. It also ignores a
+target merge if the protected tip contains all parents after the first.
+The check compares the complete history in two cases: all these commits are
+ignored, or the target needs no other copy of the work.
+
+If the named commit lacks work, name a target commit that carries all the work.
+For an outstanding reservation, the refusal offers `--retire-orphan` only
+when cargo-berth verifies that the holder is absent. For a released reservation
+with lost evidence, the refusal always offers `--retire-orphan`.
 
 Drift compares committed incursion origins with the acting session
 reservation's target. If the session has no mapped reservation, drift uses

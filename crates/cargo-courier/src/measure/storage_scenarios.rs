@@ -35,6 +35,7 @@ use super::constants::HELD_PROMPT;
 use super::constants::HELD_PROMPTS;
 use super::constants::KILLED_STATUS;
 use super::constants::LARGE_TEXT_BYTES;
+use super::constants::LONG_QUIET;
 use super::constants::PAST;
 use super::constants::PLANNER;
 use super::constants::PLANNER_NAME;
@@ -70,6 +71,7 @@ use super::report::StorageArea;
 use super::scenarios;
 use super::step;
 use super::step::StepError;
+use super::test_settings;
 use super::timer_calls;
 use super::workspace::Workspace;
 use crate::constants::FROM;
@@ -359,7 +361,7 @@ fn stop_wake(program: &Path, words: &[&str]) -> io::Result<String> {
 /// timer, the pass after it, and two passes with no interruption. One pass looks at fewer entries
 /// than the folder has.
 pub(super) fn cleanup(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, "")?;
+    let attempt = Attempt::new(workspace, test_settings(LONG_QUIET))?;
     let planner = Recipient::new(PLANNER_NAME, PLANNER);
     planner.store(&attempt, SEND, SHORT_TEXT)?;
     let left = |attempt: &Attempt| DiskUse::of(&temporary_folder(attempt)).map(|used| used.files);
@@ -431,7 +433,10 @@ fn add_expired_files(attempt: &Attempt) -> Result<(), StepError> {
 
 /// One pass over a mailbox whose mail is not due.
 pub(super) fn wake_empty(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, CLAUDE_ON)?;
+    let attempt = Attempt::new(
+        workspace,
+        &format!("{CLAUDE_ON}{}", test_settings(LONG_QUIET)),
+    )?;
     Recipient::new(BUILDER_NAME, BUILDER).store(&attempt, SEND, SHORT_TEXT)?;
     let output = attempt.run(WAKE[0], &WAKE, b"")?;
     step::require_success(WAKE[0], &output)?;
@@ -546,7 +551,7 @@ pub(super) fn batches(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// The repair of a mailbox whose last pass failed.
 pub(super) fn repair(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, "")?;
+    let attempt = Attempt::new(workspace, test_settings(LONG_QUIET))?;
     Recipient::new(BUILDER_NAME, BUILDER).store(&attempt, SEND, SHORT_TEXT)?;
     let version = claude_scenarios::stored_wake_version(&attempt)?;
     let instance = format!("{THERE}:{BUILDER}:{version}");
@@ -558,7 +563,7 @@ pub(super) fn repair(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// The check of many mailboxes whose timers all exist.
 pub(super) fn restore(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, "")?;
+    let attempt = Attempt::new(workspace, test_settings(LONG_QUIET))?;
     let recipients = add_recipients(&attempt, RESTORED_MAILBOXES)?;
     store_for_each(&attempt, &recipients)?;
     let mut calls = timer_calls::record_calls(attempt.machine())?;

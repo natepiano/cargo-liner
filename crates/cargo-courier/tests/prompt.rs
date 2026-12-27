@@ -110,7 +110,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> io::Result<Self> {
         let fixture = Self {
-            folder: folder::in_memory()?,
+            folder: folder::temporary()?,
         };
         fs::write(fixture.staff_file(), RECORD)?;
         let output = fixture.run(&["staff-index", "build"])?;

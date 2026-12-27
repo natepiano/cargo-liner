@@ -43,13 +43,44 @@ pub(crate) enum ScopedPatchEvaluatorVersion {
     HistoricalCandidate,
 }
 
-impl ScopedPatchEvaluatorVersion {
-    /// Older records omit the evaluator field entirely.
-    #[allow(
-        clippy::trivially_copy_pass_by_ref,
-        reason = "serde skip_serializing_if requires a borrowed field"
-    )]
-    pub(crate) fn is_legacy(&self) -> bool { *self == Self::Legacy }
+/// The rules for the position of the protected work in the target history.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Deserialize,
+    Serialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "scoped_patch_position_rules")]
+pub(crate) enum ScopedPatchPositionRules {
+    /// Count all target commits that touch the protected files.
+    #[default]
+    AllCommits,
+    /// List scoped phase commits outside the target's first-parent line.
+    /// Replay from the real merge base and each listed commit.
+    /// Ignore shared history only if no replay changes a reserved file or finds a conflict.
+    SharedHistory,
+}
+
+/// The proof rules in order of precedence for retained verdicts.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct ScopedPatchRules {
+    pub(crate) evaluator_version: ScopedPatchEvaluatorVersion,
+    pub(crate) position_rules:    ScopedPatchPositionRules,
+}
+
+impl ScopedPatchRules {
+    pub(crate) const CURRENT: Self = Self {
+        evaluator_version: ScopedPatchEvaluatorVersion::HistoricalCandidate,
+        position_rules:    ScopedPatchPositionRules::SharedHistory,
+    };
 }
 
 /// The version of the baseline, protected content, and scopes used by a scoped proof.
@@ -98,11 +129,11 @@ impl From<ScopedPatchEquivalenceVerdict> for DurableScopedPatchComparison {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct ScopedPatchVerdictEvidence {
     /// The definitive content verdict.
-    pub(super) verdict:           ScopedPatchEquivalenceVerdict,
+    pub(super) verdict: ScopedPatchEquivalenceVerdict,
     /// The integration location certified by an affirmative verdict.
-    pub(super) witness:           IntegrationWitness,
+    pub(super) witness: IntegrationWitness,
     /// The proof rules that produced this verdict.
-    pub(super) evaluator_version: ScopedPatchEvaluatorVersion,
+    pub(super) rules:   ScopedPatchRules,
 }
 
 /// One definitive scoped patch verdict retained for an immutable target.
@@ -113,6 +144,17 @@ struct RetainedScopedPatchTargetVerdict {
     verdict:           ScopedPatchEquivalenceVerdict,
     witness:           IntegrationWitness,
     evaluator_version: ScopedPatchEvaluatorVersion,
+    #[serde(default, skip_serializing_if = "is_default")]
+    position_rules:    ScopedPatchPositionRules,
+}
+
+impl RetainedScopedPatchTargetVerdict {
+    const fn rules(&self) -> ScopedPatchRules {
+        ScopedPatchRules {
+            evaluator_version: self.evaluator_version,
+            position_rules:    self.position_rules,
+        }
+    }
 }
 
 /// Durable scoped patch verdicts retained for the most recently recorded reconciliation targets.
@@ -149,6 +191,12 @@ declare_wire_enum! {
     }
 }
 
+/// The successor verdict and the rules that produced it.
+pub(super) struct SuccessorScopedPatchVerdictEvidence {
+    pub(super) verdict: SuccessorScopedPatchEquivalenceVerdict,
+    pub(super) rules:   ScopedPatchRules,
+}
+
 /// One definitive successor-incorporation verdict retained for an immutable head.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct RetainedSuccessorScopedPatchTargetVerdict {
@@ -156,6 +204,17 @@ struct RetainedSuccessorScopedPatchTargetVerdict {
     successor_head:    GitObjectId,
     verdict:           SuccessorScopedPatchEquivalenceVerdict,
     evaluator_version: ScopedPatchEvaluatorVersion,
+    #[serde(default, skip_serializing_if = "is_default")]
+    position_rules:    ScopedPatchPositionRules,
+}
+
+impl RetainedSuccessorScopedPatchTargetVerdict {
+    const fn rules(&self) -> ScopedPatchRules {
+        ScopedPatchRules {
+            evaluator_version: self.evaluator_version,
+            position_rules:    self.position_rules,
+        }
+    }
 }
 
 /// Durable scoped patch verdicts retained for recently observed successor heads.
@@ -292,8 +351,8 @@ impl RetainedScopedPatchTargetVerdicts {
         for entry in &self.entries {
             if entry.subject == subject
                 && entry.target == *target
-                && (entry.evaluator_version != ScopedPatchEvaluatorVersion::Legacy
-                    || entry.verdict == ScopedPatchEquivalenceVerdict::Integrated)
+                && (entry.verdict == ScopedPatchEquivalenceVerdict::Integrated
+                    || entry.rules() == ScopedPatchRules::CURRENT)
             {
                 return ScopedPatchTargetVerdictAvailability::Hit {
                     comparison: entry.verdict.into(),
@@ -308,14 +367,10 @@ impl RetainedScopedPatchTargetVerdicts {
         &mut self,
         subject: IntegrationProofSubjectRevision,
         target: &GitObjectId,
-        verdict: ScopedPatchEquivalenceVerdict,
-        witness: &IntegrationWitness,
-        evaluator_version: ScopedPatchEvaluatorVersion,
+        evidence: &ScopedPatchVerdictEvidence,
     ) {
         if self.entries.iter().any(|entry| {
-            entry.subject == subject
-                && entry.target == *target
-                && entry.evaluator_version > evaluator_version
+            entry.subject == subject && entry.target == *target && entry.rules() > evidence.rules
         }) {
             return;
         }
@@ -327,9 +382,10 @@ impl RetainedScopedPatchTargetVerdicts {
         self.entries.push_back(RetainedScopedPatchTargetVerdict {
             subject,
             target: target.clone(),
-            verdict,
-            witness: witness.clone(),
-            evaluator_version,
+            verdict: evidence.verdict,
+            witness: evidence.witness.clone(),
+            evaluator_version: evidence.rules.evaluator_version,
+            position_rules: evidence.rules.position_rules,
         });
     }
 }
@@ -344,8 +400,8 @@ impl RetainedSuccessorScopedPatchTargetVerdicts {
         for entry in &self.entries {
             if entry.subject == subject
                 && entry.successor_head == *successor_head
-                && (entry.evaluator_version != ScopedPatchEvaluatorVersion::Legacy
-                    || entry.verdict == SuccessorScopedPatchEquivalenceVerdict::Equivalent)
+                && (entry.verdict == SuccessorScopedPatchEquivalenceVerdict::Equivalent
+                    || entry.rules() == ScopedPatchRules::CURRENT)
             {
                 return SuccessorScopedPatchTargetVerdictAvailability::Hit(entry.verdict);
             }
@@ -357,13 +413,12 @@ impl RetainedSuccessorScopedPatchTargetVerdicts {
         &mut self,
         subject: IntegrationProofSubjectRevision,
         successor_head: &GitObjectId,
-        verdict: SuccessorScopedPatchEquivalenceVerdict,
-        evaluator_version: ScopedPatchEvaluatorVersion,
+        evidence: &SuccessorScopedPatchVerdictEvidence,
     ) {
         if self.entries.iter().any(|entry| {
             entry.subject == subject
                 && entry.successor_head == *successor_head
-                && entry.evaluator_version > evaluator_version
+                && entry.rules() > evidence.rules
         }) {
             return;
         }
@@ -376,11 +431,14 @@ impl RetainedSuccessorScopedPatchTargetVerdicts {
             .push_back(RetainedSuccessorScopedPatchTargetVerdict {
                 subject,
                 successor_head: successor_head.clone(),
-                verdict,
-                evaluator_version,
+                verdict: evidence.verdict,
+                evaluator_version: evidence.rules.evaluator_version,
+                position_rules: evidence.rules.position_rules,
             });
     }
 }
+
+pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool { *value == T::default() }
 
 /// Decode retained entries, refusing more than `LIMIT`: `record` evicts only at the limit, so a
 /// longer sequence would never shrink.

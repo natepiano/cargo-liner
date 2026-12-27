@@ -79,8 +79,6 @@ use crate::transport::RouteError;
 use crate::transport::SessionRecords;
 use crate::transport::SubmitResult;
 
-/// The time for a test pass to settle prompt holds on a busy machine.
-pub(super) const SETTLE_TIME: Duration = Duration::from_secs(60);
 /// The folders with the marks of the alerts about failed deliveries.
 const MARK_FOLDERS: [&str; 2] = [DIRECT_FAILURES_FOLDER, MACHINE_FAILURES_FOLDER];
 /// The staff member that gets the alerts.
@@ -157,7 +155,6 @@ impl Machine {
             timers: &self.timers,
             used_unit,
             settings: &scene.settings,
-            settle_time: SETTLE_TIME,
             now,
         }
         .run(&start)

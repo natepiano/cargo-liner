@@ -203,11 +203,17 @@ pub(super) const TABLE_HEAD: &str = "\
 ";
 
 // settings
+/// Slow file calls must not make two receipt checks due at one time.
+/// Keep receipts past the last check and all retry delays.
+pub(super) const CHECK_TIMES: &str = "courier.receipt.check_offsets_seconds=0 1000000 2000000 3000000 4000000\n\
+    courier.receipt.keep_hours=1200\n";
 pub(super) const CLAUDE_ON: &str = "courier.route.claude=on\n";
 /// The Codex route with the default time limits.
 pub(super) const CODEX_ON: &str = "courier.route.codex=on\n";
 /// The Codex route with a quiet period of 60 milliseconds.
 pub(super) const CODEX_SHORT_QUIET: &str = "courier.route.codex=on\nsession_batch_minutes=0.001\n";
+/// Keep routine mail pending while slow file calls delay the next command.
+pub(super) const LONG_QUIET: &str = "producer_batch_minutes=20000\nsession_batch_minutes=20000\n";
 /// The Claude route with a quiet period of 60 milliseconds.
 pub(super) const SHORT_QUIET: &str = "courier.route.claude=on\nsession_batch_minutes=0.001\n";
 /// The Claude route with a deadline of 1 second for urgent mail.

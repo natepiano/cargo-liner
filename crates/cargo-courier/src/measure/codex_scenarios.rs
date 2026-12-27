@@ -13,6 +13,7 @@ use super::attempt::Attempt;
 use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::BUILDER_NAME;
+use super::constants::CHECK_TIMES;
 use super::constants::CODEX_HOME;
 use super::constants::CODEX_ON;
 use super::constants::CODEX_SHORT_QUIET;
@@ -23,6 +24,7 @@ use super::constants::GROUP_TEXT_BYTES;
 use super::constants::LARGE_TEXT_BYTES;
 use super::constants::LAST_CHECK;
 use super::constants::LONG_NOTICE_FACT;
+use super::constants::LONG_QUIET;
 use super::constants::QUIET_WAIT;
 use super::constants::SEND;
 use super::constants::SEND_LONG_TEXT;
@@ -44,6 +46,7 @@ use super::scenarios;
 use super::step;
 use super::step::StepError;
 use super::storage_scenarios;
+use super::test_settings;
 use super::workspace::Workspace;
 use crate::cli::Command;
 use crate::constants::CHECKSUM_PREFIX;
@@ -214,7 +217,10 @@ pub(super) fn send_direct(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// Confirms one submission on the last receipt check.
 pub(super) fn receipt_late(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, CODEX_ON)?;
+    let attempt = Attempt::new(
+        workspace,
+        &format!("{CODEX_ON}{}", test_settings(CHECK_TIMES)),
+    )?;
     let recipient = Recipient::prepare(&attempt)?;
     let server = recipient.server(Behavior::Accept)?;
     let text = FILL.repeat(SMALL_TEXT_BYTES);
@@ -288,7 +294,10 @@ pub(super) fn receipt_late(workspace: &Workspace) -> Result<Run, StepError> {
 
 /// Stores routine mail and measures both prompt commands for a user turn.
 pub(super) fn prompt_hold_settle(workspace: &Workspace) -> Result<Run, StepError> {
-    let attempt = Attempt::new(workspace, CODEX_ON)?;
+    let attempt = Attempt::new(
+        workspace,
+        &format!("{CODEX_ON}{}", test_settings(LONG_QUIET)),
+    )?;
     let recipient = Recipient::prepare(&attempt)?;
     scenarios::send_stored_to(&attempt, SEND, BUILDER_NAME, SHORT_TEXT)?;
     let mut record: Value = serde_json::from_str(CODEX_STARTED)?;

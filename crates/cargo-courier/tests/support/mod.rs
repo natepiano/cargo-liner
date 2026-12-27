@@ -22,7 +22,8 @@ pub(super) fn courier_with(
     let home = TempDir::new()?;
     let path = |name: &str| home.path().join(name);
     fs::write(path("input"), input)?;
-    Command::new(env!("CARGO_BIN_EXE_cargo-courier"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-courier"));
+    command
         .args(words)
         .current_dir(home.path())
         .env_clear()
@@ -31,8 +32,25 @@ pub(super) fn courier_with(
         .env("XDG_STATE_HOME", path("state"))
         .env("XDG_RUNTIME_DIR", path("run"))
         .env("CONF_DIR", path("config"))
-        .env("STAFF_FILE", path("staff.json"))
+        .env("STAFF_FILE", path("staff.json"));
+    #[cfg(debug_assertions)]
+    set_clock(&mut command);
+    command
         .envs(variables.iter().copied())
         .stdin(File::open(path("input"))?)
         .output()
+}
+
+#[cfg(debug_assertions)]
+pub(super) fn set_clock(command: &mut Command) {
+    let clock = if command
+        .get_args()
+        .next()
+        .is_some_and(|word| word == "measure")
+    {
+        "measure"
+    } else {
+        "still-no-flush"
+    };
+    command.env("COURIER_TEST_CLOCK", clock);
 }

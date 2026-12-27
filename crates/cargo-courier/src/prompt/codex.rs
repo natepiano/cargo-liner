@@ -396,12 +396,9 @@ impl History {
 }
 
 /// The pass gives urgent mail a separate budget even if a history read fails.
-pub(crate) fn settle_pass(
-    mailbox: &Mailbox,
-    terms: Terms<'_>,
-    settle_time: Duration,
-) -> Result<(), MailboxError> {
-    let mut budget = Budget::for_attempt(terms.settings, terms.settings.new_attempt(settle_time));
+pub(crate) fn settle_pass(mailbox: &Mailbox, terms: Terms<'_>) -> Result<(), MailboxError> {
+    let mut budget =
+        Budget::for_attempt(terms.settings, terms.settings.new_attempt(RECORD_TIMEOUT));
     let mut history = History::new(
         constants::staff_record(),
         budget.deadline.within(HISTORY_TIMEOUT),

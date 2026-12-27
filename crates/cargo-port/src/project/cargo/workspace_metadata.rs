@@ -45,11 +45,10 @@ pub(crate) enum PublishPolicy {
     Registries(Vec<String>),
 }
 
-impl PublishPolicy {
-    /// Construct from `cargo_metadata::Package::publish` — `None` means any
-    /// registry, `Some(empty)` is the canonical `publish = false`, and a
-    /// non-empty list is an allowlist.
-    pub(crate) fn from_cargo_publish(raw: Option<&[String]>) -> Self {
+impl From<Option<&[String]>> for PublishPolicy {
+    /// Cargo uses `None` in `Package::publish` to permit any registry.
+    /// An empty list means `publish = false`. A nonempty list names the permitted registries.
+    fn from(raw: Option<&[String]>) -> Self {
         match raw {
             None => Self::Any,
             Some([]) => Self::Never,
@@ -87,7 +86,7 @@ impl From<&Package> for PackageRecord {
             repository:    package.repository.clone(),
             manifest_path: AbsolutePath::from(PathBuf::from(package.manifest_path.as_std_path())),
             targets:       package.targets.iter().map(TargetRecord::from).collect(),
-            publish:       PublishPolicy::from_cargo_publish(package.publish.as_deref()),
+            publish:       PublishPolicy::from(package.publish.as_deref()),
         }
     }
 }
