@@ -88,10 +88,6 @@ pub(crate) enum PublishStatus {
     NotPublishable,
 }
 
-impl PublishStatus {
-    const fn is_publishable(self) -> bool { matches!(self, Self::Publishable) }
-}
-
 /// `LibraryTargetKind` retains procedural-macro precedence across all Cargo targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LibraryTargetKind {
@@ -146,7 +142,7 @@ impl Cargo {
             .sum()
     }
 
-    pub(crate) const fn publishable(&self) -> bool { self.publish_status.is_publishable() }
+    pub(crate) const fn publish_status(&self) -> PublishStatus { self.publish_status }
 
     /// Return the category of an example under the package manifest directory.
     /// `examples/foo.rs` has an empty category.
@@ -244,14 +240,14 @@ impl From<&PackageRecord> for Cargo {
         // `examples.sort_by` puts the empty `ExampleGroup::category` first, then
         // sorts categories alphabetically, preserving the pre-retirement ordering.
         examples.sort_by(|left_example_group, right_example_group| {
-            let left_is_root = left_example_group.category.is_empty();
-            let right_is_root = right_example_group.category.is_empty();
-            match (left_is_root, right_is_root) {
-                (true, false) => Ordering::Less,
-                (false, true) => Ordering::Greater,
-                _ => left_example_group
-                    .category
-                    .cmp(&right_example_group.category),
+            match (
+                left_example_group.category.as_str(),
+                right_example_group.category.as_str(),
+            ) {
+                ("", "") => Ordering::Equal,
+                ("", _) => Ordering::Less,
+                (_, "") => Ordering::Greater,
+                (left, right) => left.cmp(right),
             }
         });
         benches.sort();

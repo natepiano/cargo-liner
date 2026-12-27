@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 use std::path::Path;
 
+use super::PublishStatus;
 use super::member_group::MemberGroup;
 use super::rust_info::RustInfo;
 use super::rust_info::VendoredPackage;
@@ -112,7 +113,10 @@ impl ProjectFields for Workspace {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> Option<&str> {
-        self.name().filter(|_| self.rust.cargo.publishable())
+        match self.rust.cargo.publish_status() {
+            PublishStatus::Publishable => self.name(),
+            PublishStatus::NotPublishable => None,
+        }
     }
 }
 
