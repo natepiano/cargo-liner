@@ -23,8 +23,7 @@ The [send path](claude-route.md) describes how mail reaches a mailbox. The [Code
 | `receipts/<priority>/<page>.json` | Results by message ID |
 | `repeat.json` | Counts of copies by sender and text |
 | `damaged/` | Items that need the owner |
-
-`src/mailbox/transfer/transition.rs` handles the transfer of a mailbox and its `moved/` records.
+| `moved/<message>.json` | Waiting messages that `move start` took out of this service |
 
 `Mailbox::existing` creates nothing. Mail in the index without a schedule gives `ScheduleMissing`. `Mailbox::create` flushes the parent folders and writes the schedule last.
 
@@ -117,6 +116,23 @@ Except during admission of a message, `PreparedWake::store_in` in `src/mailbox/a
 
 `log::append` writes fixed outcomes and metadata to `log/courier.jsonl`. It omits bodies, paths and error text. The program takes the log lock last and waits at most 100 ms. Size triggers rotation. Cleanup removes old logs. A log error goes to stderr and changes no command result.
 
+### Move to another service
+
+`src/mailbox/transfer/transition.rs` changes the writer of a mailbox. `Transfer::stop` stops the mailbox and lists its mail. `Transfer::start` lets the mailbox take mail again. It does these steps under the lock:
+
+1. Recover the mailbox. If a prepared claim remains, return `Started::Attempt` and move nothing.
+2. Link each waiting text into `moved/`. The text then has two names.
+3. Change the writer state, take the texts out of the index, and commit the index and the schedule.
+4. Remove the old names from `pending/` and return the number of texts.
+
+A start can stop between these steps. The next start finishes it, also when the mailbox takes mail again:
+
+- `linked_texts` finds each name in `pending/` that is the same file as its name in `moved/`.
+- `exclude_protected` keeps the names that an index entry or a reservation needs.
+- `finish_move` removes the other names and counts them in the result.
+
+If the mailbox already takes mail, the start writes no index and no schedule. A commit there could replace the wake of a sender that waits for the lock.
+
 ### Notices and owner alerts
 
 `src/mailbox/notices.rs` supplies the facts. `src/wake/notices.rs` sends each part outside the lock and records progress under the lock. `Notifier::store` in `notifier.rs` uses `admit_with` for protected service mail. The alert duty selects the owner.
@@ -149,6 +165,8 @@ Except during admission of a message, `PreparedWake::store_in` in `src/mailbox/a
 - A receipt expires after the retention period from the later of its result time and the message time. A missing or damaged repeat record counts as empty. A failed write of that record does not stop admission.
 - Restore allows 60 seconds for checks and 256 units per query. A remote timer gives `RemoteNotBuilt`.
 - Log writes have no flush. A crash can lose lines.
+- The program never removes `moved/` or its contents. A person must remove them.
+- After an interrupted `move start`, the disk count of the mailbox can stay high until the next recount. No decision depends on that count.
 
 ### The still clock in tests
 
