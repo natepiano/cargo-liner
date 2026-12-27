@@ -3092,6 +3092,8 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+    use crate::verb::claim::FreePathDecision;
+    use crate::verb::claim::PostWriteProtection;
 
     /// The journal replacements that one lock-free read meets before the journal stays in place.
     const SUCCESSIVE_JOURNAL_REPLACEMENTS: u32 = 5;
@@ -3996,9 +3998,6 @@ mod tests {
     #[test]
     fn a_changed_file_decision_repeats_preparation_under_the_ledger_protocol()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::verb::claim::FreePathDecision;
-        use crate::verb::claim::PostWriteProtection;
-
         let repository = TempDir::new()?;
         let root = repository.path();
         fs::create_dir_all(root.join(".git/objects"))?;
@@ -4040,10 +4039,10 @@ mod tests {
                             .expect("preparation must leave the lock free");
                         match expected {
                             FreePathDecision::Vanished => {
-                                fs::remove_file(&file).expect("remove the file")
+                                fs::remove_file(&file).expect("remove the file");
                             },
                             FreePathDecision::Protect => {
-                                fs::write(&file, "again").expect("restore the file")
+                                fs::write(&file, "again").expect("restore the file");
                             },
                         }
                         competing.unlock().expect("release the competing lock");

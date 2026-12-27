@@ -1034,6 +1034,7 @@ mod tests {
     use super::UnstagedWorkingTreeChanges;
     use super::UntrackedWorkingTreeChanges;
     use crate::git;
+    use crate::verb::claim::FreePathDecision;
 
     #[test]
     fn drift_names_the_journal_and_unborn_head() -> Result<(), Box<dyn std::error::Error>> {
@@ -1075,8 +1076,6 @@ mod tests {
     #[test]
     fn full_drift_keeps_phase_commits_and_respects_the_repository_case_policy()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::verb::claim::FreePathDecision;
-
         let directory = tempfile::tempdir()?;
         let root = directory.path().canonicalize()?;
         git::query(&root, ["init", "--quiet"])?.success()?;

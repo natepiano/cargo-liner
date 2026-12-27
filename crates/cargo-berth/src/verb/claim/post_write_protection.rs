@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 
+use crate::drift::WorkingTreeFingerprint;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;
 use crate::scope::PathCase;
@@ -31,7 +32,7 @@ pub(crate) struct PostWriteProtection {
 }
 
 impl PostWriteProtection {
-    pub(crate) fn new(root: &Path, status: &crate::drift::WorkingTreeFingerprint) -> Self {
+    pub(crate) fn new(root: &Path, status: &WorkingTreeFingerprint) -> Self {
         let untracked = status.untracked_paths.iter().cloned().collect();
         Self {
             root: root.to_owned(),

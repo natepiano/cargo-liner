@@ -3411,13 +3411,12 @@ fn split_first_touch_scopes(
     free.retain(|scope| protection.decide(&scope.path) == FreePathDecision::Protect);
     let remaining = ReservationScopeSet::try_from(free);
     if conflicts.is_empty() {
-        return match remaining {
-            Ok(scopes) => FirstTouchScopeDecision::Protect {
+        return remaining.map_or(FirstTouchScopeDecision::NotNeeded, |scopes| {
+            FirstTouchScopeDecision::Protect {
                 scopes,
                 conflicts: FirstTouchConflictOutcome::None,
-            },
-            Err(_) => FirstTouchScopeDecision::NotNeeded,
-        };
+            }
+        });
     }
     let Ok(blocked_scopes) = ReservationScopeSet::try_from(blocked) else {
         return FirstTouchScopeDecision::Block {

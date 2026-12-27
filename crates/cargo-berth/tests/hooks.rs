@@ -1978,6 +1978,12 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum HookRun {
+    Unspecified,
+    Presented(&'static str),
+}
+
 struct PausedHookCall {
     child:             cargo_berth_test_support::TestProcessGroup,
     pause_pipe:        PausePipe,
@@ -2001,6 +2007,24 @@ impl PausedHookCall {
         event: &str,
         observation: &str,
         signal: Option<&UdpSocket>,
+    ) -> TestResult<Self> {
+        Self::spawn_for_run(
+            repository_root,
+            payload,
+            event,
+            observation,
+            signal,
+            HookRun::Unspecified,
+        )
+    }
+
+    fn spawn_for_run(
+        repository_root: &Path,
+        payload: &Value,
+        event: &str,
+        observation: &str,
+        signal: Option<&UdpSocket>,
+        run: HookRun,
     ) -> TestResult<Self> {
         let wrapper_directory = TempDir::new()?;
         let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
@@ -2035,6 +2059,9 @@ impl PausedHookCall {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let HookRun::Presented(id) = run {
+            command.env("CARGO_BERTH_RUN", id);
+        }
         let mut child = TestProcessGroup::spawn(&mut command)?;
         let mut stdin = child
             .child_mut()
@@ -7679,24 +7706,26 @@ fn remove_during_bash_check(root: &Path, payload: &Value) -> TestResult<Output> 
 }
 
 fn remove_after_status(root: &Path, payload: &Value, observation: &str) -> TestResult<Output> {
-    remove_and_change_after_status(root, payload, observation, || Ok(()))
+    remove_and_change_after_status(root, payload, observation, HookRun::Unspecified, || Ok(()))
 }
 
 fn remove_and_change_after_status(
     root: &Path,
     payload: &Value,
     observation: &str,
+    run: HookRun,
     change: impl FnOnce() -> TestResult,
 ) -> TestResult<Output> {
     fs::write(root.join("short.tmp"), "temporary")?;
     let ready = UdpSocket::bind("127.0.0.1:0")?;
     ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
-    let mut call = PausedHookCall::spawn_with_signal(
+    let mut call = PausedHookCall::spawn_for_run(
         root,
         payload,
         "post-tool-use",
         observation,
         Some(&ready),
+        run,
     )?;
     let mut message = [0; 6];
     ready.recv(&mut message)?;
@@ -7744,11 +7773,31 @@ fn bash_keeps_a_second_write_visible_when_a_temporary_file_vanishes() -> TestRes
     let payload = begin_bash(root, HOLDER_SESSION)?;
     let file = root.join("keep.rs");
     fs::write(&file, "first write")?;
-    let output = remove_and_change_after_status(root, &payload, "first-write-status", || {
-        fs::write(&file, "second write")?;
-        Ok(())
-    })?;
+    // Only a presented run occupies this worktree against SECOND_RUN.
+    let output = remove_and_change_after_status(
+        root,
+        &payload,
+        "first-write-status",
+        HookRun::Presented(FIRST_RUN),
+        || {
+            fs::write(&file, "second write")?;
+            Ok(())
+        },
+    )?;
     require_success(&output, "first write")?;
+    let events = read_journal(root);
+    assert!(
+        events.iter().any(|claim| {
+            claim["op"] == "claim"
+                && claim["actor"]["run"] == FIRST_RUN
+                && claim["coordination_identity_provenance"] == "presented"
+                && claim["scopes"] == serde_json::json!([{"kind":"file","path":"keep.rs"}])
+                && !events.iter().any(|event| {
+                    event["op"] == "release" && event["reservation_id"] == claim["reservation_id"]
+                })
+        }),
+        "FIRST_RUN needs an open claim on keep.rs. Output {output:?}. Journal {events:?}"
+    );
     // Staging changes the path fingerprint. Only the Bash baseline can hide the second write.
     run_git(root, &["add", "keep.rs"])?;
     assert_second_run_incursion(root, "keep.rs")
