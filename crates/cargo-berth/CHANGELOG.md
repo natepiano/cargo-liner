@@ -668,6 +668,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic release and `resolve --integrated-as` now allow shared commits and
   merges of shared work between copies (List 6543). Replay must find no change
   or conflict. Main can take the first part by merge or fast-forward.
+- Automatic release and `resolve --integrated-as` no longer refuse work because main has
+  other merges with `--no-ff` beside the copy (List 6543). Git leaves a merge out of its
+  list if its files are equal to those of one parent. cargo-berth counted each such omitted
+  merge as a copy. It now excludes the omitted merges that brought no copy, if the copies
+  stay separate and replay finds no change or conflict.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.
@@ -676,7 +681,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rename within the reservation keeps the old check. If main copied a change
   that the holder later removed, the old check applies when the replay list
   includes the original holder commit.
-- The coverage check runs when cargo-berth would otherwise ignore shared history (List 6543).
+- The coverage check runs when cargo-berth would otherwise ignore shared history, or
+  when the copies stay separate and it can exclude an omitted merge (List 6543).
   It can run even if the first replay reports missing work.
   A replay from the real merge base costs up to two Git processes.
   If that replay finds no change or conflict, one process lists commits on
@@ -714,7 +720,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Main can copy a commit before the holder amends it to remove part of the work
   (List 6543). If main copies the next commit immediately, cargo-berth can accept
   the extra text. The history looks the same as if another author wrote that text on main.
-- Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff` (List 6543).
+- Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff`,
+  directly or through another branch (List 6543).
   Main then copies the commit again.
   Automatic release and `resolve --integrated-as` accept the text, because main made the
   last decision.

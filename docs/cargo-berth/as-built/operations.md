@@ -287,6 +287,10 @@ target commits that the protected tip already contains. It also ignores a
 target merge if the protected tip contains all parents after the first.
 The check compares the complete history in two cases: all these commits are
 ignored, or the target needs no other copy of the work.
+An omitted merge is a merge that Git leaves out of its list, because its files are
+equal to those of one parent. If the copies stay separate, the check can exclude
+omitted merges that brought no copy. This requires a known copy on the target.
+Replays from the shared history must also find no missing work.
 
 If the named commit lacks work, name a target commit that carries all the work.
 For an outstanding reservation, the refusal offers `--retire-orphan` only
