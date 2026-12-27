@@ -327,7 +327,13 @@ impl FactCache {
         removed: &HashMap<InputKey, Observation>,
     ) {
         // A late writer can replace a newer row. The next stamp check then forces one more read.
+        #[cfg(not(test))]
         let _ = FactStore::write_observations(path, scope, updates, removed);
+        #[cfg(test)]
+        {
+            let result = FactStore::write_observations(path, scope, updates, removed);
+            crate::outside_reads::SAVE_ERROR.set(result.err().map(|error| error.to_string()));
+        }
     }
 }
 

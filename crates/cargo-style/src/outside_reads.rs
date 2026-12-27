@@ -300,6 +300,7 @@ thread_local! {
     pub(crate) static GIT_COMMANDS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
     static READ_START: std::cell::Cell<Option<SystemTime>> = const { std::cell::Cell::new(None) };
     static LOADS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static SAVE_ERROR: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
     pub(crate) static SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static HELD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -926,6 +927,7 @@ mod tests {
                     "{commands:?}"
                 );
                 check_history(None)?;
+                check_observation_commits(&database, &request)?;
             }
             return check_changes(&database, &request);
         }
@@ -1054,6 +1056,30 @@ mod tests {
         }
         assert_eq!(cold, warm);
         assert_eq!(cold, repaired);
+        let changes = if child
+            .get_envs()
+            .any(|(key, value)| key == "GIT_DIR" && value.is_some())
+        {
+            changes
+        } else {
+            let [
+                second,
+                late,
+                fresh,
+                interrupted,
+                recovered,
+                empty,
+                rest @ ..,
+            ] = changes
+            else {
+                return Err("missing observation commit replies".into());
+            };
+            assert_eq!(second, fresh);
+            assert_eq!(late, fresh);
+            assert_eq!(interrupted, empty);
+            assert_eq!(recovered, empty);
+            rest
+        };
         for pair in changes.chunks(2) {
             let [stored, fresh] = pair else {
                 return Err("missing fresh reply".into());
@@ -1180,6 +1206,94 @@ mod tests {
         assert_eq!(request(), ExitCode::SUCCESS);
         assert_eq!(LOADS.take(), ["decision"]);
         assert_eq!(row()?, original);
+        Ok(())
+    }
+
+    fn check_observation_commits(
+        database: &Path,
+        request: &impl Fn() -> ExitCode,
+    ) -> Result<(), Box<dyn Error>> {
+        let repo = env::current_dir()?.join("repo");
+        let names = repo.join("docs/style/names.md");
+        let text = fs::read_to_string(&names)?;
+        let unit = env::var("CARGO_STYLE_TEST_OBSERVATION_ROOT")?;
+        let digest = || {
+            Connection::open(database)?.query_row(
+                "SELECT digest FROM observed_input WHERE kind='local_rule' AND path=?1",
+                [names.as_os_str().as_encoded_bytes()],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+        };
+        let original = digest()?;
+        fs::write(&names, format!("{text}\nEarlier rule\n"))?;
+        fs::File::open(&names)?.set_modified(SystemTime::UNIX_EPOCH)?;
+        let mut source = FindingSource::open(&repo)?;
+        source.start_observations(&unit);
+        let _ = crate::sites::Catalog::observed(&repo, &mut source.observations.borrow_mut())?;
+        let staged = source
+            .observations
+            .borrow()
+            .changed
+            .iter()
+            .find(|(key, _)| key.path == names.as_os_str().as_encoded_bytes())
+            .ok_or("missing earlier rule")?
+            .1
+            .digest
+            .clone();
+        assert_ne!(staged, original);
+        let current = source.read_ledger(Path::new("ledger.sqlite"), |_, connection| {
+            let _ = crate::ledger_read::LedgerRevision::read(connection)?;
+            fs::write(&names, &text)?;
+            fs::File::open(&names)?
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))?;
+            assert_eq!(request(), ExitCode::SUCCESS);
+            Ok::<_, Box<dyn Error>>(digest()?)
+        })?;
+        assert_ne!(current, staged);
+        assert_eq!(digest()?, staged);
+        let _ = LOADS.take();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
+        assert_eq!(digest()?, current);
+        fs::remove_file(database)?;
+        assert_eq!(request(), ExitCode::SUCCESS);
+        // Abort the second update. The first update must also disappear.
+        let store = Connection::open(database)?;
+        let count = store.execute("UPDATE observed_input SET program_version='old'", [])?;
+        assert!(count > 1);
+        store.execute_batch(
+            "CREATE TRIGGER interrupt_save AFTER UPDATE ON observed_input
+             WHEN (SELECT count(*) FROM observed_input WHERE program_version != 'old') = 2
+             BEGIN SELECT RAISE(ABORT, 'interrupted save'); END;",
+        )?;
+        let check_versions = |version: &str| -> Result<(), Box<dyn Error>> {
+            let (rows, matching): (i64, i64) = store.query_row(
+                "SELECT count(*), sum(program_version=?1) FROM observed_input",
+                [version],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            assert_eq!(rows, i64::try_from(count)?);
+            assert_eq!(matching, rows);
+            Ok(())
+        };
+        let saves = SAVES.get();
+        let _ = super::SAVE_ERROR.take();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert_eq!(SAVES.get(), saves + 1);
+        assert_eq!(
+            super::SAVE_ERROR.take().as_deref(),
+            Some("interrupted save")
+        );
+        check_versions("old")?;
+        store.execute_batch("DROP TRIGGER interrupt_save")?;
+        let _ = LOADS.take();
+        assert_eq!(request(), ExitCode::SUCCESS);
+        assert!(LOADS.take().iter().any(|kind| kind == "local_rule"));
+        assert_eq!(digest()?, current);
+        check_versions(env!("CARGO_STYLE_PROGRAM_VERSION"))?;
+        drop(store);
+        fs::remove_file(database)?;
+        assert_eq!(request(), ExitCode::SUCCESS);
         Ok(())
     }
 
