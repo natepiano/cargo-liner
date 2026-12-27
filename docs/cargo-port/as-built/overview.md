@@ -26,9 +26,10 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 
 | Location | Role |
 | --- | --- |
-| `main.rs` | Starts the application and configures the GNU/Linux allocator limit. |
-| `config.rs` | Resolves configuration, validates values, and supplies active configuration. |
-| `cache_paths.rs` | Resolves typed application, CI, and lint cache paths. |
+| `main.rs` | Calls `tui::run` to start the application. |
+| `tui/terminal/run.rs` | Limits allocator arenas on GNU/Linux. |
+| `config/` | Resolves configuration, validates values, and supplies active configuration. |
+| `cache_paths.rs` | Resolves the application cache root that the CI and lint caches use. |
 | `channel.rs` | Supplies the crossbeam channel and selection types. |
 | `ci.rs` | Defines GitHub runs, jobs, status, and repository identities. |
 | `http/` | Owns authentication, requests, quota caches, and service state. |
@@ -36,9 +37,8 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `project/` | Owns roots, project entries, Cargo metadata, Git data, and visibility. |
 | `scan/` | Discovers projects and schedules metadata and enrichment jobs. |
 | `watcher/` | Registers subscriptions, filters events, and schedules refreshes. |
-| `enrichment.rs` | Measures disk, source, language, and test data after discovery. |
-| `process_observation/` | Measures disk reads of the current task. |
-| `support.rs` | Supplies operating-system process helpers. |
+| `scan/discovery.rs` | `enrichment_job` collects Git data, disk usage, language statistics, test counts, and available crates.io metadata. |
+| `crates/tui_pane/src/process_groups.rs` | Checks Unix processes and controls process groups. |
 | `themes/` | Defines application palettes and user-theme paths. |
 | `test_support.rs` | Supplies private fixtures, Git seeds, and measurement helpers. |
 

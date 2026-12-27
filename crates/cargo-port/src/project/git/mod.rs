@@ -5,7 +5,6 @@ mod checkout_event_visibility;
 mod constants;
 mod directories;
 mod head_state;
-mod measured_output;
 mod probes;
 mod refresh_scope;
 mod repo;

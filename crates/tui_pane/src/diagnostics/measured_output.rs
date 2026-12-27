@@ -1,22 +1,3 @@
-use std::io;
-use std::process::Command;
-use std::process::Output;
-
-use tui_pane::DiskReadBytes;
-#[cfg(target_os = "linux")]
-use tui_pane::DiskReadMeasurement;
-
-/// `run` captures `Command` output and `DiskReadBytes` before reaping removes the child's counters.
-pub(super) fn run(command: &mut Command) -> io::Result<(Output, DiskReadBytes)> {
-    #[cfg(target_os = "linux")]
-    if DiskReadMeasurement::enabled() {
-        return linux::capture(command);
-    }
-    command
-        .output()
-        .map(|output| (output, DiskReadBytes::Unavailable))
-}
-
 #[cfg(target_os = "linux")]
 mod linux {
     use std::io;
@@ -33,22 +14,25 @@ mod linux {
     use std::process::Output;
     use std::process::Stdio;
 
-    use tui_pane::DiskReadBytes;
+    use libc::POLLIN;
 
-    /// `GitChildOwner` stops and reaps the child if output capture fails.
-    enum GitChildState {
+    use super::DiskReadBytes;
+    use crate::diagnostics::constants::CHILD_OUTPUT_CHUNK_BYTES;
+
+    enum ChildState {
         Running,
         Reaped,
     }
 
-    struct GitChildOwner {
+    /// `ChildOwner` stops and reaps the child if output capture fails.
+    struct ChildOwner {
         child: Child,
-        state: GitChildState,
+        state: ChildState,
     }
 
-    impl Drop for GitChildOwner {
+    impl Drop for ChildOwner {
         fn drop(&mut self) {
-            if matches!(self.state, GitChildState::Running) {
+            if matches!(self.state, ChildState::Running) {
                 let _ = self.child.kill();
                 let _ = self.child.wait();
             }
@@ -56,24 +40,24 @@ mod linux {
     }
 
     pub(super) fn capture(command: &mut Command) -> io::Result<(Output, DiskReadBytes)> {
-        let mut owner = GitChildOwner {
+        let mut owner = ChildOwner {
             child: command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()?,
-            state: GitChildState::Running,
+            state: ChildState::Running,
         };
         let stdout = owner
             .child
             .stdout
             .take()
-            .ok_or_else(|| io::Error::other("Git stdout pipe is missing"))?;
+            .ok_or_else(|| io::Error::other("Child stdout pipe is missing"))?;
         let stderr = owner
             .child
             .stderr
             .take()
-            .ok_or_else(|| io::Error::other("Git stderr pipe is missing"))?;
+            .ok_or_else(|| io::Error::other("Child stderr pipe is missing"))?;
         let (stdout, stderr) = read_pipes(stdout, stderr)?;
         let (status, read_bytes) = wait_with_read_bytes(&mut owner)?;
         Ok((
@@ -88,9 +72,9 @@ mod linux {
 
     #[expect(
         unsafe_code,
-        reason = "wait4 FFI returns read counters for this owned Git child"
+        reason = "wait4 FFI returns read counters for this owned child"
     )]
-    fn wait_with_read_bytes(owner: &mut GitChildOwner) -> io::Result<(ExitStatus, DiskReadBytes)> {
+    fn wait_with_read_bytes(owner: &mut ChildOwner) -> io::Result<(ExitStatus, DiskReadBytes)> {
         let pid = libc::pid_t::try_from(owner.child.id())
             .map_err(|error| io::Error::new(ErrorKind::InvalidInput, error))?;
         let mut raw_status = 0;
@@ -99,7 +83,7 @@ mod linux {
             // SAFETY: Both output pointers are writable. The owner retains the exact child PID.
             let result = unsafe { libc::wait4(pid, &raw mut raw_status, 0, usage.as_mut_ptr()) };
             if result >= 0 {
-                owner.state = GitChildState::Reaped;
+                owner.state = ChildState::Reaped;
                 break;
             }
             let error = io::Error::last_os_error();
@@ -119,7 +103,7 @@ mod linux {
 
     #[expect(
         unsafe_code,
-        reason = "poll observes only the two owned Git output pipes"
+        reason = "poll observes only the two owned child output pipes"
     )]
     fn read_pipes(
         mut stdout: ChildStdout,
@@ -128,12 +112,12 @@ mod linux {
         let mut descriptors = [
             libc::pollfd {
                 fd:      stdout.as_raw_fd(),
-                events:  libc::POLLIN,
+                events:  POLLIN,
                 revents: 0,
             },
             libc::pollfd {
                 fd:      stderr.as_raw_fd(),
-                events:  libc::POLLIN,
+                events:  POLLIN,
                 revents: 0,
             },
         ];
@@ -163,7 +147,7 @@ mod linux {
         if descriptor.fd < 0 || descriptor.revents == 0 {
             return Ok(());
         }
-        let mut buffer = [0; 8192];
+        let mut buffer = [0; CHILD_OUTPUT_CHUNK_BYTES];
         match pipe.read(&mut buffer) {
             Ok(0) => descriptor.fd = -1,
             Ok(count) => bytes.extend_from_slice(&buffer[..count]),
@@ -172,4 +156,31 @@ mod linux {
         }
         Ok(())
     }
+}
+
+use std::io;
+use std::process::Command;
+use std::process::Output;
+
+use super::disk_reads::DiskReadBytes;
+#[cfg(target_os = "linux")]
+use super::disk_reads::DiskReadMeasurement;
+
+/// Capture the output of `command` and its disk reads.
+///
+/// On Linux with trace logging, `linux::capture` replaces the configured streams of `command`.
+/// It sets stdin to null and pipes stdout and stderr.
+/// It reads the counters before the kernel removes them.
+/// Otherwise, the function returns `DiskReadBytes::Unavailable` with the output.
+///
+/// # Errors
+/// Returns an error if spawning, reading the pipes, waiting, or converting the counters fails.
+pub fn capture_measured_output(command: &mut Command) -> io::Result<(Output, DiskReadBytes)> {
+    #[cfg(target_os = "linux")]
+    if DiskReadMeasurement::enabled() {
+        return linux::capture(command);
+    }
+    command
+        .output()
+        .map(|output| (output, DiskReadBytes::Unavailable))
 }

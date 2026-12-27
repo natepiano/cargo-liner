@@ -25,7 +25,9 @@ pub enum DiskReadMeasurement {
 impl DiskReadMeasurement {
     /// Return whether the performance log accepts trace events.
     #[must_use]
-    pub fn enabled() -> bool { tracing::enabled!(target: PERF_LOG_TARGET, tracing::Level::TRACE) }
+    pub(super) fn enabled() -> bool {
+        tracing::enabled!(target: PERF_LOG_TARGET, tracing::Level::TRACE)
+    }
 
     /// Read the initial counter if the performance log accepts trace events.
     #[must_use]
