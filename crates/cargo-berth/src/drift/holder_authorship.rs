@@ -22,6 +22,21 @@ use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedReservationSet;
 use crate::worktree::WorktreeHead;
 
+/// `HolderAuthorship::entry_rule` selects how `HolderAuthorship::enters` judges commits outside the
+/// target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitEntryRule {
+    /// The holder is in `ForeignPathCandidate::holders`.
+    /// `HolderAuthorship::received_from` or `claimed_at` can exclude each commit.
+    FirstRead,
+    /// The first read found no holder, or the lane received every commit from this new holder.
+    /// Only `received_from` can exclude a commit.
+    ReceiptOnly,
+    /// The first read found another holder, and the lane did not receive every commit from this new
+    /// holder. Only `claimed_at` can exclude a commit.
+    ClaimTimeOnly,
+}
+
 enum HolderTip<'holder> {
     ClaimBranch(&'holder Reservation),
     Protected(ReservationId),
@@ -200,8 +215,42 @@ impl HolderAuthorship {
                 .is_some_and(|chains| chains.iter().any(|chain| chain.contains(commit)))
     }
 
-    /// A commit before a holder's `claimed_at` could not enter that holder's scope.
-    /// A commit that `Self::received_from` attributes to that holder also does not enter it.
+    /// A new holder must account for every commit outside the target, including finished work.
+    pub(super) fn entry_rule(
+        &self,
+        phase: &FirstParentChain,
+        first_holders: &[ReservationId],
+        holder: ReservationId,
+        path: &ReservationScopePath,
+        commits: &[&IncursionPathCommit],
+    ) -> CommitEntryRule {
+        if first_holders.contains(&holder) {
+            CommitEntryRule::FirstRead
+        } else if first_holders.is_empty()
+            || commits
+                .iter()
+                .all(|commit| self.received_from(phase, holder, &commit.commit, path))
+        {
+            CommitEntryRule::ReceiptOnly
+        } else {
+            CommitEntryRule::ClaimTimeOnly
+        }
+    }
+
+    pub(super) fn receipt_excludes_commit(
+        &self,
+        phase: &FirstParentChain,
+        holder: ReservationId,
+        commit: &GitObjectId,
+        path: &ReservationScopePath,
+        rule: CommitEntryRule,
+    ) -> bool {
+        rule != CommitEntryRule::ClaimTimeOnly && self.received_from(phase, holder, commit, path)
+    }
+
+    /// A commit enters if at least one holder cannot exclude it.
+    /// `received_from` excludes a commit unless the rule is `ClaimTimeOnly`.
+    /// `claimed_at` excludes an earlier commit unless the rule is `ReceiptOnly`.
     pub(super) fn enters(
         &self,
         reservations: &RetainedReservationSet,
@@ -209,12 +258,14 @@ impl HolderAuthorship {
         holders: &[ReservationId],
         commit: &IncursionPathCommit,
         path: &ReservationScopePath,
+        rule: CommitEntryRule,
     ) -> bool {
         holders.iter().any(|&holder_id| {
-            !self.received_from(phase, holder_id, &commit.commit, path)
-                && reservations
-                    .reservation(holder_id)
-                    .is_ok_and(|holder| !holder.claimed_at().follows(commit.committed_at))
+            !self.receipt_excludes_commit(phase, holder_id, &commit.commit, path, rule)
+                && (rule == CommitEntryRule::ReceiptOnly
+                    || reservations
+                        .reservation(holder_id)
+                        .is_ok_and(|holder| !holder.claimed_at().follows(commit.committed_at)))
         })
     }
 }

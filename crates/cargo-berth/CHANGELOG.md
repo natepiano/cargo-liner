@@ -206,6 +206,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `drift --full` no longer adds a file to the reservation of a unit when the unit takes a commit of another unit by fast-forward and that unit still reserves the file. Before, two open reservations then held the same file (List 6690).
 
+- The first `drift --full` after a two-parent merge commit no longer reports a collision for a file that the unit only received. Before, this occurred when no reservation declared the file and cargo-berth had not yet recorded the commit. For that unrecorded work, a fast-forward, rebase, cherry-pick or squash still gives a collision (List 6690).
+
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 
 - `drift --full` no longer lists a file as unreserved when a unit merges an earlier commit from another unit that still reserves the file. The message still names files that no open reservation declares (List 6683).
