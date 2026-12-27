@@ -239,10 +239,9 @@ impl ObservedBashCall {
             ),
             &reader,
         );
-        // A load of drift or of the incursion check stopped. A stopped load looks like an
-        // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
-        // because the next call does not find it again. That call sees these files again and
-        // states their incursions.
+        // A lock stopped the drift check or the incursion check.
+        // A stopped load looks like an unreadable ledger, so the hook suppresses that error.
+        // The hook reports recorded results now because the next call cannot find them again.
         if Ledger::has_stopped_hook() {
             discard_current_baseline(&prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
@@ -250,7 +249,7 @@ impl ObservedBashCall {
                 .after_stop()
                 .with_holder_notice(&output));
         }
-        // The next call must see these files again, so that it states their incursions.
+        // If this call replaced the baseline, discard it so the next call checks incursions again.
         let Ok(rendering) = rendering else {
             discard_current_baseline(&prior_baseline);
             let recorded = PostToolUseAnswer::recorded_by(&output);
@@ -279,7 +278,7 @@ impl ObservedBashCall {
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
             && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
-                || observed_state.has_baseline())
+                || (prior_baseline.was_replaced() && observed_state.has_baseline()))
         {
             observed_state.remember_quiet_answer(files);
         }

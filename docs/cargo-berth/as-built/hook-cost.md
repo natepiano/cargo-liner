@@ -7,16 +7,19 @@ Reconciliation creates a missing worktree identity before drift observes the fil
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
 The Bash hook detects rewrites from the contents it already reads for the baseline.
-The comparison starts no Git process.
+The content comparison starts no Git process.
 When the cheap comparison adds rewrites, drift reads and writes the fingerprint file one extra time.
 This applies to first claims and to rewrites beside active claims.
 Drift removes only those paths and keeps any mark for unchecked history.
-For a first claim, drift removes the paths before the second status read.
-If the claim or widening fails or drift withholds it, the hook discards the replacement Bash baseline.
+Drift removes the paths before the second status read.
+The hook discards its replacement Bash baseline on an execution error, a refusal of scope acquisition or an incomplete file judgment.
 The next call sees the missing names as new changes and retries without another write.
-If the extra write fails, the old fingerprint can hide the rewrite.
+When another holder blocks a widening, drift permits scope acquisition but reports the collision.
+The hook keeps the baseline and reports the collision only once.
+If the extra fingerprint write fails, the old fingerprint can hide the rewrite.
 A full comparison leaves the names in the fingerprint.
-If it is withheld or fails, and the active claim ends before the next call, the old fingerprint can hide the rewrite.
+If drift withholds the result or fails, the active claim can end before the next check.
+The old fingerprint can then hide the rewrite.
 
 The first call has no baseline.
 A failure before the comparison keeps the old baseline, so the next complete check finds the write.
@@ -26,7 +29,10 @@ That call saves a baseline. The next write with different contents triggers a cl
 
 When untracked paths and other changes coexist, drift reads the Git configuration to compare paths by the repository’s case policy.
 Tracked changes and changes from phase commits take precedence over an untracked entry.
-Before a first claim, the Bash hook compares two Git status results.
+Before a first claim, the Bash hook compares two Git status results if the comparison leaves candidates.
+Beside an active claim, a rewrite outside local reservations costs one extra Git status read per observation.
+The usual call without such a rewrite needs no extra status read.
+Both cheap and full comparisons check only these rewrites for restoration beside an active claim.
 For each solely untracked path missing from the second result, it calls `symlink_metadata` to distinguish a vanished file from a clean file.
 If any files became clean, the hook removes them from the fingerprint and updates the saved baseline once for those files.
 It reads no other working files for this update.
@@ -39,7 +45,8 @@ This preparation can run Git. Each request for more journal history repeats vali
 
 When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
 This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
-When direct drift publishes a fingerprint, it refreshes the baseline for the remaining paths.
+When direct drift publishes a fingerprint, it updates the paths in an existing baseline.
+It keeps known contents and Edit marks. It reads only new files and files with unknown contents.
 If a baseline update fails, the caller discards the baseline without waiting for its lock.
 A file that disappears after acquisition keeps its reservation until the usual rules remove it.
 

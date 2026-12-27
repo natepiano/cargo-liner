@@ -13072,6 +13072,152 @@ fn bash_widens_the_active_claim_once_after_a_rewrite() -> TestResult {
 }
 
 #[test]
+fn bash_skips_a_restored_rewrite_beside_an_active_claim() -> TestResult {
+    for (held, full) in [(false, false), (true, false), (false, true)] {
+        let fixture = CommitFixture::new()?;
+        let root = fixture.repository.path();
+        if held {
+            dirty_source(&fixture.other, "README.md")?;
+            claim_path(&fixture.other, "README.md", HOLDER_SESSION)?;
+        }
+        claim_path(root, "b.rs", WIDENING_SESSION)?;
+        fs::write(root.join("README.md"), "first shell write")?;
+        let fingerprint = existing_dirty_paths(root, &["README.md"], &[])?;
+        let payload = begin_bash(root, WIDENING_SESSION)?;
+        if full {
+            fs::remove_file(fingerprint)?;
+        }
+        let start = read_journal(root).len();
+        fs::write(root.join("README.md"), "second shell write")?;
+        let output = remove_and_change_after_status(
+            root,
+            &payload,
+            RemovalTime::BeforeSecondStatus,
+            HookRun::Unspecified,
+            || {
+                GIT.run_without_hooks(root, ["restore", "README.md"]);
+                Ok(())
+            },
+        )?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_only_merge_observations(root, start);
+        assert!(bash_fingerprint(root)?["files"].get("README.md").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_removes_a_restored_held_file_beside_a_rewrite() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    fs::write(root.join("README.md"), "temporary edit")?;
+    require_success(&run_post_tool_use(root, &payload)?, "add README.md")?;
+    assert_single_widen(root, "README.md");
+    GIT.run_without_hooks(root, ["restore", "README.md"]);
+    fs::write(root.join("a.rs"), "second shell write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "restore and rewrite")?;
+    let removed = journal_events(root, "narrow");
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["reservation_id"], active);
+    assert_eq!(removed[0]["removed_scopes"][0]["path"], "README.md");
+    assert_eq!(
+        journal_events(root, "widen")[1]["added_scopes"][0]["path"],
+        "a.rs"
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_widens_once_after_a_rewrite_and_direct_drift() -> TestResult {
+    for selected in [false, true] {
+        let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+        let root = fixture.repository.path();
+        let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+        fs::write(root.join("a.rs"), "second shell write")?;
+        let mut args = vec!["drift", "--json"];
+        if selected {
+            args.extend(["--reservation", active.as_str()]);
+        }
+        let drift = run_berth_with_session(root, &args, WIDENING_SESSION)?;
+        require_success(&drift, "direct drift after rewrite")?;
+        assert_eq!(
+            json_output(&drift)?["payload"]["data"]["comparison"],
+            "cheap_delta"
+        );
+        assert_eq!(operation_count(root, "widen"), 0);
+        require_success(&run_post_tool_use(root, &payload)?, "Bash after drift")?;
+        assert_single_widen(root, "a.rs");
+        assert_eq!(journal_events(root, "widen")[0]["reservation_id"], active);
+        assert_unchanged_bash_ledger(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_retries_a_rewrite_without_a_quiet_note_after_a_busy_baseline_lock() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    for note in quiet_notes(root)? {
+        fs::remove_file(note)?;
+    }
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let baseline = File::open(root.join(".git/cargo-berth-bash.json"))?;
+    baseline.try_lock()?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files(&output, &[])?;
+    assert!(quiet_notes(root)?.is_empty());
+    drop(baseline);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_reports_a_rewrite_once_between_two_active_claims() -> TestResult {
+    let (fixture, _) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    claim_path(root, "b.rs", "phase-15")?;
+    claim_path(root, "c.rs", "phase-16")?;
+    let payload = bash_payload(root, "unmapped-director");
+    let start = read_journal(root).len();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["attribution_required"])?;
+    assert_only_merge_observations(root, start);
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_skips_open_and_edit_marked_rewrites_beside_an_active_claim() -> TestResult {
+    for history in [
+        BashWriteHistory::OpenRelease,
+        BashWriteHistory::EditBeforeRelease,
+    ] {
+        let (fixture, payload) = prepare_bash_write(history)?;
+        let root = fixture.repository.path();
+        claim_path(root, "b.rs", "another-phase")?;
+        fs::write(root.join("a.rs"), "second shell write")?;
+        assert_unchanged_bash_ledger(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_keeps_a_locked_baseline_after_a_journal_failure() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let path = root.join(".git/cargo-berth-bash.json");
+    let before = fs::read(&path)?;
+    let baseline = File::open(&path)?;
+    baseline.try_lock()?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_eq!(fs::read(path)?, before);
+    drop(baseline);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
 fn bash_reports_a_held_rewrite_once_beside_an_active_claim() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();

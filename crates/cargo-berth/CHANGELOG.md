@@ -206,7 +206,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
-  The hook widens an active claim if the worktree has one.
+  The hook widens the only active claim of the acting run in this worktree.
+  With two or more eligible claims, it reports `attribution_required` once and widens none.
+  It never widens a claim of another run.
+  A direct `drift` keeps known contents for the Bash comparison.
   A failure before comparison keeps the baseline so the next check finds the write.
   If another worktree holds the file, the hook reports the collision.
 

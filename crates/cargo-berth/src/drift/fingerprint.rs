@@ -34,7 +34,7 @@ impl WorkingTreeFingerprint {
     }
 
     /// Every path this fingerprint reports as modified in the working tree.
-    pub(super) fn modified_paths(&self) -> HashSet<&ReservationScopePath> {
+    pub(crate) fn modified_paths(&self) -> HashSet<&ReservationScopePath> {
         self.uncommitted_paths().collect()
     }
 
@@ -95,7 +95,7 @@ pub(super) fn read_fingerprint(path: &Path) -> StoredWorkingTreeFingerprint {
 }
 
 /// Remove `rewritten` from the stored `WorkingTreeFingerprint`. The next comparison then reports
-/// these paths again if the first claim fails.
+/// these paths again if the first claim or a widening fails.
 pub(super) fn remove_rewrites(path: &Path, rewritten: &HashSet<ReservationScopePath>) {
     let without_rewrites = |mut baseline: WorkingTreeFingerprint| {
         baseline.remove_paths(rewritten);
