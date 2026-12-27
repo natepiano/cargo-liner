@@ -48,6 +48,7 @@ use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
 use crate::project::PackageMetadataLookup;
 use crate::project::ProjectFields;
+use crate::project::PublishStatus;
 use crate::scan;
 use crate::tui::panes::DescriptionBlock;
 use crate::tui::panes::DescriptionState;
@@ -575,8 +576,10 @@ fn crates_io_section(
     vendored: Option<&VendoredPackage>,
     service: ServiceStatus,
 ) -> CratesIoSection {
-    if !rust_info.is_some_and(|r| r.cargo.publishable())
-        && !vendored.is_some_and(|v| v.cargo.publishable() && v.name.is_some())
+    if !rust_info.is_some_and(|r| r.cargo.publish_status() == PublishStatus::Publishable)
+        && !vendored.is_some_and(|v| {
+            v.cargo.publish_status() == PublishStatus::Publishable && v.name.is_some()
+        })
     {
         return CratesIoSection::NotPublishable;
     }

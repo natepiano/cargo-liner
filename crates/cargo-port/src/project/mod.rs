@@ -41,7 +41,6 @@ pub(crate) use cargo::PackageRecord;
 pub(crate) use cargo::ProjectType;
 #[cfg(test)]
 pub(crate) use cargo::PublishPolicy;
-#[cfg(test)]
 pub(crate) use cargo::PublishStatus;
 pub(crate) use cargo::RustInfo;
 pub(crate) use cargo::RustProject;

@@ -2,6 +2,7 @@ use std::ops::Deref;
 use std::ops::DerefMut;
 
 use super::Cargo;
+use super::PublishStatus;
 use super::crates_io_release::CratesIoReleaseState;
 use super::rust_project::RustProject;
 use crate::lint::LintRuns;
@@ -94,7 +95,10 @@ impl ProjectFields for VendoredPackage {
     fn worktree_status(&self) -> &WorktreeStatus { &self.worktree_status }
 
     fn crates_io_name(&self) -> Option<&str> {
-        self.name.as_deref().filter(|_| self.cargo.publishable())
+        match self.cargo.publish_status() {
+            PublishStatus::Publishable => self.name.as_deref(),
+            PublishStatus::NotPublishable => None,
+        }
     }
 }
 

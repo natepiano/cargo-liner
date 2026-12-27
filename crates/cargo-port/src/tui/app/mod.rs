@@ -13262,6 +13262,7 @@ mod tests {
         use crate::project::ProjectPrData;
         use crate::project::ProjectPrInfo;
         use crate::project::PublishPolicy;
+        use crate::project::PublishStatus;
         use crate::project::PullRequestCompleteness;
         use crate::project::PullRequestGoneReason;
         use crate::project::PullRequestInfo;
@@ -14706,7 +14707,7 @@ mod tests {
                     .types()
                     .contains(&crate::project::ProjectType::Library)
             );
-            assert!(!cargo.publishable());
+            assert_eq!(cargo.publish_status(), PublishStatus::NotPublishable);
         }
 
         #[test]
@@ -18166,8 +18167,8 @@ mod tests {
             }));
             let mut app = make_app(&[pkg_item]);
 
-            // Before metadata arrival: Cargo::default() → publishable true but
-            // empty types / examples / benches.
+            // Before metadata arrives, `Cargo::default()` sets `PublishStatus::Publishable`.
+            // `Cargo::types()`, `Cargo::examples()`, and `Cargo::benches()` return empty lists.
             let pre_types = app
                 .project_list
                 .rust_info_at_path(project_path.as_path())
@@ -18242,9 +18243,11 @@ mod tests {
                 1,
                 "Example TargetKind populates Cargo.examples"
             );
-            assert!(
-                !cargo.publishable(),
-                "PublishPolicy::Never → Cargo.publishable false after metadata"
+            assert_eq!(
+                cargo.publish_status(),
+                PublishStatus::NotPublishable,
+                "After metadata arrives, Cargo::publish_status returns \
+                 PublishStatus::NotPublishable for PublishPolicy::Never"
             );
         }
 
