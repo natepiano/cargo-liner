@@ -5128,6 +5128,58 @@ fn holder_merge_first_drift_keeps_the_collision_for_a_rejected_change_after_a_la
 }
 
 #[test]
+fn holder_merge_first_drift_keeps_the_known_incursion_when_a_new_file_arrives() {
+    let repository = initialized_repository();
+    let target = repository.path();
+    commit_path_without_hooks(target, HELD_PATH, "old version\n");
+    let (_topic_directory, topic) = foreign_worktree(&repository, PRODUCTION_BRANCH);
+    commit_path_without_hooks(&topic, "topic.txt", "topic work\n");
+    commit_path_without_hooks(target, HELD_PATH, "target version\n");
+    let (_holder_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
+    let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
+    claim(target, "file:own.txt", SECOND_RUN);
+    commit_path_without_hooks(&holder, HELD_PATH, "holder work\n");
+    assert_success(&run_berth(&holder, &["board", "--json"]));
+    merge_without_hooks(target, ACTIVE_BRANCH);
+    commit_path_without_hooks(&holder, FREE_PATH, "new file\n");
+    merge_without_hooks(target, ACTIVE_BRANCH);
+    start_merge_without_hooks(target, PRODUCTION_BRANCH);
+    commit_path_without_hooks(target, HELD_PATH, "old version\n");
+    dirty_source(&holder, HELD_PATH);
+    dirty_source(&holder, FREE_PATH);
+
+    let output = run_berth(target, &["drift", "--full", "--json"]);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    let entered = incursion_for(&incursion_effects(&response), HELD_PATH);
+    assert_eq!(
+        entered["foreign_reservation_ids"],
+        serde_json::json!([holder_id])
+    );
+    assert_eq!(entered["paths"], serde_json::json!([HELD_PATH]));
+}
+
+#[test]
+fn holder_merge_first_drift_ignores_a_rejected_side_commit_when_a_new_file_arrives() {
+    let fixture = HolderMerge::new();
+    let (_directory, side) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    commit_path_without_hooks(&side, HELD_PATH, "side work\n");
+    merge_into_conflict(&fixture.holder, PRODUCTION_BRANCH);
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "new file\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    dirty_source(&fixture.holder, HELD_PATH);
+    dirty_source(&fixture.holder, FREE_PATH);
+
+    let output = first_drift_after_holder_merge(&fixture);
+    assert_success(&output);
+    assert_received_work(fixture.repository.path(), &json_output(&output));
+    assert_lane_scopes(&fixture, &["own.txt"]);
+}
+
+#[test]
 fn holder_merge_first_drift_names_the_commit_for_the_new_representative() {
     let fixture = HolderMerge::in_repository(three_line_merge_base());
     // Different targets give each reservation the whole extent. Only the second declares the file.
@@ -5253,6 +5305,26 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
     let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
     assert_eq!(failed.commands(), ["log"]);
+    assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_known_receipt_when_the_new_log_fails() {
+    let fixture = HolderMerge::new();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "known work\n");
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "new work\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    dirty_source(&fixture.holder, HELD_PATH);
+    dirty_source(&fixture.holder, FREE_PATH);
+    let wrapper = r#"#!/bin/sh
+case " $* " in
+    *" log "*"%ct%x00%s"*" --full-history "*) echo full >> "$CARGO_BERTH_TEST_GIT_TRACE"; exit 128 ;;
+esac
+exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
+"#;
+    let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
+    assert_eq!(failed.commands(), ["full"]);
     assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
 }
 

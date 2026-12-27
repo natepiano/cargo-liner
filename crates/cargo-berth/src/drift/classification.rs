@@ -337,7 +337,7 @@ impl PreLockForeignPathClassification {
         })
     }
 
-    fn committed_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
+    pub(super) fn committed_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
         self.candidates.iter().filter(|candidate| {
             !matches!(candidate.write_origin, ForeignPathWriteOrigin::WorkingTree)
         })
@@ -371,7 +371,7 @@ impl PreLockForeignPathClassification {
             .copied()
     }
 
-    pub(super) fn committed_paths_for_holder(
+    fn committed_paths_for_holder(
         &self,
         holder: ReservationId,
     ) -> impl Iterator<Item = (ReservationId, &ReservationScopePath)> {
@@ -482,6 +482,7 @@ impl PreLockForeignPathClassification {
         ) {
             match provenance::covered_path_contribution(
                 &self.committed_history,
+                subject.id(),
                 subject.phase_start_head().as_ref(),
                 path,
                 holder,
@@ -549,6 +550,7 @@ impl PreLockForeignPathClassification {
         };
         provenance::covered_path_contribution(
             &self.committed_history,
+            subject.id(),
             subject.phase_start_head().as_ref(),
             path,
             holder,

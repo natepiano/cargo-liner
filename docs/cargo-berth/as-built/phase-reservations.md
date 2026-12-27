@@ -93,7 +93,8 @@ A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in 
 
 ### Full drift after a merge
 
-For a newly recorded holder, full drift checks each live or protected tip separately.
+In the target checkout, drift checks a cover through `covered_path_contribution` before it applies the ordinary rule.
+For an ordinary new holder, full drift checks each live or protected tip separately.
 One tip's first-parent line must contain all remaining file commits that the lane received outside the target.
 The unique merge base of `HEAD` and that tip must also be on that first-parent line.
 The file at `HEAD` must match the object ID and mode at that base.

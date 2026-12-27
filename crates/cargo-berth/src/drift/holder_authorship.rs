@@ -6,12 +6,15 @@ use std::path::Path;
 
 use super::classification::PreLockForeignPathClassification;
 use super::git_output::IncursionPathCommit;
+use super::provenance::HolderLogs;
+use super::provenance::HolderPathLog;
 use super::provenance::IncursionAnchorAttribution;
 use super::provenance::IncursionAttributionBatch;
 use super::writes::HeadResolution;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::FirstParentChain;
+use crate::git::PathLogHistory;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -40,6 +43,15 @@ pub(super) enum CommitEntryRule {
     ClaimTimeOnly,
 }
 
+impl CommitEntryRule {
+    pub(super) const fn path_log_history(self) -> PathLogHistory {
+        match self {
+            Self::FirstRead => PathLogHistory::Simplified,
+            Self::Received | Self::Unproven | Self::ClaimTimeOnly => PathLogHistory::AllParents,
+        }
+    }
+}
+
 enum HolderTip<'holder> {
     ClaimBranch(&'holder Reservation),
     Protected(ReservationId),
@@ -61,15 +73,22 @@ impl HolderReceipt {
     fn observe(
         root: &Path,
         ancestry: &PhaseStartTargetFirstParentHistories,
-        batch: &IncursionAttributionBatch,
+        log: &HolderPathLog,
         resolution: &HeadResolution<'_>,
         checked_tips: &[(ReservationId, &GitObjectId)],
     ) -> Self {
+        if ancestry.target_parents().len() > 2 {
+            return Self::Octopus;
+        }
         let (head, kept) = match *resolution {
             HeadResolution::NoMerge => return Self::PhaseOnly,
             HeadResolution::DiffUnavailable { head, .. } => (head, HashMap::new()),
             HeadResolution::Compared { head, first } => {
-                let paths = batch.merge_paths(head);
+                let paths = log
+                    .commits
+                    .iter()
+                    .find(|commit| &commit.commit == head)
+                    .map_or(&[][..], |commit| commit.paths.as_slice());
                 let kept = if paths.is_empty() || checked_tips.is_empty() {
                     HashMap::new()
                 } else {
@@ -80,7 +99,12 @@ impl HolderReceipt {
         };
         Self::Merge {
             head: head.clone(),
-            received: batch.received_at_head(ancestry),
+            received: log
+                .commits
+                .iter()
+                .filter(|commit| ancestry.entered_with_target_merge(&commit.commit))
+                .map(|commit| commit.commit.clone())
+                .collect(),
             kept,
         }
     }
@@ -92,8 +116,8 @@ pub(super) struct PathReceipt {
     pub(super) received_from: HashSet<ReservationId>,
 }
 
-/// Only `Current`, a live or protected tip, can add a new holder to `PathReceipt::received_from`.
-/// `HistoryOnly` holds a reflog chain or an unavailable chain.
+/// Except for `ClaimSource::Cover`, only `Current`, a live or protected tip, can prove receipt for
+/// a new holder. `HistoryOnly` holds a reflog chain or an unavailable chain.
 enum HolderTipChain {
     Current {
         tip:   GitObjectId,
@@ -113,7 +137,7 @@ impl HolderTipChain {
 #[derive(Default)]
 pub(super) struct HolderAuthorship {
     chains:                         HashMap<ReservationId, Vec<HolderTipChain>>,
-    receipt:                        HolderReceipt,
+    receipt:                        HolderLogs<HolderReceipt>,
     pub(super) new_holder_receipts:
         HashMap<ReservationId, HashMap<ReservationScopePath, PathReceipt>>,
 }
@@ -126,7 +150,7 @@ impl HolderAuthorship {
         classification: &PreLockForeignPathClassification,
         ancestry: &PhaseStartTargetFirstParentHistories,
         batch: &IncursionAttributionBatch,
-        resolution: &HeadResolution<'_>,
+        resolution: &HolderLogs<HeadResolution<'_>>,
     ) -> Self {
         let mut authorship = Self::default();
         let mut checked_tips = Vec::new();
@@ -207,10 +231,12 @@ impl HolderAuthorship {
                     chain,
                 });
         }
-        authorship.receipt = if ancestry.target_parents().len() > 2 {
-            HolderReceipt::Octopus
-        } else {
-            HolderReceipt::observe(root, ancestry, batch, resolution, &checked_tips)
+        let observe = |log, resolution| {
+            HolderReceipt::observe(root, ancestry, log, resolution, &checked_tips)
+        };
+        authorship.receipt = HolderLogs {
+            known:          observe(&batch.logs.known, &resolution.known),
+            newly_recorded: observe(&batch.logs.newly_recorded, &resolution.newly_recorded),
         };
         authorship
     }
@@ -237,13 +263,15 @@ impl HolderAuthorship {
 
     pub(super) fn received_from(
         &self,
+        path_log_history: PathLogHistory,
         phase: &FirstParentChain,
         holder_id: ReservationId,
         chain: &FirstParentChain,
         commit: &GitObjectId,
         path: &ReservationScopePath,
     ) -> bool {
-        let received = match &self.receipt {
+        let receipt = self.receipt.get(path_log_history);
+        let received = match receipt {
             HolderReceipt::Octopus => return false,
             HolderReceipt::PhaseOnly => phase.excludes(commit),
             HolderReceipt::Merge {
@@ -298,7 +326,14 @@ impl HolderAuthorship {
         match rule {
             CommitEntryRule::FirstRead => self.chains.get(&holder).is_some_and(|chains| {
                 chains.iter().any(|tip_chain| {
-                    self.received_from(phase, holder, tip_chain.chain(), commit, path)
+                    self.received_from(
+                        rule.path_log_history(),
+                        phase,
+                        holder,
+                        tip_chain.chain(),
+                        commit,
+                        path,
+                    )
                 })
             }),
             CommitEntryRule::Received => true,

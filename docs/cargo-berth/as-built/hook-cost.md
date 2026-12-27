@@ -68,11 +68,16 @@ Reconciliation can first record a holder's work on a file that no holder protect
 This can start a history read during full drift after a commit.
 It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
 For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
-If the batch includes a newly recorded holder, the attribution log uses `--full-history` to retain commits that a merge rejected.
-Drift compares file versions only for tips whose first-parent lines pass the commit check for that file.
-It shares one history across those tips. A linear phase needs no merge base comparison.
-The comparison runs in process and starts no Git command.
-With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
+With a usable phase start, drift reads the commit ranges and path logs in parallel.
+It runs one simplified `git log` for files with known holders.
+It runs one `git log --full-history` for files with new holders to retain commits that a merge rejected.
+Only a call with both kinds needs both logs.
+They share the anchors, ranges, target membership, covers and holder chains.
+If the log for new holders fails or times out, drift keeps their blockers and continues.
+Known holders keep their stops, but one incident can hold evidence from both logs. A failure of the simplified log ends drift with an error.
+For ordinary new holders, drift compares versions only for tips whose first-parent lines pass the commit check.
+The tips share one history. A linear phase needs no merge base comparison.
+The version comparison runs in process and starts no Git command.
 Drift can use `git rev-list --parents` for ranges and `git rev-list` for commit origins.
 It can also use `git rev-list --first-parent` for each holder's history.
 Merge comparisons can use `git merge-tree` and `git diff-tree`.

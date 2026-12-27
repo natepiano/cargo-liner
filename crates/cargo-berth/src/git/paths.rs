@@ -1452,7 +1452,7 @@ pub(super) fn incursion_record_format() -> String {
     format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PathLogHistory {
     Simplified,
     /// `GIT_FULL_HISTORY_ARG` keeps commits that a merge rejected.
