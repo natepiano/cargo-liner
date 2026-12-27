@@ -101,6 +101,33 @@ pub(crate) enum ResolvedBranch {
     Unreadable,
 }
 
+pub(super) enum AbbreviatedHeadProbe {
+    Unavailable,
+    SymbolicBranch(String),
+    DetachedHead,
+}
+
+impl From<&str> for AbbreviatedHeadProbe {
+    fn from(name: &str) -> Self {
+        match name {
+            "" => Self::Unavailable,
+            GIT_HEAD => Self::DetachedHead,
+            name => Self::SymbolicBranch(name.to_string()),
+        }
+    }
+}
+
+pub(super) fn get_current_branch(repo_root: &Path) -> AbbreviatedHeadProbe {
+    support::git_output_logged(
+        repo_root,
+        "rev_parse_head",
+        &[GIT_REV_PARSE_COMMAND, GIT_ABBREV_REF_ARG, GIT_HEAD],
+    )
+    .map_or(AbbreviatedHeadProbe::Unavailable, |output| {
+        AbbreviatedHeadProbe::from(output.trimmed())
+    })
+}
+
 /// Resolve `HEAD` using the exit status of each git probe.
 ///
 /// | Abbreviated HEAD | Follow-up | State |
@@ -111,10 +138,9 @@ pub(crate) enum ResolvedBranch {
 /// | No successful abbreviated HEAD | symbolic-ref exits 0 | Unborn |
 /// | No successful abbreviated HEAD | symbolic-ref fails | Unreadable |
 pub(super) fn resolve_head_state(repo_root: &Path) -> HeadState {
-    let abbrev = get_current_branch(repo_root);
-    match abbrev.as_deref() {
-        None => unborn_or_unreadable(repo_root),
-        Some(GIT_HEAD) => support::git_output_logged(
+    match get_current_branch(repo_root) {
+        AbbreviatedHeadProbe::Unavailable => unborn_or_unreadable(repo_root),
+        AbbreviatedHeadProbe::DetachedHead => support::git_output_logged(
             repo_root,
             "rev_parse_short_head",
             &[
@@ -133,7 +159,7 @@ pub(super) fn resolve_head_state(repo_root: &Path) -> HeadState {
         .map_or(HeadState::Unreadable, |short_sha| HeadState::Detached {
             short_sha,
         }),
-        Some(name) => HeadState::Branch(name.to_string()),
+        AbbreviatedHeadProbe::SymbolicBranch(name) => HeadState::Branch(name),
     }
 }
 
@@ -148,19 +174,6 @@ fn unborn_or_unreadable(repo_root: &Path) -> HeadState {
         Ok(GitAnswer::Yes(_)) => HeadState::Unborn,
         Ok(GitAnswer::No) | Err(_) => HeadState::Unreadable,
     }
-}
-
-pub(super) fn get_current_branch(repo_root: &Path) -> Option<String> {
-    support::git_output_logged(
-        repo_root,
-        "rev_parse_head",
-        &[GIT_REV_PARSE_COMMAND, GIT_ABBREV_REF_ARG, GIT_HEAD],
-    )
-    .ok()
-    .and_then(|output| {
-        let name = output.trimmed();
-        (!name.is_empty()).then(|| name.to_string())
-    })
 }
 
 pub(super) fn get_upstream_branch(repo_root: &Path, head: &HeadState) -> TrackedRef {
@@ -353,6 +366,22 @@ fn ref_presence(repo_root: &Path, reference: &str) -> Result<RefPresence, GitRea
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abbreviated_head_probe_distinguishes_empty_detached_and_named_branches() {
+        assert!(matches!(
+            AbbreviatedHeadProbe::from(""),
+            AbbreviatedHeadProbe::Unavailable
+        ));
+        assert!(matches!(
+            AbbreviatedHeadProbe::from(GIT_HEAD),
+            AbbreviatedHeadProbe::DetachedHead
+        ));
+        assert!(matches!(
+            AbbreviatedHeadProbe::from("main"),
+            AbbreviatedHeadProbe::SymbolicBranch(name) if name == "main"
+        ));
+    }
 
     #[test]
     fn head_state_branch_name_for_branch() {
