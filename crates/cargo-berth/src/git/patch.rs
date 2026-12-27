@@ -10,6 +10,8 @@ use std::process::Output;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
+use ScopedRangeComparison::Compared;
+
 use super::command;
 use super::command::GitCommandOutputAvailability;
 use super::command::GitReply;
@@ -873,8 +875,6 @@ fn compare_scoped_range(
     target: &GitObjectId,
     target_history: ScopedPatchTargetHistory<'_>,
 ) -> Result<ScopedRangeComparison, ScopedPatchComparisonError> {
-    use ScopedRangeComparison::Compared;
-
     let InitialScopedPatchEvidence {
         history_relationship,
         protected_scoped_changes,
@@ -1859,6 +1859,7 @@ mod tests {
     use std::io;
     use std::path::Path;
 
+    use PhaseHistory as Case;
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::FixtureCommand as Command;
     use tempfile::tempdir;
@@ -2837,8 +2838,6 @@ mod tests {
         }
 
         fn merge_main_twice(&self, case: PhaseHistory) -> FixtureResult {
-            use PhaseHistory as Case;
-
             self.git(&["switch", "main"])?;
             self.edit_primary_line(30, "M1")?;
             self.git(&["commit", "-am", "M1"])?;
@@ -2889,8 +2888,6 @@ mod tests {
         fn compare_phase_with_two_main_merges(
             case: PhaseHistory,
         ) -> FixtureResult<ScopedPatchComparison> {
-            use PhaseHistory as Case;
-
             let mut fixture = Self::numbered_phase()?;
             fixture.edit_primary_line(10, "earlier part")?;
             let earlier = fixture.commit("A")?;

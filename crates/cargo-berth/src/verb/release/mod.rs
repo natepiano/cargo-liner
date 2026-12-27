@@ -49,6 +49,7 @@ use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
 use crate::git::UnlandedAcceptedFiles;
 use crate::git::UnownedCheckpointPath;
 use crate::git::UnprovedEndedWork;
+use crate::git::UnprovenPhasePart;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -2747,7 +2748,7 @@ enum ReleaseNotice {
     /// The target lacks proof for a range of commits or a merge.
     UnprovenPart {
         reservation_id: ReservationId,
-        part:           git::UnprovenPhasePart,
+        part:           UnprovenPhasePart,
     },
     /// The ref that supplies the proof does not prove the merge. The notice asks for a commit of
     /// uncommitted changes, names the branch with the work, or gives the fetch command for a
