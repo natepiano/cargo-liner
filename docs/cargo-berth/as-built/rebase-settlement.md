@@ -247,7 +247,14 @@ In these cases the check counts scoped holder merges as unmatched work.
 `--cherry-mark` leaves out a merge whose files are equal to those of one parent. This is an omitted merge.
 The first position check counts each omitted merge as a copy.
 Only if the copies stay separate (`Separated`), a second position check excludes the omitted merges that brought no known copy.
+If no scoped target commit is a patch copy or brought one, the check looks for a merge of phase commits.
+A scoped merge then counts as a copy if the protected tip reaches a later parent and the phase start does not.
 The second check has two conditions. A scoped target commit is a copy or brought a copy. The coverage replay finds no change or conflict.
+
+The check can miss a copy through another branch.
+For example, branch Y merges the holder commit and then changes the same file.
+Main merges Y. The protected tip does not reach the tip of Y, so the check sees no known copy.
+An unrelated omitted merge can then cause a refusal.
 
 Coverage runs if the first check would ignore a shared target commit or exclude a holder merge from unmatched work.
 It also runs if the copies stay separate and the check can exclude an omitted merge.
@@ -268,6 +275,8 @@ N has no limit.
 One evaluation can compare the historical candidate and then the current target.
 If each list has N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 Each comparison can also start one `git rev-list --parents`, even without a copy.
+After `Separated`, the check can run one more `git rev-list` per comparison ([hook-cost.md](hook-cost.md#the-cost-of-an-omitted-merge)).
+
 A conflict that the holder resolved earlier does not by itself make the check keep all commits.
 
 A check that keeps all commits can still accept incomplete work.
@@ -322,6 +331,8 @@ Lookup reuses positive verdicts.
 It retries a refusal for the same subject and target if the evaluator version or position rules differ from the current rules.
 Proof in parts has no separate rules value.
 Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
+It reuses the refusal until that `HEAD` moves, even if main moves.
 The new verdict takes precedence in either journal order.
 The target cache also keeps the witness so delayed settlement can release at the historical commit.
 
