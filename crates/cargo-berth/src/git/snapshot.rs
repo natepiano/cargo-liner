@@ -158,7 +158,7 @@ pub(crate) enum HolderFilesRead {
 pub(super) enum MergeCommitOrigin {
     /// The files are equal to Git's own merge of the two parents.
     Git,
-    /// At least one file is different from Git's own merge.
+    /// At least one file is different from Git's own merge, or that merge has a conflict.
     Hand,
     /// Git did not repeat the merge.
     Unknown,
