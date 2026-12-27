@@ -1,6 +1,8 @@
 //! The change of writer and the inspection of the mailbox.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +19,8 @@ use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
+use crate::mailbox::capacity;
+use crate::mailbox::capacity::CapacityError;
 use crate::mailbox::claim;
 use crate::mailbox::claim::ClaimContent;
 use crate::mailbox::claim::ClaimError;
@@ -35,11 +39,13 @@ use crate::mailbox::damaged;
 use crate::mailbox::durable;
 use crate::mailbox::durable::DurableError;
 use crate::mailbox::index::EntryState;
+use crate::mailbox::index::Index;
 use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::pending;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
 use crate::mailbox::schedule;
+use crate::mailbox::schedule::Schedule;
 use crate::mailbox::schedule::ScheduleError;
 use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::schedule::WriterState;
@@ -175,9 +181,15 @@ impl Transfer<'_> {
         match mailbox.stored_schedule(budget)? {
             StoredSchedule::Present(schedule)
                 if schedule.writer_state() == WriterState::Stopped => {},
-            StoredSchedule::Present(_) => {
+            StoredSchedule::Present(schedule) => {
                 flush_schedule(&lock)?;
-                return Ok(Started::TakingMail { moved: 0 });
+                let mut linked = linked_texts(&lock, &budget.deadline)?;
+                if !linked.is_empty() {
+                    let index = Index::read(lock.folder(), budget).map_err(MailboxError::Index)?;
+                    exclude_protected(&mut linked, &index, &schedule);
+                }
+                // A commit here could replace the wake of a sender that waits for the lock.
+                return Ok(finish_move(&lock, &linked, &budget.deadline)?);
             },
             StoredSchedule::Absent => return Ok(Started::TakingMail { moved: 0 }),
         }
@@ -187,6 +199,8 @@ impl Transfer<'_> {
             Inspection::Attempt(delivery) => return Ok(Started::Attempt(delivery)),
             Inspection::Ready(claims) => claims,
         };
+        let mut earlier = linked_texts(&lock, &budget.deadline)?;
+        exclude_protected(&mut earlier, &books.index, &books.schedule);
         let mut moved = Vec::new();
         for entry in &books.index.entries {
             if matches!(state_of(entry.state, &claims), ClaimState::Waiting)
@@ -203,8 +217,8 @@ impl Transfer<'_> {
             .map_err(MailboxError::from)?;
         books.move_out(&moved, budget.deadline)?;
         books.commit(budget)?;
-        pending::remove(&lock, &moved).map_err(MailboxError::from)?;
-        Ok(Started::TakingMail { moved: moved.len() })
+        moved.extend(earlier);
+        Ok(finish_move(&lock, &moved, &budget.deadline)?)
     }
 
     /// Ends the changes of stopped processes. The mailbox can take no pass before that.
@@ -246,6 +260,66 @@ impl Transfer<'_> {
             deadline: Deadline::after(MOVE_TIME),
         }
     }
+}
+
+/// The mailbox still needs the texts of indexed and reserved messages.
+fn exclude_protected(linked: &mut Vec<MessageId>, index: &Index, schedule: &Schedule) {
+    if linked.is_empty() {
+        return;
+    }
+    let protected: BTreeSet<_> = index
+        .entries
+        .iter()
+        .map(|entry| entry.id)
+        .chain(schedule.reservations.iter().map(|held| held.id))
+        .collect();
+    linked.retain(|id| !protected.contains(id));
+}
+
+/// A previous start can leave both names after it writes the index or the schedule.
+fn linked_texts(lock: &MailboxLock, deadline: &Deadline) -> Result<Vec<MessageId>, MailboxError> {
+    deadline.remaining()?;
+    let folder = lock.folder();
+    let pending = folder.join(PENDING_FOLDER);
+    let moved = folder.join(MOVED_FOLDER);
+    durable::require_folders(folder, &pending)?;
+    durable::require_folders(folder, &moved)?;
+    let mut linked = Vec::new();
+    if !damaged::is_present(&moved)? || !damaged::is_present(&pending)? {
+        return Ok(linked);
+    }
+    for entry in fs::read_dir(&pending).map_err(CapacityError::List)? {
+        deadline.remaining()?;
+        let entry = entry.map_err(CapacityError::List)?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(capacity::record_id::<MessageId>) else {
+            continue;
+        };
+        let saved = moved.join(name);
+        if entry.file_type().map_err(CapacityError::List)?.is_file()
+            && damaged::is_present(&saved)?
+            && durable::is_same_file(&entry.path(), &saved)?
+        {
+            linked.push(id);
+        }
+    }
+    Ok(linked)
+}
+
+/// If recovery counted an old name, the disk count can stay high until the next recount.
+/// No decision depends on the disk count.
+fn finish_move(
+    lock: &MailboxLock,
+    messages: &[MessageId],
+    deadline: &Deadline,
+) -> Result<Started, MailboxError> {
+    if !messages.is_empty() {
+        deadline.remaining()?;
+        pending::remove(lock, messages)?;
+    }
+    Ok(Started::TakingMail {
+        moved: messages.len(),
+    })
 }
 
 fn flush_schedule(lock: &MailboxLock) -> Result<(), MailboxError> {

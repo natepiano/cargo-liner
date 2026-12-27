@@ -124,7 +124,7 @@ pub(super) fn link(lock: &MailboxLock, names: &[(PathBuf, PathBuf)]) -> Result<(
     names.first().map_or(Ok(()), |(_, to)| flush_parent(to))
 }
 
-fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
+pub(super) fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
     let place = |path: &Path| {
         fs::symlink_metadata(path)
             .map(|metadata| (metadata.dev(), metadata.ino()))
