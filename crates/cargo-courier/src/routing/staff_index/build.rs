@@ -232,7 +232,11 @@ fn lock_folder(index: &Path, deadline: &Deadline) -> Result<File, IndexError> {
         let left = deadline.remaining()?;
         match folder.try_lock() {
             Ok(()) => return Ok(folder),
-            Err(TryLockError::WouldBlock) => thread::sleep(left.min(LOCK_RETRY)),
+            Err(TryLockError::WouldBlock) => {
+                #[cfg(test)]
+                deadline.clock.signal_wait();
+                thread::sleep(left.min(LOCK_RETRY));
+            },
             Err(TryLockError::Error(error)) => return Err(unwritable(path, error)),
         }
     }
@@ -393,7 +397,6 @@ mod tests {
     use super::BUILD_TRIES;
     use super::Budget;
     use super::BuildError;
-    use super::Deadline;
     use super::Entry;
     use super::FEWEST_BLOCKS;
     use super::HEADER_BYTES;
@@ -759,8 +762,14 @@ mod tests {
         // The first deadline passed, and the second one passes while the other build has the lock.
         for limit in [0, 80] {
             let mut budget = tests::ample();
-            budget.deadline = Deadline::after(Duration::from_millis(limit));
-            let result = write_index(&fixture.staff(), &fixture.index(), &mut budget);
+            budget.deadline = tests::controlled(Duration::from_millis(limit));
+            let deadline = budget.deadline;
+            let mut build = || write_index(&fixture.staff(), &fixture.index(), &mut budget);
+            let result = if limit == 0 {
+                build()
+            } else {
+                tests::after_wait(deadline, Duration::from_millis(limit), build)
+            };
             assert!(matches!(
                 result,
                 Err(IndexError::Deadline(_)

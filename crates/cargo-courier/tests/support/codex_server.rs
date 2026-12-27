@@ -18,15 +18,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
 
 const ACCEPTED: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
     Connection: Upgrade\r\n\r\n";
-/// The longest wait for bytes of the program. A test that passes does not wait so long.
-const CLIENT_WAIT: Duration = Duration::from_secs(30);
 const HEAD_END: &[u8] = b"\r\n\r\n";
 /// The size that a reply of `Behavior::DeclareLargeReply` declares.
 const LARGE_REPLY_BYTES: u64 = 1_260_000_000;
@@ -62,6 +59,9 @@ pub(crate) enum Behavior {
 }
 
 /// A server with the loaded threads `threads`. The drop ends it.
+///
+/// Other programs of the machine can also connect to the socket. The server counts and records only
+/// the connections of the client with the name of this package.
 pub(crate) struct CodexServer {
     socket:   PathBuf,
     requests: Arc<Mutex<Vec<Value>>>,
@@ -86,7 +86,8 @@ impl CodexServer {
             let stopped = Arc::clone(&stopped);
             let current = Arc::clone(&current);
             move || {
-                for (earlier, stream) in listener.incoming().flatten().enumerate() {
+                let mut connections = 0;
+                for stream in listener.incoming().flatten() {
                     *current.lock().unwrap_or_else(PoisonError::into_inner) =
                         stream.try_clone().ok();
                     // The drop sets this before it closes the current connection.
@@ -94,7 +95,7 @@ impl CodexServer {
                         break;
                     }
                     // The program can close the connection at each step.
-                    let _ = connection.serve(stream, earlier);
+                    let _ = connection.serve(stream, &mut connections);
                     // The copy keeps the connection open for the client.
                     *current.lock().unwrap_or_else(PoisonError::into_inner) = None;
                 }
@@ -153,16 +154,25 @@ struct Connection {
 }
 
 impl Connection {
-    /// Answers the requests of one connection, which comes after `earlier` other ones.
-    fn serve(&self, mut stream: UnixStream, earlier: usize) -> io::Result<()> {
-        stream.set_read_timeout(Some(CLIENT_WAIT))?;
+    /// Answers the requests of one connection. It adds the connection to `connections` at the first
+    /// request, because the client can close it after each reply.
+    fn serve(&self, mut stream: UnixStream, connections: &mut usize) -> io::Result<()> {
         let mut head = Vec::new();
         while !head.ends_with(HEAD_END) {
             head.extend(read_array::<1>(&mut stream)?);
         }
         stream.write_all(ACCEPTED)?;
+        let earlier = *connections;
         loop {
             let request = read_request(&mut stream)?;
+            if *connections == earlier {
+                if request["method"] != "initialize"
+                    || request["params"]["clientInfo"]["name"] != env!("CARGO_PKG_NAME")
+                {
+                    return Ok(());
+                }
+                *connections += 1;
+            }
             self.requests
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)

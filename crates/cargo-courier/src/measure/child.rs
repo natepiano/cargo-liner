@@ -28,6 +28,8 @@ use serde::Serialize;
 use super::constants::COMMAND_MARK;
 use super::constants::PEAK_UNIT;
 use super::constants::SIGNAL_STATUS_BASE;
+#[cfg(all(debug_assertions, not(test)))]
+use super::peers;
 use super::platform;
 use super::platform::ByteCounter;
 use super::usage;
@@ -97,6 +99,10 @@ impl MeasuredCommand {
         let count_file = self.record.with_extension("count");
         let mut command = Command::new(&self.program);
         command.args(&self.words).env(MEASURE_FILE, &count_file);
+        #[cfg(all(debug_assertions, not(test)))]
+        if peers::testing() {
+            command.env("COURIER_TEST_CLOCK", "still-no-flush");
+        }
         // The counter starts after this read, because it would count the bytes of the read.
         let helper_peak_bytes = platform::own_peak()?;
         let counter = ByteCounter::start();

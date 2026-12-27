@@ -870,7 +870,7 @@ fn the_claude_route_removes_only_its_own_sockets() -> io::Result<()> {
 #[test]
 #[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
 fn a_link_in_the_place_of_the_run_folder_of_the_state_is_not_followed() -> io::Result<()> {
-    let sandbox = Sandbox::new(CLAUDE_ON, Writable::StateAndSockets)?;
+    let sandbox = Sandbox::with_short_root(CLAUDE_ON, Writable::StateAndSockets)?;
     // The session record of the Courier stays after the end of its peers.
     drop(start_peers(&sandbox)?);
     let listen_in_state = || {
