@@ -47,6 +47,7 @@ use crate::reservation::DriftBlockingCoverage;
 use crate::reservation::DriftCoverageProbe;
 use crate::reservation::EditBlockingStatus;
 use crate::reservation::IncursionObservation;
+use crate::reservation::MergeExtent;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
@@ -64,13 +65,18 @@ enum HolderComparison {
     PathAndHolder { foreign_worktrees: Vec<WorktreeId> },
 }
 
-/// One observed path the ledger's present holders would call foreign.
+/// One observed path that a holder of the first read, or its reconciled [`MergeExtent`], calls
+/// foreign.
 struct ForeignPathCandidate {
-    comparison:     HolderComparison,
-    holders:        Vec<ReservationId>,
-    reservation_id: ReservationId,
-    path:           ReservationScopePath,
-    write_origin:   ForeignPathWriteOrigin,
+    comparison:             HolderComparison,
+    holders:                Vec<ReservationId>,
+    /// Holders whose [`MergeExtent`] reconciliation changed after the first read. Drift reads
+    /// their history, but `holder_standing` does not count them as
+    /// `HolderStanding::PresentAtFirstRead`.
+    newly_recorded_holders: Vec<ReservationId>,
+    reservation_id:         ReservationId,
+    path:                   ReservationScopePath,
+    write_origin:           ForeignPathWriteOrigin,
 }
 
 /// Which observation components establish a foreign write.
@@ -164,6 +170,7 @@ pub(super) struct PreLockForeignPathClassification {
 impl PreLockForeignPathClassification {
     pub(super) fn build(
         reservations: &RetainedReservationSet,
+        reconciled_reservations: &RetainedReservationSet,
         subject_ids: &[ReservationId],
         changes: &ObservedDriftChanges,
         path_case: PathCase,
@@ -172,16 +179,30 @@ impl PreLockForeignPathClassification {
         for reservation_id in subject_ids {
             let reservation = reservations.reservation(*reservation_id)?;
             let drift_coverage_probe = subject_coverage_probe(reservations, reservation, path_case);
-            let foreign_claims = match changes.reservation_phase_history(*reservation_id) {
-                ReservationPhaseHistory::Compared(paths) if !paths.is_empty() => reservations
-                    .iter()
-                    .filter(|holder| {
-                        holder.actor().worktree != reservation.actor().worktree
-                            && matches!(holder.lifecycle(), ReservationLifecycle::Active)
-                    })
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            };
+            let mut foreign_claims = Vec::new();
+            let mut new_extents = Vec::new();
+            if let ReservationPhaseHistory::Compared(paths) =
+                changes.reservation_phase_history(*reservation_id)
+                && !paths.is_empty()
+            {
+                for holder in reservations.iter() {
+                    if holder.actor().worktree == reservation.actor().worktree
+                        || holder.is_terminal()
+                    {
+                        continue;
+                    }
+                    if matches!(holder.lifecycle(), ReservationLifecycle::Active) {
+                        foreign_claims.push(holder);
+                    }
+                    if let Ok(current) = reconciled_reservations.reservation(holder.id())
+                        && current.edit_blocking_status() == EditBlockingStatus::Blocking
+                        && let MergeExtent::Protected { scopes, .. } = current.merge_extent()
+                        && current.merge_extent() != holder.merge_extent()
+                    {
+                        new_extents.push((current, scopes));
+                    }
+                }
+            }
             changes.visit_paths(*reservation_id, |path| {
                 if reservation_covers_path(reservation, path, path_case) {
                     return;
@@ -199,32 +220,51 @@ impl PreLockForeignPathClassification {
                     .iter()
                     .filter(|holder| reservation_covers_path(holder, path, path_case))
                     .peekable();
-                if holders.is_empty() && declared.peek().is_none() {
+                let mut newly_recorded = new_extents
+                    .iter()
+                    .filter(|(_, scopes)| {
+                        scopes.as_slice().iter().any(|scope| {
+                            scope.contains_file_path(path.as_str().as_bytes(), path_case)
+                        })
+                    })
+                    .map(|(holder, _)| holder.id())
+                    .peekable();
+                if holders.is_empty()
+                    && declared.peek().is_none()
+                    && newly_recorded.peek().is_none()
+                {
                     return;
                 }
                 let write_origin =
                     ForeignPathWriteOrigin::from_changes(changes, *reservation_id, path);
-                if !matches!(write_origin, ForeignPathWriteOrigin::WorkingTree) {
+                let committed = !matches!(write_origin, ForeignPathWriteOrigin::WorkingTree);
+                if committed {
                     for holder in declared {
                         if !holders.contains(&holder.id()) {
                             holders.push(holder.id());
                         }
                     }
                 }
-                if !holders.is_empty() {
-                    let comparison = match changes {
-                        ObservedDriftChanges::Cheap(_) => HolderComparison::Path,
-                        ObservedDriftChanges::Full(_) => HolderComparison::PathAndHolder {
-                            foreign_worktrees: record_foreign_contributors(
-                                reservations,
-                                reservation.actor().worktree,
-                                &mut holders,
-                            ),
-                        },
-                    };
+                let comparison = match changes {
+                    ObservedDriftChanges::Cheap(_) => HolderComparison::Path,
+                    ObservedDriftChanges::Full(_) => HolderComparison::PathAndHolder {
+                        foreign_worktrees: record_foreign_contributors(
+                            reservations,
+                            reservation.actor().worktree,
+                            &mut holders,
+                        ),
+                    },
+                };
+                let newly_recorded_holders = if committed {
+                    newly_recorded.filter(|id| !holders.contains(id)).collect()
+                } else {
+                    Vec::new()
+                };
+                if !holders.is_empty() || !newly_recorded_holders.is_empty() {
                     candidates.push(ForeignPathCandidate {
                         comparison,
                         holders,
+                        newly_recorded_holders,
                         reservation_id: *reservation_id,
                         path: path.clone(),
                         write_origin,
@@ -253,7 +293,13 @@ impl PreLockForeignPathClassification {
 
     pub(super) fn committed_holders(&self) -> impl Iterator<Item = ReservationId> + '_ {
         self.committed_candidates()
-            .flat_map(|candidate| candidate.holders.iter().copied())
+            .flat_map(|candidate| {
+                candidate
+                    .holders
+                    .iter()
+                    .chain(&candidate.newly_recorded_holders)
+            })
+            .copied()
     }
 
     pub(super) fn committed_paths_for_holder(
@@ -261,7 +307,10 @@ impl PreLockForeignPathClassification {
         holder: ReservationId,
     ) -> impl Iterator<Item = (ReservationId, &ReservationScopePath)> {
         self.committed_candidates()
-            .filter(move |candidate| candidate.holders.contains(&holder))
+            .filter(move |candidate| {
+                candidate.holders.contains(&holder)
+                    || candidate.newly_recorded_holders.contains(&holder)
+            })
             .map(|candidate| (candidate.reservation_id, &candidate.path))
     }
 

@@ -4866,13 +4866,80 @@ fn assert_unreserved_files_after_holder_merge(fixture: &HolderMerge, expected: &
     commit_path_without_hooks(&fixture.holder, FREE_PATH, "unreserved work\n");
     // Record the holder's commits before the merge, as its commit hook does.
     assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    assert_holder_merge_message_and_scopes(
+        fixture,
+        &format!("Committed changes are in files that no reservation holds: {expected}."),
+    );
+}
+
+fn assert_unrecorded_holder_merge(fixture: &HolderMerge) {
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "unreserved work\n");
+    assert_holder_merge_message_and_scopes(
+        fixture,
+        "The drift check found no new problem and changed no reservation.",
+    );
+}
+
+fn assert_holder_merge_message_and_scopes(fixture: &HolderMerge, expected: &str) {
     merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
 
     let output = first_drift_after_holder_merge(fixture);
     assert_success(&output);
+    let response = json_output(&output);
+    assert_received_work(fixture.repository.path(), &response);
+    assert_eq!(response["message"], expected);
+    assert_lane_scopes(fixture, &["own.txt"]);
+}
+
+#[test]
+fn holder_merge_first_drift_accepts_the_unrecorded_free_file() {
+    let fixture = HolderMerge::new();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    assert_unrecorded_holder_merge(&fixture);
+}
+
+#[test]
+fn holder_merge_first_drift_accepts_the_unrecorded_free_file_after_checkpoint() {
+    let fixture = HolderMerge::new();
+    fixture.checkpoint();
+    assert_unrecorded_holder_merge(&fixture);
+}
+
+#[test]
+fn holder_merge_first_drift_accepts_a_declared_file_first_committed_after_checkpoint() {
+    let fixture = HolderMerge::new();
+    assert_success(&run_berth_with_run(
+        &fixture.holder,
+        &[
+            "claim",
+            &format!("file:{FREE_PATH}"),
+            "--reservation",
+            &fixture.holder_id,
+            "--json",
+        ],
+        FIRST_RUN,
+    ));
+    fixture.checkpoint();
+    assert_unrecorded_holder_merge(&fixture);
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_a_manual_free_file_edit() {
+    let fixture = HolderMerge::new();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "unreserved work\n");
+    start_merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    commit_path_without_hooks(&fixture.lane, FREE_PATH, "manual edit\n");
+
+    let output = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    let effect = &response["payload"]["data"]["results"][0]["effects"][0];
+    assert_eq!(effect["kind"], "collision", "{response}");
+    assert_eq!(effect["paths"], serde_json::json!([FREE_PATH]));
     assert_eq!(
-        json_output(&output)["message"],
-        format!("Committed changes are in files that no reservation holds: {expected}.")
+        effect["foreign_reservation_ids"],
+        serde_json::json!([fixture.holder_id])
     );
 }
 
@@ -5444,6 +5511,10 @@ fn assert_fast_forward_scopes(fixture: &HolderMerge, expected: &[&str], outcome:
             );
         },
     }
+    assert_lane_scopes(fixture, expected);
+}
+
+fn assert_lane_scopes(fixture: &HolderMerge, expected: &[&str]) {
     let board = run_berth(
         &fixture.lane,
         &["board", "--reservation", &fixture.lane_id, "--json"],

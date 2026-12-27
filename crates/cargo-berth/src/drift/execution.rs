@@ -54,9 +54,9 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
-use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::HeadCommitRecord;
+use crate::git::RepositorySnapshot;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -181,7 +181,7 @@ impl BashObservation {
     /// `RepositorySnapshot::working_tree_status` caches status even when the parallel history read
     /// fails.
     fn from_status(
-        repository: &crate::git::RepositorySnapshot,
+        repository: &RepositorySnapshot,
         authorization: ResolvedEditAuthorization,
     ) -> Self {
         if let Ok(status) = repository.working_tree_status()
@@ -203,7 +203,7 @@ impl BashObservation {
     fn observe_refusal(
         &mut self,
         error: DriftExecutionError,
-        repository: &crate::git::RepositorySnapshot,
+        repository: &RepositorySnapshot,
         reservations: &RetainedReservationSet,
         authorization: ResolvedEditAuthorization,
     ) -> DriftExecutionError {
@@ -274,7 +274,7 @@ impl BashCallObservation {
 /// integration branch nor in the checkpoint of an open reservation. A merge that Git makes by
 /// itself is not work.
 fn committed_work(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
 ) -> IssuingWorktreeWork {
     let Ok(Enrollment::Enrolled(berth_config)) =
@@ -378,7 +378,7 @@ struct PreLockReservations {
 impl PreLockReservations {
     fn fast_forward_holders(
         &self,
-        repository: &crate::git::RepositorySnapshot,
+        repository: &RepositorySnapshot,
         reporting: &[ReservationId],
         changes: &ObservedDriftChanges,
         path_case: PathCase,
@@ -579,7 +579,7 @@ enum ProtectionScope {
 
 /// Check all dirty files, including paths that the Bash baseline excludes from drift.
 fn check_bash_files(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     snapshot: &ReconciledJournalSnapshot,
     bash_observation: &BashObservation,
     prepared: &mut Result<PreparedDriftExecution, DriftExecutionError>,
@@ -649,7 +649,7 @@ fn check_bash_files(
 
 fn filter_bash_writes(
     observation: &mut FingerprintObservation,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
@@ -738,7 +738,7 @@ fn drift_authorization(
 
 fn prepare_drift_execution(
     request: DriftRequest,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     initial_reservations: Arc<RetainedReservationSet>,
     recovery_command_line: &RecoveryCommandLine,
     bash_call_observation: &mut BashCallObservation,
@@ -848,7 +848,7 @@ fn prepare_drift_execution(
 /// Keep all dirty paths even when the Bash filter excludes an old write from drift.
 fn record_bash_observation(
     observation: &mut FingerprintObservation,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
@@ -887,7 +887,7 @@ fn record_bash_observation(
 /// reservations hold. A full comparison also judges committed files, so it needs the complete
 /// status.
 fn foreign_holder_read(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
 ) -> ForeignHolderRead {
     let Ok(PreparedDriftExecution::Observed(prepared)) = prepared else {
@@ -925,7 +925,7 @@ struct PreLockDrift<'drift> {
 }
 
 fn pre_lock_reservations_and_classification(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reconciliation_report: &ReconciliationReport,
     drift: PreLockDrift<'_>,
 ) -> Result<(PreLockReservations, PreLockForeignPathClassification), DriftExecutionError> {
@@ -936,7 +936,7 @@ fn pre_lock_reservations_and_classification(
             drift.reporting,
             drift.observation,
             drift.acting_identity,
-            &reconciliation_report.repository_snapshot,
+            reconciliation_report,
             drift.path_case,
         )
     };
@@ -968,7 +968,7 @@ fn pre_lock_reservations_and_classification(
 
 fn execute_inner(
     request: DriftRequest,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     ledger: &Ledger,
     prepared: PreparedDriftExecution,
     reconciliation_report: &ReconciliationReport,
@@ -1102,7 +1102,7 @@ fn execute_inner(
 /// it again.
 fn find_unchanged_drift_files(
     request: DriftRequest,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
@@ -1151,7 +1151,7 @@ fn claim_unassigned_changes(
 }
 
 fn unchanged_report(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     cache_path: &Path,
     observation: &FingerprintObservation,
     reporting: &[ReservationId],
@@ -1163,7 +1163,7 @@ fn unchanged_report(
 }
 
 fn finish_drift_fingerprint(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     report: &DriftReport,
     cache_path: &Path,
     observation: &FingerprintObservation,
@@ -1181,7 +1181,7 @@ fn finish_drift_fingerprint(
 }
 
 fn publish_drift_fingerprint(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     cache_path: &Path,
     observation: &FingerprintObservation,
 ) {
@@ -1199,7 +1199,7 @@ fn prepare_pre_lock_reservations(
     prepared: DriftContainment,
     reservations: Arc<RetainedReservationSet>,
     journal_snapshot: &ReconciledJournalSnapshot,
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
     changes: &ObservedDriftChanges,
     path_case: PathCase,
@@ -1239,16 +1239,17 @@ fn prepare_pre_lock_reservations(
 /// reuses the same batch. The lock holds no git, and nothing is read when there is
 /// no such path.
 fn classify_foreign_paths_before_lock(
-    repository: &crate::git::RepositorySnapshot,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     observation: &FingerprintObservation,
     acting_identity: DriftActingIdentity,
-    repository_snapshot: &RepositorySnapshot,
+    reconciliation_report: &ReconciliationReport,
     path_case: PathCase,
 ) -> Result<PreLockForeignPathClassification, DriftExecutionError> {
     let classification = PreLockForeignPathClassification::build(
         reservations,
+        reconciliation_report.journal_snapshot.reservations(),
         reporting,
         &observation.changes,
         path_case,
@@ -1258,7 +1259,7 @@ fn classify_foreign_paths_before_lock(
         reservations,
         &observation.changes,
         acting_identity,
-        repository_snapshot,
+        &reconciliation_report.repository_snapshot,
         &classification,
     )?;
     Ok(classification.with_committed_history(committed_foreign_path_history))

@@ -67,6 +67,10 @@ It also includes full drift in a target checkout that received files from a hold
 With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
 Drift can also compare merges. The claim time check uses this history without another Git call.
 
+Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
+This check reads the reflog and the file of each claim branch in process.
+It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
+
 ### Saved merges
 
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.

@@ -1188,20 +1188,25 @@ reservations.
 
 Full drift reads foreign protection before it applies containment. For committed files, it also
 checks active claims that the merge extent does not yet include. It reads the history of those files
-before it takes the lock. Under the lock, drift checks current protection with containment. A holder
-from the first read can block the file after reconciliation updates its extent. The first read keeps
+before it takes the lock. Reconciliation can record a new merge extent for a holder from the first read.
+Drift also reads history for committed files in that extent.
+This history can prove that the unit only received the file from the holder.
+The new extent gives the holder no additional standing at the first read.
+With this history, and for committed changes alone, drift drops each blocker whose claim follows the latest applicable commit.
+This includes a claim between the reads.
+
+Under the lock, drift checks current protection with containment. The first read keeps
 every reservation that contributes to the foreign worktree's protection. A different reservation can
 represent the same worktree under the lock without causing a collision. Drift checks the evidence
-for each blocker. If no holder held the file at the first read, drift has no history for it.
-A new blocker then causes a collision. If a holder held the file, drift checks the history of
-committed changes. A new blocker causes no collision if all changes predate its claim or the
-integration target already contains them. If a write enters a holder's scope, drift reports an
+for each blocker. A new reservation, a new declaration or an extent change after reconciliation
+can leave drift without history for the file. A new blocker then causes a collision.
+With history, a new blocker causes no collision if the integration target already contains all changes.
+If a write enters a holder's scope, drift reports an
 incursion for a holder from the first read. For a new blocker, drift reports a collision even if
 another worktree already held the file.
 
-Known limit: a second reservation of a worktree can block a file for the first time under the lock.
-Drift has no history for that reservation from the first read. Then drift can report an incursion for
-work that the unit received from this worktree. This false stop is rare. No correct stop is lost.
+A second reservation of the same worktree can first block the file under the lock.
+If a change after reconciliation leaves drift without history for that reservation, drift can report a false incursion for received work.
 
 Drift reports no change when nothing moved. It can widen a reservation to include a free path. A new
 blocker can prevent widening and cause a collision. Drift checks current holders for working tree
