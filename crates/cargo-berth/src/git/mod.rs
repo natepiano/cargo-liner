@@ -186,6 +186,7 @@ pub(crate) use remote::UpstreamFetchError;
 pub(crate) use remote::fetch_upstream;
 pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;
+pub(crate) use snapshot::FailedGitRead;
 pub(crate) use snapshot::HolderFilesRead;
 pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;

@@ -350,10 +350,16 @@ An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
 The hook states each detail line once per reader. A stop with a new line is different: see below.
-Three more statements are exceptions, and the hook can repeat them: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
+The hook can repeat four statements.
+
+- A check did not finish.
+- The ledger could not save its state.
+- A stop, because the hook could not verify the incursions.
+- A Git read failed and the hook could not verify a changed file.
+
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
-`hook-told-repository.json` lists the `holder_unread` alerts that `check` and `claim` gave to the repository.
+`hook-told-repository.json` lists the `holder_unread` alerts that `check`, `claim` and `drift` gave to the repository.
 For each incursion line, the file also keeps its facts (`ToldIncursions`): the reservation, the incident id, the paths and the holders. The hook compares these facts and not the text, because a file name can contain any text of the line.
 A notice has the original summary with new lines only.
 A stop with a new line states each of its lines again, so the reader finds in that answer what stops the run (List 6143).
@@ -742,7 +748,68 @@ pub(crate) fn execute(
 
 With no conflict, when the selected reservation's run already holds every requested path in this worktree, `check` answers `clear` / `already_held` from that snapshot: no lock, no reconcile, no write. When any reservation from another worktree is unreleased, `check` reconciles before it acquires. Otherwise, with no conflict, it calls `acquire_first_touch` with `FirstTouchConflictHandling::RefuseRequest` — a single `transact` that re-replays under the lock, re-validates against the same generation, and appends the `Claim` only if the answer is still clear. The decision and the record are one atomic step; there is no window between reading clear and writing the claim.
 
-If the answer is blocked, `reconcile_and_retry` runs reconciliation once and checks the request again. If reconciliation fails, the caller returns `error.into_output(CommandVerb::Check)`. A lock timeout gives `contention` and exit code 6. A Git or marker failure gives `ledger_unreadable` and exit code 4. Neither failure reports an overlap without a holder. The caller must prove that a reservation is dead before it treats the reservation as dead.
+If a holder blocks the request, `reconcile_and_retry` runs reconciliation once and checks the request again.
+A lock timeout gives `contention` and exit code 6.
+A Git or marker failure that prevents reconciliation gives `ledger_unreadable` and exit code 4.
+The caller must prove that a reservation is dead before it treats the reservation as dead.
+
+**A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
+If Git confirms that a local target branch is absent, the trunk still determines protection.
+If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
+If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
+If the status read for selected files fails, reconciliation reads the complete status. A successful read can prove an overlap immediately.
+After a worktree read fails, cargo-berth checks only the requested files without another Git process.
+Existing protection still applies.
+
+- `check` and `claim` refuse a file that the holder changed or declared when the comparison cannot exclude work.
+  They return `holder_unread` and exit code 6. An unreadable holder gives an alert for a file outside its declaration if the comparison fails.
+- The edit hook refuses the same edit with exit code 2.
+- For files that `drift` can reserve, a refusal prevents the first claim and widening for the call. Drift reports other collisions and incursions.
+  If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
+- The Bash hook names the file and the failed command. The notice adds no stop cause.
+  On refusal, the hook discards the Bash baseline and saves no quiet answer.
+  A full comparison with a reporting reservation removes the fingerprint on refusal or error. The next comparison includes committed work.
+  This includes a failed first `git worktree list` after a commit.
+  If reconciliation fails before drift knows the reporting reservations, drift removes the fingerprint when it can identify the worktree.
+  If a configuration, ledger or journal failure removes that fingerprint, the next first claim cannot identify the writer.
+  Drift keeps the earlier fingerprint after a refusal during a comparison without full history.
+  It also keeps the fingerprint after a refusal during a known first claim, so that drift can identify the writer.
+  If both units hold the file, the failed read gives only a notice for that file.
+  Drift still processes other files and publishes the fingerprint under the usual rules.
+
+One Bash call can make two commits. The first changes `taken.rs` and the second changes `seed.rs`.
+If both holder reads fail, the second full comparison still checks `taken.rs`, even though only the first commit changed it.
+The same rule applies to a sibling checkpoint.
+Drift checks the actual protection of a committed file before it considers the file for widening.
+For committed files outside widening, drift skips work that the prepared history identifies as inherited or as a covered integration.
+For a merge with two parents at `HEAD`, drift can prove that the unit received the file without a change.
+The holder must declare the file and use its claim branch. Its `HEAD` must match the branch tip.
+The separate fast-forward proof applies only to the holder with that proof and the files that the `HEAD` commit introduced.
+It requires an in-process read of the latest `HEAD` reflog entry.
+It does not cover a fast-forward before the unit's own commit or a fast-forward with a sibling checkpoint at `HEAD`.
+In those cases, the unit can receive a notice while drift cannot read the holder. The notice adds no stop.
+If the holder changed the file or declared it and the second read cannot verify it, drift reports the failure and removes the fingerprint.
+The next check compares the unresolved file again. Drift can still reserve other files.
+When drift requests another check, it does not reserve the committed files outside widening.
+This rule applies even if another holder releases those files before the lock.
+If the second read proves the holder has no work in that file, drift gives no notice and uses the usual fingerprint rules.
+
+The notice has two limits.
+
+- A received file can get the notice if the holder did not declare it.
+- A file that a sibling reservation holds at a checkpoint can get the notice.
+
+If the sibling that wrote the file takes a checkpoint before the next check, that check is silent even when all Git calls succeed.
+
+Under load, a Git call can fail. An agent can then receive this refusal for an edit, a check or a claim.
+The agent runs the command again.
+
+Known limit: While the failure prevents verification of a declared file, the acting unit cannot reserve that new file.
+Each Bash hook that checks the affected write reports the unresolved failure.
+
+Known limit: If Git cannot read the holder's target, drift cannot compare files outside the holder's declaration.
+If both units changed such a file, drift gives an alert and adds the file to the acting unit's reservation.
+Later calls do not repeat the alert for that write.
 
 `claim` takes the explicit path, with `conflicts_for_claim`; `check` uses `conflicts_for_edit`, which additionally consults `EditAuthorization` so a run that already holds the path is not blocked by itself. The first-touch path must go through an authorization-filtering conflict query — one that ignores recorded overlap answers will refuse edits the answers already permitted.
 
@@ -1335,7 +1402,16 @@ Coverage belongs to the exact entering run and worktree, across its sibling rese
 
 **The occupancy refusal withholds acquisition and nothing else.** Post-commit drift asks the occupancy question from inside the ledger transaction, at the acquisition step, in `DriftRunValidation::authorize_scope_acquisition`. Both halves of that placement matter. Asking it earlier aborts the invocation before `observation::observe` runs, so a second presented run's commits would leave no incursion record against any foreign holder anywhere in the repository. Asking it only outside the lock lets a run that raced the incumbent's claim pass the question and then acquire under it. Observation and classification therefore run for a refused run exactly as they do for an unrefused one, and the answer withholds only the widening and the post-write first touch.
 
-**One post-commit branch decides acquisition without asking, and two things make that right.** `execution::execute_inner` returns early when the reporting set is empty and a post-write first touch is required, stating `DriftScopeAcquisition::Permitted` before reaching the lock that decides refusal. The acquisition it performs is not unguarded: it goes through `claim::acquire_first_touch`, which asks the same occupancy question through the same `validate_worktree_occupancy` inside its own ledger transaction, so a second presented run reaching here is refused by the claim. The reported `Permitted` holds for a separate reason — post-commit selection drops the acting run from its filter and matches every `Active` reservation in the worktree, so an empty reporting set means no `Active` holder exists here at all and occupancy has nothing to find. `an_empty_post_commit_reporting_set_means_this_worktree_has_no_incumbent` pins the two moving together; re-adding a run term to that filter would break the implication while the branch kept compiling.
+**First claim after a commit.** `execution::execute_inner` can claim files before the drift transaction when all three conditions hold.
+
+- The reporting set is empty.
+- The call requires a post-write first touch.
+- Reconciliation found no unread holder.
+
+`claim::acquire_first_touch` calls `validate_worktree_occupancy` inside its own transaction.
+Post-commit selection includes active reservations across all runs in the worktree.
+An empty reporting set therefore lets drift report `DriftScopeAcquisition::Permitted`.
+`an_empty_post_commit_reporting_set_means_this_worktree_has_no_incumbent` tests this rule.
 
 **A refusal outranks the two conditions whose remedies it would refuse.** In `OutputEnvelope::drift`, `ScopeAcquisitionRefused` is selected above `DriftAttributionRequired` and `ObjectUnknown` — but below every drift effect, so an incursion, a collision, or a widen still wins. The reason is the remedy each of the lower two names: `drift --reservation <id>` for an ambiguous attribution and `drift --full` for an unreadable phase start, both of which this same rule would refuse. Neither combination arises through the claim path, because the occupancy rule prevents two presented runs from both holding `Active` reservations in one worktree, so the ranking is pinned in `drift/report.rs` against reports assembled directly rather than through a ledger fixture.
 

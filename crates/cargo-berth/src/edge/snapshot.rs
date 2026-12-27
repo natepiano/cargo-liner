@@ -9,6 +9,7 @@ use std::fmt::Formatter;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::git::FailedGitRead;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::IntegrationTarget;
@@ -36,9 +37,12 @@ impl JudgedTargetTip {
     ) -> Self {
         match targets.get(trunk) {
             Some(TargetObservation::Resolved(commit)) => Self::Resolved(commit.clone()),
-            Some(TargetObservation::Missing | TargetObservation::ObjectUnknown) | None => {
-                Self::ObjectUnknown
-            },
+            Some(
+                TargetObservation::Missing
+                | TargetObservation::ObjectUnknown
+                | TargetObservation::NotRead(_),
+            )
+            | None => Self::ObjectUnknown,
         }
     }
 }
@@ -153,6 +157,8 @@ pub(crate) enum TargetObservation {
     Missing,
     /// Git could not classify the branch.
     ObjectUnknown,
+    /// Git failed before it could read the branch.
+    NotRead(FailedGitRead),
 }
 
 impl TargetObservation {
@@ -160,7 +166,7 @@ impl TargetObservation {
     pub(crate) fn commit(&self) -> String {
         match self {
             Self::Resolved(commit) => commit.to_string(),
-            Self::Missing | Self::ObjectUnknown => "unresolved".to_owned(),
+            Self::Missing | Self::ObjectUnknown | Self::NotRead(_) => "unresolved".to_owned(),
         }
     }
 }
@@ -352,9 +358,9 @@ impl RepositorySnapshot {
                     TargetObservation::Missing if target != &repository_trunk => {
                         trunk_observation.clone()
                     },
-                    TargetObservation::Missing | TargetObservation::ObjectUnknown => {
-                        JudgedTargetTip::ObjectUnknown
-                    },
+                    TargetObservation::Missing
+                    | TargetObservation::ObjectUnknown
+                    | TargetObservation::NotRead(_) => JudgedTargetTip::ObjectUnknown,
                 };
                 (target.clone(), judged_target_tip)
             })
@@ -457,7 +463,7 @@ impl RepositorySnapshot {
             Some(TargetObservation::Missing) => {
                 EdgeJudgingTarget::Branch(self.repository_trunk.clone())
             },
-            Some(TargetObservation::ObjectUnknown) | None => {
+            Some(TargetObservation::ObjectUnknown | TargetObservation::NotRead(_)) | None => {
                 EdgeJudgingTarget::Unreadable(integration_target.clone())
             },
         }

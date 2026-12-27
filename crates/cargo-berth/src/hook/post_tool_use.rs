@@ -241,7 +241,8 @@ impl ObservedBashCall {
             discard_current_baseline();
             return Ok(PostToolUseAnswer::recorded_by(&output)
                 .told_once_to(&reader, &told_incursions)
-                .after_stop());
+                .after_stop()
+                .with_holder_notice(&output));
         }
         // The next call must see these files again, so that it states their incursions.
         let Ok(rendering) = rendering else {
@@ -250,13 +251,16 @@ impl ObservedBashCall {
             let effect = recorded.effect();
             return Ok(recorded
                 .told_once_to(&reader, &told_incursions)
-                .with_unverified_incursions(effect));
+                .with_unverified_incursions(effect)
+                .with_holder_notice(&output));
         };
         let stated = PostToolUseAnswer::from(rendering);
         let drift_check_end = output.drift_check_end();
         // The next reconciliation must try the deferred maintenance again.
         let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
-        let answer = stated.told_once_to(&reader, &told_incursions);
+        let answer = stated
+            .told_once_to(&reader, &told_incursions)
+            .with_holder_notice(&output);
         // Drift appended a record, and then another process held the mutation lock.
         if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
             && matches!(answer, PostToolUseAnswer::Silent)
@@ -376,6 +380,33 @@ impl PostToolUseAnswer {
             summary: summary.to_owned(),
             detail:  detail.to_owned(),
             effect:  FeedbackEffect::Notice,
+        }
+    }
+
+    /// State each failed read after the hook removes repeated lines.
+    fn with_holder_notice(self, output: &OutputEnvelope) -> Self {
+        let Some(message) = output.drift_holder_notice() else {
+            return self;
+        };
+        match self {
+            Self::Stated {
+                summary,
+                mut detail,
+                effect,
+            } => {
+                if !detail.contains(message) {
+                    detail.push('\n');
+                    detail.push_str(message);
+                }
+                Self::Stated {
+                    summary,
+                    detail,
+                    effect,
+                }
+            },
+            Self::Silent | Self::Unchecked => {
+                Self::notice("cargo-berth could not check another worktree.", message)
+            },
         }
     }
 
