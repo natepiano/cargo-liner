@@ -89,7 +89,7 @@ The completed input can arrive after the prompt hook returns. `src/prompt/codex.
 - `codex-stored` uses `Behavior::Complete` to append the input before the reply. It checks single messages of 512 bytes and 16 KiB, then a group of two in one notice near 32 KiB.
 - `send-direct-codex` uses the same behavior for urgent inputs of 512 bytes and 16 KiB.
 - `codex-receipt-late` uses `Behavior::Accept` and one submission. `ClaimFile::submit_earlier` advances the checks without a clock change. Unrelated inputs test cursor progress before the fifth check finds the proof.
-- `prompt-hold-settle` writes a user turn without a server. A zero count of settled holds makes the measurement invalid.
+- `prompt-hold-settle` writes a user turn without a server. It reports the count of settled holds as a fact. A zero count does not fail the scenario, but the README tells the reader to repeat the measurement. The test in `tests/measure_codex.rs` requires 1.
 
 ## Invariants
 
