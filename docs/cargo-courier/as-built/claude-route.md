@@ -24,7 +24,7 @@ When the caller permits a build, routing can rebuild the index and repeat the lo
 
 ### The transport
 
-Both families implement `Transport` in `src/transport/route.rs`.
+`src/transport/route.rs` defines `Transport`. `ClaudeTransport` in `claude/claude_transport.rs` and `CodexTransport` in `codex/codex_transport.rs` implement it.
 
 1. `prove` identifies the recipient and saves a transcript cursor without sending the message.
 2. `submit` calls `before_write` at most once, immediately before the first message byte. The caller can still stop the write.
@@ -58,7 +58,7 @@ A full send limit gives `Later` at either check. A complete Claude write still g
 | `NotFound` | No match in the complete records |
 | `Stopped` | The check could not finish |
 
-The [cursor](bounded-reads-and-processes.md#file-positions) stays before confirmation and can advance past an enqueue record. Keep queue evidence across checks. Stored mail uses the first check age immediately. All checks share the [attempt allowance](mailbox-and-wake.md#claims-and-settlement).
+The [cursor](bounded-reads-and-processes.md#file-positions) stays before confirmation and can advance past an enqueue record. Direct mail keeps queue evidence across checks. Stored mail keeps only the cursor and still needs proof of a read. Stored mail uses the first check age immediately. All checks share the [attempt allowance](mailbox-and-wake.md#claims-and-settlement).
 
 ### Direct mail with no proof
 
@@ -88,7 +88,7 @@ Before reporting either result, the sender tries to save a `DirectClaim` in `del
 ## Limits and gotchas
 
 - `SendLimit` allows 24 places per pair and frees one every three seconds. Check the limits in `transport/claude/constants.rs` after a client update. Read the clock under the lock. A damaged record or excessive future time counts as full. A stopped write does not return a place. Other senders share the recipient queue.
-- `LargestSearch` retains the largest complete session search or a limit stop. Above 98,304 bytes it triggers a [machine alert](mailbox-and-wake.md#recipient-and-machine-alerts). A search over 131,072 bytes blocks delivery. A complete search at or below 98,304 bytes clears the mark if no larger search takes precedence.
+- `LargestSearch` retains the largest complete session search or a limit stop. Above 98,304 bytes it triggers a [machine alert](mailbox-and-wake.md#recipient-and-machine-alerts). A search accepts at most 131,072 bytes and can read one more byte to detect a larger size. A larger size blocks delivery. A complete search at or below 98,304 bytes clears the mark if no larger search takes precedence.
 - A process can change session ID. Its queue can disappear at exit while its transcript still shows the enqueue record. Check the original [process identity](bounded-reads-and-processes.md#process-identity).
 - Keep `body::encode` consistent with Claude tag escaping. Check `tests/fixtures/claude_frame/cases.json` after client updates. Keep socket paths short for macOS.
 - `SETTINGS_VERSION` must match for remote storage. The README lists the mailbox fields that other programs read. Update that contract with the code.

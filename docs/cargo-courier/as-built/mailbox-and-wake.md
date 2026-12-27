@@ -54,7 +54,7 @@ On failure, `withdraw` tries to release the reservation and repeat count. If pub
 
 `SenderKey` uses the staff ID across conversations, the native ID for a session or a name checksum without either ID. The index, receipts and repeat record use the same key.
 
-`repeat.rs` hashes the sender key and body together. The last copy sets the window unless its time exceeds the allowed clock skew. The record keeps the last four IDs per text, including held copies. A known ID keeps its copy number. The threshold copy and later copies give `Hold`. Protected mail bypasses the count. A full record drops the text with the oldest last copy. `take_back` has its own read allowance for failed stores and losses. A failed removal can leave an extra copy until expiry.
+`repeat.rs` hashes the sender key and body together. The last copy sets the window unless its time exceeds the allowed clock skew. The record keeps the last four IDs per text, including held copies. A known ID keeps its copy number. The threshold copy and later copies give `Hold`. Protected mail bypasses the count. A full record drops the text with the oldest last copy. `take_back` has its own read allowance after a failed store. For lost messages, `take_back_all` uses the budget of the delivery. A failed removal can leave an extra copy until expiry.
 
 ### Deadlines, slots and batches
 
@@ -66,14 +66,14 @@ Urgent mail is due at once. The first routine reservation starts a batch. `Sched
 
 `Selection::of` in `delivery/batch.rs` uses index sizes under the lock. For `Mail::Oldest`, it takes the oldest unclaimed message first. Only routine mail with a quiet period can add more, up to the count and byte limits. `Reserve` in `reserve.rs` uses file lengths to keep room for checks and settlement. A new batch can shrink before the claim, during text assembly or after route proof. The newest messages wait. A retry cannot shrink its group to meet a size limit. If even one message exceeds the read allowance, `ReadsTooLarge` postpones delivery without using an attempt.
 
-The [read budget](bounded-reads-and-processes.md#read-allowances) spans processes. Keep route reads within `ROUTE_BYTES`. With fewer than `LAST_READ_BYTES` left, even an unrelated read or pre-write failure can give `ReadLimit`. Check stderr for the cause. Both size refusals wait for the repair interval.
+The [read budget](bounded-reads-and-processes.md#read-allowances) spans processes. `ROUTE_BYTES` estimates the route reads before proof. After proof, the reservation for the second read is at least the number of bytes that proof used. With fewer than `LAST_READ_BYTES` left, even an unrelated read or pre-write failure can give `ReadLimit`. Check stderr for the cause. After either size refusal, immediate delivery requests a wake now. A pass waits for the repair interval.
 
 ### Claims and settlement
 
 `StoredClaim` in `claim.rs` gives each state its own type. `Books` in `settlement.rs` holds the locked records. `Terms` supplies the settings, time and quiet period.
 
 1. `Books::claim` saves a `PreparedClaim` before the index commit. It names the delivery, messages, destination, priority, attempt and process. The first attempt is 1.
-2. `DeliveryContext::prepare` in `delivery/attempt.rs` reads the bodies. `Books::set_aside` gives each lost message a separate final rejection. Each lost message keeps its space and leaves the repeat count. If none remain readable, delivery returns `Lost`. The attempt checks the group size and proves the route for the remaining messages.
+2. `DeliveryContext::prepare` in `delivery/attempt.rs` reads the bodies. `Books::set_aside` gives each lost message a separate final rejection. Each lost message keeps its space and leaves the repeat count. One attempt settles only the losses that fit the read allowance. If losses remain, it returns `Postponed` before route proof. If no message remains, it returns `Lost`. The attempt checks the group size and proves the route for the remaining messages.
 3. The transport calls `before_write`. Under the lock, `begin` checks the recipient, generation, hold, due time, claim owner and remaining bytes. `settlement::begin` commits the schedule before it saves `SubmittingClaim`. Only then can the transport write.
 4. A postponement before permission uses no attempt. A missing or stale staff index at `begin` returns the mail for immediate reconsideration. A `RejectedClaim` can have a `retry_at` time. `retry` uses the same delivery ID. A final rejection keeps the claim and bodies with failed receipts.
 5. A possible write starts receipt checks. Until the first check, `Sent::next_check` allows the submitting process the full delivery timeout. `delivery/awaited.rs` uses `Sent::read_bytes_left`. It builds the text again and skips the transport if the checksum differs or a body is lost.
@@ -89,7 +89,7 @@ A later check reserves its body and transcript reads in the claim before it rele
 - Recovery adopts an index ahead of `index_version`. It removes reservations for indexed messages and restores missing receipt counts for confirmed claims. An older index gives `Inconsistent`.
 - It completes a published reservation or releases an unpublished one whose writer stopped. `damaged::keep` moves an unreadable publication to `damaged/`. A full folder or duplicate name leaves the file and reservation in place. The damage notice excludes that reservation from further passes. Admission can replace a damaged file for the same ID. An I/O error can leave publication unsettled.
 - It repairs incomplete settlements before it undoes prepared claims of stopped processes. A separate rejection for a lost message must settle first. Otherwise recovery could release it with the original group. Recovery releases the mail of a first attempt. A retry recovers its previous attempt and cause. A damaged claim with indexed mail stays for review.
-- `capacity::rebuild` holds one lock across groups. Reservations count once. An unindexed pending file adds only its disk blocks. Recovery also corrects claim deadlines. `RecoveryStep::More` requests another pass at once and ends this one.
+- `Books::recount` keeps one lock across all groups and calls `capacity::rebuild` for each group. Reservations count once. An unindexed pending file adds only its disk blocks. Recovery also corrects claim deadlines. `RecoveryStep::More` requests another pass at once and ends this one.
 
 For a known recipient the pass then settles prompt holds. With no staff row, the pass can still use the family in a claim for receipt checks. A disabled route blocks stored submissions and their checks. Direct records use their own route lookup. `Agenda::due` in `src/wake/agenda.rs` orders the work.
 
@@ -116,9 +116,9 @@ Keep the previous timer until confirmation. Overlapping failed starts can leave 
 `unit_name` includes the owner, mailbox and version. Use the same name when detecting a used timer. The 255-byte limit includes the suffix. Use `%i` for the repair instance because `%I` converts hyphens to slashes. The start uses half the remaining time to leave time for retirement.
 
 - `repair.rs` keeps the error and alert in `repairs/<owner>-<mailbox>.json`. A successful pass removes the request. A failed manual pass checks coverage itself. If it cannot arrange a wake or a repair timer, it opens the alert.
-- A repair with a version opens the alert before the check. A repair without a version checks even without a request. A failed check can open the alert and schedule another repair on the interval grid. The grid gives overlapping requests the same timer name.
+- A repair with a version opens the alert before the check. A repair without a version checks even without a request. A failed check can open the alert and schedule another repair on the interval grid. Requests for one owner and mailbox that select the same grid time share one timer name.
 - `WakeCheck::cover` in `wake_check.rs` accepts any loaded usable timer for cleanup alone. For other work, it allows one repair interval after the later of now and the due time. For a gap, it reads the recipient before the lock and checks the agenda under the lock. Restore can arm for now. Repair waits at least one interval. If the recipient or agenda read fails, the stored deadline supplies the fallback. Include new work in both the agenda and the schedule coverage check.
-- `restore.rs` checks groups with separate budgets per mailbox and timer query. It resumes after the position in `restore.json`, then checks earlier names. A failed check does not stop other mailboxes. A timed-out query with less than a full attempt left counts as unchecked. A failure requests another restore for the same scope. `start_once` accepts an existing timer or its service. `restore_failure.rs` opens one alert on the second consecutive failure of a full restore. Success clears `restore-failure.json`. A single-mailbox restore leaves this file alone. Repair and restore send open alerts outside the lock, even after an arming failure.
+- `restore.rs` checks groups with separate budgets per mailbox and timer query. It resumes after the position in `restore.json`, then checks earlier names. A failed check does not stop other mailboxes. A timed-out query with less than a full attempt left counts as unchecked. A failure requests another restore for the same scope. Without a known machine name, restore records no failure and requests nothing. Without timer programs, it requests nothing and leaves the alert open. `start_once` accepts an existing timer or its service. `restore_failure.rs` opens one alert on the second consecutive failure of a full restore. Success clears `restore-failure.json`. A single-mailbox restore leaves this file alone. Repair and restore send open alerts outside the lock, even after an arming failure.
 
 ### Cleanup and logs
 
@@ -136,7 +136,7 @@ Call `keep_until` before `move_after` because the saved position includes the ea
 
 1. Recover the mailbox. If a prepared claim remains, return `Started::Attempt` and move nothing.
 2. Link each present waiting text into `moved/`. The text then has two names.
-3. Remove old failure receipts before the index loses those messages.
+3. Remove old failure receipts from readable pages before the index loses those messages. A damaged page stays and still prevents admission of the same ID.
 4. Commit the index and the new writer generation.
 5. Remove the old names from `pending/` and return the number of texts.
 
@@ -155,11 +155,11 @@ If the mailbox already takes mail, the start writes no index and no schedule. A 
 - A final failure or uncertainty requests sender notices and an urgent owner alert. `send_delivery` groups messages by reply route. The claim keeps a rejection cause or the last check result. `DeliveryNoticeState` tracks the sent parts separately. A group of service notices alone gets a sent marker without another notice. A sender without an ID can share the service name checksum.
 - `Books::record_delay` in `delay.rs` keeps the start of a delay across changes of cause. The 15 minutes start at the later of the delay and the message due time. The pass tracks each sender through an indexed message. It transfers that marker when the message leaves. The owner alert lists unreachable senders. Later omissions can appear only on stderr while the alert receipt remains. For a sender that uses the old mailbox, the pass only prints a line on stderr. A hold or disabled route suppresses delay notices. Cleanup and other notices still run.
 - Mailbox alerts cover damage, lack of routine space and stalled passes. A store error leaves the notice open for another pass after the repair interval. `MessageId::of_notice` gives a retry the same ID from the condition start and identifying words.
-- `Notifier::store` treats `IdReused` and `Unsettled` as success for a notice. A crash before the progress update can permit a duplicate after the receipt expires. A time limit defers untried notices to an immediate pass. Failed notices come last.
+- `Notifier::store` treats `IdReused` and `Unsettled` as success for a notice. A crash before the progress update can permit a duplicate after the receipt expires. After a time limit, untried notices stay due if at least one notice succeeded. If none succeeded, the open condition notices wait for the repair interval. Failed condition notices move to the end of the list. A delay notice has no stored position.
 
 ### Recipient and machine alerts
 
-`FailureAlerts` in `src/send/failure_alert.rs` uses a new ID and an empty mark for each alert. Direct faults, stored read limits and the [third server end](codex-route.md#early-ends-and-the-pause) share one condition per mailbox. A direct `SENT`, including `submitted`, or a stored confirmation clears it. The owner can also be the recipient. Claude session searches have a separate machine mark.
+`FailureAlerts` in `src/send/failure_alert.rs` uses a new ID and an empty mark for each alert. Direct faults, stored read limits and the [third server end](codex-route.md#early-ends-and-the-pause) share one condition per mailbox. A direct `SENT`, including `submitted`, or a confirmation of stored mail by `send` or `wake` clears it. Review and recovery alone leave it. The owner can also be the recipient. Claude session searches have a separate machine mark.
 
 1. Claim `.open` before storage. Another failure can take the mark after the urgent timeout.
 2. Rename it to `.sent` on success. Try to remove it on error. A crash or slow final write can leave a stored alert without its mark.
@@ -171,9 +171,9 @@ If the mailbox already takes mail, the start writes no index and no schedule. A 
 
 `Review::read` in `src/mailbox/review/list.rs` reads the repair request before it locks the mailbox. It accepts different index and schedule versions. It lists uncertain and damaged claims, final failures, damaged items and the unclaimed count. An inconsistent change request can trigger a recovery wake. It reads no bodies and omits direct records.
 
-`evidence::close` takes one native record for an uncertain or damaged claim. For a damaged claim, review uses the index and the current conversation. Unless confirmed receipts already prove completion, `Destination::proves_read` must match the complete text. Success uses normal settlement. The evidence read has the limit of one receipt check. A change of time zone can change the reconstructed text and invalidate proof. Review refuses a retry while the writer is stopped.
+`evidence::close` takes one native record for an uncertain or damaged claim. For a damaged claim, review uses the index and the current conversation. Unless confirmed receipts already prove completion, `Destination::proves_read` must match the complete text. Success uses normal settlement. The evidence read accepts at most `check_bytes` and can read one more byte. It uses the deadline of the review. A change of time zone can change the reconstructed text and invalidate proof. Review refuses a retry while the writer is stopped.
 
-`restart.rs` requires a final rejection and its failure notice record. `restart` releases the mail and clears the failure count and notice. The failed receipts stay until replacement or transfer. Recovery uses the index and the failure notice to finish an interrupted release. Count the replacement receipts again even when `record` adds no new IDs. The command commits the prepared wake before it starts the timer. A failed start leaves the mail due. The next eligible delivery starts at attempt 1. See `the_sender_sees_the_result_of_the_new_delivery` in `review/tests.rs`.
+`restart.rs` requires a final rejection and its failure notice record. `restart` releases the mail and clears the failure count and notice. The failed receipts stay until replacement or transfer. Transfer skips damaged pages. Recovery uses the index and the failure notice to finish an interrupted release. Count the replacement receipts again even when `record` adds no new IDs. The command commits the prepared wake before it starts the timer. A failed start leaves the mail due. The next eligible delivery starts at attempt 1. See `the_sender_sees_the_result_of_the_new_delivery` in `review/tests.rs`.
 
 ## Invariants
 

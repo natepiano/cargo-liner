@@ -34,7 +34,7 @@ Each connection uses the same protocol in `src/transport/codex/`.
 
 `history_file` in `history.rs` gets the UTC date from the UUID version 7 of the thread. It searches that day and both adjacent days under `sessions/` and `archived_sessions/`. It also checks the top level of `archived_sessions/`. The server uses its local date. The most recently modified regular file named `rollout-…-<thread>.jsonl` wins. An unsuitable ID or no match gives `NoTranscript`.
 
-On Linux, `standalone` in `client_process.rs` checks other `codex` processes of the user. `process::visit_writable_files` finds writable histories below the resolved `sessions/` folder. The device and inode identify the target. A client proves ownership if it writes only that history and uses the same Codex folder. A client that also writes another history counts as a possible owner. `CODEX_HOME` takes precedence over the default under `HOME`. The search accepts links to the same folder. It skips vanished processes and other users. Empty process data stops proof. An exact `app-server` argument identifies a competing server among other writers. The argument can fall outside the 8 KiB prefix. On macOS only the server can prove ownership.
+On Linux, `standalone` in `client_process.rs` checks other `codex` processes of the user. `process::visit_writable_files` finds writable histories below the resolved `sessions/` folder. The device and inode identify the target. A client proves ownership if it writes only that history and uses the same Codex folder. A client that also writes another history counts as a possible owner. `CODEX_HOME` takes precedence over the default under `HOME`. The search accepts links to the same folder. It skips vanished processes and other users. The search reads the arguments of each process that writes the target history. It reads the environment only of a client that writes no other history. Empty data in either read stops proof. An exact `app-server` argument identifies a competing server among other writers. The argument can fall outside the 8 KiB prefix. On macOS only the server can prove ownership.
 
 | Refusal | Cause |
 | --- | --- |
@@ -81,8 +81,8 @@ The caller supplies `before_write: &dyn Fn(&mut Budget) -> PreWrite`. It can sti
 
 | Event | Stored mail | Direct mail with a new ID |
 | --- | --- | --- |
-| No server, failed start or failed proof | `KEPT` on immediate delivery. Wait for the repair interval without using a try | `FAILED` |
-| `ServersFull` | Same wait. No start or early end | `FAILED` with a recipient alert |
+| No server, failed start or failed proof | Uses no try. Immediate delivery gives `KEPT` and requests a wake now. A pass that gets this result waits for the repair interval | `FAILED` |
+| `ServersFull` | Same wait. No start and no new early end. The check can count the end of an earlier start first | `FAILED` with a recipient alert |
 | `ThirdEnd` or `ServerPaused` | Same wait. A later start checks the pause | `FAILED` with the next start time |
 | Server loss after proof before the first request byte, or explicit queue refusal | Rejection uses a try. Retry delays apply until final rejection | `FAILED` |
 | Possible write without a usable reply | `KEPT` during checks. `PENDING` if checks end in uncertainty | `PENDING` with `unknown` |
