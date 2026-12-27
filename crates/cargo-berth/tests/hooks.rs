@@ -11343,8 +11343,7 @@ fn post_tool_use_omits_foreign_files_when_containment_fails() -> TestResult {
     let payload = begin_bash(&acting, "reader")?;
     dirty_source(&acting, "foreign.rs")?;
     let output = run_post_tool_use(&acting, &payload)?;
-    require_success(&output, "unrelated histories")?;
-    assert_quiet_post_tool_use(&output)?;
+    assert_held_bash_write(&output, "foreign.rs", &claimed_reservation_id(&claim)?)?;
     assert_foreign_files_unavailable(&output)
 }
 

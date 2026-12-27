@@ -207,7 +207,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The Bash hook now reports a write to a second held file after the first collision removes the drift fingerprint (List 6826).
+- The Bash hook now reports a new write to a held file when no drift fingerprint exists, for example after a collision removes it (List 6826).
 
 - The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
   The hook widens the only active claim of the acting run in this worktree.

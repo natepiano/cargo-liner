@@ -42,8 +42,6 @@ pub(crate) enum WorktreeStatus {
 }
 
 impl WorktreeStatus {
-    pub(crate) const fn is_linked_worktree(&self) -> bool { matches!(self, Self::Linked { .. }) }
-
     /// Return the canonical primary root for a `Primary` or `Linked` worktree.
     pub(crate) const fn primary_root(&self) -> PrimaryWorktreeIdentity<'_> {
         match self {
