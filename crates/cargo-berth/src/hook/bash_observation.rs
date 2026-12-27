@@ -45,7 +45,14 @@ pub(crate) struct PriorBaseline(BaselineRead);
 
 impl PriorBaseline {
     /// Whether an observation of this call replaced the saved files.
-    pub(crate) const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+    const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+
+    /// Keep the old baseline if this call failed before it could replace it.
+    pub(crate) fn discard_if_replaced(&self, directory: &Path) {
+        if self.was_replaced() {
+            discard_baseline(directory);
+        }
+    }
 
     /// Keep the files that the first observation read. An edit hook can add marks between two
     /// observations, so keep the marks of each later read.
@@ -179,7 +186,7 @@ pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
 ///
 /// If the removal fails, the function empties the file, and an empty file is no baseline. If that
 /// also fails, the old baseline stays, and the next call can miss the files of this call.
-pub(crate) fn discard_baseline(directory: &Path) {
+fn discard_baseline(directory: &Path) {
     if let Ok(repository) = RepositorySnapshot::discover(directory) {
         discard_saved_baseline(&repository);
     }

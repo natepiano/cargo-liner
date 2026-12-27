@@ -334,7 +334,7 @@ impl ObservedDriftChanges {
     /// commit left behind.
     ///
     /// A cheap comparison reads no committed history. It includes changes in path lists
-    /// and any rewrites that the Bash baseline identifies for a first claim.
+    /// and any rewrites that the Bash baseline identifies outside local reservations.
     pub(super) fn acting_run_attributable_paths(&self) -> Vec<ReservationScopePath> {
         let mut paths = self.observed_paths();
         if let Self::Full(changes) = self {
@@ -544,7 +544,7 @@ impl FingerprintObservation {
         unchanged
     }
 
-    /// Include Bash rewrites for a first claim and exclude earlier writes.
+    /// Include Bash rewrites outside local reservations and exclude earlier writes.
     /// Remove clean paths from `cache_value` and the saved Bash baseline.
     pub(super) fn filter_bash_writes(
         &mut self,
@@ -564,7 +564,7 @@ impl FingerprintObservation {
             return Ok(());
         };
         let first_touch = reservations.first_touch();
-        if first_touch && let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
+        if let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
             delta.add_bash_rewrites(rewritten, current, reservations, cache_path);
         }
         let modified = current.modified_paths();
