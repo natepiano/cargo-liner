@@ -97,7 +97,7 @@ pub(crate) enum IntegrationEvidenceObservation {
 /// The semantic result of one admitted scoped integration evaluation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ScopedPatchIntegrationEvaluation {
-    /// Replay certifies the entire phase at this integration witness.
+    /// The comparison certifies the entire phase at this witness, as a whole or in parts.
     Equivalent(IntegrationWitness),
     /// Discovery and replay definitively reject integration.
     Different,

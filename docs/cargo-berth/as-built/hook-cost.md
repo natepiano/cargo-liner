@@ -342,6 +342,18 @@ One evaluation can compare a historical candidate and then the current target.
 If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 The parent reads cost up to two more processes in that evaluation.
 
+After a refusal, one `git rev-list --parents` lists the phase commits that the target lacks.
+This step skips mapped rewrites and phases with no change to reserved files.
+The check ends after the parent list if the walk finds no merge.
+It also ends there if a merge has more than two parents or both parents appear on the list.
+The same applies if one parent is on the list and the other is the phase start.
+Otherwise, each merge on the walk separates parts.
+Each separating merge costs up to two processes, `git merge-tree` and `git diff`.
+Each nonempty part costs one comparison, including any coverage checks.
+The check starts at the tip and stops at the first part without proof.
+An explicit `release` repeats the check to name that part only when the committed work lacks proof.
+If the walk finds parts, one extra `git diff` lists the reserved files that the phase changed.
+
 ## The cost of a stopped rewrite
 
 A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for example because a file name is not valid. The edit hook then makes a complete pass, and that pass has more Git work until a person corrects the cause.

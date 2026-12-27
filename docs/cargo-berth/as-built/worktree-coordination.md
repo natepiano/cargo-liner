@@ -911,7 +911,7 @@ Four dispositions rest on a decision or an observation rather than on a checkpoi
 
 For a checkpoint, automatic release and `resolve --integrated-as` use the same
 test for a rewritten change. `scoped_patch_equivalence` in `git/patch.rs`
-requires both checks.
+first checks the whole phase.
 
 1. Git replays the complete change from `phase_start_head` to `protected_tip`
    on the candidate commit. No protected file can have a conflict or change.
@@ -933,7 +933,7 @@ The check keeps all target commits and counts the scoped holder merges as unmatc
 
 Main can copy a change that the holder later removes.
 The check then keeps all target commits if the replay list includes the original commit in the holder's history.
-Even with all target commits, the check can accept the extra text that the last limit below describes.
+Even with all target commits, the check can accept the extra text that the sixth limit below describes.
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
@@ -961,7 +961,43 @@ If a Git process fails, exceeds its time limit or gives unreadable output, cargo
 The reservation stays open and the next pass repeats the check.
 A conflict that the holder resolved earlier does not by itself make the check keep all commits.
 
-Six limits remain.
+If the whole phase fails these checks, cargo-berth looks for merges that brought main into the holder branch.
+It skips this step for a rewrite with mapped destinations and for a phase with no change to reserved files.
+
+1. Git lists the phase commits that the target does not contain.
+   Ancestry proves the commits that the target already contains.
+2. cargo-berth walks from the protected tip toward the phase start.
+   A commit with no parent prevents division into parts.
+   If a merge joins the phase start and a commit on the list, cargo-berth keeps the refusal for the whole phase.
+   The branch of that commit can start earlier and lack a change from the phase start.
+   Replay from that branch can miss a later reversal of the change.
+   If both parents appear on the list, cargo-berth keeps the refusal for the whole phase.
+   The starting tree of a part can already contain a copy of work from the other branch.
+   Replay from that tree can miss the loss of that work on main.
+   A merge with more than two parents also prevents division.
+   Each remaining merge separates parts.
+   Without a separating merge, the refusal stands.
+3. cargo-berth checks the last part first.
+   Each part that changes reserved files needs the same replay, position and coverage checks as the whole phase.
+   Each replay uses the start of its part.
+4. At each separating merge, Git merges the two parents again with its usual rename detection.
+   A conflict in the reservation or a difference from the recorded merge in a reserved file stops the proof.
+
+Only a `release` that leaves an `Outstanding` reservation open can name the first part without proof.
+If the committed work has proof and only pending files keep the reservation open, `release` gives no part notice.
+When Git identifies a part without proof, `release` gives one of these messages.
+
+- cargo-berth cannot prove that the integration target has the work of commits `{start}..{last}` of reservation `{id}`.
+- Git cannot repeat merge commit `{commit}` of reservation `{id}` with the same result in the reserved files, and cargo-berth cannot prove that the integration target has its work.
+
+The check can still refuse a phase that main has.
+Two parts change the same line, and main squashes the phase.
+Main then changes a line that the holder took from main.
+That later change prevents replay of the whole phase.
+The squash contains the final text of the line that both parts changed, so the first part also fails replay.
+The reservation stays open although main has the work.
+
+Seven limits remain.
 
 - Main can delete a line that the holder keeps in a merge or restores in a later commit.
   If main copies the other work immediately, both checks can accept the work without that line.
@@ -996,6 +1032,10 @@ Six limits remain.
   This can also happen without shared history or when one merge on main brought only part of the work.
   A merge of the holder branch gives the same content because main and the holder changed the text in different orders.
   If the holder removed a complete file change, a saved ref keeps the commit.
+- Main can change or restore lines of an earlier part after it takes that part by a merge.
+  With `git merge -s ours`, main took the part by a merge that kept none of its lines.
+  When the other parts pass, cargo-berth accepts the release.
+  Main still reaches the earlier commits, so no commit is lost.
 
 To remove part of the work after main copies it, follow these steps.
 
@@ -1181,7 +1221,9 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 Ancestry is the fast answer, not the only one. When a reservation's protected tip stops being an ancestor of trunk, the change the reservation made *inside its own scopes* — measured from `phase_start_head` — is compared against trunk history: first against the earliest historical trunk commit that could contain it, then against current trunk. An amended, rebased, or squashed commit whose scoped content survives still certifies; the same paths carrying different content do not. `IntegrationEvidenceStatus::Integrated { trunk_oid, proof, witness }` carries the trunk the evidence was evaluated against, the proof as `IntegrationProof::{ProtectedTipAncestor, ScopedPatchEquivalent, RewrittenWitnessAncestor}`, and the commit containing the work as `IntegrationWitness::{EvaluatedTrunk, Historical(..)}`. Records written before `proof` decode as `ProtectedTipAncestor`, and records without `witness` as `EvaluatedTrunk`. A released `RewrittenIntegration` revalidates by one ancestry query against its witness and never reaches scoped replay. `docs/cargo-berth/as-built/rebase-settlement.md` covers candidate discovery, the witness, settlement, and rewrite capture.
 
 Successful ancestry checks need no extra Git process.
-Otherwise, reconciliation compares all scopes together.
+Otherwise, reconciliation first compares the whole phase across all scopes.
+After a refusal, it can compare the parts between merges of main.
+Git must reproduce each separating merge in the reserved files.
 It can compare a historical candidate and then the current target in one evaluation.
 Each comparison can read merge parents and check shared history, even if the first replay reports missing work.
 The number of Git processes depends on the history and has no fixed limit.

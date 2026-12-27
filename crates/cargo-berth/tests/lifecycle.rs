@@ -6995,13 +6995,101 @@ mod merge_extent {
     }
 
     #[test]
-    fn shared_history_requires_complete_work() {
-        for history in [
-            SharedHistory::RemovedFirstPart,
-            SharedHistory::DropsFirstPart,
-        ] {
-            assert_shared_history_refused(history);
-        }
+    fn a_pending_edit_after_a_proved_squash_needs_no_part_notice() {
+        let fixture = Repository::with_trunk_requester();
+        let holder = &fixture.holder;
+        let trunk = fixture.trunk();
+        let id = claim_shared_files(trunk, holder, &[FIRST_FILE]);
+        change_line(holder, FIRST_FILE, "first", "earlier work");
+        merge_older_main(trunk, holder, &[FIRST_FILE]);
+        change_line(holder, FIRST_FILE, "earlier work", "final work");
+        open_release(holder, &id);
+
+        GIT.run(trunk, ["merge", "--squash", "holder"]);
+        GIT.run(trunk, ["commit", "-m", "squash the phase"]);
+        let contents = fs::read_to_string(holder.join(FIRST_FILE)).expect("read the held file");
+        write(
+            holder,
+            FIRST_FILE,
+            &contents.replace("last", "pending edit"),
+        );
+        let answer = open_release(holder, &id);
+        let message = answer["message"].as_str().expect("release message");
+        assert!(!message.contains("of commits"), "{message}");
+        assert!(!message.contains("cannot repeat merge commit"), "{message}");
+    }
+
+    #[test]
+    fn release_names_the_missing_commits_after_a_merge_of_main() {
+        let fixture = Repository::with_trunk_requester();
+        let holder = &fixture.holder;
+        let trunk = fixture.trunk();
+        let id = claim_shared_files(trunk, holder, &[FIRST_FILE]);
+        change_line(holder, FIRST_FILE, "first", "first part");
+        merge_older_main(trunk, holder, &[FIRST_FILE]);
+        let start = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        change_line(holder, FIRST_FILE, "last", "last part");
+        let last = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        open_release(holder, &id);
+        let answer = open_release(holder, &id);
+        assert_message_names(
+            &answer,
+            &[&format!(
+                "cargo-berth cannot prove that the integration target has the work of commits {}..{} of reservation {id}.",
+                start.trim(),
+                last.trim(),
+            )],
+        );
+    }
+
+    #[track_caller]
+    fn assert_release_names_merge(merge_main: impl FnOnce(&Path, &Path)) {
+        let fixture = Repository::with_trunk_requester();
+        let holder = &fixture.holder;
+        let trunk = fixture.trunk();
+        let id = claim_shared_files(trunk, holder, &[FIRST_FILE]);
+        merge_main(holder, trunk);
+        let merge = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        open_release(holder, &id);
+        let answer = open_release(holder, &id);
+        assert_message_names(
+            &answer,
+            &[&format!(
+                "Git cannot repeat merge commit {} of reservation {id} with the same result in the reserved files, \
+                 and cargo-berth cannot prove that the integration target has its work.",
+                merge.trim(),
+            )],
+        );
+    }
+
+    #[test]
+    fn release_names_the_merge_with_a_manual_change() {
+        assert_release_names_merge(|holder, trunk| {
+            change_line(holder, FIRST_FILE, "first", "first part");
+            change_line(trunk, FIRST_FILE, "old", "older main");
+            GIT.run(holder, ["merge", "--no-ff", "--no-commit", "main"]);
+            change_line(holder, FIRST_FILE, "last", "manual merge edit");
+        });
+    }
+
+    #[test]
+    fn release_names_the_merge_that_kept_the_holder_line_after_a_conflict() {
+        assert_release_names_merge(|holder, trunk| {
+            change_line(holder, FIRST_FILE, "old", "holder line");
+            change_line(trunk, FIRST_FILE, "old", "main line");
+            GIT.run(holder, ["merge", "-X", "ours", "--no-edit", "main"]);
+        });
+    }
+
+    #[test]
+    fn a_phase_without_a_cut_still_needs_the_removed_first_part() {
+        assert_shared_history_refused(SharedHistory::RemovedFirstPart);
+    }
+
+    // Main reaches the first part even when its merge keeps the tree of main.
+    #[test]
+    fn ancestry_proves_the_first_part_after_an_ours_merge_on_main() {
+        assert_shared_history_releases_work(SharedHistory::DropsFirstPart);
     }
 
     #[track_caller]

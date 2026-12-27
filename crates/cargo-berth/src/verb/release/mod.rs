@@ -49,6 +49,7 @@ use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
 use crate::git::UnlandedAcceptedFiles;
 use crate::git::UnownedCheckpointPath;
 use crate::git::UnprovedEndedWork;
+use crate::git::UnprovenPhasePart;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -1222,9 +1223,10 @@ fn operation_for_state(
                 &integration_status,
             );
             let append = with_unconfirmed_work(&release_repository_context, reservation, append);
-            Ok(ReleasePlan::from(with_unlanded_accepted_files(
+            let append =
+                with_unlanded_accepted_files(&release_repository_context, reservation, append);
+            Ok(ReleasePlan::from(with_unproven_part(
                 &release_repository_context,
-                reservation,
                 append,
             )))
         },
@@ -1324,6 +1326,53 @@ fn with_unlanded_accepted_files(
         reservation_id: reservation.id(),
         files,
     })
+}
+
+/// Name the first part that lacks proof, starting at the protected tip.
+fn with_unproven_part(
+    context: &ReleaseRepositoryContext<'_>,
+    append: ReleaseAppend,
+) -> ReleaseAppend {
+    let ReleaseRetentionPlan::RetainProtectedTip {
+        reservation_id,
+        protected_tip,
+    } = &append.retention_plan
+    else {
+        return append;
+    };
+    let mut outcome = &append.payload_seed;
+    while let ReleasePayloadSeed::WithNotice { outcome: inner, .. } = outcome {
+        outcome = inner;
+    }
+    if !matches!(
+        outcome,
+        ReleasePayloadSeed::Outstanding {
+            committed_evidence: IntegrationEvidenceStatus::NotIntegrated,
+            ..
+        } | ReleasePayloadSeed::EvidenceRevalidated {
+            evidence: IntegrationEvidenceStatus::NotIntegrated,
+            ..
+        }
+    ) {
+        return append;
+    }
+    let Ok(target) = context.current_trunk() else {
+        return append;
+    };
+    let Some(part) = git::first_unproven_part(
+        context.repository.repository_root(),
+        context.phase_start_head.as_ref(),
+        context.scopes,
+        protected_tip.as_ref(),
+        &target,
+    ) else {
+        return append;
+    };
+    let notice = ReleaseNotice::UnprovenPart {
+        reservation_id: *reservation_id,
+        part,
+    };
+    append.with_notice(notice)
 }
 
 /// Report the proof of an integration that has no checkpoint.
@@ -1973,7 +2022,10 @@ enum NextStep<'evidence> {
         notices:  Vec<String>,
     },
     /// The notice of [`SecondCheckpoint::NextReleaseMoves`].
-    RewriteNotice { notice: String },
+    RewriteNotice {
+        evidence: &'evidence IntegrationEvidenceStatus,
+        notice:   String,
+    },
 }
 
 impl SecondCheckpoint {
@@ -1993,7 +2045,7 @@ impl SecondCheckpoint {
                 ControlFlow::Continue(NextStep::OpenReason { evidence, notices })
             },
             Self::NextReleaseMoves { notice } => {
-                ControlFlow::Continue(NextStep::RewriteNotice { notice })
+                ControlFlow::Continue(NextStep::RewriteNotice { evidence, notice })
             },
         }
     }
@@ -2367,20 +2419,24 @@ fn judged_evidence_operation(
     );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
         let pending_files = release_repository_context.pending_files(pending_paths, &[]);
-        let reason = match &next_step {
-            NextStep::OpenReason { evidence, .. } => {
+        let (reason, committed_evidence) = match &next_step {
+            NextStep::OpenReason { evidence, .. } => (
                 OpenReservationReason::Inline(open_reason::open_reason(
                     release_repository_context,
                     reservation,
                     protected_tip,
                     evidence,
                     &pending_files,
-                ))
+                )),
+                *evidence,
+            ),
+            NextStep::RewriteNotice { evidence, .. } => {
+                (OpenReservationReason::RewriteNotice, *evidence)
             },
-            NextStep::RewriteNotice { .. } => OpenReservationReason::RewriteNotice,
         };
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
+            committed_evidence: committed_evidence.clone(),
             pending_files,
             judged_branch,
             reason,
@@ -2389,7 +2445,7 @@ fn judged_evidence_operation(
     match next_step {
         NextStep::OpenReason { notices, .. } if notices.is_empty() => append,
         NextStep::OpenReason { notices, .. } => append.with_notice(ReleaseNotice::KeptTip(notices)),
-        NextStep::RewriteNotice { notice } => {
+        NextStep::RewriteNotice { notice, .. } => {
             append.with_notice(ReleaseNotice::NextReleaseMoves(notice))
         },
     }
@@ -2703,6 +2759,11 @@ enum ReleaseNotice {
         reservation_id: ReservationId,
         files:          UnlandedAcceptedFiles,
     },
+    /// The target lacks proof for a range of commits or a merge.
+    UnprovenPart {
+        reservation_id: ReservationId,
+        part:           UnprovenPhasePart,
+    },
     /// The ref that supplies the proof does not prove the merge. The notice asks for a commit of
     /// uncommitted changes, names the branch with the work, or gives the fetch command for a
     /// missing ref.
@@ -2732,6 +2793,10 @@ impl ReleaseNotice {
                 reservation_id,
                 files,
             } => output.with_unlanded_accepted_files(reservation_id, &files, next_step),
+            Self::UnprovenPart {
+                reservation_id,
+                part,
+            } => output.with_unproven_part(reservation_id, &part),
             Self::UnconfirmedWork(reason) => output.with_unconfirmed_work(reason),
             Self::KeptTip(notices) => output.with_kept_tip_notices(notices),
             Self::NextReleaseMoves(notice) => output.with_kept_tip_notices(vec![notice]),
@@ -2756,10 +2821,12 @@ enum UnlandedFileReport {
 
 enum ReleasePayloadSeed {
     Outstanding {
-        reservation_id: ReservationId,
-        pending_files:  PendingFiles,
-        judged_branch:  JudgedBranch,
-        reason:         OpenReservationReason,
+        reservation_id:     ReservationId,
+        /// The evidence for the protected tip excludes pending files.
+        committed_evidence: IntegrationEvidenceStatus,
+        pending_files:      PendingFiles,
+        judged_branch:      JudgedBranch,
+        reason:             OpenReservationReason,
     },
     /// The target has the saved commit, but not the later work of the holder.
     LaterWork {
@@ -2879,6 +2946,7 @@ impl ReleasePayloadSeed {
                 pending_files,
                 judged_branch,
                 reason,
+                ..
             } => OutputEnvelope::release_outstanding(
                 reservation_id,
                 pending_files,
