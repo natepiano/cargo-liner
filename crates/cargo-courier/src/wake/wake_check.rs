@@ -21,7 +21,6 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
 use crate::mailbox::arming::Replacement;
-use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::schedule;
@@ -30,6 +29,7 @@ use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::settlement::Terms;
 use crate::message::Hold;
 use crate::message::Timestamp;
+use crate::routing::IndexBuild;
 use crate::routing::RoutingError;
 
 /// What the check of a mailbox gave.

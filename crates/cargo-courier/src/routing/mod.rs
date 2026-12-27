@@ -28,6 +28,7 @@ pub(crate) use lookup::CurrentAccount;
 pub(crate) use lookup::CurrentDestination;
 pub(crate) use lookup::CurrentMember;
 pub(crate) use lookup::EndsError;
+pub(crate) use lookup::IndexBuild;
 pub(crate) use lookup::MailService;
 pub(crate) use lookup::MessageEnds;
 pub(crate) use lookup::Recipient;

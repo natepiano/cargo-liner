@@ -56,6 +56,7 @@ use super::settlement::Terms;
 use super::transfer::Started;
 use super::transfer::Stopped;
 use super::transfer::Transfer;
+use crate::address::Address;
 use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -64,8 +65,10 @@ use crate::identity::Priority;
 use crate::message::Protection;
 use crate::message::SenderKey;
 use crate::message::StoredMessage;
+use crate::routing;
 use crate::routing::MailService;
 use crate::routing::RoutingError;
+use crate::shared_fixture;
 use crate::transport::ReceiptCheck;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
@@ -940,6 +943,73 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
     assert_eq!(alerts.len(), 1);
     assert!(alerts[0].contains(&format!("Direct message {}", direct.id)));
     assert!(alerts[0].contains("The last check did not end"));
+}
+
+#[test]
+fn cleanup_keeps_a_stopped_mailbox_without_a_staff_index() {
+    let Some(folder) = env::var_os("COURIER_TEST_CLEANUP_FOLDER") else {
+        let folder = fixture::folder();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mailbox::transfer_tests::cleanup_keeps_a_stopped_mailbox_without_a_staff_index",
+            ])
+            .env("COURIER_TEST_CLEANUP_FOLDER", folder.path())
+            .env("STAFF_FILE", folder.path().join("staff.json"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("1 passed")
+        );
+        return;
+    };
+    let folder = Path::new(&folder);
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    scene.settings = shared_fixture::settings(folder);
+    let record = json!({"rows": [{
+        "id": fixture::MAILBOX.strip_prefix("staff-").unwrap(),
+        "kind": "unit",
+        "name": "builder",
+        "family": "claude",
+        "worktree": {"machine": shared_fixture::SERVER},
+    }]});
+    fs::write(folder.join("staff.json"), record.to_string()).unwrap();
+    let index = folder.join("staff.index.json");
+    list(&scene);
+    let before = scene.state().0;
+    assert_eq!(before.writer_state(), WriterState::Stopped);
+    let clean = |now| {
+        let terms = Terms {
+            settings: &scene.settings,
+            now,
+            quiet: Duration::ZERO,
+        };
+        cleanup::clean(
+            &scene.mailbox,
+            terms,
+            cleanup_tests::limit(&scene),
+            &mut fixture::budget(),
+        )
+        .unwrap()
+    };
+    assert!(!index.exists());
+    let result = clean(before.cleanup_due().unwrap());
+    assert!(!index.exists(), "cleanup built the staff index");
+    assert_eq!(result, CleanupStep::Done);
+    let after = scene.state().0;
+    assert_eq!(after.writer_generation, before.writer_generation);
+    assert_eq!(after.writer_state(), before.writer_state());
+
+    let address = Address::from(scene.mailbox.id());
+    let recipient =
+        routing::resolve_here(&address, &scene.settings, &mut fixture::budget()).unwrap();
+    assert_eq!(recipient.mail_service, MailService::Old);
+    assert!(index.is_file());
+    assert_eq!(clean(after.cleanup_due().unwrap()), CleanupStep::Emptied);
 }
 
 #[test]

@@ -153,7 +153,7 @@ If the mailbox already takes mail, the start writes no index and no schedule. A 
 ## Invariants
 
 - The lock file stays in place. `require_folders` rejects links below the state folder before changes.
-- The mailbox lock stays free during transport calls, timer commands and receipt reads from a conversation. Under the lock, the recipient reads of a delivery and at the end of a pass use `IndexBuild::Forbidden`. Cleanup is an exception: for an empty stopped mailbox, `Sweep::keep_generation` calls `routing::mail_service`, which can build the staff index under the lock.
+- The mailbox lock stays free during transport calls, timer commands and receipt reads from a conversation. Under the lock, delivery, cleanup and the final recipient check of a pass use `IndexBuild::Forbidden`. If the staff index is absent or stale, cleanup keeps an empty stopped mailbox. A later cleanup can remove it when a current index shows that new mail goes elsewhere.
 - Recovery never resubmits a possible write. See `a_submission_of_a_stopped_process_is_only_checked` in `recovery_tests.rs`.
 - A timer version identifies the timer. Only the mailbox records decide what is due.
 

@@ -22,7 +22,6 @@ use crate::mailbox::claim::RejectedClaim;
 use crate::mailbox::claim::StoredClaim;
 use crate::mailbox::constants::MESSAGE_LIMITS;
 use crate::mailbox::delivery;
-use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::pending;
 use crate::mailbox::receipts;
@@ -32,6 +31,7 @@ use crate::mailbox::settlement::Terms;
 use crate::message::Timestamp;
 use crate::outcome::Outcome;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::support::regular_file;
 use crate::transport::Destination;
 
