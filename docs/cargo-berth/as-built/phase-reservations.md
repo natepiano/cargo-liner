@@ -91,6 +91,17 @@ pub(crate) enum PostCommitWideningSelection {
 
 A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in `drift_coverage_probe`, so drift never widens one phase onto a path the other declared.
 
+### Full drift after a merge
+
+In the target checkout, drift checks a cover through `covered_path_contribution` before it applies the ordinary rule.
+For an ordinary new holder, full drift checks each live or protected tip separately.
+One tip's first-parent line must contain all remaining file commits that the lane received outside the target.
+The unique merge base of `HEAD` and that tip must also be on that first-parent line.
+The file at `HEAD` must match the object ID and mode at that base.
+A branch rewrite can cause a false stop.
+So can a holder that merges the target or the lane before the first drift.
+The [Drift section of worktree coordination](worktree-coordination.md#drift) explains how drift checks the commits for that file.
+
 ### Checkpoint drift beside a released sibling
 
 A full checkpoint drift for phase B can see phase A's last commit inside B's phase range after A checkpointed and released. `WideningAdmission::admit` (`src/drift/widening.rs`) keeps B from adopting those paths: a committed-only path widens only when the HEAD commit introduced it and the full comparison does not end at the protected checkpoint of another reservation of the same run and worktree (`ComparisonEnd::SiblingCheckpoint`, from `ObservedDriftChanges::compares_to_checkpoint`, `src/drift/observation.rs`). Dirty edits to those paths, and later commits that change them, still widen B.
