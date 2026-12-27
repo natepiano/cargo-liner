@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::bash_observation;
+use super::PriorBaseline;
 use super::constants::UNFINISHED_CHECK_DETAIL;
 use super::constants::UNFINISHED_CHECK_SUMMARY;
 use super::constants::UNSAVED_STATE_DETAIL;
@@ -229,8 +229,14 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
+        let mut prior_baseline = PriorBaseline::default();
         let (output, rendering, told_incursions) = answer_for(
-            drift::execute(request, &drift_recovery(), foreign_held_files),
+            drift::execute(
+                request,
+                &drift_recovery(),
+                foreign_held_files,
+                &mut prior_baseline,
+            ),
             &reader,
         );
         // A load of drift or of the incursion check stopped. A stopped load looks like an
@@ -238,7 +244,7 @@ impl ObservedBashCall {
         // because the next call does not find it again. That call sees these files again and
         // states their incursions.
         if Ledger::has_stopped_hook() {
-            discard_current_baseline();
+            discard_current_baseline(&prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
                 .told_once_to(&reader, &told_incursions)
                 .after_stop()
@@ -246,7 +252,7 @@ impl ObservedBashCall {
         }
         // The next call must see these files again, so that it states their incursions.
         let Ok(rendering) = rendering else {
-            discard_current_baseline();
+            discard_current_baseline(&prior_baseline);
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
@@ -566,10 +572,10 @@ fn current_worktree() -> Result<WorktreeContext, LedgerError> {
     WorktreeContext::discover(&ledger::current_directory()?)
 }
 
-/// Make the next Bash call compare each file again.
-fn discard_current_baseline() {
+/// Remove this call's replacement baseline so the next call can retry.
+fn discard_current_baseline(prior_baseline: &PriorBaseline) {
     if let Ok(directory) = ledger::current_directory() {
-        bash_observation::discard_baseline(&directory);
+        prior_baseline.discard_if_replaced(&directory);
     }
 }
 

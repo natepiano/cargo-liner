@@ -12357,32 +12357,12 @@ fn review3_10_retry_rejects_a_replacement_baseline() -> TestResult {
 }
 
 #[test]
-fn table_review3_11_ledger_read_failure_discards_the_observation() -> TestResult {
+fn table_review3_11_ledger_read_failure_keeps_the_baseline() -> TestResult {
     let repository = HELD_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "writer")?;
-    let path = root.join(JOURNAL_PATH);
-    let original = fs::read(&path)?;
-    OpenOptions::new()
-        .append(true)
-        .open(&path)?
-        .write_all(CORRUPT_JOURNAL_RECORD)?;
-    let output = run_post_tool_use(root, &payload)?;
-    fs::write(path, original)?;
-    require_success(&output, "unreadable journal")?;
-    let feedback = hook_feedback(
-        &output,
-        HookResponseEvent::PostToolUse,
-        "unreadable journal",
-    )?;
-    assert!(
-        feedback
-            .additional_context
-            .contains("cargo-berth drift failed. journal replay failed:"),
-        "{feedback:?}"
-    );
-    assert_discarded_baseline(root)?;
+    assert_baseline_after_journal_failure(root, &payload)?;
     // The first successful call after the failure uses the original drift comparison.
     require_success(&run_post_tool_use(root, &payload)?, "writer retry")?;
     assert_single_widen(root, "incoming.rs");
@@ -12833,14 +12813,35 @@ fn baseline_reconciliation_fails_before_write() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     let payload = begin_bash(root, HOLDER_SESSION)?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_first_bash_claim(root, root)
+}
+
+fn assert_baseline_after_journal_failure(root: &Path, payload: &Value) -> TestResult {
+    let baseline = bash_fingerprint(root)?;
     let journal = root.join(JOURNAL_PATH);
     let original = fs::read(&journal)?;
-    fs::write(&journal, CORRUPT_JOURNAL_RECORD)?;
-    let failure = run_post_tool_use(root, &payload)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&journal)?
+        .write_all(CORRUPT_JOURNAL_RECORD)?;
+    let failure = run_post_tool_use(root, payload);
     fs::write(journal, original)?;
-    assert_ne!(failure.stdout, [] as [u8; 0]);
-    assert_discarded_baseline(root)?;
-    assert_first_bash_claim(root, root)
+    let output = failure?;
+    require_success(&output, "unreadable journal")?;
+    let feedback = hook_feedback(
+        &output,
+        HookResponseEvent::PostToolUse,
+        "unreadable journal",
+    )?;
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth drift failed. journal replay failed:"),
+        "{feedback:?}"
+    );
+    assert_eq!(bash_fingerprint(root)?, baseline);
+    Ok(())
 }
 
 #[test]
@@ -12979,6 +12980,7 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
 #[derive(Clone, Copy)]
 enum BashWriteHistory {
     FirstWrite,
+    TrackedKeepWork,
     KeepWork,
     Abandon,
     OpenRelease,
@@ -12988,6 +12990,9 @@ enum BashWriteHistory {
 fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, Value)> {
     let fixture = CommitFixture::new()?;
     let root = fixture.repository.path();
+    if matches!(history, BashWriteHistory::TrackedKeepWork) {
+        commit_fixture_file(root, "a.rs")?;
+    }
     let payload = begin_bash(root, WIDENING_SESSION)?;
     if matches!(history, BashWriteHistory::FirstWrite) {
         // A clean call can leave drift without a fingerprint. Give both writers a cheap comparison.
@@ -13038,20 +13043,63 @@ fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, V
 
 #[test]
 fn a_shell_edit_after_a_release_claims_a_file_that_was_already_changed() -> TestResult {
-    for history in [BashWriteHistory::KeepWork, BashWriteHistory::Abandon] {
+    for history in [
+        BashWriteHistory::KeepWork,
+        BashWriteHistory::Abandon,
+        BashWriteHistory::TrackedKeepWork,
+    ] {
         let (fixture, payload) = prepare_bash_write(history)?;
         let root = fixture.repository.path();
         fs::write(root.join("a.rs"), "second shell write")?;
-        require_success(&run_post_tool_use(root, &payload)?, "second shell write")?;
-        let claims = journal_events(root, "claim");
-        assert_eq!(claims.len(), 2, "{claims:?}");
-        assert_eq!(
-            claims[1]["scopes"],
-            serde_json::json!([{"kind":"file","path":"a.rs"}])
-        );
-        assert_unchanged_bash_ledger(root, &payload)?;
+        assert_second_shell_claim(root, &payload)?;
     }
     Ok(())
+}
+
+#[test]
+fn bash_widens_the_active_claim_once_after_a_rewrite() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    fs::write(root.join("a.rs"), "second shell write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "rewrite beside b.rs")?;
+    assert_single_widen(root, "a.rs");
+    assert_eq!(journal_events(root, "widen")[0]["reservation_id"], active);
+    let before = read_journal(root);
+    assert_unchanged_bash_ledger(root, &payload)?;
+    assert_eq!(read_journal(root), before);
+    Ok(())
+}
+
+#[test]
+fn bash_reports_a_held_rewrite_once_beside_an_active_claim() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    // The merge extent of the claim on `b.rs` protects `a.rs`, so the holder claims first.
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["scope_overlap"])?;
+    assert_foreign_files(&output, &["a.rs"])?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held rewrite")?;
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "reservation {active} could not widen to a.rs because {holder} now holds the path."
+        )),
+        "{feedback:?}"
+    );
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_retries_a_rewrite_after_a_journal_failure_before_comparison() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_second_shell_claim(root, &payload)
 }
 
 #[test]
@@ -13089,14 +13137,21 @@ fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestR
     assert_discarded_baseline(root)?;
     assert_eq!(operation_count(root, "claim"), 1);
 
-    require_success(&run_post_tool_use(root, &payload)?, "retry without a write")?;
+    assert_second_shell_claim(root, &payload)
+}
+
+fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
+    require_success(
+        &run_post_tool_use(root, payload)?,
+        "claim second shell write",
+    )?;
     let claims = journal_events(root, "claim");
     assert_eq!(claims.len(), 2, "{claims:?}");
     assert_eq!(
         claims[1]["scopes"],
         serde_json::json!([{"kind":"file","path":"a.rs"}])
     );
-    assert_unchanged_bash_ledger(root, &payload)
+    assert_unchanged_bash_ledger(root, payload)
 }
 
 #[test]

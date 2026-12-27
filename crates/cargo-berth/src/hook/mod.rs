@@ -20,7 +20,6 @@ mod told_record;
 pub(crate) use bash_observation::BashWriteComparison;
 pub(crate) use bash_observation::PriorBaseline;
 pub(crate) use bash_observation::compare_bash_writes;
-pub(crate) use bash_observation::discard_baseline;
 pub(crate) use bash_observation::mark_hooked;
 pub(crate) use bash_observation::refresh_baseline;
 pub(crate) use bash_observation::remove_baseline_paths;
