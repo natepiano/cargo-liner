@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Start a Codex server on Linux for a proven client. Limit memory and pause starts after three failures.
 - Refuse delivery when a possible Codex owner conflicts with a loaded thread or a proven client.
 - Raise the Codex history search limit to 16,384 entries.
 - Add `codex-stored`, `send-direct-codex`, `codex-receipt-late` and `prompt-hold-settle` to `measure`.

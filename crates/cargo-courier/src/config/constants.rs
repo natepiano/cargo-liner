@@ -33,6 +33,33 @@ pub(super) const CODEX_REQUEST_TIMEOUT: Seconds = Seconds {
     default: Duration::from_secs(5),
 };
 
+// Codex servers
+pub(super) const ALL_SERVERS_MEMORY_MIB: Whole = Whole {
+    key:     "courier.codex.all_servers_memory_mib",
+    limits:  Limits::between(1, u64::MAX / MIB),
+    default: 544,
+};
+pub(super) const MIB: u64 = 1 << 20;
+pub(super) const SERVER_MEMORY_MIB: Whole = Whole {
+    key:     "courier.codex.server_memory_mib",
+    limits:  Limits::between(1, u64::MAX / MIB),
+    default: 128,
+};
+pub(super) const SERVER_MINUTES: Whole = Whole {
+    key:     "courier.codex.server_minutes",
+    limits:  Limits::between(1, u32::MAX as u64),
+    default: 15,
+};
+pub(super) const SERVER_PAUSE_HOURS: Whole = Whole {
+    key:     "courier.codex.server_pause_hours",
+    limits:  Limits::between(1, 168),
+    default: 6,
+};
+
+#[cfg(target_os = "linux")]
+pub(crate) const SERVER_TASKS: u64 = 256;
+pub(super) const SLICE_RESERVE_MIB: u64 = 32;
+
 // delivery
 pub(super) const ATTEMPT_READ_BYTES: Whole = Whole {
     key:     "courier.attempt.read_bytes",

@@ -3,12 +3,14 @@
 mod conf_file;
 mod constants;
 mod rule;
+mod server_memory;
 mod setting_reader;
 
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use constants::ALL_SERVERS_MEMORY_MIB;
 use constants::ATTEMPT_READ_BYTES;
 use constants::BATCH_BYTES;
 use constants::BATCH_MESSAGES;
@@ -48,6 +50,11 @@ use constants::REPEAT_WINDOW_SECONDS;
 use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
 pub(crate) use constants::SEND_FILE;
+use constants::SERVER_MEMORY_MIB;
+use constants::SERVER_MINUTES;
+use constants::SERVER_PAUSE_HOURS;
+#[cfg(target_os = "linux")]
+pub(crate) use constants::SERVER_TASKS;
 use constants::SESSION_QUIET;
 pub(crate) use constants::SMALLEST_RECEIPT_CHECK;
 use constants::TEMPORARY_EXPIRE_MINUTES;
@@ -60,6 +67,7 @@ use constants::ZONE_FILE;
 use rule::RelatedRule;
 use rule::Rule;
 use rule::SettingError;
+pub(crate) use server_memory::ServerMemory;
 use setting_reader::LoadState;
 pub(crate) use setting_reader::SettingFault;
 use setting_reader::SettingReader;
@@ -81,6 +89,7 @@ pub(crate) struct Settings {
     pub(crate) bytes_read:       u64,
     pub(crate) clock_skew:       Duration,
     pub(crate) codex_daemon:     CodexDaemonSettings,
+    pub(crate) codex_servers:    CodexServerSettings,
     pub(crate) delivery:         DeliverySettings,
     pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
@@ -103,6 +112,13 @@ pub(crate) struct Settings {
 pub(crate) struct Capacity {
     pub(crate) messages: u64,
     pub(crate) bytes:    u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CodexServerSettings {
+    pub(crate) memory:   ServerMemory,
+    pub(crate) lifetime: Duration,
+    pub(crate) pause:    Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -285,6 +301,10 @@ impl Settings {
             timer: reader.timer_machine(&aliases),
             known,
         };
+        let server_memory = ServerMemory::new(
+            reader.read(&SERVER_MEMORY_MIB),
+            reader.read(&ALL_SERVERS_MEMORY_MIB),
+        );
         let mut settings = Self {
             alert_duty: reader.read(&OWNER_ALERT_DUTY),
             batch: Capacity {
@@ -295,6 +315,11 @@ impl Settings {
             bytes_read: 0,
             clock_skew: Duration::from_secs(reader.read(&CLOCK_SKEW_SECONDS)),
             codex_daemon,
+            codex_servers: CodexServerSettings {
+                memory:   server_memory.unwrap_or_default(),
+                lifetime: minutes(reader.read(&SERVER_MINUTES)),
+                pause:    hours(reader.read(&SERVER_PAUSE_HOURS)),
+            },
             delivery: DeliverySettings::from(&mut reader),
             log: LogSettings {
                 file_bytes: reader.read(&LOG_FILE_BYTES),
@@ -328,13 +353,15 @@ impl Settings {
             faults: Vec::new(),
         };
         // A reset can break a second rule. The defaults meet each rule, so the loop ends.
-        while let Some(related_rule) = settings.broken_rule() {
+        let mut broken = server_memory.err().or_else(|| settings.broken_rule());
+        while let Some(related_rule) = broken {
             let key = settings.reset(related_rule);
             load.faults.push(SettingFault::Setting {
                 file:   SEND_FILE,
                 key:    key.to_owned(),
                 reason: SettingError::Related(related_rule),
             });
+            broken = settings.broken_rule();
         }
         Self {
             bytes_read: load.budget.reads.used(),
@@ -370,6 +397,8 @@ impl Settings {
     /// Puts each setting of the rule on its default. Gives the first key of the rule.
     fn reset(&mut self, related_rule: RelatedRule) -> &'static str {
         match related_rule {
+            // The checked constructor already selected both defaults on this error.
+            RelatedRule::ServerFitsSlice => ALL_SERVERS_MEMORY_MIB.key,
             RelatedRule::ReceiptCheckFitsAttempt => {
                 self.receipts.check_bytes = RECEIPT_CHECK_BYTES.default;
                 self.delivery.read_bytes = ATTEMPT_READ_BYTES.default;
@@ -472,11 +501,13 @@ const fn minutes(count: u64) -> Duration { Duration::from_secs(count.saturating_
 )]
 mod tests {
     use std::fs;
+    use std::sync::LazyLock;
     use std::time::Duration;
 
     use jiff::Timestamp;
     use tempfile::TempDir;
 
+    use super::ALL_SERVERS_MEMORY_MIB;
     use super::BATCH_BYTES;
     use super::BATCH_MESSAGES;
     use super::CODEX_DAEMON_FILE;
@@ -490,6 +521,9 @@ mod tests {
     use super::REPEAT_KEYS;
     use super::Rule;
     use super::SEND_FILE;
+    use super::SERVER_MEMORY_MIB;
+    use super::SERVER_MINUTES;
+    use super::SERVER_PAUSE_HOURS;
     use super::Settings;
     use super::ZONE_FILE;
     use super::constants::LARGEST_BATCH_MESSAGES;
@@ -503,13 +537,19 @@ mod tests {
     use crate::zone::tests;
 
     /// Each setting of `send.conf` with its default.
-    const SEND: &str = "\
+    static SEND: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "\
 producer_batch_minutes=15
 session_batch_minutes=15
 delivery_timeout=40
 remote_transport_seconds=30
 courier.route.claude=off
 courier.route.codex=off
+{}={}
+{}={}
+{}={}
+{}={}
 courier.urgent.total_seconds=30
 courier.attempt.read_bytes=2097152
 courier.receipt.check_offsets_seconds=0 30 90 300 900
@@ -540,7 +580,17 @@ courier.repair.interval_seconds=300
 courier.clock.skew_seconds=5
 courier.timer.machine=natedev
 courier.alert.duty=message-owner-notices
-";
+",
+            ALL_SERVERS_MEMORY_MIB.key,
+            ALL_SERVERS_MEMORY_MIB.default,
+            SERVER_MEMORY_MIB.key,
+            SERVER_MEMORY_MIB.default,
+            SERVER_MINUTES.key,
+            SERVER_MINUTES.default,
+            SERVER_PAUSE_HOURS.key,
+            SERVER_PAUSE_HOURS.default,
+        )
+    });
     const MACHINES: &str = "\
 aliases=natedev laptop
 natedev.platform=linux
@@ -570,7 +620,7 @@ max_keys=256
     fn folder_with(changes: &str, zone: &str, machines: Option<&str>) -> TempDir {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
-            (SEND_FILE, format!("{changes}\n{SEND}").as_str()),
+            (SEND_FILE, format!("{changes}\n{}", SEND.as_str()).as_str()),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, REPEATS),
             (ZONE_FILE, zone),
@@ -630,7 +680,14 @@ max_keys=256
 
         let full = load("");
         assert_eq!(fault_lines(&full), [""; 0]);
-        let texts = ["\n", SEND, MACHINES, CODEX_DAEMON, REPEATS, "zone=Fixed"];
+        let texts = [
+            "\n",
+            SEND.as_str(),
+            MACHINES,
+            CODEX_DAEMON,
+            REPEATS,
+            "zone=Fixed",
+        ];
         let bytes = texts.into_iter().map(str::len).sum::<usize>() + tests::fixed_zone_file().len();
         assert_eq!(full.bytes_read, bytes as u64);
         assert_eq!(values(empty), values(full));
@@ -849,7 +906,7 @@ max_keys=256
     fn the_missing_settings_of_a_file_are_one_fault() {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
-            (SEND_FILE, SEND),
+            (SEND_FILE, SEND.as_str()),
             (MACHINES_FILE, MACHINES),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, "window_seconds=1800\nrepeat_count=2\n"),
@@ -877,6 +934,10 @@ max_keys=256
             (
                 "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=399999",
                 &["courier.receipt.check_bytes"][..],
+            ),
+            (
+                "courier.codex.server_memory_mib=200\ncourier.codex.all_servers_memory_mib=231",
+                &["courier.codex.all_servers_memory_mib"],
             ),
             (
                 "courier.batch.bytes=40000\ncourier.mailbox.routine_bytes=39999",
