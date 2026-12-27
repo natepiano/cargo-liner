@@ -7,14 +7,8 @@ use super::RootItem;
 use super::RustProject;
 use super::WorktreeGroup;
 use crate::project::PrimaryWorktreeIdentity;
+use crate::project::WorktreeStatus;
 
-/// Group worktree checkouts under their primary project.
-///
-/// Projects sharing the same `worktree_primary_abs_path` are wrapped in a
-/// `Worktrees(WorktreeGroup { primary, linked })`. Each entry independently
-/// carries its own `RustProject` kind, so a primary `Package` can hold a
-/// linked `Workspace` (or vice versa) when one checkout has been converted
-/// and another has not. `NonRust` projects are not grouped.
 fn item_worktree_identity(item: &RootItem) -> Option<&AbsolutePath> {
     match item {
         RootItem::Rust(project) => match project.worktree_status().primary_root() {
@@ -25,26 +19,30 @@ fn item_worktree_identity(item: &RootItem) -> Option<&AbsolutePath> {
     }
 }
 
-fn item_is_linked(item: &RootItem) -> bool {
-    match item {
-        RootItem::Rust(p) => p.worktree_status().is_linked_worktree(),
-        _ => false,
-    }
-}
-
+/// Group worktree checkouts under their primary project.
+///
+/// Wrap a `WorktreeStatus::Primary` project and the `WorktreeStatus::Linked`
+/// projects that have its root in a
+/// `Worktrees(WorktreeGroup { primary, linked })`. A project without such a
+/// match stays a separate item.
+/// Each entry independently
+/// carries its own `RustProject` kind, so a primary `Package` can hold a
+/// linked `Workspace` (or vice versa) when one checkout has been converted
+/// and another has not. `NonRust` projects are not grouped.
 pub(super) fn merge_worktrees_new(items: &mut Vec<RootItem>) {
     let mut primary_indices: HashMap<AbsolutePath, usize> = HashMap::new();
     let mut worktree_indices: Vec<usize> = Vec::new();
 
     for (i, root_item) in items.iter().enumerate() {
-        let Some(identity) = item_worktree_identity(root_item) else {
+        let RootItem::Rust(rust_project) = root_item else {
             continue;
         };
-        let is_linked = item_is_linked(root_item);
-        if is_linked {
-            worktree_indices.push(i);
-        } else {
-            primary_indices.insert(identity.clone(), i);
+        match rust_project.worktree_status() {
+            WorktreeStatus::Linked { .. } => worktree_indices.push(i),
+            WorktreeStatus::Primary { root } => {
+                primary_indices.insert(root.clone(), i);
+            },
+            WorktreeStatus::NotGit => {},
         }
     }
 
@@ -83,11 +81,13 @@ pub(super) fn merge_worktrees_new(items: &mut Vec<RootItem>) {
     // shifted the old `primary_indices`.
     let mut primary_map: HashMap<AbsolutePath, usize> = HashMap::new();
     for (i, root_item) in items.iter().enumerate() {
-        if let Some(id) = item_worktree_identity(root_item)
-            .filter(|id| identities_with_worktrees.contains(*id))
-            .filter(|_| !item_is_linked(root_item))
+        let RootItem::Rust(rust_project) = root_item else {
+            continue;
+        };
+        if let WorktreeStatus::Primary { root } = rust_project.worktree_status()
+            && identities_with_worktrees.contains(root)
         {
-            primary_map.insert(id.clone(), i);
+            primary_map.insert(root.clone(), i);
         }
     }
 
