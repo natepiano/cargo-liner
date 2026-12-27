@@ -12,7 +12,9 @@ use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
 use super::settlement;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::MessageId;
@@ -115,6 +117,11 @@ pub(super) fn count(
         return Ok(RepeatDecision::Pass);
     }
     let mut record = RepeatRecord::read(lock, budget)?;
+    // A missing file skips the deadline check. An empty record gives the first copy,
+    // so this check cannot replace a hold decision.
+    if record.entries.is_empty() {
+        budget.deadline.remaining().map_err(ReadError::Deadline)?;
+    }
     record
         .entries
         .retain(|entry| entry.is_recent(now, settings));
@@ -141,11 +148,22 @@ pub(super) fn count(
     Ok(decision)
 }
 
-/// Removes the message `id` from the copies of each text, because it did not enter for a reason
-/// other than its text. It has a budget of its own, because that reason can be the end of the
-/// budget. After an error the text only has one copy more.
-pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) {
-    take_back_all(lock, &[id], &mut settlement::budget(settings));
+/// Removes `id` from the copies of each text after a refusal or a failed commit.
+/// A caller with no reads left can refuse the message. The removal therefore has its own read
+/// allowance. It keeps the settlement end of the caller.
+/// An error or a removal after the settlement end can leave one extra copy until the text window
+/// ends.
+pub(super) fn take_back(
+    lock: &MailboxLock,
+    id: MessageId,
+    settings: &Settings,
+    deadline: Deadline,
+) {
+    take_back_all(
+        lock,
+        &[id],
+        &mut settlement::budget_after(deadline, settings),
+    );
 }
 
 /// Does the same as `take_back` for all of `ids`, with one read and one store of the record.

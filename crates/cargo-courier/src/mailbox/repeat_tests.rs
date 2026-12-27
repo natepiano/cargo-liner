@@ -11,6 +11,7 @@ use super::constants::REPEAT_COPIES;
 use super::constants::REPEAT_ENTRY_BYTES;
 use super::constants::REPEAT_FILE;
 use super::constants::REPEAT_TEXTS;
+use super::constants::SETTLEMENT_TIME;
 use super::delivery::Delivered;
 use super::delivery::Mail;
 use super::delivery_tests;
@@ -26,9 +27,11 @@ use super::recovery_tests;
 use super::repeat;
 use super::repeat::RepeatDecision;
 use super::schedule::DeliveryNoticeState;
+use super::settlement;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::Checksum;
@@ -243,11 +246,39 @@ fn a_message_that_is_taken_back_is_no_copy_of_any_text() {
         let decision = count(&lock, counted, start(), settings);
         assert_eq!(decision, RepeatDecision::Pass);
     }
-    repeat::take_back(&lock, message.id, settings);
+    repeat::take_back(&lock, message.id, settings, fixture.budget.deadline);
     let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
     let entries = record["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["count"], 1);
+}
+
+#[test]
+fn a_removal_at_the_settlement_end_reads_and_changes_nothing() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let lock = mailbox.lock(&fixture.budget).unwrap();
+    let message = fixture::message("text");
+    assert_eq!(
+        count(&lock, &message, start(), settings),
+        RepeatDecision::Pass
+    );
+    let record = || fixture::stored(&mailbox.folder, REPEAT_FILE);
+    let before = record();
+    assert_eq!(before["entries"][0]["count"], 1);
+
+    let limit = settings.delivery.timeout;
+    let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
+    deadline.clock.advance(limit + SETTLEMENT_TIME);
+    let mut budget = settlement::budget_after(deadline, settings);
+    let used = budget.reads.used();
+    repeat::take_back_all(&lock, &[message.id], &mut budget);
+    assert_eq!(budget.reads.used(), used);
+    assert_eq!(record(), before);
+
+    repeat::take_back(&lock, message.id, settings, deadline);
+    assert_eq!(record(), before);
 }
 
 /// Stores two messages with one text, as two sends do.

@@ -32,6 +32,7 @@ use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SETTLEMENT_TIME;
 use super::constants::TEMPORARY_FOLDER;
 use super::damaged;
 use super::damaged::ItemPlace;
@@ -44,6 +45,7 @@ use super::fixture::FlushMode;
 use super::fixture::STARTS;
 use super::index::Index;
 use super::pending;
+use super::record::RecordError;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::result::StoredResult;
@@ -51,6 +53,7 @@ use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::settlement::Terms;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -377,6 +380,158 @@ fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
     scene.assert_empty();
 }
 
+/// The point where the request uses the last of its settlement time.
+#[derive(Clone, Copy)]
+enum SettlementEnds {
+    AfterWithdrawal,
+    DuringWithdrawal,
+    DuringReservation,
+}
+
+fn at_reservation_flush(work: impl FnOnce() + 'static) {
+    // The repeat record and its folder each flush before the reservation.
+    fixture::at_next_flush(move || {
+        fixture::at_next_flush(move || fixture::at_next_flush(work));
+    });
+}
+
+fn slow_reservation(deadline: Deadline, end: SettlementEnds) -> (Scene, AdmitRequest) {
+    let scene = Scene::new();
+    let request = batched(fixture::message("body"));
+    let repeat = scene.mailbox.folder.join(REPEAT_FILE);
+    let time = tests::end(deadline).saturating_duration_since(deadline.clock.now());
+    let slow_write = move || {
+        deadline.clock.advance(time + SETTLEMENT_TIME / 2);
+        let pass_end = move || deadline.clock.advance(SETTLEMENT_TIME * 3 / 4);
+        match end {
+            SettlementEnds::AfterWithdrawal => {},
+            SettlementEnds::DuringWithdrawal => fixture::at_read_of(repeat, pass_end),
+            SettlementEnds::DuringReservation => pass_end(),
+        }
+    };
+    at_reservation_flush(slow_write);
+    let refusal = scene.admit_within(deadline, &request, start()).unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
+        "{refusal}"
+    );
+    (scene, request)
+}
+
+fn assert_no_copies(scene: &Scene) {
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    assert_eq!(record["entries"], json!([]));
+}
+
+fn assert_only_copy(scene: &Scene, id: MessageId) {
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    let entries = &record["entries"];
+    assert_eq!(entries.as_array().map(Vec::len), Some(1));
+    assert_eq!(entries[0]["count"], 1);
+    assert_eq!(entries[0]["copies"], json!([{ "id": id, "at": start() }]));
+}
+
+fn assert_reservation(scene: &Scene, id: MessageId) {
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations.len(), 1);
+    assert_eq!(schedule.reservations[0].id, id);
+    assert_eq!(index.entries, []);
+    assert_eq!(scene.files(PENDING_FOLDER), [""; 0]);
+    assert_only_copy(scene, id);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryOrder {
+    RetryOnly,
+    PassThenRetry,
+    RetryThenPass,
+}
+
+fn assert_stored_once(scene: &Scene, id: MessageId) {
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations, []);
+    assert_eq!(index.entries.len(), 1);
+    assert_eq!(index.entries[0].id, id);
+    assert_eq!(scene.files(PENDING_FOLDER).len(), 1);
+    assert_only_copy(scene, id);
+}
+
+#[test]
+fn a_late_first_copy_leaves_no_repeat_record() {
+    let scene = Scene::new();
+    let request = request(fixture::message("body"));
+    let repeat = scene.mailbox.folder.join(REPEAT_FILE);
+    assert!(!repeat.try_exists().unwrap());
+    let limit = scene.fixture.settings.delivery.timeout;
+    let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
+    fixture::at_read_of(repeat.clone(), move || {
+        deadline.clock.advance(limit + SETTLEMENT_TIME * 2);
+    });
+
+    let refusal = scene.admit_within(deadline, &request, start()).unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            AdmitRefusal::Storage(MailboxError::Repeat(RecordError::Read(
+                ReadError::Deadline(_)
+            )))
+        ),
+        "{refusal}"
+    );
+    assert!(!repeat.try_exists().unwrap());
+    scene.assert_empty();
+
+    scene.admit(&request, start()).unwrap();
+    assert_stored_once(&scene, request.message.id);
+}
+
+/// Use the deadline of a real received request for each independent store.
+pub(crate) fn assert_received_withdrawals(request_deadline: impl Fn() -> Deadline) {
+    let (scene, _) = slow_reservation(request_deadline(), SettlementEnds::AfterWithdrawal);
+    scene.assert_empty();
+    assert_no_copies(&scene);
+
+    let (scene, request) = slow_reservation(request_deadline(), SettlementEnds::DuringWithdrawal);
+    assert_reservation(&scene, request.message.id);
+
+    for order in [
+        RecoveryOrder::RetryOnly,
+        RecoveryOrder::PassThenRetry,
+        RecoveryOrder::RetryThenPass,
+    ] {
+        let (scene, request) =
+            slow_reservation(request_deadline(), SettlementEnds::DuringReservation);
+        assert_reservation(&scene, request.message.id);
+        scene.change(|schedule| {
+            schedule.reservations[0].writer.start = delivery_tests::other_start();
+        });
+        let pass = || {
+            let terms = Terms {
+                settings: &scene.fixture.settings,
+                now:      start(),
+                quiet:    request.quiet.into(),
+            };
+            let step = recovery::recover(&scene.mailbox, terms, 1, &mut fixture::budget());
+            assert_eq!(step.unwrap(), RecoveryStep::Clean);
+        };
+        if order == RecoveryOrder::PassThenRetry {
+            pass();
+            let (schedule, index) = scene.state();
+            assert_eq!(schedule.reservations, []);
+            assert_eq!(index.entries, []);
+            assert_eq!(scene.files(PENDING_FOLDER), [""; 0]);
+            assert_no_copies(&scene);
+        }
+        let admitted = scene.admit(&request, start()).unwrap();
+        assert!(matches!(admitted, Admitted::Stored { .. }));
+        assert_stored_once(&scene, request.message.id);
+        if order == RecoveryOrder::RetryThenPass {
+            pass();
+            assert_stored_once(&scene, request.message.id);
+        }
+    }
+}
+
 #[test]
 fn a_withdrawal_gets_no_time_after_the_end_of_its_caller() {
     let scene = Scene::new();
@@ -460,6 +615,37 @@ fn a_wake_whose_time_is_over_is_no_wake_for_a_new_notice() {
         .unwrap_err();
     assert!(matches!(refusal, AdmitRefusal::RoutineFull), "{refusal}");
     assert_eq!(scene.state().0.wake.unwrap().armed_for, later);
+}
+
+#[test]
+fn an_earlier_wake_does_not_let_a_late_message_start_its_write() {
+    let scene = Scene::new();
+    let first = batched(fixture::message("first"));
+    scene.admit(&first, start()).unwrap();
+    let calls = scene.calls();
+    let second = batched(fixture::message("second"));
+    let limit = scene.fixture.settings.delivery.timeout;
+    let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
+    at_reservation_flush(move || {
+        // The folder flush ends the reservation.
+        fixture::at_next_flush(move || deadline.clock.advance(limit + SETTLEMENT_TIME * 2));
+    });
+    let (result, flushes) = fixture::with_flushes(FlushMode::Counted, || {
+        scene.admit_within(deadline, &second, start())
+    });
+    let refusal = result.unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::Storage(MailboxError::Deadline(_))),
+        "{refusal}"
+    );
+    // Only the repeat record and the reservation flushed their files and folders.
+    assert_eq!(flushes, 4);
+    assert_eq!(scene.calls(), calls);
+    assert_eq!(
+        scene.files(PENDING_FOLDER),
+        [format!("{}{RECORD_SUFFIX}", first.message.id)]
+    );
+    assert_eq!(scene.files(TEMPORARY_FOLDER), [""; 0]);
 }
 
 #[test]

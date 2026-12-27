@@ -242,7 +242,7 @@ impl Books<'_> {
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
             // The message did not enter, so it is no copy of its text.
-            repeat::take_back(self.lock, id, self.terms.settings);
+            repeat::take_back(self.lock, id, self.terms.settings, budget.deadline);
         }
         Ok(RecoveryStep::Clean)
     }
