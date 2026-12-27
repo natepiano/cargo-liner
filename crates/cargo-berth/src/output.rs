@@ -2448,6 +2448,20 @@ impl OutputEnvelope {
         }
     }
 
+    /// `presentation::coordination_identity_block` adds a prefix on the first line.
+    /// `with_maintenance_rendering` appends maintenance after the message.
+    pub(crate) fn mismatch_reasons(&self, first_new_line: usize) -> Vec<String> {
+        if let OutputFacts::CoordinationIdentity(
+            CoordinationIdentityRejection::SessionWorktreeMismatch(rejection),
+        ) = &self.payload.facts
+            && rejection.leaves_work_unchecked()
+            && first_new_line < self.message.split('\n').count()
+        {
+            return rejection.work_reasons();
+        }
+        Vec::new()
+    }
+
     /// This notice applies to each failed read, even if the reader saw it before.
     pub(crate) fn drift_holder_notice(&self) -> Option<&str> {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {

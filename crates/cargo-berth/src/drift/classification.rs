@@ -1142,32 +1142,21 @@ pub(super) fn attribute_refused_run_entry(
             path_case,
         )
         .into_iter()
-        .filter_map(|mut conflict| {
-            let entered_scopes = conflict
-                .overlapping_scopes
-                .as_slice()
-                .iter()
-                .filter(|held| {
-                    observed_paths.iter().any(|path| {
-                        let entered_scope = ReservationScope {
-                            path: path.clone(),
-                            kind: ScopeKind::File,
-                        };
-                        held.overlaps(&entered_scope, path_case)
-                            && !matches!(
-                                prior.refused_path_contribution(
-                                    reservations,
-                                    path,
-                                    conflict.reservation_id
-                                ),
-                                CoveredPathContribution::CoveredIntegration
-                            )
-                    })
+        .filter_map(|conflict| {
+            let reservation_id = conflict.reservation_id;
+            conflict.retain_overlap(|held| {
+                observed_paths.iter().any(|path| {
+                    let entered_scope = ReservationScope {
+                        path: path.clone(),
+                        kind: ScopeKind::File,
+                    };
+                    held.overlaps(&entered_scope, path_case)
+                        && !matches!(
+                            prior.refused_path_contribution(reservations, path, reservation_id),
+                            CoveredPathContribution::CoveredIntegration
+                        )
                 })
-                .cloned()
-                .collect::<Vec<_>>();
-            conflict.overlapping_scopes = ReservationScopeSet::try_from(entered_scopes).ok()?;
-            Some(conflict)
+            })
         })
         .collect::<Vec<_>>();
     let entered = observed_paths
