@@ -340,25 +340,21 @@ offset. Reservation rows occur at
 - `freshness.status`: `fresh` or `stale`, both with `last_activity_at`.
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
-- `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection` (no observation yet);
-  `empty` with `key`; `protected` with
-  `key` and `scopes`; or `unavailable` with `retained_evidence` (the
-  `not_derived`, `empty`, or `protected` form) and `failure`. A released row
-  carries `released` with `at_release`, which holds the extent last observed
-  before release. That extent refuses nothing: released rows are always
-  `edit_blocking_status = clear`. The extent is the reservation's share of
-  its holder checkout's observation: the observed paths its own scopes
-  contain, plus every observed path no other unreleased reservation of the
-  same worktree and target contains. A `key` carries `trunk`, `head`,
-  `working_tree`, and, when the reservation shares its holder with other
-  unreleased reservations, `reservation_group`:
-  `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`,
-  ids sorted. A lone reservation's key omits `reservation_group`
-  (`full_holder`) and its extent covers the whole checkout. If the holder left
-  the claim branch of the reservation with unmerged work, the `key` also carries
-  `left_branch` with `tip` and `scopes`: the tip of that branch and the paths of
-  the reservation on it. `head` is still the commit of the holder.
+- `merge_extent.status` identifies the extent of an active or outstanding reservation.
+  - `not_derived` carries `protection` before the first complete observation.
+  - `empty` carries `key`. `protected` carries `key` and `scopes`.
+  - `unavailable` carries `failure` and `retained_evidence` in one of the three forms above.
+    In retained `protected` evidence, `scopes` includes all protected scopes.
+    The optional `kept` array lists earlier scopes that the current key cannot explain.
+    Each entry is a `ReservationScope`. Writers omit empty arrays. Readers treat an absent `kept` as empty.
+  - A released row carries `released` with the last extent in `at_release`. Its `edit_blocking_status` is `clear`.
+
+  Each reservation covers observed paths in its scopes and paths that no other open reservation for that worktree and target covers.
+  A `key` carries `trunk`, `head` and `working_tree`.
+  Shared holders also carry `reservation_group` with sorted IDs in `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`.
+  A lone reservation omits `reservation_group` and defaults to `full_holder`.
+  If the holder left unmerged work on the claim branch, `left_branch` carries its `tip` and `scopes`.
+  The holder's commit remains in `head`.
 
 The remaining row enums are scalar strings:
 `edit_blocking_status = blocking | clear`, `visibility = active_constraint |
@@ -1258,6 +1254,8 @@ values:
 - `object_missing`: Git confirmed that a required object is absent. It carries
   `object_id`.
 - `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+  If the holder is gone and the target contains the checkpoint, `kept` scopes can still prevent release.
+  In this case, `detail` names the paths that the recorded commits cannot explain.
 
 A checkpoint that cannot list its pending paths has exit code 8. Its status
 ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent

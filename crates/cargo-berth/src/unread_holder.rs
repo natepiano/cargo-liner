@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::alert::Alert;
 use crate::constants::NAMED_UNREAD_HOLDER_FILES;
-use crate::edge::JudgedTargetTip;
+use crate::edge::TargetObservation;
 use crate::exit::BerthExit;
 use crate::git::FailedGitRead;
 use crate::git::HolderFilesRead;
@@ -337,16 +337,20 @@ fn judge_holder(
     }
     let worktree = holder.worktree_root();
     let outcome = stage.outcome();
-    let target_tip = report.repository_snapshot.target_for(holder.id());
+    let snapshot = &report.repository_snapshot;
+    let target_tip = snapshot.holder_extent_target(holder.id());
     let read = match target_tip {
-        JudgedTargetTip::ObjectUnknown => HolderFilesRead::NotReadable(failure.clone()),
-        JudgedTargetTip::Resolved(target) => repository.holder_files(&HolderFilesRequest {
-            root: worktree.as_ref(),
-            target,
-            scopes: &files.scopes,
-            claim_branches: &files.claim_branches(),
-            path_case: files.path_case,
-        }),
+        TargetObservation::Missing
+        | TargetObservation::ObjectUnknown
+        | TargetObservation::NotRead(_) => HolderFilesRead::NotReadable(failure.clone()),
+        TargetObservation::Resolved(target) | TargetObservation::ExtentOnly(target) => repository
+            .holder_files(&HolderFilesRequest {
+                root: worktree.as_ref(),
+                target,
+                scopes: &files.scopes,
+                claim_branches: &files.claim_branches(),
+                path_case: files.path_case,
+            }),
     };
     let error = match read {
         HolderFilesRead::Clean | HolderFilesRead::Absent => return Ok(None),
@@ -394,10 +398,12 @@ fn judge_holder(
     }
     let names = named_files(&declared);
     let message = match target_tip {
-        JudgedTargetTip::ObjectUnknown => format!(
+        TargetObservation::Missing
+        | TargetObservation::ObjectUnknown
+        | TargetObservation::NotRead(_) => format!(
             "cargo-berth cannot read the target of the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, check the target branch and the branch configuration in Git."
         ),
-        JudgedTargetTip::Resolved(_) => format!(
+        TargetObservation::Resolved(_) | TargetObservation::ExtentOnly(_) => format!(
             "cargo-berth cannot read the worktree {worktree}, which reserved {names}: {error}. {outcome} Try again. If the error stays, repair that worktree."
         ),
     };
