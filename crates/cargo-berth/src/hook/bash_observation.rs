@@ -214,16 +214,26 @@ pub(crate) fn mark_hooked(
     let _ = storage.save(&saved);
 }
 
-/// Publish the new baseline before excluding any paths from drift.
+/// A changed file with an Edit mark in `Observation::hooked` is in neither `excluded` nor
+/// `rewritten` if no active reservation covers it.
+#[derive(Default)]
+pub(crate) struct BashWriteComparison {
+    /// Files with unchanged contents or an Edit check that the acting run still covers.
+    pub(crate) excluded:  HashSet<ReservationScopePath>,
+    /// Files with different known contents and no Edit mark.
+    pub(crate) rewritten: HashSet<ReservationScopePath>,
+}
+
+/// Save the new baseline before drift uses the comparison.
 ///
 /// `prior_baseline` keeps the baseline that the first observation of a Bash call read. Each later
 /// observation of the call also compares with it.
-pub(crate) fn unchanged_files(
+pub(crate) fn compare_bash_writes(
     repository: &RepositorySnapshot,
     current: &WorkingTreeFingerprint,
     prior_baseline: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
-) -> Option<HashSet<ReservationScopePath>> {
+) -> Option<BashWriteComparison> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
@@ -232,22 +242,22 @@ pub(crate) fn unchanged_files(
     let BaselineRead::Saved(before) = &prior_baseline.0 else {
         return None;
     };
-    Some(
-        next.files
-            .into_iter()
-            .filter_map(|(path, content)| {
-                let same = before
-                    .files
-                    .get(&path)
-                    .is_some_and(|old| content.same_content(old));
-                let checked = before
-                    .hooked
-                    .get(&path)
-                    .is_some_and(|run| checked_and_held(&path, *run));
-                (same || checked).then_some(path)
-            })
-            .collect(),
-    )
+    let mut comparison = BashWriteComparison::default();
+    for (path, content) in next.files {
+        let previous = before.files.get(&path);
+        let mark = before.hooked.get(&path);
+        if previous.is_some_and(|old| content.same_content(old))
+            || mark.is_some_and(|run| checked_and_held(&path, *run))
+        {
+            comparison.excluded.insert(path);
+        } else if mark.is_none()
+            && previous.is_some_and(|old| !matches!(old, Content::Unknown))
+            && !matches!(content, Content::Unknown)
+        {
+            comparison.rewritten.insert(path);
+        }
+    }
+    Some(comparison)
 }
 
 /// Remove clean or vanished paths from `Observation::files` and `Observation::hooked`.
