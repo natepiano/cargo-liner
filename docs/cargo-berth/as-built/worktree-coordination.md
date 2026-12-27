@@ -1287,17 +1287,27 @@ reservations.
 Full drift reads foreign protection before it applies containment. For committed files, it also
 checks active claims that the merge extent does not yet include. It reads the history of those files
 before it takes the lock. Reconciliation can record a new merge extent for a holder from the first read.
-Drift also reads history for committed files in that extent.
-This history can prove that the unit only received the file from the holder.
+Drift can also read history for committed files in that extent.
+The path history starts at the lane's phase start. Write selection can exclude commits from earlier side branches.
 The new extent gives the holder no additional standing at the first read.
-For a new holder, the lane must have received every applicable commit outside the integration target from that holder.
+For a new holder, drift checks each merge on the first-parent line of the phase.
+The first parent's file must match the file at the unique merge base.
+The merge result must match the second parent's file.
+Both comparisons use the object ID and mode. Two absent entries match.
+The first comparison detects lane changes that remain in the first parent.
+The second detects lane edits that the merge carries to a file that the holder renamed.
+It also detects a merge that rejects the holder's change.
+An unknown parent, more than two parents, a missing or ambiguous base, or a failed comparison also prevents proof.
+The lane must also have received each remaining commit outside the integration target from that holder.
+Drift uses the same rule to classify the write and list the commits of an incursion.
 Finished work from a sibling or another unit does not prove receipt.
 If the first read found no holder for the file, neither claim times nor finished work can prevent a collision.
 An earlier commit by the lane can therefore cause a collision on this first check.
 Work that the holder committed before its claim does not count as received, so it also causes a collision on this check.
 A fast-forward, rebase, cherry-pick or squash of unrecorded work has the same result.
 The next full drift finds the holder at its first read. It then uses the claim time and can give no stop.
-If only newly recorded extents require history, a failed read leaves the blockers in place and drift continues.
+If the earlier history read in `select_unit_writes` fails, drift ends with an error.
+If only newly recorded extents require the later attribution read, drift keeps the blockers and continues when that read fails.
 If the first read found a holder for any committed candidate, a failed history read ends drift with an error.
 Reconciliation keeps the new extent after this error.
 The next check then finds that holder at its first read, and the collision of the first check can be absent.
@@ -1318,9 +1328,12 @@ If a change after reconciliation leaves drift without history for that reservati
 Full drift has three known limits after a merge.
 
 - The lane can replace its own work completely with the holder's version.
-  Git can omit the lane's commit from the file history. Drift then gives no stop.
-- In a target checkout, or in a lane that already received an earlier version, the merge can reject the holder's change.
-  If another commit follows before the first drift, drift misses the rejection and gives no stop.
+  A topic branch can merge the holder and take its version before the lane merges the topic branch.
+  The lane can also revert its own commit before it merges the holder.
+  In both cases, no lane content stays in the file. Drift can miss the earlier work.
+- A merge can reject the holder's change and keep an earlier version from the holder.
+  If another commit follows before the first drift, lane write selection can exclude the file before the comparison.
+  A lane or target checkout can also miss the rejection if the first read already found the holder for that file.
 - When reconciliation first records received work, drift can report no new problem.
   The next full drift can name the same file as committed and unreserved.
   Only the next check can use the recorded extent to check containment.

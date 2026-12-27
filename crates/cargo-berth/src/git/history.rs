@@ -7,6 +7,7 @@ use std::path::Path;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::object::tree::EntryMode;
 
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::REWRITE_OBJECT_CACHE_BYTES;
@@ -93,7 +94,7 @@ pub(super) fn read_tips(
     walk_parents(&reader, object_ids)
 }
 
-fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
+pub(super) fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
     ObjectId::from_hex(commit.to_string().as_bytes())
         .map_err(|error| read::failure(root, "read history object id", error))
 }
@@ -137,6 +138,23 @@ pub(crate) fn merge_details(
     Ok((committed_at, message.summary().to_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TreeEntryVersion {
+    Absent,
+    Present(ObjectId, EntryMode),
+}
+
+pub(super) fn tree_entry_version(
+    tree: &Tree<'_>,
+    path: &ReservationScopePath,
+) -> gix::Result<TreeEntryVersion> {
+    tree.lookup_entry_by_path(path.as_str()).map(|file| {
+        file.map_or(TreeEntryVersion::Absent, |file| {
+            TreeEntryVersion::Present(file.object_id(), file.mode())
+        })
+    })
+}
+
 /// A missing entry agrees only with two other missing entries. A read error proves nothing.
 pub(crate) fn kept_holder_paths(
     root: &Path,
@@ -160,15 +178,11 @@ pub(crate) fn kept_holder_paths(
     let (Some(merge), Some(parent)) = (tree(head), tree(first)) else {
         return kept;
     };
-    let entry = |tree: &Tree<'_>, path: &ReservationScopePath| {
-        tree.lookup_entry_by_path(path.as_str())
-            .map(|file| file.map(|file| (file.object_id(), file.mode())))
-    };
     let unchanged = paths
         .iter()
         .filter_map(|path| {
-            let version = entry(&merge, path).ok()?;
-            (entry(&parent, path).ok()? == version).then_some((path, version))
+            let version = tree_entry_version(&merge, path).ok()?;
+            (tree_entry_version(&parent, path).ok()? == version).then_some((path, version))
         })
         .collect::<Vec<_>>();
     if unchanged.is_empty() {
@@ -179,7 +193,7 @@ pub(crate) fn kept_holder_paths(
             continue;
         };
         for &(path, version) in &unchanged {
-            if entry(&holder_tree, path).is_ok_and(|current| current == version) {
+            if tree_entry_version(&holder_tree, path).is_ok_and(|current| current == version) {
                 kept.entry(holder).or_default().insert(path.clone());
             }
         }

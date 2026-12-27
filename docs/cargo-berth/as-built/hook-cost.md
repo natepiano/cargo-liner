@@ -67,6 +67,11 @@ It also includes full drift in a target checkout that received files from a hold
 Reconciliation can first record a holder's work on a file that no holder protected at the first read.
 This can start a history read during full drift after a commit.
 It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
+For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
+Drift shares the history for merge base comparisons across phase starts.
+It compares the first parent's files with the files at the unique merge base.
+It also compares the merge result with the second parent's files.
+Both comparisons run in process and start no Git command.
 With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
 Drift can use `git rev-list --parents` for ranges and `git rev-list` for commit origins.
 It can also use `git rev-list --first-parent` for each holder's history.

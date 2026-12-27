@@ -68,16 +68,16 @@ enum HolderComparison {
 
 /// One observed path that a holder of the first read, or its reconciled [`MergeExtent`], calls
 /// foreign.
-struct ForeignPathCandidate {
-    comparison:             HolderComparison,
-    holders:                Vec<ReservationId>,
+pub(super) struct ForeignPathCandidate {
+    comparison:                        HolderComparison,
+    pub(super) holders:                Vec<ReservationId>,
     /// Holders whose [`MergeExtent`] reconciliation changed after the first read. Drift reads
     /// their history, but `holder_standing` does not count them as
     /// `HolderStanding::PresentAtFirstRead`.
-    newly_recorded_holders: Vec<ReservationId>,
-    reservation_id:         ReservationId,
-    path:                   ReservationScopePath,
-    write_origin:           ForeignPathWriteOrigin,
+    pub(super) newly_recorded_holders: Vec<ReservationId>,
+    pub(super) reservation_id:         ReservationId,
+    pub(super) path:                   ReservationScopePath,
+    write_origin:                      ForeignPathWriteOrigin,
 }
 
 /// Which observation components establish a foreign write.
@@ -348,6 +348,11 @@ impl PreLockForeignPathClassification {
             .any(|candidate| !candidate.holders.is_empty())
     }
 
+    pub(super) fn new_holder_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
+        self.committed_candidates()
+            .filter(|candidate| !candidate.newly_recorded_holders.is_empty())
+    }
+
     /// The paths a phase committed into a present foreign holder's scope, by subject.
     pub(super) fn committed_foreign_paths(&self) -> Vec<(ReservationId, ReservationScopePath)> {
         self.committed_candidates()
@@ -428,7 +433,7 @@ impl PreLockForeignPathClassification {
             return coverage;
         };
         if let CommittedForeignPathHistory::Read(batch) = &self.committed_history
-            && let Some(candidate) = self.candidates.iter().find(|candidate| {
+            && self.candidates.iter().any(|candidate| {
                 candidate.reservation_id == subject.id()
                     && candidate.path == *path
                     && !candidate.holders.is_empty()
@@ -443,7 +448,6 @@ impl PreLockForeignPathClassification {
                 subject.id(),
                 subject.phase_start_head().as_ref(),
                 path,
-                &candidate.holders,
                 &mut conflicts,
             );
         }
@@ -500,7 +504,6 @@ impl PreLockForeignPathClassification {
             path,
             reservations,
             holder,
-            &candidate.holders,
         ) {
             PathCommitAuthorship::NoEnteringCommits
                 if matches!(

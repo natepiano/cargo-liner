@@ -93,7 +93,10 @@ A path a sibling already holds is `DriftBlockingCoverage::NoForeignStanding` in 
 
 ### Full drift after a merge
 
-The [Drift section of worktree coordination](worktree-coordination.md#drift) explains how full drift checks files that a unit receives in a merge.
+For a newly recorded holder, full drift checks each merge on the first-parent line of the phase.
+The first parent's file must match the file at the unique merge base.
+The merge result must match the second parent's file. Both comparisons use the object ID and mode.
+The [Drift section of worktree coordination](worktree-coordination.md#drift) explains which earlier changes these comparisons can detect.
 
 ### Checkpoint drift beside a released sibling
 

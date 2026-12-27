@@ -6,6 +6,7 @@ use std::path::Path;
 
 use super::classification::PreLockForeignPathClassification;
 use super::git_output::IncursionPathCommit;
+use super::provenance::IncursionAnchorAttribution;
 use super::provenance::IncursionAttributionBatch;
 use super::writes::HeadResolution;
 use crate::edge::RepositorySnapshot;
@@ -29,9 +30,11 @@ pub(super) enum CommitEntryRule {
     /// The holder is in `ForeignPathCandidate::holders`.
     /// `HolderAuthorship::received_from` or `claimed_at` can exclude each commit.
     FirstRead,
-    /// The first read found no holder, or the lane received every commit from this new holder.
-    /// Only `received_from` can exclude a commit.
-    ReceiptOnly,
+    /// The file had no lane content before each merge. Each merge took the second parent's version.
+    /// `PathReceipt::received_from` names this holder for all applicable commits.
+    Received,
+    /// `PathReceipt::first_holders` is empty and drift cannot prove receipt.
+    Unproven,
     /// The first read found another holder, and the lane did not receive every commit from this new
     /// holder. Only `claimed_at` can exclude a commit.
     ClaimTimeOnly,
@@ -83,10 +86,18 @@ impl HolderReceipt {
     }
 }
 
+/// Evidence for a path that reconciliation added to a holder's `MergeExtent`.
+pub(super) struct PathReceipt {
+    pub(super) first_holders: Vec<ReservationId>,
+    pub(super) received_from: HashSet<ReservationId>,
+}
+
 #[derive(Default)]
 pub(super) struct HolderAuthorship {
-    chains:  HashMap<ReservationId, Vec<FirstParentChain>>,
-    receipt: HolderReceipt,
+    chains:                         HashMap<ReservationId, Vec<FirstParentChain>>,
+    receipt:                        HolderReceipt,
+    pub(super) new_holder_receipts:
+        HashMap<ReservationId, HashMap<ReservationScopePath, PathReceipt>>,
 }
 
 impl HolderAuthorship {
@@ -215,23 +226,26 @@ impl HolderAuthorship {
                 .is_some_and(|chains| chains.iter().any(|chain| chain.contains(commit)))
     }
 
-    /// A new holder must account for every commit outside the target, including finished work.
+    /// Classification and the incursion report share the evidence in `new_holder_receipts`.
     pub(super) fn entry_rule(
         &self,
-        phase: &FirstParentChain,
-        first_holders: &[ReservationId],
+        subject: ReservationId,
         holder: ReservationId,
         path: &ReservationScopePath,
-        commits: &[&IncursionPathCommit],
     ) -> CommitEntryRule {
-        if first_holders.contains(&holder) {
+        let Some(path_receipt) = self
+            .new_holder_receipts
+            .get(&subject)
+            .and_then(|paths| paths.get(path))
+        else {
+            return CommitEntryRule::FirstRead;
+        };
+        if path_receipt.first_holders.contains(&holder) {
             CommitEntryRule::FirstRead
-        } else if first_holders.is_empty()
-            || commits
-                .iter()
-                .all(|commit| self.received_from(phase, holder, &commit.commit, path))
-        {
-            CommitEntryRule::ReceiptOnly
+        } else if path_receipt.received_from.contains(&holder) {
+            CommitEntryRule::Received
+        } else if path_receipt.first_holders.is_empty() {
+            CommitEntryRule::Unproven
         } else {
             CommitEntryRule::ClaimTimeOnly
         }
@@ -245,28 +259,36 @@ impl HolderAuthorship {
         path: &ReservationScopePath,
         rule: CommitEntryRule,
     ) -> bool {
-        rule != CommitEntryRule::ClaimTimeOnly && self.received_from(phase, holder, commit, path)
+        match rule {
+            CommitEntryRule::FirstRead => self.received_from(phase, holder, commit, path),
+            CommitEntryRule::Received => true,
+            CommitEntryRule::ClaimTimeOnly | CommitEntryRule::Unproven => false,
+        }
     }
 
-    /// A commit enters if at least one holder cannot exclude it.
-    /// `received_from` excludes a commit unless the rule is `ClaimTimeOnly`.
-    /// `claimed_at` excludes an earlier commit unless the rule is `ReceiptOnly`.
+    /// `Unproven` keeps the collision even for finished work or a commit before the claim.
+    /// Otherwise receipt, finished work or `claimed_at` can exclude the commit.
     pub(super) fn enters(
         &self,
         reservations: &RetainedReservationSet,
-        phase: &FirstParentChain,
-        holders: &[ReservationId],
+        anchor: &IncursionAnchorAttribution,
+        holder_id: ReservationId,
         commit: &IncursionPathCommit,
         path: &ReservationScopePath,
         rule: CommitEntryRule,
     ) -> bool {
-        holders.iter().any(|&holder_id| {
-            !self.receipt_excludes_commit(phase, holder_id, &commit.commit, path, rule)
-                && (rule == CommitEntryRule::ReceiptOnly
-                    || reservations
-                        .reservation(holder_id)
-                        .is_ok_and(|holder| !holder.claimed_at().follows(commit.committed_at)))
-        })
+        rule == CommitEntryRule::Unproven
+            || (!anchor.finished_work.contains(&commit.commit)
+                && !self.receipt_excludes_commit(
+                    &anchor.phase_chain,
+                    holder_id,
+                    &commit.commit,
+                    path,
+                    rule,
+                )
+                && reservations
+                    .reservation(holder_id)
+                    .is_ok_and(|holder| !holder.claimed_at().follows(commit.committed_at)))
     }
 }
 

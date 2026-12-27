@@ -4763,10 +4763,19 @@ impl HolderMerge {
     fn at_phase_start() -> Self { Self::in_repository(initialized_repository()) }
 
     fn in_repository(repository: TempDir) -> Self {
+        Self::before_lane_claim(repository, "own.txt", |_| {})
+    }
+
+    fn before_lane_claim(
+        repository: TempDir,
+        lane_path: &str,
+        prepare: impl FnOnce(&Path),
+    ) -> Self {
         let (holder_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
         let (lane_directory, lane) = foreign_worktree(&repository, RECEIVING_BRANCH);
+        prepare(&lane);
         let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
-        let lane_id = claim(&lane, "file:own.txt", SECOND_RUN);
+        let lane_id = claim(&lane, &format!("file:{lane_path}"), SECOND_RUN);
         Self {
             repository,
             _directories: [holder_directory, lane_directory],
@@ -4796,11 +4805,7 @@ impl HolderMerge {
     }
 
     fn restore_earlier_received_version(&self) -> String {
-        commit_path_without_hooks(&self.holder, HELD_PATH, "earlier work\n");
-        merge_without_hooks(&self.lane, ACTIVE_BRANCH);
-        commit_path_without_hooks(&self.holder, HELD_PATH, "replacement\n");
-        start_merge_without_hooks(&self.lane, ACTIVE_BRANCH);
-        commit_entering_path(&self.lane, HELD_PATH, "earlier work\n")
+        restore_earlier_received_version(&self.holder, &self.lane, HELD_PATH)
     }
 
     fn reject_third_party_change(&self) -> String {
@@ -5003,11 +5008,119 @@ fn holder_merge_first_drift_keeps_the_collision_for_a_sibling_checkpoint() {
     assert_first_drift_collision(&fixture);
 }
 
-#[test]
-fn holder_merge_first_drift_keeps_the_collision_for_partial_receipt_with_another_holder() {
+fn three_line_merge_base() -> TempDir {
     let repository = initialized_repository();
     commit_path_without_hooks(repository.path(), FREE_PATH, "first\nmiddle\nlast\n");
-    let fixture = HolderMerge::in_repository(repository);
+    repository
+}
+
+fn merge_last_line(fixture: &HolderMerge) {
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "first\nmiddle\nholder\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_work_before_the_lane_claim() {
+    let fixture = HolderMerge::before_lane_claim(three_line_merge_base(), "own.txt", |lane| {
+        commit_path_without_hooks(lane, FREE_PATH, "lane\nmiddle\nlast\n");
+    });
+    merge_last_line(&fixture);
+    assert_first_drift_collision(&fixture);
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_work_from_a_topic_branch() {
+    let fixture = HolderMerge::in_repository(three_line_merge_base());
+    GIT.run_without_hooks(&fixture.lane, ["switch", "-c", "lane-topic"]);
+    commit_path_without_hooks(&fixture.lane, FREE_PATH, "lane\nmiddle\nlast\n");
+    GIT.run_without_hooks(&fixture.lane, ["switch", RECEIVING_BRANCH]);
+    merge_without_hooks(&fixture.lane, "lane-topic");
+    merge_last_line(&fixture);
+    assert_first_drift_collision(&fixture);
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_lane_work_after_a_holder_rename() {
+    let fixture = HolderMerge::before_lane_claim(three_line_merge_base(), FREE_PATH, |_| {});
+    commit_path_without_hooks(&fixture.lane, FREE_PATH, "lane\nmiddle\nlast\n");
+    let moved = "moved.txt";
+    GIT.run_without_hooks(&fixture.holder, ["mv", FREE_PATH, moved]);
+    commit_path_without_hooks(&fixture.holder, moved, "first\nmiddle\nholder\n");
+    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
+    assert_eq!(
+        fs::read_to_string(fixture.lane.join(moved)).expect("read the merged file"),
+        "lane\nmiddle\nholder\n"
+    );
+    let output = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
+    assert_holder_collision(&fixture, &output, moved, FREE_PATH);
+}
+
+fn restore_earlier_received_version(holder: &Path, receiver: &Path, path: &str) -> String {
+    commit_path_without_hooks(holder, path, "earlier work\n");
+    merge_without_hooks(receiver, ACTIVE_BRANCH);
+    commit_path_without_hooks(holder, path, "replacement\n");
+    start_merge_without_hooks(receiver, ACTIVE_BRANCH);
+    commit_entering_path(receiver, path, "earlier work\n")
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_a_rejected_change_after_a_later_commit() {
+    let repository = initialized_repository();
+    let target = repository.path();
+    let (_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
+    let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
+    claim(target, "file:own.txt", SECOND_RUN);
+    restore_earlier_received_version(&holder, target, FREE_PATH);
+    dirty_source(&holder, FREE_PATH);
+    commit_path_without_hooks(target, "own.txt", "later target work\n");
+    let output = run_berth(target, &["drift", "--full", "--json"]);
+    assert_collision_effect(&output, FREE_PATH, &holder_id);
+}
+
+#[test]
+fn holder_merge_first_drift_names_the_commit_for_the_new_representative() {
+    let fixture = HolderMerge::in_repository(three_line_merge_base());
+    // Different targets give each reservation the whole extent. Only the second declares the file.
+    GIT.run_without_hooks(&fixture.holder, ["branch", "other-target", "HEAD"]);
+    assert_success(&run_berth(
+        &fixture.holder,
+        &[
+            "claim",
+            &format!("file:{FREE_PATH}"),
+            "--run",
+            FIRST_RUN,
+            "--target",
+            "other-target",
+            "--why",
+            "second target",
+            "--json",
+        ],
+    ));
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    commit_before_claim(
+        &fixture.lane,
+        "lane\nmiddle\nlast\n",
+        "2020-01-01T00:00:00Z",
+    );
+    merge_last_line(&fixture);
+    let received = git_stdout(&fixture.holder, &["rev-parse", "HEAD"]);
+    let output = first_drift_after_holder_merge(&fixture);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(1), "{response}");
+    let effects = incursion_effects(&response);
+    assert_eq!(effects.len(), 1, "{response}");
+    let entered = incursion_for(&effects, FREE_PATH);
+    assert_eq!(
+        entered["foreign_reservation_ids"],
+        serde_json::json!([fixture.holder_id])
+    );
+    assert_only_entering_commit(&entered, received.trim());
+    assert_lane_scopes(&fixture, &["own.txt"]);
+}
+
+#[test]
+fn holder_merge_first_drift_keeps_the_collision_for_partial_receipt_with_another_holder() {
+    let fixture = HolderMerge::in_repository(three_line_merge_base());
     let (_directory, other) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
     // The lane changes the first line before either claim time.
     commit_before_claim(
@@ -5020,9 +5133,8 @@ fn holder_merge_first_drift_keeps_the_collision_for_partial_receipt_with_another
     assert_success(&run_berth(&other, &["board", "--json"]));
 
     // Only the new holder supplies the last line. Git merges both changes without an edit.
-    commit_path_without_hooks(&fixture.holder, FREE_PATH, "first\nmiddle\nholder\n");
+    merge_last_line(&fixture);
     let received = git_stdout(&fixture.holder, &["rev-parse", "HEAD"]);
-    merge_without_hooks(&fixture.lane, ACTIVE_BRANCH);
     let output = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
     let response = json_output(&output);
     assert_eq!(output.status.code(), Some(1), "{response}");
@@ -5091,15 +5203,20 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
     let failed = drift_with_git_wrapper(&fixture.lane, &["--full"], wrapper);
     assert_eq!(failed.commands(), ["log"]);
-    assert_free_file_collision(&fixture, &failed.output);
+    assert_holder_collision(&fixture, &failed.output, FREE_PATH, "own.txt");
 }
 
 fn assert_first_drift_collision(fixture: &HolderMerge) {
     let output = run_berth(&fixture.lane, &["drift", "--full", "--json"]);
-    assert_free_file_collision(fixture, &output);
+    assert_holder_collision(fixture, &output, FREE_PATH, "own.txt");
 }
 
-fn assert_free_file_collision(fixture: &HolderMerge, output: &Output) {
+fn assert_holder_collision(fixture: &HolderMerge, output: &Output, path: &str, lane_path: &str) {
+    assert_collision_effect(output, path, &fixture.holder_id);
+    assert_lane_scopes(fixture, &[lane_path]);
+}
+
+fn assert_collision_effect(output: &Output, path: &str, holder_id: &str) {
     let response = json_output(output);
     assert_eq!(output.status.code(), Some(1), "{response}");
     let results = response["payload"]["data"]["results"]
@@ -5110,12 +5227,11 @@ fn assert_free_file_collision(fixture: &HolderMerge, output: &Output) {
         results[0]["effects"],
         serde_json::json!([{
             "kind": "collision",
-            "paths": [FREE_PATH],
-            "foreign_reservation_ids": [fixture.holder_id],
+            "paths": [path],
+            "foreign_reservation_ids": [holder_id],
         }]),
         "{response}"
     );
-    assert_lane_scopes(fixture, &["own.txt"]);
 }
 
 #[test]

@@ -123,6 +123,7 @@ pub(crate) use reachability::EnrollmentMerges;
 pub(crate) use reachability::FirstParentChain;
 pub(crate) use reachability::HeadArrival;
 pub(crate) use reachability::HeadCommitRecord;
+pub(crate) use reachability::PhaseMergeBases;
 pub(crate) use reachability::PhaseMergeHistory;
 pub(crate) use reachability::PhaseStartTargetFirstParentHistories;
 pub(crate) use reachability::ProtectedTipSuccessorHeadClassification;
