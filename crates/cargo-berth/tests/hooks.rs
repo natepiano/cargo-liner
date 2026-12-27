@@ -3079,8 +3079,32 @@ fn commit_actor_write(root: &Path, path: &str) -> TestResult {
 
 #[test]
 fn bash_checks_a_stacked_write_after_a_failed_status() -> TestResult {
-    for call in [FailedRead::Status, FailedRead::AllStatus] {
+    enum FirstHookResponse {
+        ScopeOverlap,
+        UnreadHolderNotice,
+    }
+
+    // With `IGNORE_CASE_OFF_CONFIGURATION`, the hook reads the judged files, then the complete
+    // status on failure. With `IGNORE_CASE_ON_CONFIGURATION`, it reads only the complete status.
+    for (configuration, call, expected_response) in [
+        (
+            IGNORE_CASE_OFF_CONFIGURATION,
+            FailedRead::Status,
+            FirstHookResponse::ScopeOverlap,
+        ),
+        (
+            IGNORE_CASE_ON_CONFIGURATION,
+            FailedRead::Status,
+            FirstHookResponse::UnreadHolderNotice,
+        ),
+        (
+            IGNORE_CASE_OFF_CONFIGURATION,
+            FailedRead::AllStatus,
+            FirstHookResponse::UnreadHolderNotice,
+        ),
+    ] {
         let repository = CONFIGURED_REPOSITORY.instantiate();
+        git_configuration::append_git_configuration(repository.path(), configuration)?;
         let (directory, other) = add_worktree(&repository, "other")?;
         claim_path(&other, "taken.rs", HOLDER_SESSION)?;
         dirty_source(&other, "taken.rs")?;
@@ -3097,21 +3121,24 @@ fn bash_checks_a_stacked_write_after_a_failed_status() -> TestResult {
         let first = fail_holder_read(&stacked, call, &["hook", "post-tool-use"], &payload)?;
         let text =
             hook_feedback(&first, HookResponseEvent::PostToolUse, "stacked")?.additional_context;
-        if call == FailedRead::Status {
-            assert_stop_causes(&first, &["scope_overlap"])?;
-            assert!(text.contains("taken.rs"), "{text}");
-        } else {
-            assert_stop_causes(&first, &[])?;
-            for expected in ["git status at ", "taken.rs", "This call reserved no file."] {
-                assert!(text.contains(expected), "{text}");
-            }
+        match expected_response {
+            FirstHookResponse::ScopeOverlap => {
+                assert_stop_causes(&first, &["scope_overlap"])?;
+                assert!(text.contains("taken.rs"), "{text}");
+            },
+            FirstHookResponse::UnreadHolderNotice => {
+                assert_stop_causes(&first, &[])?;
+                for expected in ["git status at ", "taken.rs", "This call reserved no file."] {
+                    assert!(text.contains(expected), "{text}");
+                }
+            },
         }
         assert!(
             !read_journal(repository.path())
                 .iter()
                 .any(|entry| entry["op"] == "widen" && entry["reservation_id"] == actor)
         );
-        if call == FailedRead::AllStatus {
+        if matches!(expected_response, FirstHookResponse::UnreadHolderNotice) {
             assert_stop_causes(&run_post_tool_use(&stacked, &payload)?, &["scope_overlap"])?;
         }
     }
