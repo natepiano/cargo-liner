@@ -251,6 +251,8 @@ const POST_TOOL_USE_INVALID_PAYLOAD_DETAIL: &str = "STOP: `cargo-berth hook post
 /// The summary `hook post-tool-use` states for a working directory it cannot enter.
 const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str =
     "cargo-berth could not enter the working directory for this Bash call.";
+const RECHECK_NOTICE: &str =
+    "The next check compares them again. Do not release a reservation before that check.";
 const REPLAY_CHECKPOINT_PATH: &str = ".git/cargo-berth/replay-checkpoint.json";
 const REPOSITORY_FIXTURE_ROOT: &str = "{FIXTURE_ROOT}/repository";
 const RESERVATION_LIMIT_SUMMARY: &str =
@@ -2443,9 +2445,172 @@ fn full_drift_with_failed_read(root: &Path, call: FailedRead) -> TestResult<Outp
 }
 
 fn assert_recheck_notice(message: &str, diagnostic: &impl std::fmt::Display) {
-    for expected in ["git status at ", "taken.rs", "The next check will compare"] {
+    for expected in ["git status at ", "taken.rs", RECHECK_NOTICE] {
         assert!(message.contains(expected), "{diagnostic}");
     }
+}
+
+#[derive(Clone, Copy)]
+enum PreflightFailure {
+    Configuration,
+    MarkerSweep,
+    ManualAfterConfiguration,
+}
+
+impl PreflightFailure {
+    fn fail_full_drift(self, root: &Path) -> TestResult {
+        let mut command = berth_command(BERTH_EXECUTABLE);
+        command
+            .args(["drift", "--full", "--json"])
+            .current_dir(root)
+            .env_remove("CARGO_BERTH_RUN")
+            .env(SESSION_ENVIRONMENT, WIDENING_SESSION);
+        let (output, status) = match self {
+            Self::Configuration | Self::ManualAfterConfiguration => {
+                let path = root.join(CONFIGURATION_PATH);
+                let original = fs::read(&path)?;
+                fs::write(&path, "[")?;
+                let output = command.output()?;
+                fs::write(path, original)?;
+                (output, "ledger_unreadable")
+            },
+            Self::MarkerSweep => {
+                let marker = root.join(RUN_MARKER_PATH);
+                fs::write(&marker, SECOND_RUN)?;
+                let lock = hold_mutation_lock(root)?;
+                let output = command
+                    .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "25")
+                    .output()?;
+                drop(lock);
+                assert_eq!(fs::read_to_string(marker)?, SECOND_RUN);
+                (output, "contention")
+            },
+        };
+        assert_eq!(json_output(&output)?["status"], status, "{output:?}");
+        if matches!(self, Self::ManualAfterConfiguration) {
+            let manual = full_drift_with_failed_read(root, FailedRead::FirstWorktreeList)?;
+            let answer = json_output(&manual)?;
+            assert_eq!(answer["status"], "ledger_unreadable", "{answer}");
+            assert!(
+                required_string(&answer, "/message", "manual drift")?.contains("git worktree at "),
+                "{answer}"
+            );
+        }
+        Ok(())
+    }
+}
+
+fn assert_first_claim_after_failure(failure: PreflightFailure) -> TestResult {
+    let fixture = CommitFixture::new()?;
+    let root = fixture.repository.path();
+    let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    assert_reservation_open(&run_berth_with_session(
+        root,
+        &["release", &earlier, "--json"],
+        WIDENING_SESSION,
+    )?);
+    existing_dirty_paths(root, &[], &[])?;
+    claim_path(&fixture.other, "taken.rs", HOLDER_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    dirty_source(&fixture.other, "taken.rs")?;
+    fs::write(root.join("seed.rs"), "// unrelated commit\n")?;
+    commit_actor_write(root, "seed.rs")?;
+    failure.fail_full_drift(root)?;
+    dirty_source(root, "taken.rs")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["incursion"])?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        text.contains("found changed paths taken.rs inside foreign reservations"),
+        "{text}"
+    );
+    Ok(())
+}
+
+fn committed_incursion_with_baseline() -> TestResult<(CommitFixture, Value, PathBuf)> {
+    let fixture = CommitFixture::with_seed()?;
+    let root = fixture.repository.path();
+    // existing_dirty_paths uses the worktree of the last claim.
+    let cache = existing_dirty_paths(root, &[], &[])?;
+    claim_path(&fixture.other, "taken.rs", HOLDER_SESSION)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    dirty_source(&fixture.other, "taken.rs")?;
+    fs::write(root.join("taken.rs"), "// actor\n")?;
+    commit_actor_write(root, "taken.rs")?;
+    Ok((fixture, payload, cache))
+}
+
+fn assert_committed_incursion_after_failure(failure: PreflightFailure) -> TestResult {
+    let (fixture, payload, cache) = committed_incursion_with_baseline()?;
+    let root = fixture.repository.path();
+    let baseline: Value = serde_json::from_slice(&fs::read(&cache)?)?;
+    failure.fail_full_drift(root)?;
+    let marked: Value = serde_json::from_slice(&fs::read(cache)?)?;
+    assert_eq!(marked["baseline"], baseline, "{marked}");
+    assert_states_an_incursion(&run_post_tool_use(root, &payload)?)
+}
+
+#[test]
+fn bash_detects_a_first_claim_incursion_after_a_failed_manual_recheck() -> TestResult {
+    assert_first_claim_after_failure(PreflightFailure::ManualAfterConfiguration)
+}
+
+#[test]
+fn a_history_mark_cancels_a_quiet_bash_answer() -> TestResult {
+    let (fixture, payload, _) = committed_incursion_with_baseline()?;
+    let root = fixture.repository.path();
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &payload)?)?;
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &payload)?)?;
+    let notes = quiet_note_contents(root)?;
+    assert!(!notes.is_empty());
+    PreflightFailure::Configuration.fail_full_drift(root)?;
+    assert_eq!(quiet_note_contents(root)?, notes);
+    assert_states_an_incursion(&run_post_tool_use(root, &payload)?)
+}
+
+#[test]
+fn bash_detects_a_first_claim_incursion_after_a_configuration_error() -> TestResult {
+    assert_first_claim_after_failure(PreflightFailure::Configuration)
+}
+
+#[test]
+fn bash_detects_a_first_claim_incursion_after_a_busy_marker_sweep() -> TestResult {
+    assert_first_claim_after_failure(PreflightFailure::MarkerSweep)
+}
+
+#[test]
+fn bash_detects_a_committed_incursion_after_a_configuration_error() -> TestResult {
+    assert_committed_incursion_after_failure(PreflightFailure::Configuration)
+}
+
+#[test]
+fn bash_detects_a_committed_incursion_after_a_busy_marker_sweep() -> TestResult {
+    assert_committed_incursion_after_failure(PreflightFailure::MarkerSweep)
+}
+
+#[test]
+fn bash_detects_a_commit_deferred_during_rebase_after_a_failed_holder_read() -> TestResult {
+    let fixture = CommitFixture::with_claims()?;
+    let root = fixture.repository.path();
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let rebase = root.join(".git/rebase-merge");
+    fs::create_dir(&rebase)?;
+    fs::write(root.join("taken.rs"), "// actor\n")?;
+    commit_actor_write(root, "taken.rs")?;
+    let deferred = run_berth_with_session(root, &["drift", "--full", "--json"], WIDENING_SESSION)?;
+    require_success(&deferred, "defer drift during the rebase")?;
+    dirty_source(&fixture.other, "taken.rs")?;
+    fs::remove_dir(rebase)?;
+    fs::write(root.join("seed.rs"), "// second commit\n")?;
+    commit_actor_write(root, "seed.rs")?;
+    let output = full_drift_with_failed_read(root, FailedRead::Status)?;
+    require_success(&output, "report the deferred commit")?;
+    let answer = json_output(&output)?;
+    assert_recheck_notice(
+        required_string(&answer, "/message", "deferred commit")?,
+        &answer,
+    );
+    assert_states_an_incursion(&run_post_tool_use(root, &payload)?)
 }
 
 #[derive(Clone, Copy)]
@@ -2558,7 +2723,7 @@ fn assert_earlier_commit_and_free_file(work: HolderWork) -> TestResult {
     let answer = json_output(&output)?;
     let message = required_string(&answer, "/message", "earlier commit")?;
     assert_eq!(
-        message.contains("The next check will compare"),
+        message.contains(RECHECK_NOTICE),
         matches!(work, HolderWork::Changed),
         "{answer}"
     );
@@ -2615,7 +2780,7 @@ fn assert_received_without_notice(mode: MergeMode) -> TestResult {
     let answer = json_output(&output)?;
     let message = required_string(&answer, "/message", "received file")?;
     assert!(!message.contains("git status at "), "{answer}");
-    assert!(!message.contains("The next check will compare"), "{answer}");
+    assert!(!message.contains(RECHECK_NOTICE), "{answer}");
     assert!(journal_events(root, "widen").is_empty(), "{answer}");
     Ok(())
 }
@@ -3150,6 +3315,7 @@ fn edit_refuses_an_unread_target() -> TestResult {
         "other",
         "injected",
         "did not permit this change",
+        "If the error stays, check the target branch and the branch configuration in Git.",
     ] {
         assert!(refusal.contains(expected), "{refusal}");
     }
