@@ -422,11 +422,12 @@ pub(super) fn a_waiting_rewrite_names_the_accepted_file_without_other_commands()
     );
 }
 
-/// The target has the second amend. The first amend still has different content.
+/// Both amends keep the protected hunk. The first release applies only the first amend.
+/// The target has the second amend, which changes the later hunk again.
 pub(super) fn a_waiting_rewrite_after_a_merge_names_only_the_repeated_release() {
     let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
-    fixture.amend_without_journal("first", "base");
-    fixture.amend_without_journal("second", "base");
+    fixture.amend_without_journal("one", "later");
+    fixture.amend_without_journal("one", "last");
     GIT.run_without_hooks(fixture.root(), ["merge", "--quiet", "--ff-only", "holder"]);
     let response = assert_only_rewrite_step(&fixture, &id);
     let data = &response["payload"]["data"];
