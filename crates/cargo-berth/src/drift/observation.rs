@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::ScopedJoinHandle;
 
+use super::execution::BashReservations;
 use super::fingerprint;
 use super::fingerprint::StoredWorkingTreeFingerprint;
 use super::fingerprint::WorkingTreeFingerprint;
@@ -33,7 +34,6 @@ use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::hook;
 use crate::hook::PriorBaseline;
-use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -117,12 +117,45 @@ pub(super) enum ReservationPhaseHistory<'history> {
 pub(super) struct CheapDeltaChanges {
     tracked:   CheapTrackedChanges,
     untracked: CheapUntrackedChanges,
-    /// The paths still modified when the comparison was taken.
-    ///
-    /// The symmetric difference above answers "which paths moved since the last
-    /// observation", so it names a path restored to its committed content alongside
-    /// one that was edited. Only this set separates the two.
+    /// All paths that the first status read lists as modified.
+    /// The change lists can include restored paths and Bash rewrites.
     modified:  HashSet<ReservationScopePath>,
+}
+
+impl CheapDeltaChanges {
+    fn add_bash_rewrites(
+        &mut self,
+        mut rewritten: HashSet<ReservationScopePath>,
+        current: &WorkingTreeFingerprint,
+        reservations: &BashReservations<'_>,
+        cache_path: &Path,
+    ) {
+        if rewritten.is_empty() {
+            return;
+        }
+        for path in self.tracked.0.iter().chain(&self.untracked.0) {
+            rewritten.remove(path);
+        }
+        rewritten.retain(|path| !reservations.worktree_holds(path));
+        if rewritten.is_empty() {
+            return;
+        }
+        // A failed check discards the Bash baseline. Remove the paths from the stored
+        // `WorkingTreeFingerprint` until drift succeeds, so the next call reports them as changes.
+        fingerprint::remove_rewrites(cache_path, &rewritten);
+        for (changes, paths) in [
+            (&mut self.tracked.0, &current.tracked_paths),
+            (&mut self.untracked.0, &current.untracked_paths),
+        ] {
+            changes.extend(
+                paths
+                    .iter()
+                    .filter(|path| rewritten.contains(*path))
+                    .cloned(),
+            );
+            ordering::normalize_paths(changes);
+        }
+    }
 }
 
 pub(super) struct FullPhaseStartChanges {
@@ -299,8 +332,8 @@ impl ObservedDriftChanges {
     /// to the acting run therefore stops at `HEAD`'s own commit plus the working tree that
     /// commit left behind.
     ///
-    /// A cheap comparison names what moved since the last observation and reads no committed
-    /// history at all, so its observed paths are already this narrow.
+    /// A cheap comparison reads no committed history. It includes changes in path lists
+    /// and any rewrites that the Bash baseline identifies for a first claim.
     pub(super) fn acting_run_attributable_paths(&self) -> Vec<ReservationScopePath> {
         let mut paths = self.observed_paths();
         if let Self::Full(changes) = self {
@@ -510,21 +543,29 @@ impl FingerprintObservation {
         unchanged
     }
 
-    /// Exclude earlier Bash writes. Remove paths that became clean from `cache_value` and from the
-    /// saved Bash baseline.
+    /// Include Bash rewrites for a first claim and exclude earlier writes.
+    /// Remove clean paths from `cache_value` and the saved Bash baseline.
     pub(super) fn filter_bash_writes(
         &mut self,
         repository: &RepositorySnapshot,
-        first_touch: bool,
+        cache_path: &Path,
+        reservations: &BashReservations<'_>,
         prior_baseline: &mut PriorBaseline,
-        checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
-        let Some(mut excluded) =
-            hook::unchanged_files(repository, current, prior_baseline, checked_and_held)
+        let Some(hook::BashWriteComparison {
+            mut excluded,
+            rewritten,
+        }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
+            reservations.checked_and_held(path, run)
+        })
         else {
             return Ok(());
         };
+        let first_touch = reservations.first_touch();
+        if first_touch && let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
+            delta.add_bash_rewrites(rewritten, current, reservations, cache_path);
+        }
         let modified = current.modified_paths();
         if first_touch && modified.len() > excluded.len() {
             // A checkout can finish while we read the files. Exclude files that became clean.
@@ -544,12 +585,7 @@ impl FingerprintObservation {
                 // An old path in `cache_value` or old contents in `Observation::files` can hide an
                 // identical edit.
                 let clean = clean.cloned().collect::<HashSet<_>>();
-                self.cache_value
-                    .tracked_paths
-                    .retain(|path| !clean.contains(path));
-                self.cache_value
-                    .untracked_paths
-                    .retain(|path| !clean.contains(path));
+                self.cache_value.remove_paths(&clean);
                 hook::remove_baseline_paths(repository, |path| clean.contains(path));
                 excluded.extend(clean);
             }
@@ -571,11 +607,8 @@ impl FingerprintObservation {
 
     /// The observed paths a post-write first-touch claim may acquire.
     ///
-    /// A cheap comparison answers "which paths moved since the last observation",
-    /// so it reports a path restored to its committed content alongside one that
-    /// was edited. A restored path carries no work for a new reservation to
-    /// protect, and the fingerprint about to be cached lists only the paths
-    /// modified at the moment of the call, so it decides what may be claimed.
+    /// A cheap comparison can include restored paths. The current fingerprint
+    /// limits the claim to paths that still carry work.
     pub(super) fn post_write_claim_subject(&self) -> PostWriteClaimSubject {
         let modified = self.cache_value.modified_paths();
         PostWriteClaimSubject::from_modified(
