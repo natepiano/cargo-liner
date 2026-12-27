@@ -32,6 +32,7 @@ use crate::project::LiveWorktreeSelection;
 use crate::project::ProjectCiData;
 use crate::project::ProjectCiInfo;
 use crate::project::RootItem;
+use crate::project::RootProjectName;
 use crate::project::RustProject;
 use crate::scan;
 use crate::tui::app::App;
@@ -691,7 +692,10 @@ fn handle_ci_fetch_more(app: &mut App) {
             app.project_list
                 .iter()
                 .find(|item| item.path() == path)
-                .and_then(|item| item.name().map(str::to_string))
+                .and_then(|item| match item.name() {
+                    RootProjectName::Named(name) => Some(name.to_owned()),
+                    RootProjectName::Unnamed => None,
+                })
         })
         .unwrap_or_else(|| project::home_relative_path(&ci_path));
     // Queue `PendingCiFetch` with `CiFetchKind::Sync` to find runs newer than the cached set; when

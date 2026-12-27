@@ -1,5 +1,13 @@
-use std::cmp::Ordering;
+mod ci;
+mod labels;
+
 use std::path::Path;
+
+pub(crate) use ci::RootCiDisplayStatus;
+pub(crate) use ci::RootCiPathStatus;
+pub(crate) use labels::RootProjectName;
+pub(crate) use labels::WorktreeBadgeSuffix;
+pub(crate) use labels::strip_worktree_badge_suffix;
 
 use super::CratesIoReleaseState;
 use super::cargo::CargoParseResult;
@@ -17,17 +25,10 @@ use super::nodes::ProjectFields;
 use super::nodes::ProjectInfo;
 use super::nodes::Submodule;
 use super::non_rust::NonRustProject;
-use super::paths;
 use super::paths::AbsolutePath;
-use super::paths::DisplayPath;
-use super::paths::RootDirectoryName;
 use super::status::Visibility;
-use crate::ci::CiStatus;
-use crate::constants::WORKTREE;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
-
-const WORKTREE_BADGE_SEPARATOR: &str = ":";
 
 /// The top-level enum for the project list — 3 variants.
 #[derive(Clone)]
@@ -90,22 +91,6 @@ impl RootItem {
         }
     }
 
-    pub(crate) fn name(&self) -> Option<&str> {
-        match self {
-            Self::Rust(p) => p.name(),
-            Self::NonRust(p) => p.name(),
-            Self::Worktrees(g) => g.primary.name(),
-        }
-    }
-
-    pub(crate) fn display_path(&self) -> DisplayPath {
-        match self {
-            Self::Rust(p) => p.display_path(),
-            Self::NonRust(p) => p.display_path(),
-            Self::Worktrees(g) => g.primary.display_path(),
-        }
-    }
-
     pub(crate) fn git_directory(&self) -> Option<AbsolutePath> {
         match git::resolve_git_dir(self.path()) {
             CheckoutGitDirectory::Resolved(path) => Some(path),
@@ -113,41 +98,6 @@ impl RootItem {
             | CheckoutGitDirectory::UnreadablePointer
             | CheckoutGitDirectory::InvalidPointer => None,
         }
-    }
-
-    /// Project-list order for top-level roots: alphabetical by the label the
-    /// list shows (the directory leaf, case-insensitive), then by absolute
-    /// path so two roots with the same leaf keep a stable order. Ordering by
-    /// path alone grouped roots by include directory, which put every
-    /// `~/.claude` root ahead of every `~/rust` root.
-    pub(crate) fn list_order(&self, other: &Self) -> Ordering {
-        paths::directory_leaf_str(self.path())
-            .chars()
-            .flat_map(char::to_lowercase)
-            .cmp(
-                paths::directory_leaf_str(other.path())
-                    .chars()
-                    .flat_map(char::to_lowercase),
-            )
-            .then_with(|| self.path().cmp(other.path()))
-    }
-
-    /// Directory leaf name for top-level root labels and disambiguation.
-    pub(crate) fn root_directory_name(&self) -> RootDirectoryName {
-        match self {
-            Self::Rust(p) => p.root_directory_name(),
-            Self::NonRust(p) => p.root_directory_name(),
-            Self::Worktrees(g) => g.primary.root_directory_name(),
-        }
-    }
-
-    pub(crate) fn worktree_badge_suffix(&self) -> Option<String> {
-        let visible_worktrees = match self {
-            Self::Worktrees(g) if g.renders_as_group() => g.visible_entry_count(),
-            _ => 0,
-        };
-        (visible_worktrees > 0)
-            .then(|| format!(" {WORKTREE}{WORKTREE_BADGE_SEPARATOR}{visible_worktrees}"))
     }
 
     /// Whether this item has expandable children.
@@ -407,47 +357,6 @@ impl RootItem {
         }
     }
 
-    /// Aggregate CI status across this item's paths.
-    ///
-    /// `status_for_path` resolves each path's status (caller threads
-    /// display-mode and unpublished-branch suppression). Single-path items
-    /// return the resolver's answer directly. Multi-path items reduce:
-    /// any-`Failed` → `Failed`; every path with data is `Passed` → `Passed`;
-    /// no path has data → `None`; mixed non-`Failed` (some `Passed`, some
-    /// `Cancelled`) → `None`.
-    pub(crate) fn ci_status<F>(&self, status_for_path: F) -> Option<CiStatus>
-    where
-        F: Fn(&Path) -> Option<CiStatus>,
-    {
-        let paths = self.unique_paths();
-        if paths.len() == 1 {
-            return status_for_path(&paths[0]);
-        }
-        let mut any_failure = false;
-        let mut all_success = true;
-        let mut any_data = false;
-        for path in &paths {
-            if let Some(status) = status_for_path(path) {
-                any_data = true;
-                if status.is_failure() {
-                    any_failure = true;
-                    all_success = false;
-                } else if !status.is_success() {
-                    all_success = false;
-                }
-            }
-        }
-        if !any_data {
-            None
-        } else if any_failure {
-            Some(CiStatus::Failed)
-        } else if all_success {
-            Some(CiStatus::Passed)
-        } else {
-            None
-        }
-    }
-
     /// All absolute paths for this item (root + worktrees, deduplicated).
     pub(crate) fn unique_paths(&self) -> Vec<AbsolutePath> {
         let mut paths = Vec::new();
@@ -471,22 +380,6 @@ impl From<CargoParseResult> for RootItem {
             CargoParseResult::Package(package) => Self::Rust(RustProject::Package(package)),
         }
     }
-}
-
-pub(crate) fn strip_worktree_badge_suffix(label: &str) -> &str {
-    let Some((prefix, suffix)) = label.rsplit_once(' ') else {
-        return label;
-    };
-    let Some(count) = suffix
-        .strip_prefix(WORKTREE)
-        .and_then(|rest| rest.strip_prefix(WORKTREE_BADGE_SEPARATOR))
-    else {
-        return label;
-    };
-    if count.is_empty() || !count.chars().all(|ch| ch.is_ascii_digit()) {
-        return label;
-    }
-    prefix
 }
 
 // `submodule_info_mut` and `find_in_group_mut` provide mutable hierarchy access;
@@ -535,29 +428,4 @@ where
 
 fn sum_disk(primary: Option<u64>, mut linked: impl Iterator<Item = Option<u64>>) -> Option<u64> {
     linked.try_fold(primary?, |total, bytes| Some(total.saturating_add(bytes?)))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strip_worktree_badge_suffix_removes_project_list_badge_only() {
-        assert_eq!(
-            strip_worktree_badge_suffix(&format!("bevy_hana {WORKTREE}:4")),
-            "bevy_hana"
-        );
-        assert_eq!(
-            strip_worktree_badge_suffix(&format!("bevy_hana [~/rust/bevy_hana] {WORKTREE}:4")),
-            "bevy_hana [~/rust/bevy_hana]"
-        );
-        assert_eq!(
-            strip_worktree_badge_suffix(&format!("bevy_hana {WORKTREE}:abc")),
-            format!("bevy_hana {WORKTREE}:abc")
-        );
-        assert_eq!(
-            strip_worktree_badge_suffix(&format!("bevy_hana {WORKTREE}:4 extra")),
-            format!("bevy_hana {WORKTREE}:4 extra")
-        );
-    }
 }
