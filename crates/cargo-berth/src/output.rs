@@ -84,6 +84,7 @@ use crate::git::DeferredMaintenance;
 use crate::git::GitError;
 use crate::git::RetentionMaintenance;
 use crate::git::UnlandedAcceptedFiles;
+use crate::git::UnprovenPhasePart;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
 use crate::ids::ForcedIntegrationPermitId;
@@ -4256,6 +4257,26 @@ impl OutputEnvelope {
             "The integration target can lack files of the reservation.",
             vec![sentences.join(" ")],
         )
+    }
+
+    /// Name the first part of the reservation without proof.
+    pub(crate) fn with_unproven_part(self, id: ReservationId, part: &UnprovenPhasePart) -> Self {
+        let (summary, notice) = match part {
+            UnprovenPhasePart::Commits { start, last } => (
+                "The integration target lacks a part of the reservation.",
+                format!(
+                    "The integration target does not have the work of commits {start}..{last} of reservation {id}."
+                ),
+            ),
+            UnprovenPhasePart::Merge(commit) => (
+                "The integration target lacks proof for a merge.",
+                format!(
+                    "Merge commit {commit} of reservation {id} has changes that are not in either parent, \
+                     and cargo-berth cannot prove that the integration target has them."
+                ),
+            ),
+        };
+        self.with_notices(summary, vec![notice])
     }
 
     /// Whether the `release` message already has the text of `unproved_work_exits`.

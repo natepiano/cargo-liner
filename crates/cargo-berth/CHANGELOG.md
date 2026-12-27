@@ -639,6 +639,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic release and `resolve --integrated-as` now allow shared commits and
   merges of shared work between copies (List 6543). Replay must find no change
   or conflict. Main can take the first part by merge or fast-forward.
+- If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
+  A later edit on main to a line from main no longer blocks that proof.
+  A merge of the holder's own branches or a merge with more than two parents keeps the old check.
+  `release` names the first part or merge without proof.
 - A rename within the reservation keeps the old check. If main copied a change
   that the holder later removed, the old check applies when the replay list
   includes the original holder commit.
@@ -690,6 +694,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This can happen without shared history or when one merge on main brought only part of the work.
   A merge of the holder branch gives the same content because the branches changed the text in different orders.
   If the holder removed a complete file change, a saved ref keeps the commit.
+- Main can change, restore or drop lines when or after it merges an earlier part (List 6543).
+  With `git merge -s ours`, main took the part by a merge that kept none of its lines.
+  cargo-berth accepts the release if the other parts pass.
+  Main still reaches all commits of the earlier part.
 - For an outstanding reservation, the `resolve --integrated-as` refusal for missing
   work offers `--retire-orphan` only when cargo-berth confirms that the holder's
   worktree is gone (List 6543).

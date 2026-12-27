@@ -1222,9 +1222,10 @@ fn operation_for_state(
                 &integration_status,
             );
             let append = with_unconfirmed_work(&release_repository_context, reservation, append);
-            Ok(ReleasePlan::from(with_unlanded_accepted_files(
+            let append =
+                with_unlanded_accepted_files(&release_repository_context, reservation, append);
+            Ok(ReleasePlan::from(with_unproven_part(
                 &release_repository_context,
-                reservation,
                 append,
             )))
         },
@@ -1324,6 +1325,46 @@ fn with_unlanded_accepted_files(
         reservation_id: reservation.id(),
         files,
     })
+}
+
+/// Name the first part that lacks proof, starting at the protected tip.
+fn with_unproven_part(
+    context: &ReleaseRepositoryContext<'_>,
+    append: ReleaseAppend,
+) -> ReleaseAppend {
+    let ReleaseRetentionPlan::RetainProtectedTip {
+        reservation_id,
+        protected_tip,
+    } = &append.retention_plan
+    else {
+        return append;
+    };
+    let mut outcome = &append.payload_seed;
+    while let ReleasePayloadSeed::WithNotice { outcome: inner, .. } = outcome {
+        outcome = inner;
+    }
+    if !matches!(outcome, ReleasePayloadSeed::Outstanding { .. })
+        && !matches!(outcome.unlanded_file_report(), UnlandedFileReport::AllFiles)
+    {
+        return append;
+    }
+    let Ok(target) = context.current_trunk() else {
+        return append;
+    };
+    let Some(part) = git::first_unproven_part(
+        context.repository.repository_root(),
+        context.phase_start_head.as_ref(),
+        context.scopes,
+        protected_tip.as_ref(),
+        &target,
+    ) else {
+        return append;
+    };
+    let notice = ReleaseNotice::UnprovenPart {
+        reservation_id: *reservation_id,
+        part,
+    };
+    append.with_notice(notice)
 }
 
 /// Report the proof of an integration that has no checkpoint.
@@ -2711,6 +2752,11 @@ enum ReleaseNotice {
         reservation_id: ReservationId,
         files:          UnlandedAcceptedFiles,
     },
+    /// The target lacks proof for a range of commits or a merge.
+    UnprovenPart {
+        reservation_id: ReservationId,
+        part:           git::UnprovenPhasePart,
+    },
     /// The ref that supplies the proof does not prove the merge. The notice asks for a commit of
     /// uncommitted changes, names the branch with the work, or gives the fetch command for a
     /// missing ref.
@@ -2740,6 +2786,10 @@ impl ReleaseNotice {
                 reservation_id,
                 files,
             } => output.with_unlanded_accepted_files(reservation_id, &files, next_step),
+            Self::UnprovenPart {
+                reservation_id,
+                part,
+            } => output.with_unproven_part(reservation_id, &part),
             Self::UnconfirmedWork(reason) => output.with_unconfirmed_work(reason),
             Self::KeptTip(notices) => output.with_kept_tip_notices(notices),
             Self::NextReleaseMoves(notice) => output.with_kept_tip_notices(vec![notice]),
