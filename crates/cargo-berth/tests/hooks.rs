@@ -216,6 +216,7 @@ const STALE_DRIFT_SESSION: &str = "stale-drift-session";
 const UNCONFIGURED_DRIFT_SESSION: &str = "unconfigured-drift-session";
 const UNMAPPED_DRIFT_SESSION: &str = "unmapped-drift-session";
 const UNREADABLE_DRIFT_SESSION: &str = "unreadable-drift-session";
+const WARNING_COMMIT_CHARACTERS: usize = 12;
 const WIDENING_SESSION: &str = "widening-session";
 /// The session the frozen corpus payload carried.
 const AMBIGUITY_SESSION: &str = "fixture-session";
@@ -6353,7 +6354,110 @@ fn the_first_commit_states_the_mismatch() -> TestResult {
     workless.answer_quietly()?;
     commit_nothing(&workless.issuing);
 
-    workless.stated_mismatch().map(drop)
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!("Berth found commit {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation.")),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mismatch_names_the_claim_and_work_of_a_covered_file() -> TestResult {
+    let named = NamedClaims::new(&[("file:added.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let context = stated_mismatch(&named.answer)?;
+    let id = &named.reservation_ids[0];
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (work {PHASE_WORK_NAME:?}) covers this changed file: \"added.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_selection_keeps_the_original_work_name() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let id = claim_path(&workless.issuing, "local.rs", PHASE_WORK_NAME)?;
+    let selected = run_berth_with_session(
+        &workless.issuing,
+        &["check", "file:local.rs", "--reservation", &id, "--json"],
+        "another-session",
+    )?;
+    require_success(&selected, "select the claim under an earlier name")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (work {PHASE_WORK_NAME:?}) covers this changed file: \"local.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_mismatch_names_both_the_commit_and_the_covered_file() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &[
+            "claim",
+            "file:local.rs",
+            "--plan",
+            "README.md",
+            "--phase",
+            "repair",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim under a plan phase")?;
+    let id = claimed_reservation_id(&claimed)?;
+    commit_nothing(&workless.issuing);
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!("Berth found commit {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation.")),
+        "{context}"
+    );
+    assert!(
+        context.contains(&format!(
+            "Reservation {id} (phase \"repair\") covers this changed file: \"local.rs\"."
+        )),
+        "{context}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_second_commit_does_not_repeat_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_nothing(&workless.issuing);
+    workless.stated_mismatch()?;
+    commit_nothing(&workless.issuing);
+
+    workless.answer_quietly()
+}
+
+#[test]
+fn a_second_covered_file_does_not_repeat_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &["claim", "file:first.rs", "file:second.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim of both files")?;
+    fs::write(workless.issuing.join("first.rs"), "// first\n")?;
+    workless.stated_mismatch()?;
+    fs::write(workless.issuing.join("second.rs"), "// second\n")?;
+
+    assert_quiet_post_tool_use(&run_post_tool_use(&workless.issuing, &workless.payload)?)
 }
 
 /// Merge `main` without a fast-forward, and return whether Git merged each file by itself.
@@ -6378,13 +6482,58 @@ fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult 
 }
 
 #[test]
+fn a_dirty_file_skips_the_clean_merge_comparison() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let root = workless.repository.path();
+    commit_fixture_file(root, "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    fs::write(workless.issuing.join("local.rs"), "// changed\n")?;
+    let trace = root.join(".git/dirty-merge-trace");
+    let output = capture_git_trace(&mut workless.hook()?, &trace)?;
+    let context = stated_mismatch(&output)?;
+    assert!(context.contains(&format!(
+        "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. Berth did not check the merge results because a changed file already causes this warning."
+    )), "{context}");
+    let commands = fs::read_to_string(trace)?;
+    assert_eq!(
+        commands
+            .lines()
+            .filter(|line| line.starts_with("rev-list ")
+                && line.contains("--parents")
+                && line.contains("--max-count="))
+            .count(),
+        1,
+        "{commands}"
+    );
+    assert!(
+        !commands.lines().any(|line| line.starts_with("merge-tree ")),
+        "{commands}"
+    );
+    assert!(
+        !root
+            .join(".git/cargo-berth/merge-failures.json")
+            .try_exists()?
+    );
+    Ok(())
+}
+
+#[test]
 fn a_merge_with_an_added_change_states_the_mismatch() -> TestResult {
     let workless = WorklessMismatch::new()?;
     commit_fixture_file(workless.repository.path(), "next.rs")?;
     assert!(merge_main(&workless.issuing, "--no-commit")?);
     commit_fixture_file(&workless.issuing, "added.rs")?;
 
-    workless.stated_mismatch().map(drop)
+    let head = git_revision(&workless.issuing, "HEAD")?;
+    let context = workless.stated_mismatch()?;
+    assert!(
+        context.contains(&format!(
+            "Berth found merge {head:.WARNING_COMMIT_CHARACTERS$} on no other integration branch, on no upstream of one and in no checkpoint of an open reservation. It differs from Git's own merge of its parents or needed a conflict resolution."
+        )),
+        "{context}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -8722,10 +8871,14 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
     }
     let changed = run_post_tool_use(&issuing.root, &issuing.payload)?;
     let refusal = notice(&changed)?;
+    let local_id = claimed_reservation_id(&local)?;
+    let covered = format!(
+        "Reservation {local_id} (work \"local-holder-session\") covers this changed file: \"local.rs\"."
+    );
     assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
     assert!(
         refusal.ends_with(&format!(
-            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
+            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".\n{covered}",
             issuing.folder.display()
         )),
         "{refusal}"
@@ -8742,7 +8895,7 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
     assert_eq!(
         notice(&run_post_tool_use(&issuing.root, &issuing.payload)?)?,
         format!(
-            "No active claim in {} covers this changed file: \"new.rs\".",
+            "No active claim in {} covers this changed file: \"new.rs\".\n{covered}",
             issuing.folder.display()
         )
     );
@@ -12357,32 +12510,12 @@ fn review3_10_retry_rejects_a_replacement_baseline() -> TestResult {
 }
 
 #[test]
-fn table_review3_11_ledger_read_failure_discards_the_observation() -> TestResult {
+fn table_review3_11_ledger_read_failure_keeps_the_baseline() -> TestResult {
     let repository = HELD_EDIT_REPOSITORY.instantiate();
     let root = repository.path();
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "writer")?;
-    let path = root.join(JOURNAL_PATH);
-    let original = fs::read(&path)?;
-    OpenOptions::new()
-        .append(true)
-        .open(&path)?
-        .write_all(CORRUPT_JOURNAL_RECORD)?;
-    let output = run_post_tool_use(root, &payload)?;
-    fs::write(path, original)?;
-    require_success(&output, "unreadable journal")?;
-    let feedback = hook_feedback(
-        &output,
-        HookResponseEvent::PostToolUse,
-        "unreadable journal",
-    )?;
-    assert!(
-        feedback
-            .additional_context
-            .contains("cargo-berth drift failed. journal replay failed:"),
-        "{feedback:?}"
-    );
-    assert_discarded_baseline(root)?;
+    assert_baseline_after_journal_failure(root, &payload)?;
     // The first successful call after the failure uses the original drift comparison.
     require_success(&run_post_tool_use(root, &payload)?, "writer retry")?;
     assert_single_widen(root, "incoming.rs");
@@ -12833,14 +12966,35 @@ fn baseline_reconciliation_fails_before_write() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     let payload = begin_bash(root, HOLDER_SESSION)?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_first_bash_claim(root, root)
+}
+
+fn assert_baseline_after_journal_failure(root: &Path, payload: &Value) -> TestResult {
+    let baseline = bash_fingerprint(root)?;
     let journal = root.join(JOURNAL_PATH);
     let original = fs::read(&journal)?;
-    fs::write(&journal, CORRUPT_JOURNAL_RECORD)?;
-    let failure = run_post_tool_use(root, &payload)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&journal)?
+        .write_all(CORRUPT_JOURNAL_RECORD)?;
+    let failure = run_post_tool_use(root, payload);
     fs::write(journal, original)?;
-    assert_ne!(failure.stdout, [] as [u8; 0]);
-    assert_discarded_baseline(root)?;
-    assert_first_bash_claim(root, root)
+    let output = failure?;
+    require_success(&output, "unreadable journal")?;
+    let feedback = hook_feedback(
+        &output,
+        HookResponseEvent::PostToolUse,
+        "unreadable journal",
+    )?;
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth drift failed. journal replay failed:"),
+        "{feedback:?}"
+    );
+    assert_eq!(bash_fingerprint(root)?, baseline);
+    Ok(())
 }
 
 #[test]
@@ -12979,6 +13133,7 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
 #[derive(Clone, Copy)]
 enum BashWriteHistory {
     FirstWrite,
+    TrackedKeepWork,
     KeepWork,
     Abandon,
     OpenRelease,
@@ -12988,6 +13143,9 @@ enum BashWriteHistory {
 fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, Value)> {
     let fixture = CommitFixture::new()?;
     let root = fixture.repository.path();
+    if matches!(history, BashWriteHistory::TrackedKeepWork) {
+        commit_fixture_file(root, "a.rs")?;
+    }
     let payload = begin_bash(root, WIDENING_SESSION)?;
     if matches!(history, BashWriteHistory::FirstWrite) {
         // A clean call can leave drift without a fingerprint. Give both writers a cheap comparison.
@@ -13038,20 +13196,209 @@ fn prepare_bash_write(history: BashWriteHistory) -> TestResult<(CommitFixture, V
 
 #[test]
 fn a_shell_edit_after_a_release_claims_a_file_that_was_already_changed() -> TestResult {
-    for history in [BashWriteHistory::KeepWork, BashWriteHistory::Abandon] {
+    for history in [
+        BashWriteHistory::KeepWork,
+        BashWriteHistory::Abandon,
+        BashWriteHistory::TrackedKeepWork,
+    ] {
         let (fixture, payload) = prepare_bash_write(history)?;
         let root = fixture.repository.path();
         fs::write(root.join("a.rs"), "second shell write")?;
-        require_success(&run_post_tool_use(root, &payload)?, "second shell write")?;
-        let claims = journal_events(root, "claim");
-        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert_second_shell_claim(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_widens_the_active_claim_once_after_a_rewrite() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    fs::write(root.join("a.rs"), "second shell write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "rewrite beside b.rs")?;
+    assert_single_widen(root, "a.rs");
+    assert_eq!(journal_events(root, "widen")[0]["reservation_id"], active);
+    let before = read_journal(root);
+    assert_unchanged_bash_ledger(root, &payload)?;
+    assert_eq!(read_journal(root), before);
+    Ok(())
+}
+
+#[test]
+fn bash_skips_a_restored_rewrite_beside_an_active_claim() -> TestResult {
+    for (held, full) in [(false, false), (true, false), (false, true)] {
+        let fixture = CommitFixture::new()?;
+        let root = fixture.repository.path();
+        if held {
+            dirty_source(&fixture.other, "README.md")?;
+            claim_path(&fixture.other, "README.md", HOLDER_SESSION)?;
+        }
+        claim_path(root, "b.rs", WIDENING_SESSION)?;
+        fs::write(root.join("README.md"), "first shell write")?;
+        let fingerprint = existing_dirty_paths(root, &["README.md"], &[])?;
+        let payload = begin_bash(root, WIDENING_SESSION)?;
+        if full {
+            fs::remove_file(fingerprint)?;
+        }
+        let start = read_journal(root).len();
+        fs::write(root.join("README.md"), "second shell write")?;
+        let output = remove_and_change_after_status(
+            root,
+            &payload,
+            RemovalTime::BeforeSecondStatus,
+            HookRun::Unspecified,
+            || {
+                GIT.run_without_hooks(root, ["restore", "README.md"]);
+                Ok(())
+            },
+        )?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_only_merge_observations(root, start);
+        assert!(bash_fingerprint(root)?["files"].get("README.md").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_removes_a_restored_held_file_beside_a_rewrite() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    fs::write(root.join("README.md"), "temporary edit")?;
+    require_success(&run_post_tool_use(root, &payload)?, "add README.md")?;
+    assert_single_widen(root, "README.md");
+    GIT.run_without_hooks(root, ["restore", "README.md"]);
+    fs::write(root.join("a.rs"), "second shell write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "restore and rewrite")?;
+    let removed = journal_events(root, "narrow");
+    assert_eq!(removed.len(), 1, "{removed:?}");
+    assert_eq!(removed[0]["reservation_id"], active);
+    assert_eq!(removed[0]["removed_scopes"][0]["path"], "README.md");
+    assert_eq!(
+        journal_events(root, "widen")[1]["added_scopes"][0]["path"],
+        "a.rs"
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_widens_once_after_a_rewrite_and_direct_drift() -> TestResult {
+    for selected in [false, true] {
+        let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+        let root = fixture.repository.path();
+        let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+        fs::write(root.join("a.rs"), "second shell write")?;
+        let mut args = vec!["drift", "--json"];
+        if selected {
+            args.extend(["--reservation", active.as_str()]);
+        }
+        let drift = run_berth_with_session(root, &args, WIDENING_SESSION)?;
+        require_success(&drift, "direct drift after rewrite")?;
         assert_eq!(
-            claims[1]["scopes"],
-            serde_json::json!([{"kind":"file","path":"a.rs"}])
+            json_output(&drift)?["payload"]["data"]["comparison"],
+            "cheap_delta"
         );
+        assert_eq!(operation_count(root, "widen"), 0);
+        require_success(&run_post_tool_use(root, &payload)?, "Bash after drift")?;
+        assert_single_widen(root, "a.rs");
+        assert_eq!(journal_events(root, "widen")[0]["reservation_id"], active);
         assert_unchanged_bash_ledger(root, &payload)?;
     }
     Ok(())
+}
+
+#[test]
+fn bash_retries_a_rewrite_without_a_quiet_note_after_a_busy_baseline_lock() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    for note in quiet_notes(root)? {
+        fs::remove_file(note)?;
+    }
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let baseline = File::open(root.join(".git/cargo-berth-bash.json"))?;
+    baseline.try_lock()?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files(&output, &[])?;
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    drop(baseline);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_reports_a_rewrite_once_between_two_active_claims() -> TestResult {
+    let (fixture, _) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    claim_path(root, "b.rs", "phase-15")?;
+    claim_path(root, "c.rs", "phase-16")?;
+    let payload = bash_payload(root, "unmapped-director");
+    let start = read_journal(root).len();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["attribution_required"])?;
+    assert_only_merge_observations(root, start);
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_skips_open_and_edit_marked_rewrites_beside_an_active_claim() -> TestResult {
+    for history in [
+        BashWriteHistory::OpenRelease,
+        BashWriteHistory::EditBeforeRelease,
+    ] {
+        let (fixture, payload) = prepare_bash_write(history)?;
+        let root = fixture.repository.path();
+        claim_path(root, "b.rs", "another-phase")?;
+        fs::write(root.join("a.rs"), "second shell write")?;
+        assert_unchanged_bash_ledger(root, &payload)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_keeps_a_locked_baseline_after_a_journal_failure() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let path = root.join(".git/cargo-berth-bash.json");
+    let before = fs::read(&path)?;
+    let baseline = File::open(&path)?;
+    baseline.try_lock()?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_eq!(fs::read(path)?, before);
+    drop(baseline);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_reports_a_held_rewrite_once_beside_an_active_claim() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    // The merge extent of the claim on `b.rs` protects `a.rs`, so the holder claims first.
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    fs::write(root.join("a.rs"), "second shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&output, &["scope_overlap"])?;
+    assert_foreign_files(&output, &["a.rs"])?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held rewrite")?;
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "reservation {active} could not widen to a.rs because {holder} now holds the path."
+        )),
+        "{feedback:?}"
+    );
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_retries_a_rewrite_after_a_journal_failure_before_comparison() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "second shell write")?;
+    assert_baseline_after_journal_failure(root, &payload)?;
+    assert_second_shell_claim(root, &payload)
 }
 
 #[test]
@@ -13089,14 +13436,21 @@ fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestR
     assert_discarded_baseline(root)?;
     assert_eq!(operation_count(root, "claim"), 1);
 
-    require_success(&run_post_tool_use(root, &payload)?, "retry without a write")?;
+    assert_second_shell_claim(root, &payload)
+}
+
+fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
+    require_success(
+        &run_post_tool_use(root, payload)?,
+        "claim second shell write",
+    )?;
     let claims = journal_events(root, "claim");
     assert_eq!(claims.len(), 2, "{claims:?}");
     assert_eq!(
         claims[1]["scopes"],
         serde_json::json!([{"kind":"file","path":"a.rs"}])
     );
-    assert_unchanged_bash_ledger(root, &payload)
+    assert_unchanged_bash_ledger(root, payload)
 }
 
 #[test]

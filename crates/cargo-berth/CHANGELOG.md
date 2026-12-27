@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The Bash hook names commits, changed files and their local claims in the folder warning (List 6158).
+
 - A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
 
 - Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
@@ -205,7 +207,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The Bash hook claims a changed file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
+- The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
+  The hook widens the only active claim of the acting run in this worktree.
+  With two or more eligible claims, it reports `attribution_required` once and widens none.
+  It never widens a claim of another run.
+  A direct `drift` keeps known contents for the Bash comparison.
+  A failure before comparison keeps the baseline so the next check finds the write.
   If another worktree holds the file, the hook reports the collision.
 
 - Drift skips free untracked files that vanish before the final check (List 6738).

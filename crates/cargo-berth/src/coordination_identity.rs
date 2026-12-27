@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::fmt::Write as _;
+use std::iter::once;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -16,10 +16,20 @@ use serde::Serialize;
 use serde::Serializer;
 
 use crate::answer::OrderingReplacement;
+use crate::constants::COMMIT_ID_CHARACTERS;
+use crate::constants::MAXIMUM_NAMED_COMMITS;
+use crate::constants::MAXIMUM_NAMED_COVERED_FILES;
 use crate::constants::MAXIMUM_NAMED_UNCLAIMED_FILES;
+use crate::git::CommitListExtent;
+use crate::git::HEAD_COMMIT_LIMIT;
+use crate::git::HeadCommitRecord;
+use crate::git::SkippedMergeReason;
+use crate::git::UnrecordedCommits;
 use crate::ids::CoordinationRunId;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ids::WorkPlanPhase;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::EditAuthorization;
@@ -561,17 +571,39 @@ pub(crate) enum IssuingWorktreeWork {
     /// The command did not read the work.
     #[default]
     NotRead,
-    /// Berth could not read the changed files, or could not compare them with the claims.
+    /// Berth could not read the changed files.
     UncheckedFiles,
+    /// Berth found changed files but could not compare them with the claims.
+    UncheckedCoverage(HeadCommitRecord),
     /// No file is dirty, but Berth could not find where the commits of `HEAD` are recorded.
     UncheckedCommits,
     /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
     Nothing,
-    /// A file is dirty, or `HEAD` has a commit that is in no such place.
-    Present {
-        /// The dirty files that no active claim of this checkout covers.
+    /// Only commits cause the warning.
+    Commits(UnrecordedCommits),
+    /// `changed_files` receives at least one path. A changed file requires a warning even if the
+    /// commit check fails.
+    ChangedFiles {
         unclaimed_files: Vec<ReservationScopePath>,
+        covered_files:   Vec<ClaimedChanges>,
+        commits:         HeadCommitRecord,
     },
+}
+
+/// The changed files that one active reservation covers in this checkout.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClaimedChanges {
+    pub(crate) reservation_id: ReservationId,
+    pub(crate) phase:          ClaimPhase,
+    pub(crate) files:          Vec<ReservationScopePath>,
+}
+
+/// The plan phase or work name that identifies this claim.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ClaimPhase {
+    Named(WorkPlanPhase),
+    Work(HarnessSessionId),
+    Unnamed,
 }
 
 /// The complete holder and issuer facts for a session-to-worktree mismatch.
@@ -627,21 +659,48 @@ impl SessionWorktreeMismatchRejection {
     /// Write one line, so that the hook states it again only when the work changes.
     fn fmt_issuing_work(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match &self.issuing_work {
-            IssuingWorktreeWork::NotRead | IssuingWorktreeWork::Nothing => Ok(()),
-            IssuingWorktreeWork::UncheckedFiles => write!(
-                formatter,
-                "\nBerth could not check the changed files in {}. They can be files that no active claim covers.",
-                self.issuing_root
-            ),
-            IssuingWorktreeWork::UncheckedCommits => write!(
-                formatter,
-                "\nBerth could not check the commits in {}. They can be work that no checkpoint records.",
-                self.issuing_root
-            ),
-            IssuingWorktreeWork::Present { unclaimed_files } => {
-                self.fmt_unclaimed_files(unclaimed_files, formatter)
+            IssuingWorktreeWork::NotRead
+            | IssuingWorktreeWork::Nothing
+            | IssuingWorktreeWork::Commits(_) => Ok(()),
+            IssuingWorktreeWork::UncheckedFiles | IssuingWorktreeWork::UncheckedCoverage(_) => {
+                write!(
+                    formatter,
+                    "\nBerth could not check the changed files in {}. They can be files that no active claim covers.",
+                    self.issuing_root
+                )
             },
+            IssuingWorktreeWork::UncheckedCommits => {
+                write!(formatter, "\n{}", unchecked_commits(&self.issuing_root))
+            },
+            IssuingWorktreeWork::ChangedFiles {
+                unclaimed_files, ..
+            } => self.fmt_unclaimed_files(unclaimed_files, formatter),
         }
+    }
+
+    /// Only the hook adds these lines, after it removes repeated warnings.
+    pub(crate) fn work_reasons(&self) -> Vec<String> {
+        let (mut reasons, commits) = match &self.issuing_work {
+            IssuingWorktreeWork::Commits(commits) => return vec![commit_reason(commits)],
+            IssuingWorktreeWork::ChangedFiles {
+                covered_files,
+                commits,
+                ..
+            } => (covered_reasons(covered_files), commits),
+            IssuingWorktreeWork::UncheckedCoverage(commits) => (Vec::new(), commits),
+            IssuingWorktreeWork::NotRead
+            | IssuingWorktreeWork::Nothing
+            | IssuingWorktreeWork::UncheckedFiles
+            | IssuingWorktreeWork::UncheckedCommits => return Vec::new(),
+        };
+        match commits {
+            HeadCommitRecord::Complete => {},
+            HeadCommitRecord::Incomplete(missing) => reasons.push(commit_reason(missing)),
+            HeadCommitRecord::Unknown => reasons.push(unchecked_commits(
+                self.issuing_root.to_string().escape_debug(),
+            )),
+        }
+        reasons
     }
 
     fn fmt_unclaimed_files(
@@ -659,18 +718,11 @@ impl SessionWorktreeMismatchRejection {
             "\nNo active claim in {} covers {noun}",
             self.issuing_root
         )?;
-        let named_files = unclaimed_files.iter().take(MAXIMUM_NAMED_UNCLAIMED_FILES);
-        for (index, path) in named_files.enumerate() {
-            let separator = if index == 0 { ": " } else { ", " };
-            write!(formatter, "{separator}{:?}", path.as_str())?;
-        }
-        let other_files = unclaimed_files
-            .len()
-            .saturating_sub(MAXIMUM_NAMED_UNCLAIMED_FILES);
-        if other_files > 0 {
-            write!(formatter, ", and {other_files} more")?;
-        }
-        formatter.write_char('.')
+        formatter.write_str(&named_list(
+            unclaimed_files.iter(),
+            MAXIMUM_NAMED_UNCLAIMED_FILES,
+            quoted_path,
+        ))
     }
 }
 
@@ -957,6 +1009,117 @@ impl Display for SessionWorktreeMismatchRejection {
         formatter.write_str("No state changed.")?;
         self.fmt_issuing_work(formatter)
     }
+}
+
+fn quoted_path(path: &ReservationScopePath) -> String { format!("{:?}", path.as_str()) }
+
+fn named_list<T>(
+    mut items: impl Iterator<Item = T>,
+    limit: usize,
+    name: impl Fn(T) -> String,
+) -> String {
+    let names = items
+        .by_ref()
+        .take(limit)
+        .map(name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let more = items.count();
+    if more == 0 {
+        format!(": {names}.")
+    } else {
+        format!(": {names}, and {more} more.")
+    }
+}
+
+fn covered_reasons(claims: &[ClaimedChanges]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut remaining = MAXIMUM_NAMED_COVERED_FILES;
+    let mut omitted = 0;
+    for claim in claims {
+        let count = remaining.min(claim.files.len());
+        omitted += claim.files.len() - count;
+        if count == 0 {
+            continue;
+        }
+        remaining -= count;
+        let phase = match &claim.phase {
+            ClaimPhase::Unnamed => String::new(),
+            ClaimPhase::Work(name) => format!(" (work {:?})", name.as_str()),
+            ClaimPhase::Named(name) => format!(" (phase {:?})", name.to_string()),
+        };
+        let noun = if count == 1 {
+            "this changed file"
+        } else {
+            "these changed files"
+        };
+        let files = named_list(claim.files.iter().take(count), count, quoted_path);
+        lines.push(format!(
+            "Reservation {}{phase} covers {noun}{files}",
+            claim.reservation_id
+        ));
+    }
+    if omitted > 0 {
+        let noun = if omitted == 1 { "file" } else { "files" };
+        lines.push(format!(
+            "Active claims cover {omitted} more changed {noun}."
+        ));
+    }
+    lines
+}
+
+fn unchecked_commits(root: impl Display) -> String {
+    format!(
+        "Berth could not check the commits in {root}. They can be work that no checkpoint records."
+    )
+}
+
+fn commit_name(commit: &GitObjectId) -> String {
+    commit
+        .to_string()
+        .chars()
+        .take(COMMIT_ID_CHARACTERS)
+        .collect()
+}
+
+fn commit_reason(missing: &UnrecordedCommits) -> String {
+    let places = "on no other integration branch, on no upstream of one and in no checkpoint of an open reservation";
+    let (commits, singular, plural, explanation) = match missing {
+        UnrecordedCommits::Ordinary(commits) => (commits, "commit", "commits", ""),
+        UnrecordedCommits::UncheckedMerges(commits, reason) => {
+            let explanation = match reason {
+                SkippedMergeReason::ChangedFiles => {
+                    " Berth did not check the merge results because a changed file already causes this warning."
+                },
+                SkippedMergeReason::TooManyMerges => {
+                    " Berth did not check the merge results because there were too many merges."
+                },
+            };
+            (commits, "merge", "merges", explanation)
+        },
+        UnrecordedCommits::ChangedMerge(commit) => {
+            let name = commit_name(commit);
+            return format!(
+                "Berth found merge {name} {places}. It differs from Git's own merge of its parents or needed a conflict resolution."
+            );
+        },
+    };
+    let mut line = if commits.older.is_empty() {
+        let name = commit_name(&commits.newest);
+        format!("Berth found {singular} {name} {places}.")
+    } else {
+        let names = named_list(
+            once(&commits.newest).chain(&commits.older),
+            MAXIMUM_NAMED_COMMITS,
+            commit_name,
+        );
+        format!("Berth found these {plural} {places}{names}")
+    };
+    line.push_str(explanation);
+    if commits.extent == CommitListExtent::AtLimit {
+        return format!("{line} Berth read only the newest {HEAD_COMMIT_LIMIT} commits.");
+    }
+    line
 }
 
 /// Render the work-start command with the repository folder when it is known.
@@ -1303,10 +1466,19 @@ mod tests {
     use serde_json::Value;
     use tempfile::TempDir;
 
+    use super::COMMIT_ID_CHARACTERS;
+    use super::ClaimPhase;
+    use super::ClaimedChanges;
+    use super::CommitListExtent;
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
+    use super::CoordinationIdentityRejection;
     use super::EarlierClaimsNotRead;
+    use super::HEAD_COMMIT_LIMIT;
+    use super::HeadCommitRecord;
     use super::IssuingWorktreeWork;
+    use super::MAXIMUM_NAMED_COMMITS;
+    use super::MAXIMUM_NAMED_COVERED_FILES;
     use super::MAXIMUM_NAMED_UNCLAIMED_FILES;
     use super::MismatchRetry;
     use super::PresentedCoordinationRun;
@@ -1314,15 +1486,28 @@ mod tests {
     use super::RunnableRecoveryCommandLine;
     use super::SessionWorktreeMismatchRecoveryAction;
     use super::SessionWorktreeMismatchRejection;
+    use super::SkippedMergeReason;
+    use super::UnrecordedCommits;
+    use super::commit_reason;
+    use super::covered_reasons;
     use super::shell_quote;
     use super::user_command_mismatch_recovery_actions;
+    use crate::git::DeferredMaintenance;
+    use crate::git::RetentionMaintenance;
+    use crate::git::WarningCommits;
+    use crate::hook;
+    use crate::hook::UntoldDetail;
     use crate::ids::CoordinationRunId;
+    use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
     use crate::ledger::CanonicalWorktreeRoot;
     use crate::ledger::EditAuthorization;
     use crate::ledger::JournalEvent;
     use crate::ledger::WorktreeContext;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::output::PostToolUseRendering;
     use crate::reservation::RetainedReservationSet;
 
     #[test]
@@ -1673,6 +1858,187 @@ mod tests {
         assert!(diagnostic.ends_with("No state changed."));
     }
 
+    fn newest_commits(count: usize) -> WarningCommits {
+        let id = |n: usize| {
+            format!("{n:0<40}")
+                .parse::<GitObjectId>()
+                .expect("valid object ID")
+        };
+        WarningCommits {
+            newest: id(count),
+            older:  (1..count).rev().map(id).collect(),
+            extent: if count == HEAD_COMMIT_LIMIT {
+                CommitListExtent::AtLimit
+            } else {
+                CommitListExtent::Complete
+            },
+        }
+    }
+
+    #[test]
+    fn a_repeated_mismatch_adds_no_reason_to_new_deferred_maintenance() {
+        let directory = TempDir::new().expect("a scratch ledger");
+        let rejection = mismatch_rejection(
+            current_root(),
+            Vec::new(),
+            IssuingWorktreeWork::Commits(UnrecordedCommits::Ordinary(newest_commits(1))),
+        );
+        let output = OutputEnvelope::coordination_identity_rejected(
+            CommandVerb::Drift,
+            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(rejection)),
+        );
+        let first_new_line = |output: &OutputEnvelope| {
+            let PostToolUseRendering::Feedback { detail, .. } = output
+                .post_tool_use_rendering()
+                .expect("a mismatch needs no incursions")
+            else {
+                return None;
+            };
+            match hook::tell_repository_once(directory.path(), &detail) {
+                UntoldDetail::NothingNew => None,
+                UntoldDetail::Untold(lines) => Some(lines.first_line),
+            }
+        };
+        let first = first_new_line(&output).expect("the mismatch is new");
+        assert_eq!(output.mismatch_reasons(first).len(), 1);
+        let notice = DeferredMaintenance::CommitRefs(vec!["Maintenance must wait.".to_owned()]);
+        let deferred =
+            output.with_retention_maintenance(&RetentionMaintenance::Deferred(Box::new(notice)));
+        let next = first_new_line(&deferred).expect("only the maintenance notice is new");
+        assert_eq!(deferred.mismatch_reasons(next), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_folder_with_a_line_break_keeps_the_commit_reason_on_one_line() {
+        let root = "/first\nsecond".parse().expect("absolute folder");
+        let rejection = mismatch_rejection(
+            root,
+            Vec::new(),
+            IssuingWorktreeWork::UncheckedCoverage(HeadCommitRecord::Unknown),
+        );
+        assert!(
+            rejection
+                .to_string()
+                .contains("changed files in /first\nsecond.")
+        );
+        let reasons = rejection.work_reasons();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].lines().count(), 1);
+        assert!(reasons[0].contains(r"/first\nsecond"));
+    }
+
+    #[test]
+    fn a_failed_commit_check_with_changed_files_only_explains_the_warning() {
+        let root = current_root();
+        let message = format!(
+            "Berth could not check the commits in {}. They can be work that no checkpoint records.",
+            root.to_string().escape_debug()
+        );
+        let rejection = mismatch_rejection(
+            root,
+            Vec::new(),
+            IssuingWorktreeWork::ChangedFiles {
+                unclaimed_files: vec!["local.rs".parse().expect("valid path")],
+                covered_files:   Vec::new(),
+                commits:         HeadCommitRecord::Unknown,
+            },
+        );
+        assert!(rejection.leaves_work_unchecked());
+        assert!(!rejection.to_string().contains(&message));
+        assert_eq!(rejection.work_reasons(), vec![message]);
+    }
+
+    /// The names that a warning gives for `newest_commits(count)`.
+    fn named_commits(count: usize) -> String {
+        (1..=count)
+            .rev()
+            .take(MAXIMUM_NAMED_COMMITS)
+            .map(|n| format!("{n:0<COMMIT_ID_CHARACTERS$}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    #[test]
+    fn the_warning_names_three_commits_and_counts_the_rest() {
+        assert_eq!(MAXIMUM_NAMED_COMMITS, 3);
+        for count in [MAXIMUM_NAMED_COMMITS, MAXIMUM_NAMED_COMMITS + 2] {
+            let line = commit_reason(&UnrecordedCommits::Ordinary(newest_commits(count)));
+            let names = named_commits(count);
+            let other = count - MAXIMUM_NAMED_COMMITS;
+            let ending = if other == 0 {
+                format!(": {names}.")
+            } else {
+                format!(": {names}, and {other} more.")
+            };
+            assert!(line.ends_with(&ending), "{line}");
+            assert!(!line.contains("only the newest"), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_warning_limits_the_count_to_the_commits_berth_read() {
+        let line = commit_reason(&UnrecordedCommits::Ordinary(newest_commits(
+            HEAD_COMMIT_LIMIT,
+        )));
+        let names = named_commits(HEAD_COMMIT_LIMIT);
+        let other = HEAD_COMMIT_LIMIT - MAXIMUM_NAMED_COMMITS;
+        assert!(
+            line.ends_with(&format!(
+                ": {names}, and {other} more. Berth read only the newest {HEAD_COMMIT_LIMIT} commits."
+            )),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn the_warning_does_not_judge_more_than_eight_merges() {
+        let line = commit_reason(&UnrecordedCommits::UncheckedMerges(
+            newest_commits(HEAD_COMMIT_LIMIT),
+            SkippedMergeReason::TooManyMerges,
+        ));
+        let names = named_commits(HEAD_COMMIT_LIMIT);
+        let other = HEAD_COMMIT_LIMIT - MAXIMUM_NAMED_COMMITS;
+        assert!(line.ends_with(&format!(": {names}, and {other} more. Berth did not check the merge results because there were too many merges. Berth read only the newest {HEAD_COMMIT_LIMIT} commits.")), "{line}");
+    }
+
+    #[test]
+    fn all_claims_share_the_limit_of_five_named_files() {
+        assert_eq!(MAXIMUM_NAMED_COVERED_FILES, 5);
+        let paths = (0..MAXIMUM_NAMED_COVERED_FILES + 2)
+            .map(|index| format!("file-{index}"))
+            .collect::<Vec<_>>();
+        let changes = |paths: &[String]| ClaimedChanges {
+            reservation_id: ReservationId::new(),
+            phase:          ClaimPhase::Unnamed,
+            files:          paths
+                .iter()
+                .map(|path| path.parse().expect("valid path"))
+                .collect(),
+        };
+        let split = MAXIMUM_NAMED_COVERED_FILES - 2;
+        for count in [MAXIMUM_NAMED_COVERED_FILES, paths.len()] {
+            let last = count.min(MAXIMUM_NAMED_COVERED_FILES + 1);
+            let mut claims = vec![changes(&paths[..split]), changes(&paths[split..last])];
+            if last < count {
+                claims.push(changes(&paths[last..count]));
+            }
+            let lines = covered_reasons(&claims);
+            let other = count - MAXIMUM_NAMED_COVERED_FILES;
+            assert_eq!(lines.len(), 2 + usize::from(other > 0));
+            assert!(
+                lines[0]
+                    .ends_with("covers these changed files: \"file-0\", \"file-1\", \"file-2\".")
+            );
+            assert!(lines[1].ends_with("covers these changed files: \"file-3\", \"file-4\"."));
+            if other > 0 {
+                assert_eq!(
+                    lines[2],
+                    format!("Active claims cover {other} more changed files.")
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_mismatch_names_a_limited_number_of_changed_files() {
         let paths = (0..MAXIMUM_NAMED_UNCLAIMED_FILES + 2)
@@ -1698,7 +2064,11 @@ mod tests {
             let message = mismatch_rejection(
                 root,
                 Vec::new(),
-                IssuingWorktreeWork::Present { unclaimed_files },
+                IssuingWorktreeWork::ChangedFiles {
+                    unclaimed_files,
+                    covered_files: Vec::new(),
+                    commits: HeadCommitRecord::Complete,
+                },
             )
             .to_string();
 

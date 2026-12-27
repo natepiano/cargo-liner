@@ -7,20 +7,32 @@ Reconciliation creates a missing worktree identity before drift observes the fil
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
 The Bash hook detects rewrites from the contents it already reads for the baseline.
-This comparison starts no Git process and reads no other file.
-When the cheap comparison adds rewrites for a first claim, drift writes the fingerprint file one extra time.
-It removes only those paths before the second status read and keeps any mark for unchecked history.
-If the claim fails or drift withholds it, the hook discards the Bash baseline.
-The next call sees the missing names as new changes and retries the claim without another write.
-If the extra write fails, the old fingerprint can hide the rewrite.
+The content comparison starts no Git process.
+When the cheap comparison adds rewrites, drift reads and writes the fingerprint file one extra time.
+This applies to first claims and to rewrites beside active claims.
+Drift removes only those paths and keeps any mark for unchecked history.
+Drift removes the paths before the second status read.
+The hook discards its replacement Bash baseline on an execution error, a refusal of scope acquisition or an incomplete file judgment.
+The next call sees the missing names as new changes and retries without another write.
+When another holder blocks a widening, drift permits scope acquisition but reports the collision.
+The hook keeps the baseline and reports the collision only once.
+If the extra fingerprint write fails, the old fingerprint can hide the rewrite.
+A full comparison leaves the names in the fingerprint.
+If drift withholds the result or fails, the active claim can end before the next check.
+The old fingerprint can then hide the rewrite.
 
-The first call has no baseline. A failed check can leave the next call without one.
+The first call has no baseline.
+A failure before the comparison keeps the old baseline, so the next complete check finds the write.
+A failure after the comparison can leave the next call without a baseline.
 Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
 That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
 
 When untracked paths and other changes coexist, drift reads the Git configuration to compare paths by the repository’s case policy.
 Tracked changes and changes from phase commits take precedence over an untracked entry.
-Before a first claim, the Bash hook compares two Git status results.
+Before a first claim, the Bash hook compares two Git status results if the comparison leaves candidates.
+Beside an active claim, a rewrite outside local reservations costs one extra Git status read per observation.
+The usual call without such a rewrite needs no extra status read.
+Both cheap and full comparisons check only these rewrites for restoration beside an active claim.
 For each solely untracked path missing from the second result, it calls `symlink_metadata` to distinguish a vanished file from a clean file.
 If any files became clean, the hook removes them from the fingerprint and updates the saved baseline once for those files.
 It reads no other working files for this update.
@@ -33,7 +45,8 @@ This preparation can run Git. Each request for more journal history repeats vali
 
 When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
 This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
-When direct drift publishes a fingerprint, it refreshes the baseline for the remaining paths.
+When direct drift publishes a fingerprint, it updates the paths in an existing baseline.
+It keeps known contents and Edit marks. It reads only new files and files with unknown contents.
 If a baseline update fails, the caller discards the baseline without waiting for its lock.
 A file that disappears after acquisition keeps its reservation until the usual rules remove it.
 
@@ -139,10 +152,17 @@ If a claim branch needs Git, drift runs `git show-ref --exists` for that holder.
 It also runs `git rev-parse` if the ref exists.
 The reflog and earlier tips of a rewritten claim branch never start Git.
 
-The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
+With no changed files, the `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`).
+The first check of a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
 A merge that fails or ends at the Git limit of 30 s has no answer to save. `FailedMerges` (`git/failed_merge.rs`) keeps its commits for one hour in `merge-failures.json`, and in that time the hook states the mismatch without a new merge. Thus one slow merge costs one wait.
 `drift` and the post-commit hook do not use this record. They ask Git each time. Without an answer, they count each listed file as a write. At `HEAD`, they also check omitted files against the second parent.
-Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
+Without a merge commit to judge, this check starts one `git rev-list`, as before. With or without changed files, an unusual repository can also need a Git process for a reference or an object that berth cannot read in process.
+
+With a changed file, the refused check now reads the configuration, the `HEAD` attachment, the integration references, their upstreams and the commit objects (List 6158).
+It starts one `git rev-list`.
+The check starts no merge comparison and saves no merge failure.
+The warning reads the work name from the claim, so the name needs no additional read of the session index.
+
 `the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
