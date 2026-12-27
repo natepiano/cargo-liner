@@ -244,8 +244,9 @@ The command does the work in this order:
 2. Look for the receipt of each earlier delivery.
 3. Try the rejected urgent deliveries again, and then the rejected routine deliveries.
 4. Deliver one group of routine messages.
-5. Remove what expired.
-6. Send the notices to the senders and the alerts to the owner.
+5. Look for the receipt of each earlier direct message. After the last check, send its notice or alert.
+6. Remove what expired.
+7. Send the other notices to the senders and the other alerts to the owner.
 
 `courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
 A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
@@ -706,6 +707,7 @@ The server proves ownership when it has the thread loaded.
 On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
 A client of this account that writes only this thread’s history proves ownership.
 A client that also writes another history is a possible owner.
+When the system gives an empty command line or environment for a running `codex` process, the check stops. Stored mail waits, and direct mail fails.
 
 After it connects to a server, the command reports several owners and writes nothing in these cases.
 If neither socket answers, the command reports no server in these cases.
@@ -772,6 +774,7 @@ Direct mail can give either result below.
 - `FAILED: all places for Codex servers are in use`
 - `FAILED: the Codex server of this account ended 3 times; the next start is possible at <time>`
 
+With `--id`, an earlier command can have sent the message, so the result is `PENDING` with the same cause.
 In both cases, stored mail waits without a try.
 All commands of the user share the lock `$XDG_RUNTIME_DIR/cargo-courier-codex.lock`, even with different state folders.
 A start holds this lock until the server accepts the connection, so other starts wait.
@@ -806,7 +809,7 @@ A damaged delivery record in the mailbox also gives these messages, at any time.
 
 ### Later checks of direct mail
 
-When `send` ends with no proof that the conversation read a direct message, it prints `submitted` or `unknown`. It then stores a delivery record in the mailbox of the recipient, and the timer of this mailbox does the later checks.
+When `send` ends with no proof that the conversation read a direct message, it stores a delivery record in the mailbox of the recipient. It then prints `submitted` or `unknown`. The timer of this mailbox does the later checks.
 The record has the message ID, the sender, the recipient, a checksum and the position in the transcript. It never has the text of the message. A proof removes the record and gives no notice.
 After the last check with no proof, the sender gets one urgent notice, and the record is removed. The notice says one of these results:
 
