@@ -171,6 +171,7 @@ fn replace_index(
         };
         let _lock = lock_folder(index, &budget.deadline)?;
         remove_left_files(index, budget);
+        budget.deadline.remaining()?;
         let new_index = NewIndex::write(index, &bytes)?;
         budget.deadline.remaining()?;
         if current_version(staff)? == version {
@@ -253,6 +254,8 @@ fn remove_left_files(index: &Path, budget: &mut Budget) {
     };
     let prefix = temporary_prefix(name);
     let entries = fs::read_dir(folder_of(index));
+    #[cfg(test)]
+    budget.deadline.clock.advance(tests::SCAN_TIME.take());
     for entry in entries.into_iter().flatten().flatten() {
         if is_left_file(&entry, &prefix, budget) {
             let _ = fs::remove_file(entry.path());
@@ -379,6 +382,7 @@ fn unwritable(path: &Path, error: Error) -> IndexError {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::cell::Cell;
     use std::collections::HashSet;
     use std::fs;
     use std::fs::File;
@@ -781,6 +785,28 @@ mod tests {
             assert_eq!(fs::read_to_string(fixture.index()).unwrap(), "old");
             assert!(other_file.exists());
         }
+        assert_eq!(fixture.files(), 3);
+    }
+
+    thread_local! {
+        pub(super) static SCAN_TIME: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    #[test]
+    fn a_slow_folder_scan_leaves_no_time_to_write_the_index() {
+        let fixture = Fixture::new();
+        fs::write(fixture.index(), "old").unwrap();
+        // A write attempt here gives a write error before the check after the write.
+        let temporary = fixture.beside(&process::id().to_string());
+        fs::create_dir(&temporary).unwrap();
+        let limit = Duration::from_secs(1);
+        let mut budget = tests::ample();
+        budget.deadline = tests::controlled(limit);
+        SCAN_TIME.set(limit);
+        let result = write_index(&fixture.staff(), &fixture.index(), &mut budget);
+        assert!(matches!(result, Err(IndexError::Deadline(_))), "{result:?}");
+        assert_eq!(fs::read_to_string(fixture.index()).unwrap(), "old");
+        assert!(temporary.is_dir());
         assert_eq!(fixture.files(), 3);
     }
 
