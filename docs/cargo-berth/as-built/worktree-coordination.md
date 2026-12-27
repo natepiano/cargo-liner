@@ -150,7 +150,7 @@ It prints nothing unless the last attempt to save the replay checkpoint failed.
 After its first record, it waits for these locks like an edit hook (`PreparationWait::note_record`).
 The next call can miss facts that drift already recorded.
 If a lock then stops the hook, it reports the recorded results and the unfinished check.
-If this call replaced the Bash baseline, it discards the replacement so the next call can check the files again.
+If this call replaced the Bash baseline, it tries to restore the prior one so the next call can check the files again.
 
 After a failed store, the empty file `replay-checkpoint-store-failed` is in the ledger directory. The next successful store removes it. If the file system also refuses this file, the Bash hook stays silent.
 
@@ -432,7 +432,8 @@ If drift recorded nothing, the hook prints nothing unless the last attempt to sa
 Other failures include an invalid policy, a failed Git read and a timeout of the mutation lock.
 In these cases the hook reports the other results and adds a stop because it could not verify incursions.
 The hook omits this stop from the told record, so it reports the stop on each failure.
-If this call replaced the baseline, it discards the replacement so the next call checks the files again.
+After a stop by a lock or one of these failures, the hook tries to restore any baseline it replaced.
+It writes no quiet note. If the restore succeeds, the next call checks the files again.
 A busy baseline lock can prevent the next Bash call from reporting the incursions.
 An incident that such a call recorded has no statement yet. A later call that states an incursion thus adds each open incident of the worktree that is not in the told incursions of the reader. A record from an older program has no such facts, so the hook can state an incident one more time after an update. The added line says that an earlier check recorded the incident. After five added lines (`MAXIMUM_EARLIER_INCIDENTS`), one more line gives the number of the others and names `cargo-berth board`.
 A later report of a stated incident can add its commits, and the hook does not state those commits. A new path or a new holder is a new fact, so the hook states the incident again.
@@ -463,9 +464,10 @@ A note needs five facts:
 - the answer shows nothing, after the told record removes the lines that the reader already received
 - the list of the foreign-held files is known (`ForeignHeldFiles::checked_files`)
 - no lock deferred the maintenance of a retention ref
-- this call replaced the Bash baseline and the file still exists with nonzero length
+- this call replaced the Bash baseline, the file still exists with nonzero length and no retry is pending
 
-If a Git operation interrupts the check, the hook discards any replacement baseline. The next call must repeat the check.
+If a Git operation interrupts the check, the hook tries to restore any baseline it replaced. The next call must repeat the check.
+A pending retry prevents a quiet note even when the restore succeeds.
 
 Thus the first statement of a stop, a drift report or an alert writes no note. A repeat that shows nothing writes one, also while an incursion is open.
 A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
@@ -479,7 +481,7 @@ One failed check is an exception: a `session_worktree_mismatch` that shows nothi
 The complete check fails in the same way while the state stays the same, so the note loses no protection.
 The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
 The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
-This note needs no baseline. The five-minute limit applies to it too.
+This note needs no baseline. A pending retry still prevents it. The five-minute limit applies to it too.
 
 Each doubt leads to the complete check:
 
@@ -536,6 +538,7 @@ A successful `check` records the run for each path.
 Only that run can use the exclusion while its active local reservation covers the path.
 Unknown content alone cannot exclude a path.
 The cheap comparison includes rewrites outside open reservations of this worktree, even when another claim is active.
+It also includes a new write to a file that the old fingerprint still lists but the baseline does not.
 The hook skips this addition if a check marked the file or either version has unknown content.
 The cheap comparison keeps restored paths for incursion checks.
 A restored path cannot widen a reservation, and it leaves an active reservation that drift widened onto it (see [Drift](#drift)).
@@ -545,10 +548,14 @@ Beside an active claim, it checks only rewrites outside local reservations for r
 Direct drift and post-commit drift update an existing Bash baseline only when they publish the drift fingerprint.
 They keep known contents and Edit marks. They remove files absent from the fingerprint.
 They read new files and files with unknown contents. The next Bash comparison can still find a rewrite.
-If reconciliation, classification or a claim fails, the hook discards the Bash baseline only if this call replaced it.
 A failure before comparison leaves the old baseline intact.
-The hook can remove `cargo-berth-bash.json` even when another hook holds its lock.
-The next Bash call can then retry the write.
+After comparison, a failure, refusal or request for a recheck makes the hook restore the baseline for a retry.
+The hook tries the baseline lock once. It reads the saved files and restores their contents from the first observation of this call.
+It removes files that the prior baseline did not list. It keeps both earlier and later Edit marks.
+It never restores files that left the saved list because they became clean or vanished.
+It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
+If the prior baseline was missing or the lock, read or write fails, the hook removes `cargo-berth-bash.json` without waiting.
+If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 
 **Review tests**
@@ -643,7 +650,7 @@ All 12 review cases and all 11 baseline cases give the correct result in both ve
 A read can inherit an edit from another process between observations.
 Without either fingerprint, the first read can widen a reservation for existing dirty files, as in `f828a9c82`.
 The reader receives no session mapping.
-This risk also applies when a failure after comparison removes the Bash baseline.
+This risk also applies when the hook cannot restore the Bash baseline after a failure.
 A separate test with a valid Bash baseline confirms that the same read leaves the reservation unchanged.
 The totals count only the original case without either fingerprint.
 Without a Bash baseline, the cheap comparison can miss a second edit to a file that the fingerprint already lists.
@@ -860,7 +867,7 @@ Existing protection still applies.
 - For files that `drift` can reserve, a refusal prevents the first claim and widening for the call. Drift reports other collisions and incursions.
   If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
 - The Bash hook names the file and the failed command. The notice adds no stop cause.
-  On refusal, the hook discards any replacement Bash baseline and saves no quiet answer.
+  On refusal, the hook tries to restore any baseline it replaced and saves no quiet answer.
   With a reporting reservation, a full comparison marks the saved fingerprint on a refusal or a recheck notice.
   Without a reservation, a refusal keeps the fingerprint and any existing mark. The cheap comparison already removed any rewrites it added.
   A failed full comparison marks the saved fingerprint if drift can identify the worktree.
@@ -911,11 +918,12 @@ Two cases can hide a collision after the notice.
   It can be a sibling reservation or the only active reservation of the unit.
   Drift does not compare that commit again and gives no warning.
   The holder gets a stop at its next use of the edit tool, `check` or `claim` on the file.
-  After release, a new Bash write by the acting unit gives a stop if the saved baseline shows the file as clean.
-  If the baseline lists the file as dirty, a change in contents also gives a stop under two conditions.
-  The file must have no Edit mark. No open reservation of the acting worktree can cover the file.
-  This stop can also name an earlier write of the unit that is still in the working tree.
-  Without a saved baseline, that write gives no stop.
+  After release, the Bash hook can stop the acting unit for a new write or a rewrite.
+  The cheap comparison adds a rewrite only if no open reservation of the acting worktree covers the file.
+  The saved baseline must show a change between two known contents. The file must have no Edit mark.
+  A collision can remove the drift fingerprint. The next Bash call still reports any write that the baseline proves.
+  Without the fingerprint, a first claim gives no collision stop for a file with unknown contents or an Edit mark.
+  It also gives no collision stop without a saved Bash baseline.
   A Bash write of the holder to a declared file gives no stop.
   If neither unit gets one of these stops before the acting unit merges, the collision stays hidden.
 - Drift refuses a first claim and the unit then commits the file.
@@ -964,13 +972,16 @@ first checks the whole phase.
 2. The target commits that brought the work must follow each other in the
    first-parent history of the affected files. This rule also applies when
    different commits brought different files.
+   An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
+   If the copies stay separate, the check can exclude omitted merges that brought no copy.
+   This requires a known copy and a coverage check that finds no change or conflict.
 
 The position check normally ignores a target commit that the protected tip contains.
 It also ignores a target merge if the protected tip contains all parents after the first.
 These commits neither count as copies nor separate copies.
 The check normally excludes holder merges from unmatched work.
 
-The check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
+The first position check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
 
 - No scoped target commit would remain.
 - No protected patch needs a copy outside the shared history.
@@ -983,7 +994,9 @@ Even with all target commits, the check can accept the extra text that the sixth
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
-The following coverage check runs only when the position check would otherwise ignore shared history.
+The following coverage check runs if the first position check would ignore shared history or exclude a holder merge.
+It also runs if the copies stay separate and the check can exclude an omitted merge.
+One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
 
@@ -1068,7 +1081,7 @@ Seven limits remain.
   The original commit no longer appears in the holder's history.
   The history looks the same as if another author wrote that text on main.
   Do not amend a commit after main copies it.
-- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`.
+- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`, directly or through another branch.
   Main then copies the commit again.
   Both checks accept the text, because main made the last decision.
 - Main can copy work before the holder removes part of it in a later commit.
@@ -2083,23 +2096,34 @@ The Bash hook also checks files that both fingerprints list.
 It checks them for a first claim and beside an active claim.
 With multiple eligible claims of the acting run, the hook reports `attribution_required` once and widens none.
 A file counts as changed again if the hook knows both contents and the current contents differ from the saved baseline.
-An open reservation in the same worktree prevents a new claim for a rewrite of a file it covers, even across runs.
-A mark from the Edit hook also prevents a new claim for the rewrite.
+The cheap comparison skips rewrites of files that an open reservation in the same worktree covers, even across runs.
+A mark from the Edit hook prevents the cheap comparison from adding the rewrite.
+
+**A first claim checks authorship for each conflicting file.**
+When drift lacks a usable fingerprint, the full comparison can include earlier writes and committed files.
+The Bash baseline proves only working tree writes. It proves a write when a file first becomes dirty or its known contents change.
+The hook needs known current contents in both cases.
+An Edit mark, unknown contents on either side or a missing baseline leaves the writer unknown.
+The fallback report names only files with proof and the holders of those files.
+The claim still protects free files even when the hook cannot identify the writer.
+The hook saves the new baseline before the claim. The next call stays quiet if the contents stay the same.
 
 The following limits apply to writes between Bash checks.
 
 - A command can rewrite a changed file and then release it with `--keep-work` or `--abandon`.
   The hook can claim it again after the command, even if direct drift ran between the rewrite and the release.
-- A shell rewrite of a file with an Edit mark gets no new claim.
+- The cheap comparison gives no new claim for a shell rewrite of a file with an Edit mark.
   A quiet answer keeps the mark. The next complete comparison saves the new contents and removes the mark.
-  Only a later write with different contents can trigger a claim for that file.
+  Only a later write with different contents can then trigger a claim for that file.
 - A busy baseline lock prevents a completed check from saving a quiet note.
   The next Bash call can detect the rewrite if the lock is free and the old baseline remains.
 - If the baseline lock is busy and the hook then stops, the next call can miss an incursion for this reader.
   Another hook can already have saved the new contents.
 - If `update_baseline` cannot acquire the lock, it discards the baseline even if this call replaced nothing.
   This can occur when the hook removes a vanished file. The fingerprint still lists the rewritten file, so the rewrite stays hidden.
-- If the process ends after it saves the baseline but before it claims the file, the write stays hidden.
+- If the process ends after it saves the baseline but before it removes the fingerprint entry, a rewrite can stay hidden.
+- Two hooks can run at the same time in one worktree. If one fails, its restore can remove a file that the other hook saved and claimed.
+  If that claim ends before the next complete check, the next call can claim the file again or give a stop without a new write.
 - A failed baseline save hides the rewrite.
 - The hook reads reservations before it locks the ledger.
   If a parallel command releases the file then, the hook can still count it as held and skip the rewrite.

@@ -243,16 +243,16 @@ impl ObservedBashCall {
         // A stopped load looks like an unreadable ledger, so the hook suppresses that error.
         // The hook reports recorded results now because the next call cannot find them again.
         if Ledger::has_stopped_hook() {
-            discard_current_baseline(&prior_baseline);
+            restore_current_baseline(&mut prior_baseline);
             return Ok(PostToolUseAnswer::recorded_by(&output)
                 .told_once_to(&reader, &told_incursions)
                 .answer
                 .after_stop()
                 .with_holder_notice(&output));
         }
-        // If this call replaced the baseline, discard it so the next call checks incursions again.
+        // If this call replaced the baseline, try to restore it for the next incursion check.
         let Ok(rendering) = rendering else {
-            discard_current_baseline(&prior_baseline);
+            restore_current_baseline(&mut prior_baseline);
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
@@ -277,6 +277,7 @@ impl ObservedBashCall {
             return Ok(PostToolUseAnswer::unfinished_check());
         }
         if repeats
+            && !prior_baseline.retry_pending()
             && matches!(answer, PostToolUseAnswer::Silent)
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
@@ -605,10 +606,10 @@ fn current_worktree() -> Result<WorktreeContext, LedgerError> {
     WorktreeContext::discover(&ledger::current_directory()?)
 }
 
-/// Remove this call's replacement baseline so the next call can retry.
-fn discard_current_baseline(prior_baseline: &PriorBaseline) {
+/// Restore the prior baseline so the next call can retry.
+fn restore_current_baseline(prior_baseline: &mut PriorBaseline) {
     if let Ok(directory) = ledger::current_directory() {
-        prior_baseline.discard_if_replaced(&directory);
+        prior_baseline.restore_for_retry(&directory);
     }
 }
 

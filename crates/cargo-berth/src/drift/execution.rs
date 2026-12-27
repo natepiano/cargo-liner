@@ -97,6 +97,7 @@ use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
@@ -477,7 +478,7 @@ pub(crate) fn execute(
         },
         Err(error) => {
             failure_fingerprint.apply_after_failed_reconciliation(&invocation_directory);
-            prior_baseline.discard_if_replaced(&invocation_directory);
+            prior_baseline.restore_for_retry(&invocation_directory);
             return failed_preflight(error, foreign_held_files);
         },
     };
@@ -493,7 +494,7 @@ pub(crate) fn execute(
         observation,
         Ok(PreparedDriftExecution::CompletedUnchanged(_))
     ) {
-        prior_baseline.discard_if_replaced(&invocation_directory);
+        prior_baseline.restore_for_retry(&invocation_directory);
     }
     *foreign_held_files = check_bash_files(
         &repository,
@@ -513,8 +514,7 @@ pub(crate) fn execute(
             &mut capacity_recovery,
         )
     });
-    // A refusal can follow a busy baseline lock. `PriorBaseline` then replaced nothing, so
-    // `discard_if_replaced` keeps the saved baseline.
+    // A busy baseline lock prevents replacement. In that case the retry keeps the saved baseline.
     let retry = match &result {
         Ok(Enrollment::Enrolled(report)) => {
             report.file_judgment.withheld()
@@ -525,7 +525,7 @@ pub(crate) fn execute(
         Err(_) => true,
     };
     if retry {
-        prior_baseline.discard_if_replaced(&invocation_directory);
+        prior_baseline.restore_for_retry(&invocation_directory);
     }
     if result.is_err() {
         failure_fingerprint.apply(
@@ -1661,6 +1661,7 @@ fn prepare_worktree_comparison(
     }
 }
 
+/// Claim every free file. Report only conflicts that this call caused.
 fn claim_post_write_paths(
     observation: &FingerprintObservation,
     recovery_command_line: &RecoveryCommandLine,
@@ -1670,7 +1671,6 @@ fn claim_post_write_paths(
         PostWriteClaimSubject::NoModifiedPath => return Ok(PostWritePathAttribution::not_needed()),
         PostWriteClaimSubject::ModifiedPaths(paths) => paths,
     };
-    let authorship = observation.post_write_authorship();
     let declared_scopes = DeclaredReservationScopeSet::from_file_paths(paths)
         .map_err(PostWriteClaimRejection::InvalidDeclaredScopes)
         .map_err(DriftExecutionError::PostWriteClaimRejected)?;
@@ -1703,10 +1703,7 @@ fn claim_post_write_paths(
                 results,
             })
         },
-        // `FirstTouchClaimExecution::Acquired` protects free paths either way. Accusing the
-        // foreign-held remainder requires known authorship: `PostWriteAuthorship::Indeterminate`
-        // reports only acquired protection, because those paths may predate the call and cannot
-        // establish that this caller's write entered a reservation.
+        // Keep the acquisition even if every conflicting write can predate this call.
         Enrollment::Enrolled(FirstTouchClaimExecution::Acquired {
             acquisition,
             scopes,
@@ -1717,36 +1714,26 @@ fn claim_post_write_paths(
                 },
         }) => {
             let results = first_touch_results(&acquisition);
-            let outcome = match authorship {
-                PostWriteAuthorship::ThisCall => DriftPathAttributionOutcome::IncursionDetected {
-                    paths: paths_from_scopes(&conflicting_scopes)?,
-                    conflicts,
-                    protection: PostWriteFreePathProtection::Acquired {
-                        acquisition,
-                        scopes,
-                    },
+            let outcome = report_conflicts(
+                observation,
+                conflicting_scopes,
+                conflicts,
+                PostWriteFreePathProtection::Acquired {
+                    acquisition,
+                    scopes,
                 },
-                PostWriteAuthorship::Indeterminate => {
-                    DriftPathAttributionOutcome::FirstTouchReserved {
-                        acquisition,
-                        scopes,
-                    }
-                },
-            };
+            )?;
             Ok(PostWritePathAttribution { outcome, results })
         },
-        // `FirstTouchClaimExecution::Blocked` protects nothing, so
-        // `PostWriteAuthorship::Indeterminate` has neither an acquisition to report nor standing
-        // to accuse, and reports nothing.
+        // `FirstTouchClaimExecution::Blocked` protects nothing. Without a proved write there is
+        // nothing to report.
         Enrollment::Enrolled(FirstTouchClaimExecution::Blocked { scopes, conflicts }) => {
-            let outcome = match authorship {
-                PostWriteAuthorship::ThisCall => DriftPathAttributionOutcome::IncursionDetected {
-                    paths: paths_from_scopes(&scopes)?,
-                    conflicts,
-                    protection: PostWriteFreePathProtection::NotAcquired,
-                },
-                PostWriteAuthorship::Indeterminate => DriftPathAttributionOutcome::NotNeeded,
-            };
+            let outcome = report_conflicts(
+                observation,
+                scopes,
+                conflicts,
+                PostWriteFreePathProtection::NotAcquired,
+            )?;
             Ok(PostWritePathAttribution {
                 outcome,
                 results: Vec::new(),
@@ -1763,6 +1750,37 @@ fn claim_post_write_paths(
             PostWriteClaimRejection::EnrollmentDisappeared(expected_configuration_path),
         )),
     }
+}
+
+/// When only some writes have proof, omit the other holders and their scopes from the report.
+fn report_conflicts(
+    observation: &FingerprintObservation,
+    scopes: ReservationScopeSet,
+    conflicts: Vec<ReservationConflict>,
+    protection: PostWriteFreePathProtection,
+) -> Result<DriftPathAttributionOutcome, DriftExecutionError> {
+    let PostWriteAuthorship::ThisCall(files) = observation.post_write_authorship(scopes) else {
+        return Ok(match protection {
+            PostWriteFreePathProtection::NotAcquired => DriftPathAttributionOutcome::NotNeeded,
+            PostWriteFreePathProtection::Acquired {
+                acquisition,
+                scopes,
+            } => DriftPathAttributionOutcome::FirstTouchReserved {
+                acquisition,
+                scopes,
+            },
+        });
+    };
+    // A first claim requests exact files. Each overlap names the requested file.
+    let conflicts = conflicts
+        .into_iter()
+        .filter_map(|conflict| conflict.retain_overlap(|scope| files.as_slice().contains(scope)))
+        .collect();
+    Ok(DriftPathAttributionOutcome::IncursionDetected {
+        paths: paths_from_scopes(&files)?,
+        conflicts,
+        protection,
+    })
 }
 
 fn first_touch_results(acquisition: &ReservationAcquisition) -> Vec<ReservationDriftResult> {
@@ -1820,10 +1838,8 @@ fn needs_entry_attribution(
         DriftScopeAcquisition::RefusedToSecondRun { .. }
     ) || (context.file_judgment.withheld()
         && subjects.reporting.as_slice().is_empty()
-        && matches!(
-            context.observation.post_write_authorship(),
-            PostWriteAuthorship::ThisCall
-        ))
+        // Entry attribution checks the entire comparison, including the HEAD commit.
+        && context.observation.attributes_all_changes())
 }
 
 fn attribute_entry(
