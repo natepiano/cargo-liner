@@ -1344,6 +1344,43 @@ fn evidence_removes_only_the_messages_and_the_claim_of_its_delivery() -> io::Res
 
 #[test]
 #[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_second_start_removes_only_the_pending_name_of_a_moved_text() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let files = sandbox.machine.pending(BUILDER)?;
+    let text = &files[0];
+    let bytes = fs::read(text)?;
+    let start = ["move", "start", "--mailbox", BUILDER];
+    run(&sandbox, &["move", "stop", "--mailbox", BUILDER])?;
+    run(&sandbox, &start)?;
+    let pending = mailbox(&sandbox, "pending");
+    let moved = mailbox(&sandbox, "moved");
+    let saved = moved.join(text.file_name().unwrap_or_default());
+    fs::hard_link(&saved, text)?;
+    let name = format!("{}.json", Uuid::now_v7());
+    let planted = [
+        sandbox.plant(
+            &pending,
+            &Names {
+                file_link: &name,
+                ..UNKNOWN
+            },
+        )?,
+        sandbox.plant(&moved, &UNKNOWN)?,
+    ];
+    fs::hard_link(pending.join(&name), moved.join(&name))?;
+    for folder in [&pending, &moved] {
+        let output = run_with_folder_link(&sandbox, folder, &start, b"")?;
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+    }
+    run(&sandbox, &start)?;
+    assert_removed(text);
+    assert_eq!(fs::read(saved)?, bytes);
+    assert!(moved.join(name).is_symlink());
+    assert_all_kept(&planted)
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
 fn a_start_refuses_links_in_the_place_of_message_and_claim_folders() -> io::Result<()> {
     let sandbox = sandbox_with_mail("")?;
     let claim = rejected_claim(&sandbox)?;

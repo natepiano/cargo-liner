@@ -179,6 +179,20 @@ fn a_stop_makes_no_mailbox_for_an_invalid_or_unknown_name() -> io::Result<()> {
 }
 
 #[test]
+fn a_second_start_reports_the_text_it_finishes_moving() -> io::Result<()> {
+    let machine = machine()?;
+    let name = format!("{}.json", keep(&machine, "waiting")?);
+    stop(&machine)?;
+    start(&machine, 1)?;
+    let folder = machine.mailbox(BUILDER);
+    let pending = folder.join("pending").join(&name);
+    fs::hard_link(folder.join("moved").join(name), &pending)?;
+    start(&machine, 1)?;
+    assert!(!pending.try_exists()?);
+    start(&machine, 0)
+}
+
+#[test]
 fn a_start_changes_nothing_before_a_stop() -> io::Result<()> {
     let machine = machine()?;
     let folder = machine.mailbox(BUILDER);
