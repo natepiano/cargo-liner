@@ -151,6 +151,8 @@ pub(super) enum FullPhaseHistoryObservation {
 }
 
 impl FullPhaseStartChanges {
+    pub(super) fn head_paths(&self) -> &[ReservationScopePath] { self.head_commit.as_slice() }
+
     pub(super) const fn phase_history(&self) -> &FullPhaseHistoryObservation { &self.history }
 
     pub(super) fn commit_origin(

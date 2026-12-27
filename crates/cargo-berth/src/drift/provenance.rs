@@ -34,12 +34,14 @@ use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::FirstParentChain;
+use crate::git::HeadArrival;
 use crate::git::LocalTargetUpstream;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::ScopedPatchTargetHistory;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::EnteringCommitSet;
 use crate::ledger::IncursionPathSet;
@@ -48,6 +50,61 @@ use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
+use crate::verb::claim;
+
+/// Open holders whose claim branches contain the received HEAD on their first-parent lines.
+pub(super) struct FastForwardHolders(HashSet<ReservationId>);
+
+impl FastForwardHolders {
+    pub(super) fn contains(&self, id: ReservationId) -> bool { self.0.contains(&id) }
+}
+
+/// Read the live claim branches. The first drift can precede the first extent record.
+pub(super) fn holders_of_head(
+    repository: &git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    changes: &ObservedDriftChanges,
+    candidates: HashSet<ReservationId>,
+) -> FastForwardHolders {
+    let mut proven = HashSet::new();
+    let ObservedDriftChanges::Full(full) = changes else {
+        return FastForwardHolders(proven);
+    };
+    let FullPhaseHistoryObservation::Anchored {
+        target, ancestry, ..
+    } = full.phase_history()
+    else {
+        return FastForwardHolders(proven);
+    };
+    let root = repository.repository_root();
+    if candidates.is_empty() || matches!(HeadArrival::read(root, target), HeadArrival::Unproven) {
+        return FastForwardHolders(proven);
+    }
+    let mut tips: HashMap<GitObjectId, Vec<ReservationId>> = HashMap::new();
+    for id in candidates {
+        let Ok(holder) = reservations.reservation(id) else {
+            continue;
+        };
+        let ClaimHeadSnapshot::Branch { full_ref, .. } = holder.head_snapshot() else {
+            continue;
+        };
+        if let Ok(Some(tip)) =
+            claim::reference_tip_from_files(repository.common_directory(), full_ref.as_str())
+        {
+            tips.entry(tip).or_default().push(id);
+        }
+    }
+    let intervals = tips.keys().map(|tip| (target, tip)).collect::<Vec<_>>();
+    let chains = ancestry.holder_first_parent_chains(root, &intervals);
+    for ((start, tip), chain) in intervals.into_iter().zip(chains) {
+        if (start == tip || chain.contains(tip))
+            && let Some(ids) = tips.get(tip)
+        {
+            proven.extend(ids);
+        }
+    }
+    FastForwardHolders(proven)
+}
 
 struct IncursionAttributionSubjectAnchor {
     object_id: GitObjectId,
