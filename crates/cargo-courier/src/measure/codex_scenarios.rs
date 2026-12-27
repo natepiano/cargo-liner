@@ -13,7 +13,7 @@ use super::attempt::Attempt;
 use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::BUILDER_NAME;
-use super::constants::CHECK_TIMES;
+use super::constants::CHECK_AGES;
 use super::constants::CODEX_HOME;
 use super::constants::CODEX_ON;
 use super::constants::CODEX_SHORT_QUIET;
@@ -219,7 +219,7 @@ pub(super) fn send_direct(workspace: &Workspace) -> Result<Run, StepError> {
 pub(super) fn receipt_late(workspace: &Workspace) -> Result<Run, StepError> {
     let attempt = Attempt::new(
         workspace,
-        &format!("{CODEX_ON}{}", test_settings(CHECK_TIMES)),
+        &format!("{CODEX_ON}{}", test_settings(CHECK_AGES)),
     )?;
     let recipient = Recipient::prepare(&attempt)?;
     let server = recipient.server(Behavior::Accept)?;
@@ -237,14 +237,14 @@ pub(super) fn receipt_late(workspace: &Workspace) -> Result<Run, StepError> {
     let output = attempt.run(SEND, &words, b"")?;
     let id = step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
     let [request] = submissions(&server)?;
-    let offsets = attempt.settings().receipts.check_offsets;
+    let ages = attempt.settings().receipts.check_ages;
     let mut claim = ClaimFile::read(attempt.machine())?;
     let mut checks = 1;
     claim.require_checks(SEND, checks)?;
-    let mut intervals = offsets.windows(2);
+    let mut intervals = ages.windows(2);
     let last = intervals.next_back().ok_or_else(|| StepError::Unexpected {
         step:  LAST_CHECK.to_owned(),
-        found: format!("{offsets:?}"),
+        found: format!("{ages:?}"),
     })?;
     let wake = |claim: ClaimFile, pair: &[Duration], input: &Value| -> Result<String, StepError> {
         let name = format!("wake after {} seconds", pair[1].as_secs());

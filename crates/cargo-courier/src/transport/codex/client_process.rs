@@ -17,8 +17,8 @@ use super::constants::PROGRAM_NAME;
 use super::constants::SESSIONS;
 use super::constants::THREAD_LENGTH;
 use super::constants::USER_HOME;
-use super::route::PossibleOwner;
-use super::route::StandaloneOwners;
+use super::owners::PossibleOwner;
+use super::owners::StandaloneOwners;
 use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
 use crate::identity;
@@ -51,6 +51,13 @@ struct ClientProcess {
     account: PathBuf,
 }
 
+/// The server whose own history writes the search must skip.
+#[derive(Clone, Copy)]
+pub(super) enum AccountServer {
+    Connected(Pid),
+    Absent,
+}
+
 /// Finds clients that write this history. The connected server can also write it.
 /// Another writer with an exact `app-server` argument counts as a competing owner.
 /// The search reads only the start of the command line that `process::arguments` gives. It can miss
@@ -58,16 +65,16 @@ struct ClientProcess {
 pub(super) fn standalone(
     history: &Cursor,
     home: &Path,
-    server: Pid,
+    server: AccountServer,
     budget: &mut Budget,
 ) -> Result<StandaloneOwners, RouteError> {
     let sessions = match fs::canonicalize(home.join(SESSIONS)) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StandaloneOwners::default()),
         result => result?,
     };
-    let mut owners = StandaloneOwners::default();
+    let mut standalone_owners = StandaloneOwners::default();
     for pid in process::named(PROGRAM_NAME, budget)? {
-        if pid == server {
+        if matches!(server, AccountServer::Connected(id) if id == pid) {
             continue;
         }
         match client(pid, history, &sessions, budget) {
@@ -75,16 +82,16 @@ pub(super) fn standalone(
                 if !is_same_folder(&account, home)? {
                     return Err(RouteError::SeveralOwners);
                 }
-                owners.proven.push(process);
+                standalone_owners.proven.push(process);
             },
-            Ok(HistoryWriter::PossibleOwner) => owners.possible = PossibleOwner::Present,
+            Ok(HistoryWriter::PossibleOwner) => standalone_owners.possible = PossibleOwner::Present,
             Ok(HistoryWriter::AppServer) => return Err(RouteError::SeveralOwners),
             // Another user can have the ID of a process that ended.
             Ok(HistoryWriter::None) | Err(ProcessError::Gone(_) | ProcessError::OtherUser(_)) => {},
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(owners)
+    Ok(standalone_owners)
 }
 
 fn client(

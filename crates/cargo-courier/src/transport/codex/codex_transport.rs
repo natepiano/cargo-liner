@@ -11,6 +11,8 @@ use super::receipt;
 use super::route;
 use super::route::CodexRoute;
 use super::route::CodexThread;
+use super::route::Endpoint;
+use super::route::ServerSearch;
 use crate::budget::AllowanceError;
 use crate::budget::Budget;
 use crate::config::Settings;
@@ -70,20 +72,41 @@ impl<'settings> CodexTransport<'settings> {
         budget: &mut Budget,
     ) -> Result<SubmitResult, RouteError> {
         let queue_timeout = self.settings.codex_daemon.queue_timeout;
-        let mut client = budget.with_part(CONNECT_BYTES, queue_timeout, |part| {
-            let (stream, server) = route::connect(&route.home, part)?;
-            if server != route.server {
-                return Err(RouteError::NoServer);
+        let (mut client, endpoint) = budget.with_part(CONNECT_BYTES, queue_timeout, |part| {
+            match route::connect(
+                &route.home,
+                #[cfg(target_os = "linux")]
+                self.settings,
+                part,
+            )? {
+                ServerSearch::Connected(stream, server, endpoint) => {
+                    if server != route.server {
+                        return Err(RouteError::NoServer);
+                    }
+                    Ok((Client::connect(stream, part)?, endpoint))
+                },
+                #[cfg(target_os = "linux")]
+                ServerSearch::Absent(_) => Err(RouteError::NoServer),
             }
-            Ok(Client::connect(stream, part)?)
         })?;
         self.require_unchanged(route, budget)?;
         if before_write(budget) == PreWrite::Stop {
             return Ok(SubmitResult::Rejected(RejectionReason::Stopped));
         }
-        Ok(budget.with_part(REPLY_BYTES, queue_timeout, |part| {
+        let result = budget.with_part(REPLY_BYTES, queue_timeout, |part| {
             client.queue_add(&route.thread.0, submission, part)
-        }))
+        });
+        match endpoint {
+            Endpoint::Account => Ok(result),
+            #[cfg(target_os = "linux")]
+            Endpoint::Unit(unit) => {
+                if result == SubmitResult::Submitted {
+                    // A record error cannot permit a second write.
+                    let _ = unit.accepted(budget);
+                }
+                Ok(result)
+            },
+        }
     }
 }
 
@@ -112,7 +135,13 @@ impl Transport for CodexTransport<'_> {
         let time_limit = self.settings.codex_daemon.request_timeout;
         let (cursor, server, owner) = budget
             .with_part(PROOF_BYTES, time_limit, |part| {
-                route::find_owner(&thread, &home, part)
+                route::find_owner(
+                    &thread,
+                    &home,
+                    #[cfg(target_os = "linux")]
+                    self.settings,
+                    part,
+                )
             })
             .map_err(|error| match error {
                 RouteError::Allowance(AllowanceError::Exhausted { .. }) if is_whole_part => {

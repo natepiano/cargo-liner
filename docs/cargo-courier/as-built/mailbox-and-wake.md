@@ -71,7 +71,7 @@ Urgent mail is due at once. The first routine reservation starts a batch. `Sched
 3. The transport calls `before_write`. Under the lock, `begin` checks the recipient, generation, hold, due time, claim owner and remaining bytes. `settlement::begin` commits the schedule before it saves `SubmittingClaim`. Only then can the transport write.
 4. A postponement before permission uses no attempt. A `RejectedClaim` can have a `retry_at` time. `retry` takes the same arguments as `deliver` with a `DeliveryId` in place of `Mail`. A final rejection keeps the claim and bodies with failed receipts.
 5. A possible write starts receipt checks. Until the first check, `Sent::next_check` allows the submitting process the full delivery timeout. `check(&DeliveryContext, DeliveryId)` uses the `read_bytes_left` field of `Sent`. `delivery/awaited.rs` charges a later check before it runs. It builds the text again and skips the transport if the checksum differs or a body is lost.
-6. Without proof, the claim keeps the route cursor and counts elapsed check offsets. When no further check fits or remains, it becomes `UncertainClaim`. Its bodies stay. A late proof can still complete it.
+6. Without proof, the claim keeps the route cursor and counts the check ages that have passed. When no further check fits or remains, it becomes `UncertainClaim`. Its bodies stay. A late proof can still complete it.
 7. A proof saves `ConfirmedClaim`. `Books::complete` writes receipts before it removes bodies and index entries. `Books::commit` removes the ended claim after the index and schedule commit. `Delivered::ConfirmedOpen` leaves this work to recovery when the proof fits but settlement does not.
 
 ### Recovery and the wake pass

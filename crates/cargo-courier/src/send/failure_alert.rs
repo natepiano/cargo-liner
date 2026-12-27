@@ -265,6 +265,13 @@ impl ConditionChange {
             },
         }
         let text = match error {
+            #[cfg(target_os = "linux")]
+            DirectError::Route(RouteError::ThirdEnd {
+                account,
+                cause,
+                peak,
+                ..
+            }) => server_text(&recipient, account, cause, peak),
             DirectError::Route(
                 error @ (RouteError::ReadLimit { .. } | RouteError::ReadsTooLarge { .. }),
             ) => read_limit_text(&recipient, error),
@@ -273,14 +280,24 @@ impl ConditionChange {
         Self::Open { recipient, text }
     }
 
-    /// What a delivery of stored mail means for `recipient`. Only files that are too large open its
-    /// condition.
+    /// What a delivery of stored mail means for `recipient`. Large files and the third server
+    /// failure open an alert.
     pub(crate) fn after_stored(
         recipient: &MailboxId,
         delivered: &Result<Delivered, DeliveryError>,
     ) -> Self {
         match delivered {
             Ok(Delivered::Confirmed | Delivered::ConfirmedOpen) => Self::End(recipient.clone()),
+            #[cfg(target_os = "linux")]
+            Ok(Delivered::RouteRefused(RouteError::ThirdEnd {
+                account,
+                cause,
+                peak,
+                ..
+            })) => Self::Open {
+                recipient: recipient.clone(),
+                text:      server_text(recipient, account, cause, peak),
+            },
             Ok(Delivered::RouteRefused(
                 error @ (RouteError::ReadLimit { .. } | RouteError::ReadsTooLarge { .. }),
             )) => Self::Open {
@@ -308,6 +325,10 @@ impl From<&DirectError> for FailureAlert {
     /// Names each cause, so a new cause needs a decision here. The README has the same lists.
     fn from(error: &DirectError) -> Self {
         match error {
+            #[cfg(target_os = "linux")]
+            DirectError::Route(RouteError::ServersFull | RouteError::ThirdEnd { .. }) => Self::Send,
+            #[cfg(target_os = "linux")]
+            DirectError::Route(RouteError::ServerPaused(_)) => Self::None,
             DirectError::Moved
             | DirectError::Later(_)
             | DirectError::Route(RouteError::Off(_) | RouteError::NotLive)
@@ -395,6 +416,14 @@ fn listing(
         // refused.
         Ok(_) | Err(_) => Ok(Listing::Listed),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn server_text(recipient: &MailboxId, account: &str, cause: &str, peak: &str) -> String {
+    format!(
+        "The Codex server of {account} ended 3 times. The recipient is {}. The cause was {cause}. The peak was {peak}.",
+        Address::from(recipient)
+    )
 }
 
 fn direct_text(message: &StoredMessage, recipient: &MailboxId, error: &DirectError) -> String {

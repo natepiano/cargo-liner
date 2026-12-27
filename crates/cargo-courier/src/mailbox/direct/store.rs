@@ -89,7 +89,7 @@ impl UnprovenMail<'_> {
             read_bytes_left,
         } = self;
         let elapsed = now.since(*submitted_at);
-        let offsets = settings.receipts.check_offsets.iter();
+        let ages = settings.receipts.check_ages.iter();
         Ok(DirectClaim {
             facts:  ClaimFacts {
                 delivery:    submission.delivery,
@@ -104,7 +104,7 @@ impl UnprovenMail<'_> {
                 route:           route.clone(),
                 submitted_at:    *submitted_at,
                 // The command did the first check.
-                checks_done:     offsets.filter(|offset| **offset <= elapsed).count().max(1),
+                checks_done:     ages.filter(|age| **age <= elapsed).count().max(1),
                 read_bytes_left: *read_bytes_left,
             },
             direct: DirectFacts {

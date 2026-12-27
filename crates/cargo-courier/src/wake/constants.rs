@@ -82,7 +82,7 @@ pub(super) const LOAD_STATE_PREFIX: &str = "LoadState=";
 pub(super) const NO_START_LIMIT: &str = "--property=StartLimitIntervalSec=0";
 /// The property with the unit that starts when the service fails for the last time.
 pub(super) const ON_FAILURE: &str = "--property=OnFailure=";
-pub(super) const PATH_VARIABLE: &str = "PATH";
+pub(crate) const PATH_VARIABLE: &str = "PATH";
 /// The largest number of units in one question. `courier.wake.cleanup_entries` has no limit, but
 /// the arguments of a process have one.
 pub(super) const QUESTION_UNITS: usize = 256;
@@ -103,12 +103,12 @@ pub(super) const RESTART_STEPS: &str = "--property=RestartSteps=";
 pub(crate) const SERVICE_SUFFIX: &str = ".service";
 /// The delay of a pass that is due.
 pub(super) const SHORTEST_DELAY: Duration = Duration::from_millis(1);
-pub(super) const SHOW_COMMAND: &str = "show";
+pub(crate) const SHOW_COMMAND: &str = "show";
 /// The number of starts of the service, with the first one.
 pub(super) const START_LIMIT: &str = "--property=StartLimitBurst=";
 /// The limit counts each start of the service.
 pub(super) const START_LIMIT_INTERVAL: &str = "--property=StartLimitIntervalSec=infinity";
-pub(super) const STOP_COMMAND: &str = "stop";
+pub(crate) const STOP_COMMAND: &str = "stop";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 /// A timer can start one minute late without this property.
@@ -128,12 +128,12 @@ pub(super) const UNIT_LOADED: &str = "loaded";
 /// The longest name of a unit with its suffix.
 pub(crate) const UNIT_NAME_BYTES: usize = 255;
 /// The answer for a unit that the service manager does not know.
-pub(super) const UNIT_NOT_FOUND: &str = "not-found";
+pub(crate) const UNIT_NOT_FOUND: &str = "not-found";
 /// The largest answer for one unit: its longest name, its state and the names of the two
 /// properties.
 pub(super) const UNIT_STATE_BYTES: usize = 512;
 /// The service manager of the user, not of the system.
-pub(super) const USER_MANAGER: &str = "--user";
+pub(crate) const USER_MANAGER: &str = "--user";
 pub(super) const WAKE_UNIT_PREFIX: &str = "cargo-courier-wake-";
 
 // slots

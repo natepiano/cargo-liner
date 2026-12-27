@@ -61,7 +61,7 @@ Before step 6, a full send limit gives `Later`. Other failures give `Rejected`. 
 | `NotFound` | The new records do not have the text. This never means failure |
 | `Stopped` | The check has no answer |
 
-Stored mail has checks at the times of `courier.receipt.check_offsets_seconds`. All checks of one attempt share the bytes of `courier.attempt.read_bytes`.
+Stored mail has checks at the check ages in `courier.receipt.check_age_seconds`. The first check comes directly after the submission and uses the first age. All checks of one attempt share the bytes of `courier.attempt.read_bytes`.
 
 ### Direct mail with no proof
 
