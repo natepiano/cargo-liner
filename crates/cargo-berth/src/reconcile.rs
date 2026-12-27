@@ -67,12 +67,14 @@ use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
+use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::PreparedRetentionRefTransaction;
 use crate::git::ProtectedTipSuccessorHeadClassification;
 use crate::git::ProtectedTipSuccessorHeads;
 use crate::git::Reachability;
+use crate::git::ReferenceLookup;
 use crate::git::ReservationRetentionRefRepair;
 use crate::git::ResolvedBatchCommitCandidates;
 use crate::git::RetentionMaintenance;
@@ -813,6 +815,41 @@ impl ReservationEvidenceRead {
     }
 }
 
+/// A missing upstream ref permits the local tip as `TargetObservation::ExtentOnly`.
+fn unresolved_target(
+    repository: &git::RepositorySnapshot,
+    branch: &str,
+    error: &GitError,
+) -> TargetObservation {
+    let unavailable = |error: &GitError| {
+        if error.is_clear_target_answer() {
+            TargetObservation::ObjectUnknown
+        } else {
+            TargetObservation::NotRead(FailedGitRead::from(error))
+        }
+    };
+    let GitError::MissingCommitExpression { expression, .. } = error else {
+        return unavailable(error);
+    };
+    let objects = repository.object_reader();
+    let upstream = match git::IntegrationProofRef::resolve(&objects, branch) {
+        Ok(IntegrationProofRef::Upstream(reference)) => reference,
+        Ok(IntegrationProofRef::LocalOnly(_)) => return TargetObservation::ObjectUnknown,
+        Err(error) => return unavailable(&error),
+    };
+    if upstream.as_str() != expression.as_str() {
+        return TargetObservation::ObjectUnknown;
+    }
+    match git::reference_lookup(repository.repository_root(), expression) {
+        Ok(ReferenceLookup::Missing) => match git::branch_object_id(&objects, branch) {
+            Ok(tip) => TargetObservation::ExtentOnly(tip),
+            Err(error) => unavailable(&error),
+        },
+        Ok(ReferenceLookup::Present(_)) => TargetObservation::ObjectUnknown,
+        Err(error) => unavailable(&error),
+    }
+}
+
 impl TargetIntegrationReachability {
     fn observe_configured_trunk(
         repository: &git::RepositorySnapshot,
@@ -836,11 +873,7 @@ impl TargetIntegrationReachability {
             Ok(observation) => observation,
             Err(error) => {
                 return Ok((
-                    if error.is_clear_target_answer() {
-                        TargetObservation::ObjectUnknown
-                    } else {
-                        TargetObservation::NotRead(FailedGitRead::from(&error))
-                    },
+                    unresolved_target(repository, trunk_branch, &error),
                     Self {
                         by_ancestor:         HashMap::new(),
                         resolved_candidates: git::ResolvedBatchCommitCandidates::default(),
@@ -1316,6 +1349,7 @@ fn observed_predecessor_target_tips(
         .filter_map(|observation| match observation {
             TargetObservation::Resolved(commit) => Some(commit.clone()),
             TargetObservation::Missing
+            | TargetObservation::ExtentOnly(_)
             | TargetObservation::ObjectUnknown
             | TargetObservation::NotRead(_) => None,
         })
@@ -4215,6 +4249,35 @@ struct HolderMergeProtection {
     left_work: HashMap<ReservationId, LeftClaimBranch>,
 }
 
+impl HolderMergeProtection {
+    /// `MergeExtent::Unavailable` keeps the declaration if an empty first comparison can hide work
+    /// that reached only the local target.
+    fn reservation_share(
+        &self,
+        reservation: &Reservation,
+        reservations: &RetainedReservationSet,
+        snapshot: &RepositorySnapshot,
+    ) -> MergeExtent {
+        let share = reservation_merge_extent(reservation, reservations, snapshot, &self.extent);
+        let share = match self.left_work.get(&reservation.id()) {
+            Some(left_branch) => with_left_branch(share, left_branch),
+            None => share,
+        };
+        let recorded = reservation.merge_extent();
+        if let MergeExtent::Empty { key } = &share
+            && recorded.last_observed_key().is_none()
+            && matches!(
+                snapshot.holder_extent_target(reservation.id()),
+                TargetObservation::ExtentOnly(_)
+            )
+            && run_did_work(reservation, key)
+        {
+            return recorded.unavailable(unavailable_target(snapshot, reservation.id()));
+        }
+        share
+    }
+}
+
 /// Add the work on a claim branch to the share that its reservation has at the holder's commit.
 fn with_left_branch(share: MergeExtent, left_branch: &LeftClaimBranch) -> MergeExtent {
     let (key, mut scopes) = match share {
@@ -4417,18 +4480,7 @@ fn derive_merge_extents_with_observer(
         };
         let extent = observed.as_ref().map_or_else(
             |failure| reservation.merge_extent().unavailable(failure.text()),
-            |observation| {
-                let share = reservation_merge_extent(
-                    reservation,
-                    reservations,
-                    snapshot,
-                    &observation.extent,
-                );
-                match observation.left_work.get(&reservation.id()) {
-                    Some(left_branch) => with_left_branch(share, left_branch),
-                    None => share,
-                }
-            },
+            |observation| observation.reservation_share(reservation, reservations, snapshot),
         );
         if extent == *reservation.merge_extent() {
             continue;
@@ -4472,6 +4524,13 @@ fn derive_merge_extents_with_observer(
     }
     let observed_by_holder = observed_by_worktree
         .iter()
+        // Only a proof target can establish cover or excuse a missing HEAD record.
+        .filter(|((_, target), _)| {
+            !matches!(
+                snapshot.extent_target(target),
+                TargetObservation::ExtentOnly(_)
+            )
+        })
         .filter_map(|(key, observation)| {
             observation
                 .as_ref()
@@ -4767,6 +4826,64 @@ fn observed_holder_head<'snapshot>(
     }
 }
 
+/// For each worktree and target, select the first available `MergeExtentKey::trunk` in reservation
+/// ID order. Otherwise, keep the local tip from `TargetObservation::ExtentOnly`.
+fn pin_holder_comparisons(
+    repository: &git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    snapshot: &mut RepositorySnapshot,
+) {
+    if !snapshot
+        .targets()
+        .values()
+        .any(|target| matches!(target, TargetObservation::ExtentOnly(_)))
+    {
+        return;
+    }
+    let mut groups = HashMap::new();
+    for holder in reservations.iter() {
+        let target = snapshot.recorded_target(holder.id());
+        if !matches!(holder.lifecycle(), ReservationLifecycle::Released { .. })
+            && matches!(
+                snapshot.extent_target(target),
+                TargetObservation::ExtentOnly(_)
+            )
+        {
+            groups
+                .entry((holder.actor().worktree, target.clone()))
+                .or_insert_with(Vec::new)
+                .push(holder);
+        }
+    }
+    let objects = repository.object_reader();
+    let mut comparisons = HashMap::new();
+    for mut group in groups.into_values() {
+        group.sort_unstable_by_key(|holder| holder.id());
+        for holder in &group {
+            let Some(key) = holder.merge_extent().last_observed_key() else {
+                continue;
+            };
+            let comparison = match objects.commit_is_available(&key.trunk) {
+                Ok(true) => TargetObservation::ExtentOnly(key.trunk.clone()),
+                Ok(false) => continue,
+                Err(error) => TargetObservation::NotRead(FailedGitRead::from(&error)),
+            };
+            for member in &group {
+                comparisons.insert(member.id(), comparison.clone());
+            }
+            break;
+        }
+    }
+    snapshot.set_extent_comparisons(comparisons);
+}
+
+fn unavailable_target(snapshot: &RepositorySnapshot, reservation_id: ReservationId) -> String {
+    format!(
+        "cannot derive merge extent: integration target {} is unavailable",
+        snapshot.recorded_target(reservation_id).short_name()
+    )
+}
+
 /// Read the dirty union even on a cache hit: a fingerprint cannot be assumed unchanged. A cheap
 /// drift reads only the files that it judges, through [`HolderMergeInputs`].
 ///
@@ -4781,21 +4898,17 @@ fn observe_merge_extent(
     holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
 ) -> Result<MergeExtent, HolderReadFailure> {
-    let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
-        let target = snapshot.recorded_target(reservation.id());
-        let observed = match snapshot.targets().get(target) {
-            Some(TargetObservation::Missing) => {
-                snapshot.targets().get(snapshot.repository_trunk_target())
-            },
-            other => other,
-        };
-        if let Some(TargetObservation::NotRead(error)) = observed {
+    let trunk = match snapshot.holder_extent_target(reservation.id()) {
+        TargetObservation::Resolved(tip) | TargetObservation::ExtentOnly(tip) => tip,
+        TargetObservation::NotRead(error) => {
             return Err(HolderReadFailure::NotRead(error.clone()));
-        }
-        return Err(HolderReadFailure::NotAvailable(format!(
-            "cannot derive merge extent: integration target {} is unavailable",
-            target.short_name()
-        )));
+        },
+        TargetObservation::Missing | TargetObservation::ObjectUnknown => {
+            return Err(HolderReadFailure::NotAvailable(unavailable_target(
+                snapshot,
+                reservation.id(),
+            )));
+        },
     };
     let head = observed_holder_head(reservation, snapshot)?;
     let root = current_worktree_root(reservation, planned);
@@ -5037,6 +5150,11 @@ fn complete_reconciliation_plan(
     plan: &mut ReconciliationPlan,
 ) -> Result<(), ReservationReplayError> {
     append_cover_claims(reservations, worktree_registry, plan);
+    pin_holder_comparisons(
+        context.repository,
+        reservations,
+        &mut plan.action.repository_snapshot,
+    );
     let extents = derive_merge_extents(
         context.repository,
         reservations,
@@ -5459,7 +5577,7 @@ fn replace_completed_repository_snapshot(
         &observed_trunk,
         &plan.action.trunk_reachability,
     );
-    plan.action.repository_snapshot = RepositorySnapshot::new(
+    let mut completed = RepositorySnapshot::new(
         repository_trunk,
         targets,
         reservation_targets,
@@ -5467,6 +5585,8 @@ fn replace_completed_repository_snapshot(
         successor_incorporation,
         cross_target_predecessors,
     );
+    completed.inherit_extent_comparisons(&mut plan.action.repository_snapshot);
+    plan.action.repository_snapshot = completed;
     Ok(())
 }
 
@@ -5726,7 +5846,11 @@ fn trunk_candidates(
             *target == trunk
                 || matches!(
                     observations.get(*target),
-                    Some(TargetObservation::ObjectUnknown | TargetObservation::NotRead(_))
+                    Some(
+                        TargetObservation::ExtentOnly(_)
+                            | TargetObservation::ObjectUnknown
+                            | TargetObservation::NotRead(_)
+                    )
                 )
         })
         .flat_map(|(_, selected)| selected.iter().copied())
@@ -5942,6 +6066,7 @@ fn observe_target_group_evidence(
                             JudgedTargetTip::Resolved(commit.clone())
                         },
                         TargetObservation::Missing
+                        | TargetObservation::ExtentOnly(_)
                         | TargetObservation::ObjectUnknown
                         | TargetObservation::NotRead(_) => JudgedTargetTip::ObjectUnknown,
                     },
@@ -7635,6 +7760,13 @@ fn merged_run_head<'head>(
     context: &ReconciliationEvidenceContext<'_>,
     snapshot: &RepositorySnapshot,
 ) -> Option<(&'head MergeExtentKey, GitObjectId)> {
+    // An undo can clear the extent even when the upstream cannot prove integration.
+    if matches!(
+        snapshot.target_for(reservation.id()),
+        JudgedTargetTip::ObjectUnknown
+    ) {
+        return None;
+    }
     let checkpoint_requested = matches!(
         context.merged_run_endings,
         MergedRunEndings::CheckpointRequested { reservation_id, worktree_id }

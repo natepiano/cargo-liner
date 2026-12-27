@@ -214,6 +214,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
   In the target checkout, drift checks covers separately (List 6690).
 
+- A missing upstream ref could hide another unit’s changes. cargo-berth now compares files with the last recorded trunk commit or, if unavailable, the local target tip. This comparison never proves a merge (List 6722).
+
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 
 - `drift --full` no longer lists a file as unreserved when a unit merges an earlier commit from another unit that still reserves the file. The message still names files that no open reservation declares (List 6683).

@@ -3282,65 +3282,375 @@ fn drift_withholds_files_after_failed_holder_reads() -> TestResult {
 #[derive(Clone, Copy)]
 enum UpstreamOperation {
     Claim,
+    ClaimAfterRemoval,
     Edit,
     Drift,
+}
+
+#[derive(Clone, Copy)]
+enum UpstreamTarget {
+    Main,
+    Feature,
+    LocalFollower,
+}
+
+fn with_missing_upstream(
+    verb: UpstreamOperation,
+    target: UpstreamTarget,
+    exercise: impl FnOnce(&Path, &Path, &str) -> TestResult,
+) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    commit_fixture_file(root, "a.rs")?;
+    let branch = match target {
+        UpstreamTarget::Main => "main",
+        UpstreamTarget::Feature => "feature",
+        UpstreamTarget::LocalFollower => "local-follower",
+    };
+    if !matches!(target, UpstreamTarget::Main) {
+        run_git(root, &["branch", branch])?;
+    }
+    let (remote, upstream, tracking) = match target {
+        UpstreamTarget::LocalFollower => (
+            ".",
+            "refs/heads/base".to_owned(),
+            "refs/heads/base".to_owned(),
+        ),
+        UpstreamTarget::Main | UpstreamTarget::Feature => (
+            "origin",
+            format!("refs/heads/{branch}"),
+            format!("refs/remotes/origin/{branch}"),
+        ),
+    };
+    for arguments in [
+        ["config", &format!("branch.{branch}.remote"), remote],
+        ["config", &format!("branch.{branch}.merge"), &upstream],
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        ["update-ref", &tracking, "HEAD"],
+    ] {
+        run_git(root, &arguments)?;
+    }
+    let (_directory, other) = add_worktree(&repository, "other")?;
+    if matches!(verb, UpstreamOperation::ClaimAfterRemoval) {
+        run_git(root, &["update-ref", "-d", &tracking])?;
+    }
+    if matches!(verb, UpstreamOperation::Drift) {
+        claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    }
+    let holder = if matches!(target, UpstreamTarget::Main) {
+        claim_path(&other, "a.rs", HOLDER_SESSION)?
+    } else {
+        let claim = run_berth_with_session(
+            &other,
+            &["claim", "file:a.rs", "--target", branch, "--json"],
+            HOLDER_SESSION,
+        )?;
+        require_success(&claim, "claim against feature")?;
+        claimed_reservation_id(&claim)?
+    };
+    if !matches!(verb, UpstreamOperation::ClaimAfterRemoval) {
+        observe_clean_holder(root)?;
+        run_git(root, &["update-ref", "-d", &tracking])?;
+    }
+    exercise(root, &other, &holder)
 }
 
 #[test]
 fn a_missing_upstream_allows_a_file_that_the_holder_did_not_change() -> TestResult {
     for verb in [
         UpstreamOperation::Claim,
+        UpstreamOperation::ClaimAfterRemoval,
         UpstreamOperation::Edit,
         UpstreamOperation::Drift,
     ] {
-        let repository = CONFIGURED_REPOSITORY.instantiate();
-        let root = repository.path();
-        for arguments in [
-            ["config", "branch.main.remote", "origin"],
-            ["config", "branch.main.merge", "refs/heads/main"],
-            [
-                "config",
-                "remote.origin.fetch",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-            ["update-ref", "refs/remotes/origin/main", "HEAD"],
-        ] {
-            run_git(root, &arguments)?;
-        }
-        let (_directory, other) = add_worktree(&repository, "other")?;
-        if matches!(verb, UpstreamOperation::Drift) {
-            claim_path(root, "seed.rs", WIDENING_SESSION)?;
-        }
-        claim_path(&other, "a.rs", HOLDER_SESSION)?;
-        observe_clean_holder(root)?;
-        run_git(root, &["update-ref", "-d", "refs/remotes/origin/main"])?;
-        match verb {
-            UpstreamOperation::Claim => {
-                require_success(
-                    &run_berth_with_session(
+        with_missing_upstream(verb, UpstreamTarget::Main, |root, _, _| {
+            match verb {
+                UpstreamOperation::Claim | UpstreamOperation::ClaimAfterRemoval => {
+                    require_success(
+                        &run_berth_with_session(
+                            root,
+                            &["check", "file:a.rs", "--json"],
+                            WIDENING_SESSION,
+                        )?,
+                        "check a.rs",
+                    )?;
+                    claim_path(root, "a.rs", WIDENING_SESSION)?;
+                },
+                UpstreamOperation::Edit => {
+                    require_success(
+                        &run_pre_tool_use(
+                            root,
+                            &edit_payload(root, "a.rs", Some(WIDENING_SESSION)),
+                        )?,
+                        "edit a.rs",
+                    )?;
+                },
+                UpstreamOperation::Drift => {
+                    dirty_source(root, "a.rs")?;
+                    require_success(
+                        &run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?,
+                        "reserve a.rs",
+                    )?;
+                    assert_single_widen(root, "a.rs");
+                },
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn assert_missing_upstream_overlap(root: &Path, holder: &str) -> TestResult {
+    for verb in ["check", "claim"] {
+        let answer = blocked_file_answer(root, holder, verb, "a.rs")?;
+        assert!(
+            required_string(&answer, "/message", verb)?.contains(&format!("Reservation {holder}")),
+            "{answer}"
+        );
+        assert!(
+            required_array(&answer, "/presentation/blocks", verb)?
+                .iter()
+                .any(|block| {
+                    block["detail"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("a.rs") && text.contains(holder))
+                }),
+            "{answer}"
+        );
+    }
+    Ok(())
+}
+
+fn changed_holder_without_upstream(verb: UpstreamOperation, target: UpstreamTarget) -> TestResult {
+    for committed in [false, true] {
+        with_missing_upstream(verb, target, |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            if committed {
+                commit_actor_write(other, "a.rs")?;
+            }
+            match verb {
+                UpstreamOperation::Claim | UpstreamOperation::ClaimAfterRemoval => {
+                    assert_missing_upstream_overlap(root, holder)?;
+                },
+                UpstreamOperation::Edit => {
+                    let output = run_pre_tool_use(
                         root,
-                        &["check", "file:a.rs", "--json"],
-                        WIDENING_SESSION,
-                    )?,
-                    "check a.rs",
-                )?;
-                claim_path(root, "a.rs", WIDENING_SESSION)?;
-            },
-            UpstreamOperation::Edit => {
-                require_success(
-                    &run_pre_tool_use(root, &edit_payload(root, "a.rs", Some(WIDENING_SESSION)))?,
-                    "edit a.rs",
-                )?;
-            },
-            UpstreamOperation::Drift => {
-                dirty_source(root, "a.rs")?;
-                require_success(
-                    &run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?,
-                    "reserve a.rs",
-                )?;
-                assert_single_widen(root, "a.rs");
-            },
-        }
+                        &edit_payload(root, "a.rs", Some(WIDENING_SESSION)),
+                    )?;
+                    assert_eq!(output.status.code(), Some(2), "{output:?}");
+                    assert_eq!(output.stdout, [] as [u8; 0]);
+                    let refusal = String::from_utf8(output.stderr)?;
+                    assert!(
+                        refusal.contains("a.rs") && refusal.contains(&format!("--before {holder}")),
+                        "{refusal}"
+                    );
+                },
+                UpstreamOperation::Drift => {
+                    dirty_source(root, "a.rs")?;
+                    let output =
+                        run_berth_with_session(root, &["drift", "--json"], WIDENING_SESSION)?;
+                    assert_eq!(output.status.code(), Some(1), "{output:?}");
+                    let answer = json_output(&output)?;
+                    assert_eq!(answer["status"], "drift_collision", "{answer}");
+                    let message = required_string(&answer, "/message", "drift")?;
+                    assert!(
+                        message.contains(&format!(
+                            "could not widen to a.rs because foreign reservation(s) {holder} acquired an edit-blocking overlap"
+                        )),
+                        "{message}"
+                    );
+                },
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_upstream_blocks_check_and_claim_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Claim, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_blocks_edit_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Edit, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_reports_drift_for_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Drift, UpstreamTarget::Main)
+}
+
+#[test]
+fn a_missing_upstream_of_a_feature_branch_protects_a_changed_file() -> TestResult {
+    changed_holder_without_upstream(UpstreamOperation::Claim, UpstreamTarget::Feature)?;
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::LocalFollower,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            assert_missing_upstream_overlap(root, holder)
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_allows_a_file_after_the_holder_undoes_the_change() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Main,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            assert_missing_upstream_overlap(root, holder)?;
+            GIT.run_without_hooks(other, ["restore", "a.rs"]);
+            require_success(
+                &run_berth_with_session(root, &["check", "file:a.rs", "--json"], WIDENING_SESSION)?,
+                "check the restored file",
+            )?;
+            claim_path(root, "a.rs", WIDENING_SESSION)?;
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_both_files_after_a_partial_local_merge() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            commit_fixture_file(other, "b.rs")?;
+            assert_missing_upstream_overlap(root, holder)?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other^"]);
+            assert_missing_upstream_overlap(root, holder)?;
+            assert_file_blocked_by_holder(root, holder, "b.rs")
+        },
+    )
+}
+
+fn blocked_file_answer(root: &Path, holder: &str, verb: &str, file: &str) -> TestResult<Value> {
+    let output = run_berth_with_session(
+        root,
+        &[verb, &format!("file:{file}"), "--json"],
+        WIDENING_SESSION,
+    )?;
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let answer = json_output(&output)?;
+    assert_eq!(answer["status"], "blocked_by_overlap", "{answer}");
+    let blockers = serde_json::json!([holder]);
+    assert_eq!(answer["blocked_by"], blockers, "{answer}");
+    Ok(answer)
+}
+
+fn assert_file_blocked_by_holder(root: &Path, holder: &str, file: &str) -> TestResult {
+    blocked_file_answer(root, holder, "check", file)?;
+    Ok(())
+}
+
+#[test]
+fn a_missing_upstream_keeps_protection_after_a_local_merge() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_missing_upstream_overlap(root, holder)?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_missing_upstream_overlap(root, holder)?;
+            dirty_source(other, "b.rs")?;
+            assert_file_blocked_by_holder(root, holder, "b.rs")?;
+            assert_missing_upstream_overlap(root, holder)
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_the_cache_valid_when_the_ref_returns() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "feature"]);
+            commit_fixture_file(other, "c.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "other"]);
+            GIT.run_without_hooks(other, ["merge", "--no-edit", "feature"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/remotes/origin/feature", "main"]);
+            assert_file_blocked_by_holder(root, holder, "c.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_keeps_retained_work_after_a_failed_read() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            let board = fail_holder_read(
+                root,
+                FailedRead::AllStatus,
+                &["board", "--json"],
+                &Value::Null,
+            )?;
+            require_success(&board, "record the failed holder read")?;
+            let events = journal_events(root, "holder_merge_extent_observed");
+            assert!(
+                events.iter().any(|event| {
+                    event["extent"]["status"] == "unavailable"
+                        && event["extent"]["retained_evidence"]["status"] == "protected"
+                        && event["reservations"][0]["reservation_id"] == holder
+                }),
+                "{events:?}"
+            );
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_protects_a_claim_branch_the_holder_left() -> TestResult {
+    with_missing_upstream(
+        UpstreamOperation::Claim,
+        UpstreamTarget::Feature,
+        |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            GIT.run_without_hooks(other, ["checkout", "-q", "--detach", "main"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        },
+    )
+}
+
+#[test]
+fn a_missing_upstream_protects_a_commit_merged_before_the_next_pass() -> TestResult {
+    for verb in [
+        UpstreamOperation::Claim,
+        UpstreamOperation::ClaimAfterRemoval,
+    ] {
+        with_missing_upstream(verb, UpstreamTarget::Feature, |root, other, holder| {
+            dirty_source(other, "a.rs")?;
+            commit_actor_write(other, "a.rs")?;
+            GIT.run_without_hooks(root, ["update-ref", "refs/heads/feature", "other"]);
+            assert_file_blocked_by_holder(root, holder, "a.rs")
+        })?;
     }
     Ok(())
 }

@@ -1753,20 +1753,12 @@ fn outstanding_operation(
     let current_trunk = match release_repository_context.current_trunk() {
         Ok(trunk) => trunk,
         Err(diagnostic) => {
-            return judged_evidence_operation(
-                release_repository_context,
+            return evidence_operation(
+                release_repository_context.judging_branch.target(),
                 reservation,
-                reservation::judge_integration(
-                    &IntegrationEvidenceStatus::ObjectUnknown,
-                    release_repository_context.merge_extent,
-                ),
-                protected_tip,
+                IntegrationEvidenceStatus::ObjectUnknown,
+                protected_tip.clone(),
                 diagnostic,
-                JudgedBranch::Unread,
-                NextStep::OpenReason {
-                    evidence: &IntegrationEvidenceStatus::ObjectUnknown,
-                    notices:  Vec::new(),
-                },
             );
         },
     };

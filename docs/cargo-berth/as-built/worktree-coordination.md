@@ -755,8 +755,19 @@ The caller must prove that a reservation is dead before it treats the reservatio
 
 **A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
 If Git confirms that a local target branch is absent, the trunk still determines protection.
-If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
-That extent can omit a later change by the holder.
+If the configured upstream ref is absent, the target stays unresolved for integration and on the board (List 6722).
+Until the upstream ref returns, `release` cannot judge an open reservation that has a checkpoint (exit code 9).
+Reconciliation compares the holder's files with the trunk commit in its last recorded merge extent key.
+An unavailable extent can retain that key. Reservations for one worktree and target share the first available recorded commit in ascending reservation ID order.
+If no recorded commit is available, reconciliation uses the local target tip. The same rule applies when the trunk judges a missing branch.
+An undo can clear protection. If the first comparison finds no change and the run did no work, another unit can edit the declared files.
+If the run did work since its phase start, an empty first comparison keeps the declared files reserved.
+After a retarget, the recorded trunk commit can come from the old target.
+While the new upstream ref is absent, files that landed only on the old target can lose protection.
+If the local target has no commit, reconciliation keeps the previous extent.
+If the comparison commit trails the removed upstream, the extent can include files that the holder only received.
+If only the local tip is available, the comparison cannot detect committed work that the local tip already contains.
+When the upstream ref returns, reconciliation uses its tip again.
 Git can report a damaged object or ref as missing. For a damaged ref, `git show-ref --verify --quiet` can return exit code 1.
 If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
 One invalid `branch.<name>.merge` value can prevent gix from reading upstreams for all holders, even on an unrelated branch.
@@ -1007,7 +1018,7 @@ the absent holder's work head against its recorded observation.
 
 `RetainedReservationSet::apply` (`reservation/retention.rs`) folds one record into live reservation state, and the journal replay is its only production caller. Every consumer — board, gate, drift, integration — reads the set that replay folded rather than maintaining a parallel view. `RetainedReservationSet::replay`, the fold over a whole event list, is `#[cfg(test)]`: it is the reference the replay fold is tested against, and production code cannot call it.
 
-`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration. If the target branch has an upstream, only the upstream commit proves integration (`Upstream`). A local merge can therefore show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable. A branch without an upstream uses the local branch (`LocalOnly`). `IntegrationProofRef` does not fetch. Before a reservation ends as merged, a hand-run `board`, a `claim` or a `release` fetches the target's remote upstream ([rebase-settlement.md](rebase-settlement.md#upstream-confirmation)). `--integrated-as` recovery does not fetch. Checkpoints, `current_trunk`, reconciliation, scoped patch checks, merge extents, unchanged-scope releases, release and `--integrated-as` recovery use this commit. Drift records both the local target and its upstream.
+`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration. If the target branch has an upstream, only the upstream commit proves integration (`Upstream`). A local merge can therefore show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable. A branch without an upstream uses the local branch (`LocalOnly`). `IntegrationProofRef` does not fetch. Before a reservation ends as merged, a hand-run `board`, a `claim` or a `release` fetches the target's remote upstream ([rebase-settlement.md](rebase-settlement.md#upstream-confirmation)). `--integrated-as` recovery does not fetch. Checkpoints, `current_trunk`, reconciliation, scoped patch checks, unchanged-scope releases, release and `--integrated-as` recovery use this commit. Merge extents normally use this commit. If the upstream ref is absent, they use the last recorded trunk commit or, if unavailable, the local target tip (List 6722). Drift records both the local target and its upstream.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 

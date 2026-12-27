@@ -2045,8 +2045,6 @@ pub(crate) enum JudgedBranch {
         missing: IntegrationTarget,
         commit:  GitObjectId,
     },
-    /// Git cannot read the commit.
-    Unread,
 }
 
 impl JudgedBranch {
@@ -2062,9 +2060,6 @@ impl JudgedBranch {
                 "Reservation {reservation_id} remains outstanding. Its recorded target {} does not exist, so {reference} at {} judges it.",
                 missing.short_name(),
                 short_object_id(commit)
-            ),
-            Self::Unread => format!(
-                "Reservation {reservation_id} remains outstanding: Git cannot read the commit of {reference}, which judges it."
             ),
         }
     }
@@ -7993,12 +7988,6 @@ mod tests {
             missing.open_message(id, "origin/main"),
             format!(
                 "Reservation {id} remains outstanding. Its recorded target integration does not exist, so origin/main at bbbbbbbb judges it."
-            )
-        );
-        assert_eq!(
-            JudgedBranch::Unread.open_message(id, "origin/main"),
-            format!(
-                "Reservation {id} remains outstanding: Git cannot read the commit of origin/main, which judges it."
             )
         );
         Ok(())

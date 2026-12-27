@@ -54,7 +54,6 @@ A second `release` with `payload.data.status` `outstanding` and exit code 8 star
 ```text
 Reservation <id> remains outstanding: its recorded target is <branch>, judged at <ref> (<commit>).
 Reservation <id> remains outstanding. Its recorded target <branch> does not exist, so <ref> at <commit> judges it.
-Reservation <id> remains outstanding: Git cannot read the commit of <ref>, which judges it.
 ```
 
 Then the message lists the files that the reservation holds or accepted. It gives the other files only as a number, because the holder cannot land them with this reservation.
