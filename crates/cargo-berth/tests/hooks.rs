@@ -1536,8 +1536,8 @@ fn pause_an_edit_beside_a_marker(root: &Path) -> TestResult<(String, PausedHookC
         "marker seed claim",
     )?;
     let payload = corpus_edit_payload(STALE_MARKER_RECOVERY_ENTRY, root, "marker-race.rs", None)?;
-    let mut paused = PausedHookCall::spawn(root, &payload, "pre-tool-use", "cat-file")?;
-    paused.wait_until_paused()?;
+    let paused =
+        PausedHookCall::spawn(root, &payload, "pre-tool-use", "cat-file")?.wait_until_paused()?;
     Ok((marker_seed_id.to_owned(), paused))
 }
 
@@ -2049,20 +2049,29 @@ impl PausedHookCall {
         })
     }
 
-    fn wait_until_paused(&mut self) -> TestResult {
+    fn wait_until_paused(mut self) -> TestResult<Self> {
         let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
         while !self.ready_path.exists() && Instant::now() < deadline {
             if let Some(status) = self.child.child_mut().try_wait()? {
-                return Err(failure(format!(
-                    "hook exited with {status} before the git pause"
-                )));
+                return self
+                    .pause_failure(&format!("hook exited with {status} before the git pause"));
             }
             thread::sleep(POLL_INTERVAL);
         }
         if self.ready_path.exists() {
-            return Ok(());
+            return Ok(self);
         }
-        Err(failure("hook did not reach the git pause"))
+        self.child.child_mut().kill()?;
+        self.pause_failure("hook did not reach the git pause")
+    }
+
+    fn pause_failure(self, reason: &str) -> TestResult<Self> {
+        let output = self.child.wait_with_output()?;
+        Err(failure(format!(
+            "{reason}\nstdout\n{}\nstderr\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )))
     }
 
     fn continue_and_wait(self) -> TestResult<Output> {
@@ -2142,6 +2151,427 @@ if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] &&
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#
+}
+
+/// Fail the selected read once per invocation. Each invocation has a new wrapper directory.
+fn fail_holder_read(root: &Path, call: &str, args: &[&str], payload: &Value) -> TestResult<Output> {
+    let directory = TempDir::new()?;
+    let wrapper = directory.path().join(GIT_BINARY);
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+selected() {
+    [ "$2" = "$FAIL_READ" ] || return 1
+    case "$2" in
+        status) [ "${PWD##*/}" = other ] ;;
+        show-ref) [ "$3" = --exists ] && [ "$4" = refs/heads/other ] ;;
+        rev-parse) [ "$3" = refs/heads/other ] ;;
+        worktree) [ "$3" = list ] && ! mkdir "$FAIL_DIR/first" 2>/dev/null ;;
+        config) case "$*" in *--get-regexp*) return 0 ;; *) return 1 ;; esac ;;
+        cat-file) case "$3" in --batch-check*) return 0 ;; *) return 1 ;; esac ;;
+        for-each-ref) case "$*" in *upstream*) return 0 ;; *) return 1 ;; esac ;;
+    esac
+}
+if selected "$@" && mkdir "$FAIL_DIR/failed" 2>/dev/null; then
+    echo "fatal: injected $FAIL_READ failure" >&2
+    exit 128
+fi
+exec "$REAL_GIT" "$@"
+"#,
+    )?;
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))?;
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    cargo_berth_test_support::use_git_read_subprocess(&mut command);
+    command
+        .current_dir(root)
+        .args(args)
+        .env("PATH", path_with_first(directory.path())?)
+        .env("REAL_GIT", git_binary()?)
+        .env("FAIL_READ", call)
+        .env("FAIL_DIR", directory.path())
+        .env_remove("CARGO_BERTH_RUN")
+        .env(SESSION_ENVIRONMENT, WIDENING_SESSION)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let input = if payload.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(payload)?
+    };
+    Ok(TestProcessGroup::spawn(&mut command)?.output_with_input(&input)?)
+}
+
+/// Record that the holder has a clean file before either unit writes it.
+fn observe_clean_holder(root: &Path) -> TestResult {
+    let output = run_post_tool_use(root, &bash_payload(root, WIDENING_SESSION))?;
+    assert_stop_causes(&output, &[])
+}
+
+struct UnreadPeer {
+    repository: TempDir,
+    worktrees:  TempDir,
+    actor:      String,
+    holder:     String,
+}
+
+impl UnreadPeer {
+    fn new(scope: &str) -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (worktrees, other) = add_worktree(&repository, "other")?;
+        let actor = claim_path(repository.path(), scope, WIDENING_SESSION)?;
+        let holder = claim_path(&other, "taken.rs", HOLDER_SESSION)?;
+        observe_clean_holder(repository.path())?;
+
+        Ok(Self {
+            repository,
+            worktrees,
+            actor,
+            holder,
+        })
+    }
+
+    fn change_holder_file(&self) -> TestResult {
+        dirty_source(&self.worktrees.path().join("other"), "taken.rs")
+    }
+
+    fn write(&self) -> TestResult<Value> {
+        let root = self.repository.path();
+        let payload = begin_bash(root, WIDENING_SESSION)?;
+        self.change_holder_file()?;
+        fs::write(root.join("taken.rs"), "// actor\n")?;
+        Ok(payload)
+    }
+
+    fn assert_seed_only(&self) -> TestResult {
+        assert_eq!(journal_events(self.repository.path(), "claim").len(), 2);
+        let board = json_output(&run_berth(self.repository.path(), &["board", "--json"])?)?;
+        assert_eq!(
+            reservation_row(&board, &self.actor)["scopes"],
+            serde_json::json!([{"kind":"file","path":"seed.rs"}]),
+            "{board}"
+        );
+        Ok(())
+    }
+
+    fn notice(&self, call: &str, payload: &Value) -> TestResult {
+        let output = fail_holder_read(
+            self.repository.path(),
+            call,
+            &["hook", "post-tool-use"],
+            payload,
+        )?;
+        assert_stop_causes(&output, &[])?;
+        let text = hook_feedback(&output, HookResponseEvent::PostToolUse, "unread peer")?
+            .additional_context;
+        let command = failed_command(call);
+        for expected in [
+            command.as_str(),
+            "injected",
+            "taken.rs",
+            "This call reserved no file.",
+        ] {
+            assert!(text.contains(expected), "{call} {text}");
+        }
+        Ok(())
+    }
+}
+
+fn failed_command(call: &str) -> String {
+    if call == "worktree" {
+        "git worktree list".to_owned()
+    } else {
+        format!("git {call} at ")
+    }
+}
+
+fn assert_recovered_collision(calls: &[&str]) -> TestResult {
+    for call in calls {
+        let peer = UnreadPeer::new("seed.rs")?;
+        let payload = peer.write()?;
+        peer.notice(call, &payload)?;
+        // A board call would update the holder before the next hook.
+        assert!(
+            !read_journal(peer.repository.path())
+                .iter()
+                .any(|entry| entry["op"] == "widen"
+                    && entry["reservation_id"] == peer.actor
+                    && entry["added_scopes"].to_string().contains("taken.rs"))
+        );
+        let recovered = run_post_tool_use(peer.repository.path(), &payload)?;
+        assert_stop_causes(&recovered, &["scope_overlap"])?;
+        assert!(String::from_utf8_lossy(&recovered.stdout).contains("COLLISION"));
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_rechecks_after_failed_upstream_reads() -> TestResult {
+    assert_recovered_collision(&["for-each-ref", "config"])
+}
+
+#[test]
+fn bash_rechecks_after_failed_object_or_status_reads() -> TestResult {
+    assert_recovered_collision(&["cat-file", "status"])
+}
+
+#[test]
+fn bash_rechecks_after_failed_ref_or_worktree_reads() -> TestResult {
+    assert_recovered_collision(&["show-ref", "worktree"])
+}
+
+#[test]
+fn bash_rechecks_after_a_failed_branch_tip_read() -> TestResult {
+    assert_recovered_collision(&["rev-parse"])
+}
+
+#[test]
+fn bash_finds_a_committed_write_after_full_drift_withholds_it() -> TestResult {
+    for call in ["status", "cat-file"] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let (_directory, other) = add_worktree(&repository, "other")?;
+        GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "actor"]);
+        claim_path(root, "seed.rs", WIDENING_SESSION)?;
+        claim_path(&other, "taken.rs", HOLDER_SESSION)?;
+        let payload = begin_bash(root, WIDENING_SESSION)?;
+        dirty_source(&other, "taken.rs")?;
+        fs::write(root.join("taken.rs"), "// actor\n")?;
+        GIT.run_without_hooks(root, ["add", "taken.rs"]);
+        require_success(
+            &GIT.output_with_environment(
+                root,
+                &[
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "commit",
+                    "--quiet",
+                    "-m",
+                    "change taken.rs",
+                ],
+                "GIT_COMMITTER_DATE",
+                "2030-01-01T00:00:00Z",
+            ),
+            "commit after the holder claim",
+        )?;
+        let output = fail_holder_read(root, call, &["drift", "--full", "--json"], &Value::Null)?;
+        let answer = json_output(&output)?;
+        if call == "status" {
+            assert_eq!(output.status.code(), Some(6), "{output:?}");
+            assert_eq!(answer["status"], "holder_unread", "{answer}");
+            assert!(
+                answer["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("git status at ")
+                        && message.contains("taken.rs")),
+                "{answer}"
+            );
+        } else {
+            assert_eq!(output.status.code(), Some(4), "{output:?}");
+            assert_eq!(answer["status"], "ledger_unreadable", "{answer}");
+            assert!(
+                required_string(&answer, "/message", "drift failure")?.contains("cat-file"),
+                "{answer}"
+            );
+        }
+        assert_states_an_incursion(&run_post_tool_use(root, &payload)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bash_withholds_a_stacked_write_after_a_failed_read() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (directory, other) = add_worktree(&repository, "other")?;
+    claim_path(&other, "taken.rs", HOLDER_SESSION)?;
+    dirty_source(&other, "taken.rs")?;
+    GIT.run_without_hooks(&other, ["add", "taken.rs"]);
+    GIT.run_without_hooks(&other, ["commit", "--quiet", "-m", "holder work"]);
+    dirty_source(&other, "staged.rs")?;
+    let stacked = directory.path().join("stacked");
+    GIT.add_worktree_without_hooks(repository.path(), &stacked, "stacked", "other");
+    hook_repository::copy_configuration(repository.path(), &stacked)?;
+    let actor = claim_path(&stacked, "seed.rs", WIDENING_SESSION)?;
+    let payload = begin_bash(&stacked, WIDENING_SESSION)?;
+    fs::write(other.join("taken.rs"), "// later holder work\n")?;
+    fs::write(stacked.join("taken.rs"), "// actor\n")?;
+    let first = fail_holder_read(&stacked, "status", &["hook", "post-tool-use"], &payload)?;
+    assert_stop_causes(&first, &[])?;
+    let text = hook_feedback(&first, HookResponseEvent::PostToolUse, "stacked")?.additional_context;
+    for expected in ["git status at ", "taken.rs", "This call reserved no file."] {
+        assert!(text.contains(expected), "{text}");
+    }
+    assert!(
+        !read_journal(repository.path())
+            .iter()
+            .any(|entry| entry["op"] == "widen" && entry["reservation_id"] == actor)
+    );
+    assert_stop_causes(&run_post_tool_use(&stacked, &payload)?, &["scope_overlap"])
+}
+
+#[test]
+fn bash_withholds_a_first_claim_after_a_failed_read() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, other) = add_worktree(&repository, "other")?;
+    let earlier = claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    assert_reservation_open(&run_berth_with_session(
+        root,
+        &["release", &earlier, "--json"],
+        WIDENING_SESSION,
+    )?);
+    let cache = existing_dirty_paths(root, &[], &[])?;
+    claim_path(&other, "taken.rs", HOLDER_SESSION)?;
+    observe_clean_holder(root)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    let before = fs::read(&cache)?;
+    dirty_source(&other, "taken.rs")?;
+    dirty_source(root, "taken.rs")?;
+    let output = fail_holder_read(root, "config", &["hook", "post-tool-use"], &payload)?;
+    assert_stop_causes(&output, &[])?;
+    let text =
+        hook_feedback(&output, HookResponseEvent::PostToolUse, "first claim")?.additional_context;
+    assert!(
+        text.contains("git config at ")
+            && text.contains("taken.rs")
+            && text.contains("This call reserved no file."),
+        "{text}"
+    );
+    assert_eq!(journal_events(root, "claim").len(), 2);
+    assert_eq!(fs::read(cache)?, before);
+    let recovered = run_post_tool_use(root, &payload)?;
+    assert_stop_causes(&recovered, &["incursion"])?;
+    let message = String::from_utf8_lossy(&recovered.stdout);
+    assert!(
+        message.contains("POST-WRITE INCURSION")
+            && message.contains("changed paths taken.rs inside foreign reservations"),
+        "{recovered:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_keeps_a_collision_beside_an_unread_holder() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_other_directory, other) = add_worktree(&repository, "other")?;
+    let (_directory, readable) = add_worktree(&repository, "readable")?;
+    claim_path(root, "seed.rs", WIDENING_SESSION)?;
+    claim_path(&other, "taken.rs", HOLDER_SESSION)?;
+    claim_path(&readable, "second.rs", "readable-session")?;
+    observe_clean_holder(root)?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    dirty_source(&other, "taken.rs")?;
+    dirty_source(root, "taken.rs")?;
+    dirty_source(&readable, "second.rs")?;
+    dirty_source(root, "second.rs")?;
+    let output = fail_holder_read(root, "status", &["hook", "post-tool-use"], &payload)?;
+    assert_stop_causes(&output, &["scope_overlap"])?;
+    let text =
+        hook_feedback(&output, HookResponseEvent::PostToolUse, "mixed result")?.additional_context;
+    assert!(
+        text.contains("git status at ")
+            && text.contains("second.rs")
+            && text.contains("taken.rs")
+            && text.contains("This call reserved no file."),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn bash_repeats_the_unread_holder_notice() -> TestResult {
+    let peer = UnreadPeer::new("seed.rs")?;
+    let payload = peer.write()?;
+    peer.notice("status", &payload)?;
+    peer.notice("status", &payload)?;
+    peer.assert_seed_only()
+}
+
+#[test]
+fn bash_reports_a_failed_read_of_a_shared_file_without_a_stop() -> TestResult {
+    let peer = UnreadPeer::new("taken.rs")?;
+    let payload = peer.write()?;
+    let root = peer.repository.path();
+    dirty_source(root, "free.rs")?;
+    let first = fail_holder_read(root, "status", &["hook", "post-tool-use"], &payload)?;
+    assert_stop_causes(&first, &[])?;
+    let text =
+        hook_feedback(&first, HookResponseEvent::PostToolUse, "shared file")?.additional_context;
+    assert!(
+        text.contains("git status at ") && text.contains("taken.rs"),
+        "{text}"
+    );
+    assert!(!text.contains("This call reserved no file."), "{text}");
+    assert_single_widen(root, "free.rs");
+    assert_stop_causes(&run_post_tool_use(root, &payload)?, &[])
+}
+
+#[test]
+fn drift_withholds_files_after_failed_holder_reads() -> TestResult {
+    for call in ["config", "status"] {
+        let peer = UnreadPeer::new("seed.rs")?;
+        peer.write()?;
+        let output = fail_holder_read(
+            peer.repository.path(),
+            call,
+            &["drift", "--json"],
+            &Value::Null,
+        )?;
+        assert_eq!(output.status.code(), Some(6), "{output:?}");
+        let answer = json_output(&output)?;
+        assert_eq!(answer["status"], "holder_unread");
+        assert_eq!(
+            answer["blocked_by"],
+            serde_json::json!([peer.holder]),
+            "{answer}"
+        );
+        assert_eq!(answer["payload"]["kind"], "drift", "{answer}");
+        assert!(
+            answer.to_string().contains(&failed_command(call)),
+            "{answer}"
+        );
+        peer.assert_seed_only()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn check_and_claim_refuse_an_unread_target() -> TestResult {
+    for (verb, call) in [("check", "cat-file"), ("claim", "config")] {
+        let peer = UnreadPeer::new("seed.rs")?;
+        peer.change_holder_file()?;
+        let output = fail_holder_read(
+            peer.repository.path(),
+            call,
+            &[verb, "file:taken.rs", "--json"],
+            &Value::Null,
+        )?;
+        assert_eq!(output.status.code(), Some(6), "{output:?}");
+        let answer = json_output(&output)?;
+        assert_eq!(answer["status"], "holder_unread");
+        assert!(
+            answer.to_string().contains(&failed_command(call)),
+            "{answer}"
+        );
+        peer.assert_seed_only()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn edit_refuses_an_unread_target() -> TestResult {
+    let peer = UnreadPeer::new("seed.rs")?;
+    peer.change_holder_file()?;
+    let root = peer.repository.path();
+    let payload = edit_payload(root, "taken.rs", Some(WIDENING_SESSION));
+    let output = fail_holder_read(root, "for-each-ref", &["hook", "pre-tool-use"], &payload)?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let refusal = String::from_utf8(output.stderr)?;
+    for expected in ["git for-each-ref at ", "taken.rs", "other", "injected"] {
+        assert!(refusal.contains(expected), "{refusal}");
+    }
+    peer.assert_seed_only()
 }
 
 fn test_path() -> TestResult<OsString> {
@@ -6229,9 +6659,8 @@ fn a_file_taken_during_the_check_stops_with_scope_overlap() -> TestResult {
         "// written before the other unit\n",
     )?;
 
-    let mut paused_hook_call =
-        PausedHookCall::spawn(root, &payload, "post-tool-use", "linked-status")?;
-    paused_hook_call.wait_until_paused()?;
+    let paused_hook_call = PausedHookCall::spawn(root, &payload, "post-tool-use", "linked-status")?
+        .wait_until_paused()?;
     dirty_source(&other, TAKEN_DURING_CHECK_SOURCE)?;
     let output = paused_hook_call.continue_and_wait()?;
 
@@ -6277,13 +6706,13 @@ fn incursion_after_ledger_restore(
     let projection_path = repository_root.join(PROJECTION_PATH);
     let mut journal = fs::read(&journal_path)?;
     let projection = fs::read(&projection_path)?;
-    let mut paused_hook_call = PausedHookCall::spawn(
+    let paused_hook_call = PausedHookCall::spawn(
         &unchecked_stray.straying_root,
         &unchecked_stray.payload,
         "post-tool-use",
         "recorded-incursion",
-    )?;
-    paused_hook_call.wait_until_paused()?;
+    )?
+    .wait_until_paused()?;
     journal.extend_from_slice(last_record);
     fs::write(&journal_path, journal)?;
     fs::write(&projection_path, projection)?;
@@ -6513,13 +6942,13 @@ fn post_tool_use_states_its_marker_revalidation() -> TestResult {
             "marker observation",
         ],
     )?;
-    let mut pending = PausedHookCall::spawn(
+    let pending = PausedHookCall::spawn(
         repository.path(),
         &bash_payload(repository.path(), "unmapped-marker-session"),
         "post-tool-use",
         "diff-tree",
-    )?;
-    pending.wait_until_paused()?;
+    )?
+    .wait_until_paused()?;
     let released = run_berth(
         repository.path(),
         &["release", &claimed_reservation_id(&marker_seed)?, "--json"],
@@ -9517,8 +9946,8 @@ fn table_review_5_unborn_head_becomes_valid_before_first_touch() -> TestResult {
     GIT.run_without_hooks(root, ["read-tree", "--reset", "-u", "incoming"]);
     // Force Git to run the second status query through the wrapper.
     git_configuration::append_git_configuration(root, "\n[core]\n splitIndex = true\n")?;
-    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "unborn")?;
-    call.wait_until_paused()?;
+    let call =
+        PausedHookCall::spawn(root, &payload, "post-tool-use", "unborn")?.wait_until_paused()?;
     assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
     GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
     require_success(&call.continue_and_wait()?, "unborn checkout")?;
@@ -9545,8 +9974,8 @@ fn review_6_retry_preserves_the_caller_commit() -> TestResult {
     let descendant = GIT.output(root, args);
     require_success(&descendant, "create descendant")?;
     let tip = String::from_utf8(descendant.stdout)?;
-    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?;
-    call.wait_until_paused()?;
+    let call =
+        PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?.wait_until_paused()?;
     assert_eq!(git_revision(root, "HEAD")?, committed);
     GIT.run_without_hooks(root, ["update-ref", "HEAD", tip.trim()]);
     require_success(&call.continue_and_wait()?, "commit before HEAD moves")?;
@@ -9621,8 +10050,8 @@ fn review2_2_incoming_descendant_after_foreign_claim() -> TestResult {
         HOLDER_SESSION,
     )?;
     require_success(&claim, "later foreign reservation")?;
-    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?;
-    call.wait_until_paused()?;
+    let call =
+        PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?.wait_until_paused()?;
     fs::write(root.join("shared.rs"), "incoming")?;
     run_git(root, &["add", "shared.rs"])?;
     let tree = git_revision(root, "HEAD")?;
@@ -9651,8 +10080,8 @@ fn table_review2_3_failed_head_does_not_transfer_a_write() -> TestResult {
     let root = repository.path();
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "first writer")?;
-    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "failed-head")?;
-    call.wait_until_paused()?;
+    let call = PausedHookCall::spawn(root, &payload, "post-tool-use", "failed-head")?
+        .wait_until_paused()?;
     require_success(&call.continue_and_wait()?, "failed HEAD")?;
     assert_no_incoming_claim(root);
     require_success(
@@ -9672,14 +10101,14 @@ fn review2_4_failed_validation_prevents_retry() -> TestResult {
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "local")?;
     let ready = UdpSocket::bind("127.0.0.1:0")?;
-    let mut call = PausedHookCall::spawn_with_signal(
+    let call = PausedHookCall::spawn_with_signal(
         root,
         &payload,
         "post-tool-use",
         "failed-claim",
         Some(&ready),
-    )?;
-    call.wait_until_paused()?;
+    )?
+    .wait_until_paused()?;
     run_git(root, &["update-ref", "HEAD", "incoming"])?;
     require_success(&call.continue_and_wait()?, "failed validation")?;
     assert_no_incoming_claim(root);
@@ -9940,14 +10369,14 @@ fn review3_7_failed_validation_survives_journal_change() -> TestResult {
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "writer")?;
     let ready = UdpSocket::bind("127.0.0.1:0")?;
-    let mut call = PausedHookCall::spawn_with_signal(
+    let call = PausedHookCall::spawn_with_signal(
         root,
         &payload,
         "post-tool-use",
         "failed-claim",
         Some(&ready),
-    )?;
-    call.wait_until_paused()?;
+    )?
+    .wait_until_paused()?;
     let claim = run_berth_with_session(
         &other,
         &["claim", "file:other.rs", "--json"],
@@ -10001,8 +10430,8 @@ fn review3_10_retry_rejects_a_replacement_baseline() -> TestResult {
     review_incoming_tip(root, "other.rs")?;
     let payload = begin_bash(root, HELD_EDIT_SESSION)?;
     fs::write(root.join("incoming.rs"), "writer")?;
-    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "rev-parse")?;
-    call.wait_until_paused()?;
+    let call =
+        PausedHookCall::spawn(root, &payload, "post-tool-use", "rev-parse")?.wait_until_paused()?;
     run_git(root, &["merge", "--ff-only", "incoming"])?;
     let log = root.join(".git/logs/HEAD");
     let previous = log.with_extension("previous");

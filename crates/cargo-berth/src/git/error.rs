@@ -331,6 +331,18 @@ fn worker_panic(f: &mut Formatter<'_>, root: &Path, worker: &str, activity: &str
     )
 }
 
+pub(super) fn command_failure(f: &mut Formatter<'_>, command: &str, stderr: &str) -> fmt::Result {
+    write!(f, "{command} failed: {}", bounded_git_stderr(stderr))
+}
+
+pub(super) fn repository_read_failure(
+    f: &mut Formatter<'_>,
+    activity: &str,
+    diagnostic: &str,
+) -> fmt::Result {
+    write!(f, "could not {activity}: {diagnostic}")
+}
+
 impl Display for GitError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
@@ -339,11 +351,9 @@ impl Display for GitError {
             Self::RepositoryReadFailed {
                 activity,
                 diagnostic,
-            } => write!(f, "could not {activity}: {diagnostic}"),
+            } => repository_read_failure(f, activity, diagnostic),
             Self::Io(error) => error.fmt(f),
-            Self::CommandFailed { command, stderr } => {
-                write!(f, "{command} failed: {}", bounded_git_stderr(stderr))
-            },
+            Self::CommandFailed { command, stderr } => command_failure(f, command, stderr),
             Self::LockRefused(lock) => Display::fmt(lock, f),
             Self::RecordedHeadUpdateBlocked(lock) => lock.fmt_blocked_update(f),
             Self::InvalidOutput(source, error) => {
