@@ -5040,6 +5040,22 @@ fn holder_merge_first_drift_keeps_the_collision_for_work_from_a_topic_branch() {
 }
 
 #[test]
+fn holder_merge_first_drift_keeps_the_collision_for_lane_work_in_a_nested_merge() {
+    let fixture = HolderMerge::before_lane_claim(three_line_merge_base(), "own.txt", |lane| {
+        commit_path_without_hooks(lane, FREE_PATH, "lane\nmiddle\nlast\n");
+    });
+    GIT.run_without_hooks(&fixture.lane, ["switch", "-c", "lane-topic"]);
+    merge_last_line(&fixture);
+    GIT.run_without_hooks(&fixture.lane, ["switch", RECEIVING_BRANCH]);
+    merge_without_hooks(&fixture.lane, "lane-topic");
+    assert_eq!(
+        fs::read_to_string(fixture.lane.join(FREE_PATH)).expect("read the merged file"),
+        "lane\nmiddle\nholder\n"
+    );
+    assert_first_drift_collision(&fixture);
+}
+
+#[test]
 fn holder_merge_first_drift_keeps_the_collision_for_lane_work_after_a_holder_rename() {
     let fixture = HolderMerge::before_lane_claim(three_line_merge_base(), FREE_PATH, |_| {});
     commit_path_without_hooks(&fixture.lane, FREE_PATH, "lane\nmiddle\nlast\n");
@@ -5065,16 +5081,50 @@ fn restore_earlier_received_version(holder: &Path, receiver: &Path, path: &str) 
 
 #[test]
 fn holder_merge_first_drift_keeps_the_collision_for_a_rejected_change_after_a_later_commit() {
-    let repository = initialized_repository();
-    let target = repository.path();
-    let (_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
-    let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
-    claim(target, "file:own.txt", SECOND_RUN);
-    restore_earlier_received_version(&holder, target, FREE_PATH);
-    dirty_source(&holder, FREE_PATH);
-    commit_path_without_hooks(target, "own.txt", "later target work\n");
-    let output = run_berth(target, &["drift", "--full", "--json"]);
-    assert_collision_effect(&output, FREE_PATH, &holder_id);
+    enum HolderHistory {
+        Original,
+        Amended,
+        AmendedWithDeclaredFile,
+        MergedTarget,
+    }
+    for holder_history in [
+        HolderHistory::Original,
+        HolderHistory::Amended,
+        HolderHistory::AmendedWithDeclaredFile,
+        HolderHistory::MergedTarget,
+    ] {
+        let repository = initialized_repository();
+        let target = repository.path();
+        let (_directory, holder) = foreign_worktree(&repository, ACTIVE_BRANCH);
+        let holder_id = claim(&holder, &format!("file:{HELD_PATH}"), FIRST_RUN);
+        claim(target, "file:own.txt", SECOND_RUN);
+        if matches!(holder_history, HolderHistory::AmendedWithDeclaredFile) {
+            commit_path_without_hooks(&holder, HELD_PATH, "declared work\n");
+        }
+        restore_earlier_received_version(&holder, target, FREE_PATH);
+        commit_path_without_hooks(target, "own.txt", "later target work\n");
+        match holder_history {
+            HolderHistory::Original => dirty_source(&holder, FREE_PATH),
+            HolderHistory::Amended | HolderHistory::AmendedWithDeclaredFile => {
+                dirty_source(&holder, FREE_PATH);
+                GIT.run_without_hooks(&holder, ["commit", "--all", "--amend", "--no-edit"]);
+            },
+            HolderHistory::MergedTarget => {
+                start_merge_without_hooks(&holder, "main");
+                commit_path_without_hooks(&holder, FREE_PATH, "replacement\n");
+                assert_eq!(
+                    fs::read_to_string(target.join(FREE_PATH)).expect("read the target file"),
+                    "earlier work\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(holder.join(FREE_PATH)).expect("read the holder file"),
+                    "replacement\n"
+                );
+            },
+        }
+        let output = run_berth(target, &["drift", "--full", "--json"]);
+        assert_collision_effect(&output, FREE_PATH, &holder_id);
+    }
 }
 
 #[test]

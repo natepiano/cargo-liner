@@ -13,6 +13,7 @@ use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::REWRITE_OBJECT_CACHE_BYTES;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::merge_base::SharedHistory;
 use super::object::CommitObjectResolution;
 use super::reachability::FirstParentChain;
 use super::read;
@@ -94,7 +95,7 @@ pub(super) fn read_tips(
     walk_parents(&reader, object_ids)
 }
 
-pub(super) fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
+fn object_id(root: &Path, commit: &GitObjectId) -> Result<ObjectId, GitError> {
     ObjectId::from_hex(commit.to_string().as_bytes())
         .map_err(|error| read::failure(root, "read history object id", error))
 }
@@ -139,12 +140,12 @@ pub(crate) fn merge_details(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum TreeEntryVersion {
+enum TreeEntryVersion {
     Absent,
     Present(ObjectId, EntryMode),
 }
 
-pub(super) fn tree_entry_version(
+fn tree_entry_version(
     tree: &Tree<'_>,
     path: &ReservationScopePath,
 ) -> gix::Result<TreeEntryVersion> {
@@ -153,6 +154,55 @@ pub(super) fn tree_entry_version(
             TreeEntryVersion::Present(file.object_id(), file.mode())
         })
     })
+}
+
+/// `matching_holder_paths` uses the `ReservationId` and the tip as its key.
+/// Reservations at the same tip can have different phase starts and first-parent chains.
+pub(crate) struct HolderTipPaths<'a> {
+    pub(crate) chain: &'a FirstParentChain,
+    pub(crate) paths: HashSet<&'a ReservationScopePath>,
+}
+
+/// `HolderAuthorship::received_from` checks the commits first.
+/// Compare the entry at `head` with the entry at the unique merge base on `HolderTipPaths::chain`.
+pub(crate) fn matching_holder_paths<'a>(
+    root: &Path,
+    head: &GitObjectId,
+    paths_by_tip: HashMap<(ReservationId, &'a GitObjectId), HolderTipPaths<'a>>,
+) -> HashSet<(ReservationId, &'a GitObjectId, &'a ReservationScopePath)> {
+    let mut matching = HashSet::new();
+    if paths_by_tip.is_empty() {
+        return matching;
+    }
+    let reader = CommitRepositoryReader::new(root);
+    let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
+        return matching;
+    };
+    let Ok(head) = object_id(root, head) else {
+        return matching;
+    };
+    let tree = |id| repository.find_commit(id).and_then(|commit| commit.tree());
+    let Ok(head_tree) = tree(head) else {
+        return matching;
+    };
+    let mut shared_history = SharedHistory::default();
+    for ((holder, tip), HolderTipPaths { chain, paths }) in paths_by_tip {
+        if let Ok(id) = object_id(root, tip)
+            && let Ok(base) = shared_history.unique_merge_base(repository, head, id)
+            && let Ok(commit) = base.to_string().parse::<GitObjectId>()
+            && chain.contains(&commit)
+            && let Ok(base_tree) = tree(base)
+        {
+            for path in paths {
+                if let Ok(version) = tree_entry_version(&head_tree, path)
+                    && tree_entry_version(&base_tree, path).is_ok_and(|entry| entry == version)
+                {
+                    matching.insert((holder, tip, path));
+                }
+            }
+        }
+    }
+    matching
 }
 
 /// A missing entry agrees only with two other missing entries. A read error proves nothing.

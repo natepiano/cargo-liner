@@ -30,7 +30,7 @@ pub(super) enum CommitEntryRule {
     /// The holder is in `ForeignPathCandidate::holders`.
     /// `HolderAuthorship::received_from` or `claimed_at` can exclude each commit.
     FirstRead,
-    /// The file had no lane content before each merge. Each merge took the second parent's version.
+    /// The file at `HEAD` matches the holder's version at the unique merge base.
     /// `PathReceipt::received_from` names this holder for all applicable commits.
     Received,
     /// `PathReceipt::first_holders` is empty and drift cannot prove receipt.
@@ -92,9 +92,27 @@ pub(super) struct PathReceipt {
     pub(super) received_from: HashSet<ReservationId>,
 }
 
+/// Only `Current`, a live or protected tip, can add a new holder to `PathReceipt::received_from`.
+/// `HistoryOnly` holds a reflog chain or an unavailable chain.
+enum HolderTipChain {
+    Current {
+        tip:   GitObjectId,
+        chain: FirstParentChain,
+    },
+    HistoryOnly(FirstParentChain),
+}
+
+impl HolderTipChain {
+    const fn chain(&self) -> &FirstParentChain {
+        match self {
+            Self::Current { chain, .. } | Self::HistoryOnly(chain) => chain,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HolderAuthorship {
-    chains:                         HashMap<ReservationId, Vec<FirstParentChain>>,
+    chains:                         HashMap<ReservationId, Vec<HolderTipChain>>,
     receipt:                        HolderReceipt,
     pub(super) new_holder_receipts:
         HashMap<ReservationId, HashMap<ReservationScopePath, PathReceipt>>,
@@ -138,7 +156,7 @@ impl HolderAuthorship {
                     .chains
                     .entry(holder_id)
                     .or_default()
-                    .push(FirstParentChain::Unavailable);
+                    .push(HolderTipChain::HistoryOnly(FirstParentChain::Unavailable));
             }
             if let ReservationLifecycle::Outstanding { protected_tip } = holder.lifecycle() {
                 holders.push(HolderTip::Protected(holder_id));
@@ -175,12 +193,19 @@ impl HolderAuthorship {
                             .chains
                             .entry(holder.id())
                             .or_default()
-                            .extend(earlier);
+                            .extend(earlier.into_iter().map(HolderTipChain::HistoryOnly));
                     }
                     holder.id()
                 },
             };
-            authorship.chains.entry(holder_id).or_default().push(chain);
+            authorship
+                .chains
+                .entry(holder_id)
+                .or_default()
+                .push(HolderTipChain::Current {
+                    tip: head.clone(),
+                    chain,
+                });
         }
         authorship.receipt = if ancestry.target_parents().len() > 2 {
             HolderReceipt::Octopus
@@ -193,13 +218,28 @@ impl HolderAuthorship {
     pub(super) fn excludes(&self, holder_id: ReservationId, commit: &GitObjectId) -> bool {
         self.chains
             .get(&holder_id)
-            .is_some_and(|chains| chains.iter().all(|chain| chain.excludes(commit)))
+            .is_some_and(|chains| chains.iter().all(|chain| chain.chain().excludes(commit)))
+    }
+
+    pub(super) fn current_tips(
+        &self,
+        holder: ReservationId,
+    ) -> impl Iterator<Item = (&GitObjectId, &FirstParentChain)> {
+        self.chains
+            .get(&holder)
+            .into_iter()
+            .flatten()
+            .filter_map(|tip_chain| match tip_chain {
+                HolderTipChain::Current { tip, chain } => Some((tip, chain)),
+                HolderTipChain::HistoryOnly(_) => None,
+            })
     }
 
     pub(super) fn received_from(
         &self,
         phase: &FirstParentChain,
         holder_id: ReservationId,
+        chain: &FirstParentChain,
         commit: &GitObjectId,
         path: &ReservationScopePath,
     ) -> bool {
@@ -219,11 +259,7 @@ impl HolderAuthorship {
                 phase.excludes(commit) || received.contains(commit)
             },
         };
-        received
-            && self
-                .chains
-                .get(&holder_id)
-                .is_some_and(|chains| chains.iter().any(|chain| chain.contains(commit)))
+        received && chain.contains(commit)
     }
 
     /// Classification and the incursion report share the evidence in `new_holder_receipts`.
@@ -260,7 +296,11 @@ impl HolderAuthorship {
         rule: CommitEntryRule,
     ) -> bool {
         match rule {
-            CommitEntryRule::FirstRead => self.received_from(phase, holder, commit, path),
+            CommitEntryRule::FirstRead => self.chains.get(&holder).is_some_and(|chains| {
+                chains.iter().any(|tip_chain| {
+                    self.received_from(phase, holder, tip_chain.chain(), commit, path)
+                })
+            }),
             CommitEntryRule::Received => true,
             CommitEntryRule::ClaimTimeOnly | CommitEntryRule::Unproven => false,
         }

@@ -68,7 +68,6 @@ use super::error::GitOutputSource;
 use super::history;
 use super::history::PhaseTips;
 use super::history::RewritePhaseRange;
-use super::merge_base::SharedHistory;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::parent_graph::ParentGraph;
@@ -252,80 +251,7 @@ impl HeadArrival {
     }
 }
 
-/// Share the ancestry for merge base comparisons across all phase starts of one drift.
-#[derive(Default)]
-pub(crate) struct PhaseMergeBases(SharedHistory);
-
 impl PhaseStartTargetFirstParentHistories {
-    /// Keep paths that match the unique base in the first parent and the second parent in the
-    /// result. Check every merge on the first-parent line of the phase.
-    /// An unknown interval, an unsupported merge or an unreadable tree supplies no proof.
-    pub(crate) fn paths_taken_from_second_parents(
-        &self,
-        root: &Path,
-        phase_merge_bases: &mut PhaseMergeBases,
-        phase_start: &GitObjectId,
-        mut paths: HashSet<ReservationScopePath>,
-    ) -> HashSet<ReservationScopePath> {
-        let Some(commits) = self.intervals.get(phase_start) else {
-            return HashSet::new();
-        };
-        let mut merges = commits
-            .iter()
-            .map(|commit| (commit, self.known_parents(commit)))
-            .filter(|(_, parents)| parents.len() != 1)
-            .peekable();
-        if merges.peek().is_none() {
-            return HashSet::new();
-        }
-        let Ok(RepositoryRead::InProcess(repository)) = read::open(root) else {
-            return HashSet::new();
-        };
-        if !matches!(
-            read::history_overrides(&repository),
-            Ok(RepositoryRead::InProcess(()))
-        ) {
-            return HashSet::new();
-        }
-        let tree = |id| repository.find_commit(id).and_then(|commit| commit.tree());
-        for (merge, parents) in merges {
-            let [first, second] = parents else {
-                return HashSet::new();
-            };
-            let (Ok(first), Ok(second), Ok(merge)) = (
-                history::object_id(root, first),
-                history::object_id(root, second),
-                history::object_id(root, merge),
-            ) else {
-                return HashSet::new();
-            };
-            let Ok(base) = phase_merge_bases
-                .0
-                .unique_merge_base(&repository, first, second)
-            else {
-                return HashSet::new();
-            };
-            let (Ok(base), Ok(first), Ok(second), Ok(merge)) =
-                (tree(base), tree(first), tree(second), tree(merge))
-            else {
-                return HashSet::new();
-            };
-            paths.retain(|path| {
-                let same_entry = |left, right| {
-                    matches!(
-                        (history::tree_entry_version(left, path), history::tree_entry_version(right, path)),
-                        (Ok(a), Ok(b)) if a == b
-                    )
-                };
-                same_entry(&base, &first) && same_entry(&second, &merge)
-            });
-            if paths.is_empty() {
-                break;
-            }
-        }
-        paths
-    }
-
     /// Use retained parent links to decide whether write selection needs path history.
     pub(crate) fn phase_merge_history(&self, phase_start: &GitObjectId) -> PhaseMergeHistory {
         let HistoricalCandidateHistory::Available(history) = &self.candidate_history else {

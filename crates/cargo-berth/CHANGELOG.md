@@ -208,7 +208,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The first `drift --full` after a two-parent merge no longer reports a collision for a file that the unit only received.
   Before, this occurred when no reservation declared the file and cargo-berth had not yet recorded the commit.
-  The collision stays if the unit had its own changes in the file at the merge, or if the merge did not take the received version.
+  One live or protected holder tip must account for both the commits and the file version, even through a nested merge.
+  The holder can cause a false stop if it rewrites its branch or merges the unit's work before that drift.
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still gives a collision (List 6690).
 
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
