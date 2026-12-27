@@ -510,7 +510,8 @@ impl FingerprintObservation {
         unchanged
     }
 
-    /// Filter the dirty paths without changing the drift cache or the commit comparison.
+    /// Exclude earlier Bash writes. Remove paths that became clean from `cache_value` and from the
+    /// saved Bash baseline.
     pub(super) fn filter_bash_writes(
         &mut self,
         repository: &RepositorySnapshot,
@@ -526,18 +527,32 @@ impl FingerprintObservation {
         };
         let modified = current.modified_paths();
         if first_touch && modified.len() > excluded.len() {
-            // A checkout can finish while we read the files. Only claim paths still dirty.
+            // A checkout can finish while we read the files. Exclude files that became clean.
+            // Keep vanished files for the overlap check and the next Bash baseline.
             let fresh = RepositorySnapshot::new(repository.context().clone());
             let status = observe_working_tree_status(&fresh)?;
             let mut dirty = status.tracked();
             dirty.extend(status.untracked);
             let dirty: HashSet<_> = dirty.into_iter().collect();
-            excluded.extend(
-                modified
-                    .into_iter()
-                    .filter(|path| !dirty.contains(*path))
-                    .cloned(),
-            );
+            let mut clean = modified
+                .into_iter()
+                .filter(|path| {
+                    !dirty.contains(*path) && !self.protection.vanished_after_status(path)
+                })
+                .peekable();
+            if clean.peek().is_some() {
+                // An old path in `cache_value` or old contents in `Observation::files` can hide an
+                // identical edit.
+                let clean = clean.cloned().collect::<HashSet<_>>();
+                self.cache_value
+                    .tracked_paths
+                    .retain(|path| !clean.contains(path));
+                self.cache_value
+                    .untracked_paths
+                    .retain(|path| !clean.contains(path));
+                hook::remove_baseline_paths(repository, |path| clean.contains(path));
+                excluded.extend(clean);
+            }
         }
         let keep = |path: &ReservationScopePath| !excluded.contains(path);
         match &mut self.changes {

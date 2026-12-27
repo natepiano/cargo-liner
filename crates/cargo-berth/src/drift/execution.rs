@@ -1436,10 +1436,10 @@ fn finish_drift_fingerprint(
         publish_drift_fingerprint(repository, cache_path, observation);
     }
     // An incursion skips `publish_drift_fingerprint` but keeps the Bash baseline.
-    // Run `hook::remove_vanished_files` for incursions too.
+    // Run `hook::remove_baseline_paths` for incursions too.
     let protection = &observation.protection;
     if completed_bash_call() && protection.has_vanished_files() {
-        hook::remove_vanished_files(repository, |path| protection.vanished(path));
+        hook::remove_baseline_paths(repository, |path| protection.vanished(path));
     }
 }
 

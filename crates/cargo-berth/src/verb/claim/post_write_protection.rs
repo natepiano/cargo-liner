@@ -74,6 +74,12 @@ impl PostWriteProtection {
     /// A retry can change both the holders and the files that need protection.
     pub(crate) fn begin_preparation(&self) { self.decisions().clear(); }
 
+    /// The second status can omit a vanished file or a file that became clean.
+    /// Leave the final decision to the transaction after it checks for overlap.
+    pub(crate) fn vanished_after_status(&self, path: &ReservationScopePath) -> bool {
+        self.untracked.contains(path) && self.read_decision(path) == FreePathDecision::Vanished
+    }
+
     pub(crate) fn decide(&self, path: &ReservationScopePath) -> FreePathDecision {
         if !self.untracked.contains(path) {
             return FreePathDecision::Protect;

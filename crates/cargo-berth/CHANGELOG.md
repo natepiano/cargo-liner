@@ -205,7 +205,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A Bash hook could reserve a temporary file after it disappeared. Drift now skips untracked files that vanish before the reservation is written (List 6738).
+- Drift skips free untracked files that vanish before the final check (List 6738).
+  The Bash hook now reports incursions when a file disappears between Git status reads.
+  It detects a repeated edit when the file became clean between those reads.
+  If a baseline update fails, drift discards the baseline so an identical write stays visible.
 - `drift --full` no longer adds a file to the reservation of a unit when the unit takes a commit of another unit by fast-forward and that unit still reserves the file. Before, two open reservations then held the same file (List 6690).
 
 - After a two-parent merge, the first `drift --full` can accept an undeclared file that matches the version from an ordinary new holder.
