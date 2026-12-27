@@ -29,6 +29,7 @@ use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
 use super::ordering;
 use super::provenance;
+use super::provenance::FastForwardHolders;
 use super::report::DriftNotCheckedReason;
 use super::report::DriftOutcome;
 use super::report::DriftPathAttributionOutcome;
@@ -361,6 +362,7 @@ struct DriftMutationContext<'observation> {
     observation:                          &'observation FingerprintObservation,
     pre_lock_foreign_path_classification: &'observation PreLockForeignPathClassification,
     pre_lock_reservations:                &'observation PreLockReservations,
+    fast_forward_holders:                 FastForwardHolders,
     unchanged_drift_files:                &'observation UnchangedDriftFiles,
 }
 
@@ -374,6 +376,18 @@ struct PreLockReservations {
 }
 
 impl PreLockReservations {
+    fn fast_forward_holders(
+        &self,
+        repository: &crate::git::RepositorySnapshot,
+        reporting: &[ReservationId],
+        changes: &ObservedDriftChanges,
+        path_case: PathCase,
+    ) -> FastForwardHolders {
+        let candidates =
+            classification::widening_holders(&self.reservations, reporting, changes, path_case);
+        provenance::holders_of_head(repository, &self.reservations, changes, candidates)
+    }
+
     /// Return the set at `position` with the containment applied.
     ///
     /// Copy `replayed` when the journal is not at the position of the pre-lock set, or when
@@ -1040,6 +1054,12 @@ fn execute_inner(
             },
         )?;
     let drift_mutation_context = DriftMutationContext {
+        fast_forward_holders: pre_lock_reservations.fast_forward_holders(
+            repository,
+            reporting,
+            &observation.changes,
+            path_case,
+        ),
         request,
         ledger,
         worktree_context,
@@ -1540,10 +1560,10 @@ fn transact_classification(
             match classification::classify_locked(
                 &reservations,
                 &subjects,
-                &context.observation.changes,
+                context.observation,
                 context.pre_lock_foreign_path_classification,
                 context.path_case,
-                context.observation.comparison,
+                &context.fast_forward_holders,
                 acquisition.widening_authorization(),
             ) {
                 Ok(mut decision) => {
