@@ -13,7 +13,7 @@ use super::merge;
 use super::publication;
 use super::write_error::WriteError;
 
-pub(super) const PROTOCOL: i64 = 5;
+pub(super) const PROTOCOL: i64 = 6;
 const LEDGER_SCHEMA: i64 = 54;
 const LEGACY_IDS: &str = "legacy ticket ids remain; run migrate-staff-ids before creating tickets";
 
