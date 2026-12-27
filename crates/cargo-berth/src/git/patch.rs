@@ -1920,11 +1920,13 @@ mod tests {
     use std::io;
     use std::io::Read as _;
     use std::io::Seek as _;
+    use std::io::SeekFrom;
     use std::path::Path;
 
     use PhaseHistory as Case;
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use cargo_berth_test_support::FixtureCommand as Command;
+    use serde_json::Value;
     use tempfile::tempdir;
 
     use super::GIT_DIFF_COMMAND;
@@ -3371,7 +3373,7 @@ mod tests {
         let trace = std::env::var_os(TRACE).ok_or("trace path")?;
         let check = |target: GitObjectId, expected: &[&str]| -> FixtureResult {
             let mut file = fs::File::open(&trace)?;
-            file.seek(io::SeekFrom::End(0))?;
+            file.seek(SeekFrom::End(0))?;
             assert_eq!(
                 fixture.equivalence(&scopes, &protected_tip, &target)?,
                 ScopedPatchComparison::Equivalent
@@ -3380,7 +3382,7 @@ mod tests {
             file.read_to_string(&mut events)?;
             let mut starts = Vec::new();
             for line in events.lines() {
-                let mut event: serde_json::Value = serde_json::from_str(line)?;
+                let mut event: Value = serde_json::from_str(line)?;
                 if event["event"] == "start"
                     && !event["sid"].as_str().ok_or("Git sid")?.contains('/')
                 {
