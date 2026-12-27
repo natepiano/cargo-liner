@@ -396,10 +396,81 @@ pub(super) fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit(
     }
 }
 
-/// The first release handles one of two amends. It asks only for another release.
-/// The second release moves the checkpoint to HEAD and then names the merge.
-pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+/// The target lacks both the reserved file and the accepted file.
+pub(super) fn a_waiting_rewrite_names_the_accepted_file_without_other_commands() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, .. }) =
+        RewriteFixture::released_phase(CHECKPOINT_AMENDED_WITH_UNRESERVED_FILE);
+    defer_two_amends(&fixture);
+    let response = assert_only_rewrite_step(&fixture, &id);
+    let data = &response["payload"]["data"];
+    assert_eq!(data["status"], "outstanding", "{response}");
+    assert_eq!(
+        data["pending_paths"],
+        serde_json::json!(["new.txt", "phase.txt"]),
+        "{response}"
+    );
+    let message = response["message"].as_str().expect("release message");
+    assert!(
+        message.contains("Pending paths: new.txt, phase.txt."),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "does not have these files of reservation {id}: new.txt."
+        )),
+        "{message}"
+    );
+}
+
+/// The target has the second amend. The first amend still has different content.
+pub(super) fn a_waiting_rewrite_after_a_merge_names_only_the_repeated_release() {
     let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
+    fixture.amend_without_journal("first", "base");
+    fixture.amend_without_journal("second", "base");
+    GIT.run_without_hooks(fixture.root(), ["merge", "--quiet", "--ff-only", "holder"]);
+    let response = assert_only_rewrite_step(&fixture, &id);
+    let data = &response["payload"]["data"];
+    assert_eq!(data["status"], "evidence_revalidated", "{response}");
+    assert_eq!(data["evidence"]["status"], "not_integrated", "{response}");
+    assert_eq!(
+        data["pending_paths"],
+        serde_json::json!(["phase.txt"]),
+        "{response}"
+    );
+    let message = response["message"].as_str().expect("release message");
+    assert!(
+        message.contains(&format!("Unproved files of reservation {id}: phase.txt.")),
+        "{message}"
+    );
+    assert!(message.contains("remains outstanding"), "{message}");
+    assert!(
+        message.contains("is absent from refs/heads/main"),
+        "{message}"
+    );
+}
+
+#[track_caller]
+fn assert_only_rewrite_step(fixture: &RewriteFixture, id: &str) -> Value {
+    let release = run_berth(&fixture.holder, &["release", id, "--json"]);
+    assert_reservation_open(&release);
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("release message");
+    let step = format!("To move it, run `cargo-berth release {id}` again.");
+    assert!(message.contains(&step), "{message}");
+    assert!(message.contains("phase.txt"), "{message}");
+    for extra in [
+        "cargo-berth integrate",
+        "--integrated-as",
+        "--abandon",
+        "When the files are there",
+        "Merge the work into",
+    ] {
+        assert!(!message.contains(extra), "{message}");
+    }
+    response
+}
+
+fn defer_two_amends(fixture: &RewriteFixture) {
     let journal = fixture.root().join(JOURNAL_PATH);
     let permissions = reanchoring_templates::make_read_only(&journal);
     for message in ["first amend", "second amend"] {
@@ -409,6 +480,13 @@ pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
         );
     }
     fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+}
+
+/// The first release handles one of two amends. It asks only for another release.
+/// The second release moves the checkpoint to HEAD and then names the merge.
+pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+    let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
+    defer_two_amends(&fixture);
 
     let next_step = format!(
         "did not move reservation {id} to its rewritten commits. To move it, run `cargo-berth release {id}` again."
