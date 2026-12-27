@@ -103,7 +103,7 @@ pub(super) fn tracked_file_projects(project_dir: &Path) -> HashMap<AbsolutePath,
         AbsolutePath::from(project_dir.to_path_buf()),
         ProjectEntry {
             git_event_visibility: std::sync::Mutex::new(
-                crate::project::GitEventVisibilityCache::default(),
+                crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
             ),
             git_refresh_demand:   GitRefreshDemand::default(),
             label:                "~/demo".to_string(),

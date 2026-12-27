@@ -99,7 +99,7 @@ impl GitReadFailures {
                 DetailField::VsLocal,
             ),
             (
-                matches!(info.bisect, Some(BisectProgress::Unreadable)),
+                matches!(info.bisect.progress(), Some(BisectProgress::Unreadable)),
                 DetailField::Bisect,
             ),
         ] {

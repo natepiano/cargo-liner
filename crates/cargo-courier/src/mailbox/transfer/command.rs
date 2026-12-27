@@ -8,6 +8,7 @@ use super::transition::MoveError;
 use super::transition::Started;
 use super::transition::Stopped;
 use super::transition::Transfer;
+use crate::budget::Deadline;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
@@ -22,6 +23,7 @@ use crate::mailbox::constants::MOVE_START;
 use crate::mailbox::constants::MOVE_START_COMMAND;
 use crate::mailbox::constants::MOVE_STOP;
 use crate::mailbox::constants::MOVE_STOP_COMMAND;
+use crate::mailbox::constants::MOVE_TIME;
 use crate::mailbox::constants::MOVED_MESSAGE;
 use crate::mailbox::constants::MOVED_MESSAGES;
 use crate::mailbox::constants::TAKING_MAIL;
@@ -122,6 +124,7 @@ fn transfer<'a>(root: &'a Path, mailbox: &'a MailboxId, settings: &'a Settings) 
         },
         settings,
         now: Timestamp::now(),
+        deadline: Deadline::after(MOVE_TIME),
     }
 }
 

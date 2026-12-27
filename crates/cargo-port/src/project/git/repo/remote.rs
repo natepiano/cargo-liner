@@ -7,9 +7,7 @@ use super::push::PushState;
 use crate::config::CargoPortConfig;
 use crate::constants::GIT_REMOTE_SUFFIX;
 use crate::project::git::branches;
-use crate::project::git::branches::HeadBranch;
 use crate::project::git::branches::ResolvedBranch;
-use crate::project::git::branches::TrackedRef;
 use crate::project::git::checkout::Comparison;
 use crate::project::git::constants::GIT_GET_URL_ARG;
 use crate::project::git::constants::GIT_HEAD_REVSPEC_PREFIX;
@@ -18,6 +16,8 @@ use crate::project::git::constants::GIT_REMOTE_ORIGIN;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
 use crate::project::git::support;
 use crate::project::git::support::GitReadError;
+use crate::project::git::support::HeadBranch;
+use crate::project::git::support::TrackedRef;
 
 /// Whether a project is a plain clone or a fork (has an "upstream" remote).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

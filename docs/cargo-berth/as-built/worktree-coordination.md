@@ -773,18 +773,24 @@ Existing protection still applies.
   If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
 - The Bash hook names the file and the failed command. The notice adds no stop cause.
   On refusal, the hook discards the Bash baseline and saves no quiet answer.
-  A full comparison with a reporting reservation removes the fingerprint on refusal.
+  With a reporting reservation, a full comparison marks the saved fingerprint on a refusal or a recheck notice.
+  Without a reservation, a refusal keeps the fingerprint and any existing mark.
   A failed full comparison marks the saved fingerprint if drift can identify the worktree.
   This includes a failed first `git worktree list` and a failed manual `drift --full` during reconciliation.
   This also applies if drift fails before it reads the reservations.
   Examples are an unreadable configuration, ledger or journal, and a busy mutation lock during the removal of a stale run marker.
   If drift cannot write the mark, it removes the fingerprint.
   With a reporting reservation, the next cheap check reads the full history from the phase start.
-  Without one, it uses the marked baseline to identify the writer. The next fingerprint has no mark.
-  Drift keeps the earlier fingerprint after a refusal during a comparison without full history.
-  It also keeps the fingerprint after a refusal during a known first claim, so that drift can identify the writer.
+  Without one, it uses the marked baseline to identify the writer.
+  A cheap comparison without a history check keeps the fingerprint on refusal.
+  A successful publication of a new baseline clears the mark.
+  Without a reservation, an unchanged result publishes nothing, so the mark stays.
   If both units hold the file, the failed read gives only a notice for that file.
   Drift still processes other files and publishes the fingerprint under the usual rules.
+
+Two processes in one worktree can write or remove the fingerprint at the same time, and drift takes no lock for it.
+If an older list without a mark stays, the next check can miss a write or a commit, also with a reservation.
+If an older marked list stays or the file is absent, only a unit without a reservation can miss a write.
 
 One Bash call can make two commits. The first changes `taken.rs` and the second changes `seed.rs`.
 If both holder reads fail, the second full comparison still checks `taken.rs`, even though only the first commit changed it.
@@ -797,8 +803,8 @@ The separate fast-forward proof applies only to the holder with that proof and t
 It requires an in-process read of the latest `HEAD` reflog entry.
 It does not cover a fast-forward before the unit's own commit or a fast-forward with a sibling checkpoint at `HEAD`.
 In those cases, the unit can receive a notice while drift cannot read the holder. The notice adds no stop.
-If the holder changed the file or declared it and the second read cannot verify it, drift reports the failure and removes the fingerprint.
-The next check compares the unresolved file again. Drift can still reserve other files.
+If the holder changed or declared the file and the second read cannot verify it, drift reports the failure and marks the fingerprint.
+Keep the reservation until the next check compares the unresolved file again. Drift can still reserve other files.
 When drift requests another check, it does not reserve the committed files outside widening.
 This rule applies even if another holder releases those files before the lock.
 If the second read proves the holder has no work in that file, drift gives no notice and uses the usual fingerprint rules.
@@ -816,9 +822,12 @@ Two cases can hide a collision after the notice.
 - The reservation that wrote the file takes a checkpoint before the next check, for example at its release.
   It can be a sibling reservation or the only active reservation of the unit.
   Drift does not compare that commit again and gives no warning.
-  The stop comes when the holder next uses the edit tool, `check` or `claim` on the file, or when the acting unit changes it again.
+  The holder gets a stop at its next use of the edit tool, `check` or `claim` on the file.
+  After release, a new Bash write by the acting unit still gives a stop if the saved baseline shows the file as clean.
+  This stop can also name an earlier write of the unit that is still in the working tree.
+  If no saved baseline exists, or it already records the file as dirty, that write gives no stop.
   A Bash write of the holder to a declared file gives no stop.
-  If neither unit does this before the acting unit merges, no stop comes.
+  If neither unit gets one of these stops before the acting unit merges, the collision stays hidden.
 - Drift refuses a first claim and the unit then commits the file.
   Drift gives one notice for the write and none for the commit. It never compares commits for a unit without a reservation.
 

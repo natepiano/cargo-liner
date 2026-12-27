@@ -227,6 +227,7 @@ In each other case, a command can read more, and the code has no limit for the n
 Each recovery step then has 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes for its reads. The reads of claims, receipt pages and the repeat record are not in this number.
 One step repairs `courier.wake.cleanup_entries` reservations and claims at most.
 No new step starts after 30 seconds.
+A step that already runs, such as a slow disk write, can end later.
 
 ## `wake`
 

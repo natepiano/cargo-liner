@@ -13,14 +13,15 @@ use crate::project::git::constants::GIT_QUIET_SHORT_ARG;
 use crate::project::git::constants::GIT_REV_PARSE_COMMAND;
 use crate::project::git::constants::GIT_REVERSE_ARG;
 use crate::project::git::constants::GIT_VERIFY_ARG;
-use crate::project::git::discovery;
-use crate::project::git::discovery::CommonGitDirectory;
-use crate::project::git::discovery::GitRepositoryRoot;
+use crate::project::git::directories;
+use crate::project::git::directories::CommonGitDirectory;
+use crate::project::git::repository_root;
+use crate::project::git::repository_root::GitRepositoryRoot;
 use crate::project::git::support;
 use crate::project::git::support::GitAnswer;
 
 pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
-    let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(project_dir) else {
+    let GitRepositoryRoot::Detected(repo_root) = repository_root::git_repo_root(project_dir) else {
         return CommitDate::Unreadable;
     };
     support::git_output_logged(
@@ -64,7 +65,7 @@ pub(crate) fn get_first_commit(project_dir: &Path) -> CommitDate {
 /// 8601. `FETCH_HEAD` is rewritten on every `git fetch` regardless of whether
 /// refs changed, so its mtime is the most reliable "last fetched" signal.
 pub(super) fn get_last_fetched(repo_root: &Path) -> Option<String> {
-    let CommonGitDirectory::Resolved(common_dir) = discovery::resolve_common_git_dir(repo_root)
+    let CommonGitDirectory::Resolved(common_dir) = directories::resolve_common_git_dir(repo_root)
     else {
         return None;
     };
@@ -115,4 +116,33 @@ const fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year, m as u32, d as u32)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_commit_distinguishes_corrupt_and_unborn_head() {
+        let corrupt = tempfile::tempdir().expect("fixture");
+        crate::test_support::init_git_repo(corrupt.path());
+        std::fs::write(corrupt.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
+        assert_eq!(get_first_commit(corrupt.path()), CommitDate::Unreadable);
+
+        let unborn = tempfile::tempdir().expect("fixture");
+        assert!(
+            std::process::Command::new(crate::test_support::git_binary())
+                .arg("init")
+                .current_dir(unborn.path())
+                .output()
+                .expect("init")
+                .status
+                .success()
+        );
+        assert_eq!(get_first_commit(unborn.path()), CommitDate::NoCommits);
+    }
 }

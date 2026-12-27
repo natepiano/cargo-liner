@@ -59,7 +59,9 @@ impl ChangeStage {
     const fn outcome(self) -> &'static str {
         match self {
             Self::Requested => "cargo-berth did not permit this change.",
-            Self::Written => "The write is complete. This call reserved no file.",
+            Self::Written => {
+                "The write is complete. This call reserved no file. If you have a reservation, do not release it before the next check."
+            },
             Self::CommittedOutsideWidening => {
                 "The write is complete. This call did not reserve these files. The next check compares them again. Do not release a reservation before that check."
             },

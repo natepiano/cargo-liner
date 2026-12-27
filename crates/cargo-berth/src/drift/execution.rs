@@ -1407,9 +1407,10 @@ fn finish_drift_fingerprint(
     observation: &FingerprintObservation,
 ) {
     if report.file_judgment.withheld() || report.file_judgment.needs_recheck() {
-        // A first claim needs the earlier fingerprint to identify the writer.
+        // Check the history again while the reservation stays active.
+        // After release, a first claim needs the earlier baseline to identify the writer.
         if observation.changes.compared_history() == ComparedHistory::ReportingPhase {
-            fingerprint::invalidate_fingerprint(cache_path);
+            fingerprint::mark_unchecked_history(cache_path);
         }
         discard_failed_bash_observation(repository.repository_root());
     } else if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
