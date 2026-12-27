@@ -1344,9 +1344,16 @@ fn with_unproven_part(
     while let ReleasePayloadSeed::WithNotice { outcome: inner, .. } = outcome {
         outcome = inner;
     }
-    if !matches!(outcome, ReleasePayloadSeed::Outstanding { .. })
-        && !matches!(outcome.unlanded_file_report(), UnlandedFileReport::AllFiles)
-    {
+    if !matches!(
+        outcome,
+        ReleasePayloadSeed::Outstanding {
+            committed_evidence: IntegrationEvidenceStatus::NotIntegrated,
+            ..
+        } | ReleasePayloadSeed::EvidenceRevalidated {
+            evidence: IntegrationEvidenceStatus::NotIntegrated,
+            ..
+        }
+    ) {
         return append;
     }
     let Ok(target) = context.current_trunk() else {
@@ -2015,7 +2022,10 @@ enum NextStep<'evidence> {
         notices:  Vec<String>,
     },
     /// The notice of [`SecondCheckpoint::NextReleaseMoves`].
-    RewriteNotice { notice: String },
+    RewriteNotice {
+        evidence: &'evidence IntegrationEvidenceStatus,
+        notice:   String,
+    },
 }
 
 impl SecondCheckpoint {
@@ -2035,7 +2045,7 @@ impl SecondCheckpoint {
                 ControlFlow::Continue(NextStep::OpenReason { evidence, notices })
             },
             Self::NextReleaseMoves { notice } => {
-                ControlFlow::Continue(NextStep::RewriteNotice { notice })
+                ControlFlow::Continue(NextStep::RewriteNotice { evidence, notice })
             },
         }
     }
@@ -2409,20 +2419,24 @@ fn judged_evidence_operation(
     );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
         let pending_files = release_repository_context.pending_files(pending_paths, &[]);
-        let reason = match &next_step {
-            NextStep::OpenReason { evidence, .. } => {
+        let (reason, committed_evidence) = match &next_step {
+            NextStep::OpenReason { evidence, .. } => (
                 OpenReservationReason::Inline(open_reason::open_reason(
                     release_repository_context,
                     reservation,
                     protected_tip,
                     evidence,
                     &pending_files,
-                ))
+                )),
+                *evidence,
+            ),
+            NextStep::RewriteNotice { evidence, .. } => {
+                (OpenReservationReason::RewriteNotice, *evidence)
             },
-            NextStep::RewriteNotice { .. } => OpenReservationReason::RewriteNotice,
         };
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
+            committed_evidence: committed_evidence.clone(),
             pending_files,
             judged_branch,
             reason,
@@ -2431,7 +2445,7 @@ fn judged_evidence_operation(
     match next_step {
         NextStep::OpenReason { notices, .. } if notices.is_empty() => append,
         NextStep::OpenReason { notices, .. } => append.with_notice(ReleaseNotice::KeptTip(notices)),
-        NextStep::RewriteNotice { notice } => {
+        NextStep::RewriteNotice { notice, .. } => {
             append.with_notice(ReleaseNotice::NextReleaseMoves(notice))
         },
     }
@@ -2807,10 +2821,12 @@ enum UnlandedFileReport {
 
 enum ReleasePayloadSeed {
     Outstanding {
-        reservation_id: ReservationId,
-        pending_files:  PendingFiles,
-        judged_branch:  JudgedBranch,
-        reason:         OpenReservationReason,
+        reservation_id:     ReservationId,
+        /// The evidence for the protected tip excludes pending files.
+        committed_evidence: IntegrationEvidenceStatus,
+        pending_files:      PendingFiles,
+        judged_branch:      JudgedBranch,
+        reason:             OpenReservationReason,
     },
     /// The target has the saved commit, but not the later work of the holder.
     LaterWork {
@@ -2930,6 +2946,7 @@ impl ReleasePayloadSeed {
                 pending_files,
                 judged_branch,
                 reason,
+                ..
             } => OutputEnvelope::release_outstanding(
                 reservation_id,
                 pending_files,

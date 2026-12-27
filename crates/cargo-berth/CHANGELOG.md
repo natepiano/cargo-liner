@@ -662,6 +662,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.
   `release` names the first part or merge without proof.
+  If an older program stored a refusal under the current rules, cargo-berth reuses it until main moves or you run `release`.
 - A rename within the reservation keeps the old check. If main copied a change
   that the holder later removed, the old check applies when the replay list
   includes the original holder commit.

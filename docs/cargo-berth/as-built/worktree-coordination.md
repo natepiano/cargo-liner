@@ -967,6 +967,7 @@ It skips this step for a rewrite with mapped destinations and for a phase with n
 1. Git lists the phase commits that the target does not contain.
    Ancestry proves the commits that the target already contains.
 2. cargo-berth walks from the protected tip toward the phase start.
+   A commit with no parent prevents division into parts.
    If a merge joins the phase start and a commit on the list, cargo-berth keeps the refusal for the whole phase.
    The branch of that commit can start earlier and lack a change from the phase start.
    Replay from that branch can miss a later reversal of the change.
@@ -982,11 +983,19 @@ It skips this step for a rewrite with mapped destinations and for a phase with n
 4. At each separating merge, Git merges the two parents again with its usual rename detection.
    A conflict in the reservation or a difference from the recorded merge in a reserved file stops the proof.
 
-For an open reservation, `release` names the first part without proof.
-It gives one of these messages when Git can identify the part.
+Only a `release` that leaves an `Outstanding` reservation open can name the first part without proof.
+If the committed work has proof and only pending files keep the reservation open, `release` gives no part notice.
+When Git identifies a part without proof, `release` gives one of these messages.
 
-- The integration target does not have the work of commits `{start}..{last}` of reservation `{id}`.
-- Merge commit `{commit}` of reservation `{id}` has changes that are not in either parent, and cargo-berth cannot prove that the integration target has them.
+- cargo-berth cannot prove that the integration target has the work of commits `{start}..{last}` of reservation `{id}`.
+- Git cannot repeat merge commit `{commit}` of reservation `{id}` with the same result in the reserved files, and cargo-berth cannot prove that the integration target has its work.
+
+The check can still refuse a phase that main has.
+Two parts change the same line, and main squashes the phase.
+Main then changes a line that the holder took from main.
+That later change prevents replay of the whole phase.
+The squash contains the final text of the line that both parts changed, so the first part also fails replay.
+The reservation stays open although main has the work.
 
 Seven limits remain.
 
@@ -1212,7 +1221,9 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
 Ancestry is the fast answer, not the only one. When a reservation's protected tip stops being an ancestor of trunk, the change the reservation made *inside its own scopes* — measured from `phase_start_head` — is compared against trunk history: first against the earliest historical trunk commit that could contain it, then against current trunk. An amended, rebased, or squashed commit whose scoped content survives still certifies; the same paths carrying different content do not. `IntegrationEvidenceStatus::Integrated { trunk_oid, proof, witness }` carries the trunk the evidence was evaluated against, the proof as `IntegrationProof::{ProtectedTipAncestor, ScopedPatchEquivalent, RewrittenWitnessAncestor}`, and the commit containing the work as `IntegrationWitness::{EvaluatedTrunk, Historical(..)}`. Records written before `proof` decode as `ProtectedTipAncestor`, and records without `witness` as `EvaluatedTrunk`. A released `RewrittenIntegration` revalidates by one ancestry query against its witness and never reaches scoped replay. `docs/cargo-berth/as-built/rebase-settlement.md` covers candidate discovery, the witness, settlement, and rewrite capture.
 
 Successful ancestry checks need no extra Git process.
-Otherwise, reconciliation compares all scopes together.
+Otherwise, reconciliation first compares the whole phase across all scopes.
+After a refusal, it can compare the parts between merges of main.
+Git must reproduce each separating merge in the reserved files.
 It can compare a historical candidate and then the current target in one evaluation.
 Each comparison can read merge parents and check shared history, even if the first replay reports missing work.
 The number of Git processes depends on the history and has no fixed limit.

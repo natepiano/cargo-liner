@@ -682,7 +682,7 @@ pub(crate) enum UnprovenPhasePart {
         start: GitObjectId,
         last:  GitObjectId,
     },
-    /// Git cannot reproduce this merge in the reservation.
+    /// Git reports a conflict or produces a different result in the reserved files.
     Merge(GitObjectId),
 }
 
@@ -1279,7 +1279,11 @@ fn compare_merged_tree(
     match replay_output.status.code() {
         Some(GIT_MERGE_TREE_CLEAN_EXIT_CODE) => {},
         Some(GIT_MERGE_TREE_CONFLICT_EXIT_CODE) => {
-            match conflict::scoped_merge_conflict_coverage(&replay_output.stdout, scopes, second) {
+            match conflict::scoped_merge_conflict_coverage(
+                &replay_output.stdout,
+                scopes,
+                [first, second],
+            ) {
                 ScopedMergeConflictCoverage::OutsideReservationScopes => {},
                 ScopedMergeConflictCoverage::CoveredByReservation
                 | ScopedMergeConflictCoverage::DisplacedReservedFile => {
@@ -1866,11 +1870,16 @@ mod tests {
 
     use super::GitOutputSource;
     use super::HistoricalIntegrationCandidateDiscovery;
+    use super::ProtectedChangeReplay;
     use super::ScopedPatchComparison;
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
+    use super::ScopedReplayBase;
+    use super::ScopedReplayConflicts;
+    use super::ScopedReplayRenameDetection;
     use super::TARGET_FIRST_PARENT_RECORD_MARKER;
     use super::UnprovenPhasePart;
+    use super::compare_merged_tree;
     use super::concurrent_scoped_patch_reads;
     use super::discover_historical_integration_candidate;
     use super::first_unproven_part;
@@ -3666,13 +3675,47 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_detects_a_displaced_reserved_file_in_either_parent() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        fixture.git(&["switch", "-c", "phase"])?;
+        fixture.write(PRIMARY_PATH, "phase edit\n")?;
+        let phase = fixture.commit("edit the reserved file")?;
+        fixture.git(&["switch", "main"])?;
+        fixture.remove(PRIMARY_PATH)?;
+        fixture.write(&format!("{PRIMARY_PATH}/child.rs"), "child\n")?;
+        let main = fixture.commit("replace the file with a directory")?;
+
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+        for (first, second) in [(&phase, &main), (&main, &phase)] {
+            // A holder that keeps only the directory gives the merge the tree of main.
+            let replay = compare_merged_tree(
+                fixture.root(),
+                ScopedReplayBase::RealMergeBase,
+                (first, second),
+                &main,
+                &scopes,
+                ScopedReplayRenameDetection::RequiredForProtectedRename,
+                ScopedReplayConflicts::Reported,
+            );
+            assert!(
+                matches!(replay, Ok(ProtectedChangeReplay::Conflict)),
+                "parents {first} and {second}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn file_scope_does_not_cover_directory_replacing_the_file() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         fixture.write(PRIMARY_PATH, "protected content\n")?;
         let protected_tip = fixture.commit("protected file modification")?;
         fixture.reset_to_phase_start()?;
         fixture.remove(PRIMARY_PATH)?;
-        fixture.write("src/primary.rs/child.rs", "target directory child\n")?;
+        fixture.write(
+            &format!("{PRIMARY_PATH}/child.rs"),
+            "target directory child\n",
+        )?;
         let target = fixture.commit("target replaces file with directory")?;
 
         assert_eq!(

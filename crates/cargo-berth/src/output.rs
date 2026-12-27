@@ -4275,16 +4275,16 @@ impl OutputEnvelope {
     pub(crate) fn with_unproven_part(self, id: ReservationId, part: &UnprovenPhasePart) -> Self {
         let (summary, notice) = match part {
             UnprovenPhasePart::Commits { start, last } => (
-                "The integration target lacks a part of the reservation.",
+                "The integration target lacks proof for a part of the reservation.",
                 format!(
-                    "The integration target does not have the work of commits {start}..{last} of reservation {id}."
+                    "cargo-berth cannot prove that the integration target has the work of commits {start}..{last} of reservation {id}."
                 ),
             ),
             UnprovenPhasePart::Merge(commit) => (
                 "The integration target lacks proof for a merge.",
                 format!(
-                    "Merge commit {commit} of reservation {id} has changes that are not in either parent, \
-                     and cargo-berth cannot prove that the integration target has them."
+                    "Git cannot repeat merge commit {commit} of reservation {id} with the same result in the reserved files, \
+                     and cargo-berth cannot prove that the integration target has its work."
                 ),
             ),
         };

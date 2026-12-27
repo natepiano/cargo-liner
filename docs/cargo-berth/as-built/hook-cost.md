@@ -351,7 +351,8 @@ Otherwise, each merge on the walk separates parts.
 Each separating merge costs up to two processes, `git merge-tree` and `git diff`.
 Each nonempty part costs one comparison, including any coverage checks.
 The check starts at the tip and stops at the first part without proof.
-An explicit `release` can repeat the check to name that part.
+An explicit `release` repeats the check to name that part only when the committed work lacks proof.
+If the walk finds parts, one extra `git diff` lists the reserved files that the phase changed.
 
 ## The cost of a stopped rewrite
 
