@@ -35,6 +35,7 @@ use super::constants::HELD_PROMPT;
 use super::constants::HELD_PROMPTS;
 use super::constants::KILLED_STATUS;
 use super::constants::LARGE_TEXT_BYTES;
+use super::constants::LONG_QUIET;
 use super::constants::PAST;
 use super::constants::PLANNER;
 use super::constants::PLANNER_NAME;
@@ -91,9 +92,6 @@ use crate::wake::constants::INSTANCE_OPTION;
 use crate::wake::constants::SERVICE_SUFFIX;
 use crate::wake::constants::TIMER_SUFFIX;
 
-/// Keep routine mail pending while slow file calls delay the next command.
-const LONG_QUIET: &str = "producer_batch_minutes=20000\nsession_batch_minutes=20000\n";
-
 /// A staff member with a mailbox.
 struct Recipient {
     name:    String,
@@ -148,13 +146,18 @@ fn add_recipients(attempt: &Attempt, count: u32) -> Result<Vec<Recipient>, StepE
             recipients.push(Recipient::new(&name, &format!("staff-{id}")));
         }
     }
-    fs::write(path, staff.to_string())?;
-    let output = attempt.machine().run(&STAFF_INDEX_BUILD, b"")?;
-    step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)?;
+    index_staff(attempt.machine(), &staff)?;
     Ok(recipients)
 }
 
-fn read_json(path: &Path) -> Result<Value, StepError> {
+/// Saves the staff record and builds its index. Nothing measures this command.
+pub(super) fn index_staff(machine: &Machine, staff: &Value) -> Result<(), StepError> {
+    fs::write(machine.staff_file(), staff.to_string())?;
+    let output = machine.run(&STAFF_INDEX_BUILD, b"")?;
+    step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)
+}
+
+pub(super) fn read_json(path: &Path) -> Result<Value, StepError> {
     Ok(serde_json::from_slice(&fs::read(path)?)?)
 }
 

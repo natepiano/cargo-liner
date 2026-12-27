@@ -146,7 +146,7 @@ pub(super) fn find_owner(
     #[cfg(target_os = "linux")]
     let standalone = client_process::standalone(&cursor, home, server.pid, budget)?;
     #[cfg(not(target_os = "linux"))]
-    let standalone = Vec::new();
+    let standalone = StandaloneOwners::default();
     let mut client = Client::connect(stream, budget)?;
     let thread_presence = thread_presence(&mut client, &thread.0, budget)?;
     if thread_presence == ThreadPresence::Loaded {
@@ -155,15 +155,38 @@ pub(super) fn find_owner(
     Ok((cursor, server, only_owner(thread_presence, standalone)?))
 }
 
+/// Whether a client writes both this history and another history.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PossibleOwner {
+    #[default]
+    Absent,
+    #[cfg(any(target_os = "linux", test))]
+    Present,
+}
+
+/// Clients that write this history outside the account server.
+#[derive(Default)]
+pub(super) struct StandaloneOwners {
+    pub(super) proven:   Vec<ProcessIdentity>,
+    pub(super) possible: PossibleOwner,
+}
+
 fn only_owner(
     thread_presence: ThreadPresence,
-    standalone: Vec<ProcessIdentity>,
+    standalone: StandaloneOwners,
 ) -> Result<ThreadOwner, RouteError> {
-    let mut clients = standalone.into_iter();
-    match (thread_presence, clients.next(), clients.next()) {
-        (ThreadPresence::Loaded, None, _) => Ok(ThreadOwner::Daemon),
-        (ThreadPresence::NotLoaded, Some(client), None) => Ok(ThreadOwner::Standalone { client }),
-        (ThreadPresence::NotLoaded, None, _) => Err(RouteError::NoServer),
+    let mut clients = standalone.proven.into_iter();
+    match (
+        thread_presence,
+        clients.next(),
+        clients.next(),
+        standalone.possible,
+    ) {
+        (ThreadPresence::Loaded, None, _, PossibleOwner::Absent) => Ok(ThreadOwner::Daemon),
+        (ThreadPresence::NotLoaded, Some(client), None, PossibleOwner::Absent) => {
+            Ok(ThreadOwner::Standalone { client })
+        },
+        (ThreadPresence::NotLoaded, None, _, _) => Err(RouteError::NoServer),
         _ => Err(RouteError::SeveralOwners),
     }
 }
@@ -235,6 +258,7 @@ mod tests {
     use serde_json::json;
 
     use super::CodexRoute;
+    use super::PossibleOwner;
     use super::ProcessIdentity;
     use super::ThreadOwner;
     use super::ThreadPresence;
@@ -258,31 +282,38 @@ mod tests {
 
     #[test]
     fn a_thread_has_exactly_one_owner() {
-        let owner = |thread_presence, clients: &[u32]| {
+        let owner = |thread_presence, clients: &[u32], possible| {
             super::only_owner(
                 thread_presence,
-                clients.iter().copied().map(process).collect(),
+                super::StandaloneOwners {
+                    proven: clients.iter().copied().map(process).collect(),
+                    possible,
+                },
             )
         };
         assert_eq!(
-            owner(ThreadPresence::Loaded, &[]).unwrap(),
+            owner(ThreadPresence::Loaded, &[], PossibleOwner::Absent).unwrap(),
             ThreadOwner::Daemon
         );
         assert_eq!(
-            owner(ThreadPresence::NotLoaded, &[7]).unwrap(),
+            owner(ThreadPresence::NotLoaded, &[7], PossibleOwner::Absent).unwrap(),
             ThreadOwner::Standalone { client: process(7) }
         );
-        assert!(matches!(
-            owner(ThreadPresence::NotLoaded, &[]),
-            Err(RouteError::NoServer)
-        ));
-        let several: [(ThreadPresence, &[u32]); 2] = [
-            (ThreadPresence::Loaded, &[7]),
-            (ThreadPresence::NotLoaded, &[7, 8]),
-        ];
-        for (thread_presence, clients) in several {
+        for possible in [PossibleOwner::Absent, PossibleOwner::Present] {
             assert!(matches!(
-                owner(thread_presence, clients),
+                owner(ThreadPresence::NotLoaded, &[], possible),
+                Err(RouteError::NoServer)
+            ));
+        }
+        let several: [(ThreadPresence, &[u32], PossibleOwner); 4] = [
+            (ThreadPresence::Loaded, &[7], PossibleOwner::Absent),
+            (ThreadPresence::NotLoaded, &[7, 8], PossibleOwner::Absent),
+            (ThreadPresence::Loaded, &[], PossibleOwner::Present),
+            (ThreadPresence::NotLoaded, &[7], PossibleOwner::Present),
+        ];
+        for (thread_presence, clients, possible) in several {
+            assert!(matches!(
+                owner(thread_presence, clients, possible),
                 Err(RouteError::SeveralOwners)
             ));
         }

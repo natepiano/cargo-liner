@@ -24,6 +24,10 @@ mod route;
 mod websocket;
 
 pub(super) use codex_transport::CodexTransport;
+pub(crate) use constants::CONTROL_SOCKET;
+pub(crate) use constants::HISTORY_PREFIX;
+pub(crate) use constants::HISTORY_SUFFIX;
+pub(crate) use constants::SESSIONS;
 pub(crate) use history::Content;
 pub(crate) use history::Event;
 pub(crate) use history::HistoryRecord;

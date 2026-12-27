@@ -17,6 +17,8 @@ use super::constants::PROGRAM_NAME;
 use super::constants::SESSIONS;
 use super::constants::THREAD_LENGTH;
 use super::constants::USER_HOME;
+use super::route::PossibleOwner;
+use super::route::StandaloneOwners;
 use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
 use crate::identity;
@@ -38,6 +40,8 @@ enum OpenHistory {
 /// The role of a program that can own the thread.
 enum HistoryWriter {
     None,
+    /// This client also writes another history.
+    PossibleOwner,
     Client(ClientProcess),
     AppServer,
 }
@@ -47,7 +51,7 @@ struct ClientProcess {
     account: PathBuf,
 }
 
-/// Finds clients that write only this history. The connected server can also write it.
+/// Finds clients that write this history. The connected server can also write it.
 /// Another writer with an exact `app-server` argument counts as a competing owner.
 /// The search reads only the start of the command line that `process::arguments` gives. It can miss
 /// a later argument.
@@ -56,12 +60,12 @@ pub(super) fn standalone(
     home: &Path,
     server: Pid,
     budget: &mut Budget,
-) -> Result<Vec<ProcessIdentity>, RouteError> {
+) -> Result<StandaloneOwners, RouteError> {
     let sessions = match fs::canonicalize(home.join(SESSIONS)) {
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(StandaloneOwners::default()),
         result => result?,
     };
-    let mut clients = Vec::new();
+    let mut owners = StandaloneOwners::default();
     for pid in process::named(PROGRAM_NAME, budget)? {
         if pid == server {
             continue;
@@ -71,15 +75,16 @@ pub(super) fn standalone(
                 if !is_same_folder(&account, home)? {
                     return Err(RouteError::SeveralOwners);
                 }
-                clients.push(process);
+                owners.proven.push(process);
             },
+            Ok(HistoryWriter::PossibleOwner) => owners.possible = PossibleOwner::Present,
             Ok(HistoryWriter::AppServer) => return Err(RouteError::SeveralOwners),
             // Another user can have the ID of a process that ended.
             Ok(HistoryWriter::None) | Err(ProcessError::Gone(_) | ProcessError::OtherUser(_)) => {},
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(clients)
+    Ok(owners)
 }
 
 fn client(
@@ -101,7 +106,8 @@ fn client(
         return Ok(HistoryWriter::AppServer);
     }
     if open == OpenHistory::Both {
-        return Ok(HistoryWriter::None);
+        process::executable(pid)?;
+        return Ok(HistoryWriter::PossibleOwner);
     }
     let mut variables = HomeVariables::default();
     process::visit_environment(pid, budget, |variable| variables.visit(variable))?;
