@@ -244,8 +244,14 @@ The remaining commits that brought the work of that range must follow each other
 The check keeps all commits if none would remain or no protected patch needs a separate copy.
 It also keeps all commits for a rename inside the reservation or a coverage replay that finds a change or conflict.
 In these cases the check counts scoped holder merges as unmatched work.
+`--cherry-mark` leaves out a merge whose files are equal to those of one parent. This is an omitted merge.
+The first position check counts each omitted merge as a copy.
+Only if the copies stay separate (`Separated`), a second position check excludes the omitted merges that brought no known copy.
+The second check has two conditions. A scoped target commit is a copy or brought a copy. The coverage replay finds no change or conflict.
 
-Coverage runs only if the check would otherwise ignore a shared target commit or exclude a holder merge from unmatched work.
+Coverage runs if the first check would ignore a shared target commit or exclude a holder merge from unmatched work.
+It also runs if the copies stay separate and the check can exclude an omitted merge.
+One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
 It costs up to two extra Git processes. `git merge-tree` merges the protected tip into the target without `--merge-base`.
@@ -280,7 +286,7 @@ If another open reservation of the holder covers that path, automatic release ca
 The reservation then ends, and the commit with the edit stays in a saved ref.
 The check can also accept the work if the holder amends a commit to remove a part after main copied that commit.
 In that case the target keeps the removed part.
-Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff`.
+Main can take a commit by fast-forward and its revert by fast-forward or a merge with `--no-ff`, directly or through another branch.
 Main then copies the commit again.
 The replay and the position check accept the text, because main made the last decision.
 Even with all target commits, both release paths can accept text that main copied before the holder removed it in a later commit.
@@ -289,7 +295,8 @@ This can happen without shared history or when one merge on main brought only pa
 If the holder removed a complete file change, a saved ref keeps the commit.
 
 If replay finds no change but the position remains unclear, `separate_paths_position` can locate each file separately.
-It reuses the same history and exclusions. A file with one target commit needs no further read.
+It reuses the original history and the exclusions of shared history. It finds the copies of each file separately.
+A file with one target commit needs no further read.
 One `git log` reads patches for all files with repeated changes.
 The modes, status and hunks must match. Line numbers do not count.
 The combined positions must still be consecutive.

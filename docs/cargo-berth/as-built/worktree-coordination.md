@@ -921,13 +921,16 @@ first checks the whole phase.
 2. The target commits that brought the work must follow each other in the
    first-parent history of the affected files. This rule also applies when
    different commits brought different files.
+   An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
+   If the copies stay separate, the check can exclude omitted merges that brought no copy.
+   This requires a known copy and a coverage check that finds no change or conflict.
 
 The position check normally ignores a target commit that the protected tip contains.
 It also ignores a target merge if the protected tip contains all parents after the first.
 These commits neither count as copies nor separate copies.
 The check normally excludes holder merges from unmatched work.
 
-The check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
+The first position check keeps all target commits and counts the scoped holder merges as unmatched work in these cases.
 
 - No scoped target commit would remain.
 - No protected patch needs a copy outside the shared history.
@@ -940,7 +943,9 @@ Even with all target commits, the check can accept the extra text that the sixth
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
-The following coverage check runs only when the position check would otherwise ignore shared history.
+The following coverage check runs if the first position check would ignore shared history or exclude a holder merge.
+It also runs if the copies stay separate and the check can exclude an omitted merge.
+One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
 
@@ -1025,7 +1030,7 @@ Seven limits remain.
   The original commit no longer appears in the holder's history.
   The history looks the same as if another author wrote that text on main.
   Do not amend a commit after main copies it.
-- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`.
+- Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`, directly or through another branch.
   Main then copies the commit again.
   Both checks accept the text, because main made the last decision.
 - Main can copy work before the holder removes part of it in a later commit.

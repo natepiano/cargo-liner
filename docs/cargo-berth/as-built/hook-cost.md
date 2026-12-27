@@ -338,6 +338,8 @@ The position check reads merge parents when at least two target commits changed 
 This adds one `git rev-list --parents` per such comparison, even without a copy.
 
 The coverage check runs when the position check would ignore shared target commits or exclude holder merges from unmatched work.
+It also runs when the copies stay separate and the target has an omitted merge that brought no copy.
+An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
 It skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
 It also skips coverage for a rename within the reservation.
 Coverage can run even when the replay from the phase start already reports missing work.
@@ -353,6 +355,55 @@ N has no limit.
 One evaluation can compare a historical candidate and then the current target.
 If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 The parent reads cost up to two more processes in that evaluation.
+
+### The cost of an omitted merge
+
+The check for omitted merges starts no Git process before the coverage check.
+It runs only after the position check finds separate copies.
+If the position check proves the work directly, the comparison starts no more processes.
+Some phases get their proof from their parts, or from a later comparison with the current target.
+Such a phase can start coverage checks before it gets that proof.
+Each earlier comparison with separate copies can add one coverage check.
+One comparison uses one coverage result for both checks, so the limit of `2 + 1 + 2N` stays the same.
+
+These commands and hooks can reach the check:
+
+- A complete pass can reach it. The commands `board`, `check`, `drift`, `claim`, `sequence`, `retarget`, `renew`, `release`, `resolve` and `integrate` can make a complete pass. The edit hook, the shell hook, the session start hook, the post-commit hook, the prepared gate and the committed gate can also make one.
+- An explicit `release` compares the work of its reservation itself. It does not use the recorded answer, unless an earlier proof is still in the history of the target. It can also compare the work with the repository trunk and with local branches. It can compare later commits. It can repeat the parts to name the part without proof.
+- `resolve --integrated-as` compares the work with the commit that the command names.
+- A `board` or `release` that is not a hook call examines kept commits. It proves at most 8 commits, with at most two comparisons for each commit. Kept commits have their own record.
+- The end of a removed holder, and a checkpoint that ends earlier work, can compare saved work with the target.
+- The check of an ordering edge can compare the earlier work with the `HEAD` of the waiting worktree. One pass admits one such comparison and records its answer for that `HEAD`.
+
+A complete pass records each finished answer for the protected work and the target commit.
+It also records the answer that the work is not proved.
+The next pass uses that answer until the target moves or the protected work changes.
+A reservation keeps the answers for its last two targets.
+Thus the complete passes make one evaluation of one reservation for each target commit, with these exceptions:
+
+- A comparison that Git could not finish records no answer, and a later pass makes it again.
+- A pass that stops before it writes its records loses the answer.
+- A plan hold with committed work and no unmerged file is compared in each pass until it ends. The gate, `drift` and the capacity pass of `claim` do not do this.
+- A stale reservation with unchanged files and a live holder is compared again until it ends. Each direct `board`, each screen refresh of `board` and each capacity pass of `claim` makes this comparison.
+
+The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
+
+One pass admits one new evaluation for each target commit.
+A gate pass can evaluate two target commits, the current tip and the proposed commit.
+One evaluation starts at most `2 × S` coverage processes.
+S is the sum of `2 + 1 + 2N` for the whole phase and for each nonempty part, each with its own N.
+For a phase without parts, one evaluation starts at most `2 × (2 + 1 + 2N)` coverage processes.
+
+If R reservations have no proof on one target, a new target commit costs at most R evaluations, plus the exceptions.
+R includes a released reservation that lost its proof.
+These evaluations need at least R passes, if no two reservations have the same comparison.
+All of them together start at most the sum of `2 × S` over the R reservations.
+For example, take 20 reservations without parts, with 10 commits each.
+For one target commit and without the exceptions, they cost at most 46 processes in one pass and 920 in all passes.
+If the target moves before these passes are complete, some reservations get no evaluation for the earlier commit. The count starts again for the new commit.
+A reservation with a proof starts no coverage process while the commit of that proof stays in the history of the target.
+
+These limits count only the coverage checks, and they come from the code, not from a measurement.
 
 After a refusal, one `git rev-list --parents` lists the phase commits that the target lacks.
 This step skips mapped rewrites and phases with no change to reserved files.
