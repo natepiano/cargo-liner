@@ -8,6 +8,7 @@ use tui_pane::KeyBind;
 
 use super::open_paths_in_editor;
 use crate::project::AbsolutePath;
+use crate::project::RootProjectName;
 use crate::tui::app::App;
 use crate::tui::app::SelectedRootItem;
 use crate::tui::integration::AppGlobalAction;
@@ -124,11 +125,9 @@ pub(in crate::tui) fn open_terminal(app: &mut App) {
 }
 
 fn selected_project_display_name(app: &App) -> String {
-    let root_name = match app.selected_item() {
-        SelectedRootItem::Root(item) => item.name(),
-        SelectedRootItem::Unavailable => None,
-    };
-    if let Some(name) = root_name {
+    if let SelectedRootItem::Root(item) = app.selected_item()
+        && let RootProjectName::Named(name) = item.name()
+    {
         return name.to_owned();
     }
     app.project_list
