@@ -5,6 +5,7 @@ mod manifest_fingerprint;
 mod member_group;
 mod package;
 mod parse;
+mod project_type;
 mod rust_info;
 mod rust_project;
 mod workspace;
@@ -13,9 +14,6 @@ mod workspace_metadata_store;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fmt::Display;
-use std::fmt::Formatter;
 use std::path::Component;
 use std::path::Path;
 
@@ -35,6 +33,7 @@ pub(crate) use parse::CargoParseResult;
 pub(crate) use parse::ManifestTargets;
 pub(crate) use parse::from_cargo_toml;
 pub(crate) use parse::manifest_targets;
+pub(crate) use project_type::ProjectType;
 pub(crate) use rust_info::RustInfo;
 pub(crate) use rust_info::VendoredPackage;
 pub(crate) use rust_project::RustProject;
@@ -51,26 +50,6 @@ pub(crate) use workspace_metadata_store::DispatchFreshness;
 pub(crate) use workspace_metadata_store::PackageMetadataLookup;
 pub(crate) use workspace_metadata_store::TargetSizeUpdate;
 pub(crate) use workspace_metadata_store::WorkspaceMetadataStore;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub(crate) enum ProjectType {
-    Workspace,
-    Binary,
-    Library,
-    ProcMacro,
-}
-
-impl Display for ProjectType {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Workspace => write!(f, "workspace"),
-            Self::Binary => write!(f, "binary"),
-            Self::Library => write!(f, "library"),
-            Self::ProcMacro => write!(f, "proc-macro"),
-        }
-    }
-}
 
 /// A group of examples in a subdirectory, or root-level examples (empty category).
 #[derive(Debug, Clone, Serialize, Deserialize)]
