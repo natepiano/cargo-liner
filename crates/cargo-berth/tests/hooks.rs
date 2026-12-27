@@ -13075,15 +13075,21 @@ fn bash_widens_the_active_claim_once_after_a_rewrite() -> TestResult {
 fn bash_reports_a_held_rewrite_once_beside_an_active_claim() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
-    claim_path(root, "b.rs", WIDENING_SESSION)?;
-    claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    // The merge extent of the claim on `b.rs` protects `a.rs`, so the holder claims first.
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    let active = claim_path(root, "b.rs", WIDENING_SESSION)?;
     dirty_source(&fixture.other, "a.rs")?;
     fs::write(root.join("a.rs"), "second shell write")?;
     let output = run_post_tool_use(root, &payload)?;
-    assert_stop_causes(&output, &["incursion"])?;
+    assert_stop_causes(&output, &["scope_overlap"])?;
     assert_foreign_files(&output, &["a.rs"])?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held rewrite")?;
-    assert!(feedback.additional_context.contains("a.rs"), "{feedback:?}");
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "reservation {active} could not widen to a.rs because {holder} now holds the path."
+        )),
+        "{feedback:?}"
+    );
     assert_unchanged_bash_ledger(root, &payload)
 }
 

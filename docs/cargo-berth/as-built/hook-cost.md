@@ -7,14 +7,20 @@ Reconciliation creates a missing worktree identity before drift observes the fil
 `RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
 
 The Bash hook detects rewrites from the contents it already reads for the baseline.
-This comparison starts no Git process and reads no other file.
-When the cheap comparison adds rewrites for a first claim, drift writes the fingerprint file one extra time.
-It removes only those paths before the second status read and keeps any mark for unchecked history.
-If the claim fails or drift withholds it, the hook discards the Bash baseline.
-The next call sees the missing names as new changes and retries the claim without another write.
+The comparison starts no Git process.
+When the cheap comparison adds rewrites, drift reads and writes the fingerprint file one extra time.
+This applies to first claims and to rewrites beside active claims.
+Drift removes only those paths and keeps any mark for unchecked history.
+For a first claim, drift removes the paths before the second status read.
+If the claim or widening fails or drift withholds it, the hook discards the replacement Bash baseline.
+The next call sees the missing names as new changes and retries without another write.
 If the extra write fails, the old fingerprint can hide the rewrite.
+A full comparison leaves the names in the fingerprint.
+If it is withheld or fails, and the active claim ends before the next call, the old fingerprint can hide the rewrite.
 
-The first call has no baseline. A failed check can leave the next call without one.
+The first call has no baseline.
+A failure before the comparison keeps the old baseline, so the next complete check finds the write.
+A failure after the comparison can leave the next call without a baseline.
 Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
 That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
 
