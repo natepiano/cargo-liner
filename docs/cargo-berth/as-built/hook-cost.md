@@ -12,15 +12,17 @@ When the cheap comparison adds rewrites, drift reads and writes the fingerprint 
 This applies to first claims and to rewrites beside active claims.
 Drift removes only those paths and keeps any mark for unchecked history.
 For a first claim, drift removes the paths before the second status read.
-If the claim or widening fails or drift withholds it, the hook discards the replacement Bash baseline.
-The next call sees the missing names as new changes and retries without another write.
-If the extra write fails, the old fingerprint can hide the rewrite.
-A full comparison leaves the names in the fingerprint.
-If it is withheld or fails, and the active claim ends before the next call, the old fingerprint can hide the rewrite.
+If a claim or widening fails or drift withholds it, the hook tries to restore the prior Bash baseline.
+This costs one read and one write of the baseline file under its lock. It also reads the `.git` metadata to find the repository. It starts no Git process and reads no working files.
+It restores prior contents only for files that remain on the saved list. It keeps earlier and later Edit marks.
+The next call can prove the write even without a drift fingerprint. The hook saves no quiet note for a pending retry.
+If the process stops before the restore, the missing fingerprint entries still let a cheap comparison detect the rewrites.
 
 The first call has no baseline.
 A failure before the comparison keeps the old baseline, so the next complete check finds the write.
-A failure after the comparison can leave the next call without a baseline.
+If the prior baseline was missing or the lock, read or write fails during the restore, the hook removes the baseline without waiting.
+If the restore fails, a full comparison can leave a rewrite in the fingerprint.
+That fingerprint can hide the rewrite if the active claim ends before the next call.
 Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
 That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
 

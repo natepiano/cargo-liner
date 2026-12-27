@@ -38,6 +38,7 @@ use crate::hook::PriorBaseline;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::ReservationScopeSet;
 use crate::reservation::RetainedReservationSet;
 use crate::verb::claim::PostWriteProtection;
 
@@ -141,8 +142,8 @@ impl CheapDeltaChanges {
         if rewritten.is_empty() {
             return;
         }
-        // A failed check discards the Bash baseline. Remove the paths from the stored
-        // `WorkingTreeFingerprint` until drift succeeds, so the next call reports them as changes.
+        // Remove these paths until drift succeeds. The process can stop before it restores
+        // the Bash baseline, or the restore can fail.
         fingerprint::remove_rewrites(cache_path, &rewritten);
         for (changes, paths) in [
             (&mut self.tracked.0, &current.tracked_paths),
@@ -476,6 +477,7 @@ impl ObservedDriftChanges {
 }
 
 pub(super) struct FingerprintObservation {
+    bash_writes:            HashSet<ReservationScopePath>,
     pub(super) protection:  Arc<PostWriteProtection>,
     pub(super) comparison:  DriftComparisonMode,
     pub(super) changes:     ObservedDriftChanges,
@@ -505,6 +507,7 @@ impl FingerprintObservation {
             },
         }
         Self {
+            bash_writes: HashSet::new(),
             protection: Arc::new(protection),
             comparison,
             changes,
@@ -557,6 +560,7 @@ impl FingerprintObservation {
         let Some(BashWriteComparison {
             mut excluded,
             rewritten,
+            newly_dirty,
         }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
             reservations.checked_and_held(path, run)
         })
@@ -566,6 +570,9 @@ impl FingerprintObservation {
         let first_touch = reservations.first_touch();
         if let ObservedDriftChanges::Cheap(delta) = &mut self.changes {
             delta.add_bash_rewrites(rewritten, current, reservations, cache_path);
+        } else {
+            self.bash_writes = newly_dirty;
+            self.bash_writes.extend(rewritten);
         }
         let modified = current.modified_paths();
         if first_touch && modified.len() > excluded.len() {
@@ -621,30 +628,37 @@ impl FingerprintObservation {
         )
     }
 
-    /// Whether drift can identify this call as the writer.
-    ///
-    /// A cheap request uses [`DriftComparisonMode::FullPhaseStartFallback`] when no usable
-    /// fingerprint exists or a reporting reservation needs a check of marked history.
-    /// This comparison includes earlier writes. A first claim can protect a free file,
-    /// but it cannot attribute an incursion to this call without a baseline.
-    /// Without a reporting reservation, a marked fingerprint still supplies that baseline.
-    ///
-    /// The post-commit hook requests [`DriftComparisonMode::FullPhaseStart`] for its own commits.
-    pub(super) const fn post_write_authorship(&self) -> PostWriteAuthorship {
-        match self.comparison {
-            DriftComparisonMode::FullPhaseStartFallback => PostWriteAuthorship::Indeterminate,
-            DriftComparisonMode::CheapDelta | DriftComparisonMode::FullPhaseStart => {
-                PostWriteAuthorship::ThisCall
-            },
+    /// A cheap delta or an explicit post-commit comparison identifies the writer for all changes.
+    /// A fallback can also include earlier writes and commits.
+    pub(super) const fn attributes_all_changes(&self) -> bool {
+        !matches!(self.comparison, DriftComparisonMode::FullPhaseStartFallback)
+    }
+
+    /// Select the conflicting working tree files that this call wrote.
+    /// On fallback, only a saved Bash baseline can prove a new write or a rewrite.
+    /// The claim already protects free files regardless of this evidence.
+    pub(super) fn post_write_authorship(&self, scopes: ReservationScopeSet) -> PostWriteAuthorship {
+        if self.attributes_all_changes() {
+            return PostWriteAuthorship::ThisCall(scopes);
         }
+        let proved = scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| self.bash_writes.contains(&scope.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        ReservationScopeSet::try_from(proved).map_or(
+            PostWriteAuthorship::Indeterminate,
+            PostWriteAuthorship::ThisCall,
+        )
     }
 }
 
-/// Whether a comparison's observed paths can be attributed to the call it ran for.
+/// Which conflicting files the report can attribute to this call.
 pub(super) enum PostWriteAuthorship {
-    /// The comparison carries a baseline taken for this call, so its paths are this call's writes.
-    ThisCall,
-    /// With a missing or marked baseline, the full comparison can include earlier writes.
+    /// The comparison proves a write to each of these files.
+    ThisCall(ReservationScopeSet),
+    /// The comparison proves no write to a conflicting file.
     Indeterminate,
 }
 

@@ -36,6 +36,8 @@ enum BaselineRead {
     /// No usable baseline existed before the call.
     Missing,
     Saved(Observation),
+    /// The next call must compare the files again.
+    RetryPending,
 }
 
 /// The saved files from before a Bash call. Drift can observe one call more than once, and each
@@ -47,10 +49,24 @@ impl PriorBaseline {
     /// Whether an observation of this call replaced the saved files.
     const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
 
-    /// Keep the old baseline if this call failed before it could replace it.
-    pub(crate) fn discard_if_replaced(&self, directory: &Path) {
-        if self.was_replaced() {
+    pub(crate) const fn retry_pending(&self) -> bool {
+        matches!(self.0, BaselineRead::RetryPending)
+    }
+
+    /// Restore the first contents once, even if both drift and the incursion check fail.
+    /// Keep later Edit marks. Never restore files that became clean or vanished.
+    pub(crate) fn restore_for_retry(&mut self, directory: &Path) {
+        if !self.was_replaced() || self.retry_pending() {
+            return;
+        }
+        let BaselineRead::Saved(before) =
+            std::mem::replace(&mut self.0, BaselineRead::RetryPending)
+        else {
             discard_baseline(directory);
+            return;
+        };
+        if let Ok(repository) = RepositorySnapshot::discover(directory) {
+            update_baseline(&repository, |saved| saved.restore_for_retry(before));
         }
     }
 
@@ -62,12 +78,22 @@ impl PriorBaseline {
                 self.0 = saved.map_or(BaselineRead::Missing, BaselineRead::Saved);
             },
             (BaselineRead::Saved(before), Some(later)) => before.hooked.extend(later.hooked),
-            (BaselineRead::Saved(_), None) | (BaselineRead::Missing, _) => {},
+            (BaselineRead::Saved(_), None)
+            | (BaselineRead::Missing | BaselineRead::RetryPending, _) => {},
         }
     }
 }
 
 type Files = HashMap<ReservationScopePath, Content>;
+
+impl Observation {
+    /// Restore only files that both observations list. Keep the latest mark for each file.
+    fn restore_for_retry(&mut self, mut before: Self) {
+        before.files.retain(|path, _| self.files.contains_key(path));
+        before.hooked.extend(self.hooked.drain());
+        *self = before;
+    }
+}
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
 struct FileKey {
@@ -171,9 +197,7 @@ fn baseline_path(administrative_directory: &Path) -> PathBuf {
     administrative_directory.join(BASELINE_FILE)
 }
 
-/// Whether the worktree has a baseline, so that the next call compares only its own files.
-///
-/// A call that discarded its baseline compared nothing, and the next call must check each file.
+/// Whether the worktree has a nonempty baseline file. The caller checks for a pending retry.
 pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
     fs::metadata(baseline_path(administrative_directory))
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
@@ -221,14 +245,16 @@ pub(crate) fn mark_hooked(
     let _ = storage.save(&saved);
 }
 
-/// A changed file with an Edit mark in `Observation::hooked` is in neither `excluded` nor
-/// `rewritten` if no active reservation covers it.
+/// If no active reservation covers a changed file with an Edit mark, the comparison omits it
+/// from `excluded`, `rewritten` and `newly_dirty`.
 #[derive(Default)]
 pub(crate) struct BashWriteComparison {
     /// Files with unchanged contents or an Edit check that the acting run still covers.
-    pub(crate) excluded:  HashSet<ReservationScopePath>,
+    pub(crate) excluded:    HashSet<ReservationScopePath>,
     /// Files with different known contents and no Edit mark.
-    pub(crate) rewritten: HashSet<ReservationScopePath>,
+    pub(crate) rewritten:   HashSet<ReservationScopePath>,
+    /// Files absent from the baseline with known current contents and no Edit mark.
+    pub(crate) newly_dirty: HashSet<ReservationScopePath>,
 }
 
 /// Save the new baseline before drift uses the comparison.
@@ -257,11 +283,16 @@ pub(crate) fn compare_bash_writes(
             || mark.is_some_and(|run| checked_and_held(&path, *run))
         {
             comparison.excluded.insert(path);
-        } else if mark.is_none()
-            && previous.is_some_and(|old| !matches!(old, Content::Unknown))
-            && !matches!(content, Content::Unknown)
-        {
-            comparison.rewritten.insert(path);
+        } else if mark.is_none() && !matches!(content, Content::Unknown) {
+            match previous {
+                None => {
+                    comparison.newly_dirty.insert(path);
+                },
+                Some(Content::Unknown) => {},
+                Some(_) => {
+                    comparison.rewritten.insert(path);
+                },
+            }
         }
     }
     Some(comparison)
@@ -338,6 +369,38 @@ mod tests {
     use super::Storage;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
+    use crate::ids::ReservationScopePath;
+
+    #[test]
+    fn retry_restores_only_remaining_files_and_keeps_both_edit_marks() {
+        let path = |name: &str| name.parse::<ReservationScopePath>().expect("valid file");
+        let earlier = CoordinationRunId::new();
+        let later = CoordinationRunId::new();
+        let before = Observation {
+            hooked: HashMap::from([(path("earlier.rs"), earlier)]),
+            files:  Files::from([
+                (path("gone.rs"), Content::Absent),
+                (path("changed.rs"), Content::Absent),
+            ]),
+        };
+        let mut saved = Observation {
+            hooked: HashMap::from([(path("later.rs"), later)]),
+            files:  Files::from([
+                (path("new.rs"), Content::Absent),
+                (path("changed.rs"), Content::Unknown),
+            ]),
+        };
+        saved.restore_for_retry(before);
+        assert_eq!(saved.files.len(), 1);
+        assert!(matches!(
+            saved.files.get(&path("changed.rs")),
+            Some(Content::Absent)
+        ));
+        assert_eq!(
+            saved.hooked,
+            HashMap::from([(path("earlier.rs"), earlier), (path("later.rs"), later),])
+        );
+    }
 
     #[test]
     fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
@@ -382,7 +445,7 @@ mod tests {
         }));
         let before = match &prior_baseline.0 {
             BaselineRead::Saved(before) => Some((before.hooked.len(), before.files.len())),
-            BaselineRead::NotYet | BaselineRead::Missing => None,
+            BaselineRead::NotYet | BaselineRead::Missing | BaselineRead::RetryPending => None,
         };
         assert_eq!(before, Some((1, 0)));
     }

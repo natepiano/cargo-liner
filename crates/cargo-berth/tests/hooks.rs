@@ -12866,6 +12866,7 @@ fn xrev3_1() -> TestResult {
     let original = fs::read(&config)?;
     fs::write(&config, "maximum_reservations = 0\n")?;
     let payload = begin_bash(root, HOLDER_SESSION)?;
+    let before = bash_fingerprint(root)?;
     fs::write(root.join("new.rs"), "pending write")?;
     let refused = run_post_tool_use(root, &payload)?;
     require_success(&refused, "hook at capacity")?;
@@ -12874,7 +12875,7 @@ fn xrev3_1() -> TestResult {
             .iter()
             .any(|event| event["op"] == "claim")
     );
-    assert_discarded_baseline(root)?;
+    assert_eq!(bash_fingerprint(root)?, before);
     fs::write(config, original)?;
     let retry = run_post_tool_use(root, &payload)?;
     require_success(&retry, "retry after capacity returns")?;
@@ -13106,6 +13107,30 @@ fn bash_retries_a_rewrite_after_a_journal_failure_before_comparison() -> TestRes
 fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
+    fail_bash_mutation_lock(root, &payload)?;
+    assert_eq!(operation_count(root, "claim"), 1);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_retries_a_held_write_without_a_fingerprint_after_a_mutation_lock_failure() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::FirstWrite)?;
+    let root = fixture.repository.path();
+    let drift = existing_dirty_paths(root, &[], &[])?;
+    fs::remove_file(&drift)?;
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    fail_bash_mutation_lock(root, &payload)?;
+    assert!(!drift.try_exists()?);
+    let retry = run_post_tool_use(root, &payload)?;
+    assert_held_bash_write(&retry, "a.rs", &holder)?;
+    assert_foreign_files(&retry, &["a.rs"])?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn fail_bash_mutation_lock(root: &Path, payload: &Value) -> TestResult {
+    let before = bash_fingerprint(root)?;
+    let notes = quiet_note_contents(root)?;
     let contents = b"second shell write";
     fs::write(root.join("a.rs"), contents)?;
     let expected = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, contents)?;
@@ -13113,7 +13138,7 @@ fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestR
     let saved = lock.with_extension("saved");
     let result = remove_and_change_after_status(
         root,
-        &payload,
+        payload,
         RemovalTime::AfterSecondStatus,
         HookRun::Unspecified,
         || {
@@ -13134,10 +13159,9 @@ fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestR
         fs::rename(saved, lock)?;
     }
     require_success(&result?, "mutation lock open failure")?;
-    assert_discarded_baseline(root)?;
-    assert_eq!(operation_count(root, "claim"), 1);
-
-    assert_second_shell_claim(root, &payload)
+    assert_eq!(bash_fingerprint(root)?, before);
+    assert_eq!(quiet_note_contents(root)?, notes);
+    Ok(())
 }
 
 fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
@@ -13155,6 +13179,103 @@ fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
 }
 
 #[test]
+fn bash_reports_each_of_two_held_files_on_separate_writes() -> TestResult {
+    assert_separate_held_writes(BashWriteHistory::FirstWrite)
+}
+
+#[test]
+fn bash_reports_a_held_rewrite_after_a_collision_removes_the_fingerprint() -> TestResult {
+    assert_separate_held_writes(BashWriteHistory::KeepWork)
+}
+
+fn assert_separate_held_writes(history: BashWriteHistory) -> TestResult {
+    let (fixture, payload) = prepare_bash_write(history)?;
+    let root = fixture.repository.path();
+    let holder = hold_both_bash_files(&fixture.other)?;
+    // The front end lists every dirty held file, including earlier writes.
+    let both = &["a.rs", "c.rs"][..];
+    let first = if matches!(history, BashWriteHistory::KeepWork) {
+        both
+    } else {
+        &["c.rs"]
+    };
+    for (path, dirty) in [("c.rs", first), ("a.rs", both)] {
+        fs::write(root.join(path), "shell write")?;
+        let output = run_post_tool_use(root, &payload)?;
+        assert_held_bash_write(&output, path, &holder)?;
+        assert_foreign_files(&output, dirty)?;
+    }
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn hold_both_bash_files(other: &Path) -> TestResult<String> {
+    let claim = run_berth_with_session(
+        other,
+        &["claim", "file:a.rs", "file:c.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "claim both files")?;
+    for path in ["a.rs", "c.rs"] {
+        dirty_source(other, path)?;
+    }
+    claimed_reservation_id(&claim)
+}
+
+#[test]
+fn bash_without_a_fingerprint_skips_an_unchanged_held_file() -> TestResult {
+    let (fixture, _) = prepare_bash_write(BashWriteHistory::FirstWrite)?;
+    let root = fixture.repository.path();
+    fs::write(root.join("c.rs"), "earlier write")?;
+    let drift = existing_dirty_paths(root, &[], &["c.rs"])?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    assert!(bash_fingerprint(root)?["files"]["c.rs"].is_object());
+    fs::remove_file(drift)?;
+    claim_path(&fixture.other, "c.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "c.rs")?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_without_a_fingerprint_reports_only_the_write_beside_an_edit() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::EditBeforeRelease)?;
+    let root = fixture.repository.path();
+    fs::remove_file(existing_dirty_paths(root, &[], &["a.rs"])?)?;
+    let (_directory, third) = add_worktree(&fixture.repository, "third")?;
+    let earlier = claim_path(&third, "a.rs", "earlier-holder")?;
+    let holder = claim_path(&fixture.other, "c.rs", HOLDER_SESSION)?;
+    dirty_source(&third, "a.rs")?;
+    dirty_source(&fixture.other, "c.rs")?;
+    fs::write(root.join("c.rs"), "shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_held_bash_write(&output, "c.rs", &holder)?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "write beside Edit")?;
+    assert!(
+        !feedback.additional_context.contains(&earlier),
+        "{feedback:?}"
+    );
+    assert_foreign_files(&output, &["a.rs", "c.rs"])?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn assert_held_bash_write(output: &Output, path: &str, holder: &str) -> TestResult {
+    assert_stop_causes(output, &["incursion"])?;
+    let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "held file")?;
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "found changed paths {path} inside foreign reservations {holder}."
+        )),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth board --json"),
+        "{feedback:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn bash_reports_a_held_file_once_on_a_first_write_or_a_rewrite_after_release() -> TestResult {
     for history in [BashWriteHistory::FirstWrite, BashWriteHistory::KeepWork] {
         let (fixture, payload) = prepare_bash_write(history)?;
@@ -13163,21 +13284,8 @@ fn bash_reports_a_held_file_once_on_a_first_write_or_a_rewrite_after_release() -
         dirty_source(&fixture.other, "a.rs")?;
         fs::write(root.join("a.rs"), "shell write inside another reservation")?;
         let output = run_post_tool_use(root, &payload)?;
-        assert_stop_causes(&output, &["incursion"])?;
+        assert_held_bash_write(&output, "a.rs", &holder)?;
         assert_foreign_files(&output, &["a.rs"])?;
-        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held file")?;
-        assert!(
-            feedback.additional_context.contains(&format!(
-                "found changed paths a.rs inside foreign reservations {holder}."
-            )),
-            "{feedback:?}"
-        );
-        assert!(
-            feedback
-                .additional_context
-                .contains("cargo-berth board --json"),
-            "{feedback:?}"
-        );
         assert_unchanged_bash_ledger(root, &payload)?;
     }
     Ok(())
@@ -14468,7 +14576,7 @@ fn a_bash_call_ends_when_a_rebuild_starts_after_the_first_check() -> TestResult 
     let hook = PausedHook::spawn(root, "post-tool-use", &state.payload)?;
     fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
     let rebuild = state.hold_rebuild_lock()?;
-    // The stopped call discards its baseline in `.git`, so that the next call checks each file.
+    // The stopped call prepares the Bash baseline for a retry outside the ledger directory.
     let ledger_files = || -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let mut files = state.recorded_state()?;
         files.retain(|path, _| path.starts_with(root.join(".git/cargo-berth")));
