@@ -241,6 +241,8 @@ The number of judged files has no limit, but the read uses the complete status w
 A changed file of another worktree that the comparison does not judge is not recorded by this call.
 The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
+Each digest reads the drift fingerprint once to distinguish an absent file, an unmarked file and a file with unchecked history.
+This read starts no Git process.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
 Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver or whose attributes are not readable.

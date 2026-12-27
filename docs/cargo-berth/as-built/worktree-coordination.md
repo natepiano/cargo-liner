@@ -416,7 +416,7 @@ The digest covers these parts:
 - the device, inode and length of `journal.ndjson`
 - the file identity of `HEAD` and of `reftable/tables.list` in this worktree, one of which changes at each switch, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
-- the told record of the reader and the presence of the drift fingerprint
+- the told record of the reader and the state of the drift fingerprint (absent, unmarked or marked for a history check)
 
 A note needs five facts:
 
@@ -756,7 +756,12 @@ The caller must prove that a reservation is dead before it treats the reservatio
 **A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
 If Git confirms that a local target branch is absent, the trunk still determines protection.
 If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
+That extent can omit a later change by the holder.
+Git can report a damaged object or ref as missing. For a damaged ref, `git show-ref --verify --quiet` can return exit code 1.
 If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
+One invalid `branch.<name>.merge` value can prevent gix from reading upstreams for all holders, even on an unrelated branch.
+Until you correct the value, cargo-berth can refuse each file that these holders declared.
+The error does not identify the branch.
 If the status read for selected files fails, reconciliation reads the complete status. A successful read can prove an overlap immediately.
 After a worktree read fails, cargo-berth checks only the requested files without another Git process.
 Existing protection still applies.
@@ -768,10 +773,14 @@ Existing protection still applies.
   If the refusal is the only finding, `drift --json` returns `holder_unread` and exit code 6.
 - The Bash hook names the file and the failed command. The notice adds no stop cause.
   On refusal, the hook discards the Bash baseline and saves no quiet answer.
-  A full comparison with a reporting reservation removes the fingerprint on refusal or error. The next comparison includes committed work.
-  This includes a failed first `git worktree list` after a commit.
-  If reconciliation fails before drift knows the reporting reservations, drift removes the fingerprint when it can identify the worktree.
-  If a configuration, ledger or journal failure removes that fingerprint, the next first claim cannot identify the writer.
+  A full comparison with a reporting reservation removes the fingerprint on refusal.
+  A failed full comparison marks the saved fingerprint if drift can identify the worktree.
+  This includes a failed first `git worktree list` and a failed manual `drift --full` during reconciliation.
+  This also applies if drift fails before it reads the reservations.
+  Examples are an unreadable configuration, ledger or journal, and a busy mutation lock during the removal of a stale run marker.
+  If drift cannot write the mark, it removes the fingerprint.
+  With a reporting reservation, the next cheap check reads the full history from the phase start.
+  Without one, it uses the marked baseline to identify the writer. The next fingerprint has no mark.
   Drift keeps the earlier fingerprint after a refusal during a comparison without full history.
   It also keeps the fingerprint after a refusal during a known first claim, so that drift can identify the writer.
   If both units hold the file, the failed read gives only a notice for that file.
@@ -794,12 +803,24 @@ When drift requests another check, it does not reserve the committed files outsi
 This rule applies even if another holder releases those files before the lock.
 If the second read proves the holder has no work in that file, drift gives no notice and uses the usual fingerprint rules.
 
-The notice has two limits.
+A received file can also get the notice in these cases.
 
-- A received file can get the notice if the holder did not declare it.
-- A file that a sibling reservation holds at a checkpoint can get the notice.
+- The holder did not declare the file.
+- A sibling reservation holds the file at a checkpoint.
+- The unit received the file during a rebase.
+- The merge has more than two parents.
+- The holder's `HEAD` differs from the tip of its claim branch.
 
-If the sibling that wrote the file takes a checkpoint before the next check, that check is silent even when all Git calls succeed.
+Two cases can hide a collision after the notice.
+
+- The reservation that wrote the file takes a checkpoint before the next check, for example at its release.
+  It can be a sibling reservation or the only active reservation of the unit.
+  Drift does not compare that commit again and gives no warning.
+  The stop comes when the holder next uses the edit tool, `check` or `claim` on the file, or when the acting unit changes it again.
+  A Bash write of the holder to a declared file gives no stop.
+  If neither unit does this before the acting unit merges, no stop comes.
+- Drift refuses a first claim and the unit then commits the file.
+  Drift gives one notice for the write and none for the commit. It never compares commits for a unit without a reservation.
 
 Under load, a Git call can fail. An agent can then receive this refusal for an edit, a check or a claim.
 The agent runs the command again.
@@ -1205,6 +1226,7 @@ If two registrations have the same folder, the list from Git does not show which
 
 - If the read finds no work in the requested files, the change passes without an alert.
 - `holder_unread` with exit code 6. The change is not permitted. Try again. If the text says that the worktree is not readable and the error stays, repair that worktree.
+  If the text says that the target is not readable and the error stays, check the target branch and the branch configuration in Git.
 - The change passes with the alert `holder_unread`. The files that the unreadable worktree changed but did not reserve have no protection. Send the alert to your showrunner.
 
 ### Alerts and recovery

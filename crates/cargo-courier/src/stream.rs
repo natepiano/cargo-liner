@@ -117,7 +117,10 @@ struct SocketPathError(PathBuf);
 
 /// Waits until one of `sockets` is ready. A signal can end the wait early.
 pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
-    match event::poll(sockets, Some(&time_left(deadline)?)) {
+    let timeout = time_left(deadline)?;
+    #[cfg(test)]
+    deadline.clock.signal_wait();
+    match event::poll(sockets, Some(&timeout)) {
         Ok(_) | Err(Errno::INTR) => Ok(()),
         Err(error) => Err(error.into()),
     }
@@ -203,10 +206,23 @@ fn time_left(deadline: &Deadline) -> IoResult<Timespec> {
 mod tests {
     use std::io::ErrorKind;
     use std::path::Path;
+    use std::time::Duration;
 
     use super::SOCKET_PATH_BYTES;
     use super::connect;
     use super::listen;
+    use crate::budget::Deadline;
+    use crate::constants::SHUTDOWN_HEADROOM;
+
+    #[test]
+    fn a_system_wait_can_end_before_the_deadline() {
+        let left = Duration::from_millis(1);
+        let deadline = Deadline::after(SHUTDOWN_HEADROOM + left);
+        for _ in 0..2 {
+            super::wait(&mut [], &deadline).unwrap();
+            assert_eq!(deadline.remaining(), Ok(left));
+        }
+    }
 
     #[test]
     fn a_path_that_is_too_long_is_named_with_its_limit() {

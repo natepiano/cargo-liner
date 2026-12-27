@@ -468,9 +468,7 @@ pub(crate) fn execute(
             return OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path);
         },
         Err(error) => {
-            if matches!(failure_fingerprint, FailureFingerprint::Remove) {
-                invalidate_after_failed_reconciliation(&invocation_directory);
-            }
+            failure_fingerprint.apply_after_failed_reconciliation(&invocation_directory);
             return failed_preflight(error, &invocation_directory, foreign_held_files);
         },
     };
@@ -501,18 +499,7 @@ pub(crate) fn execute(
     });
     if result.is_err() {
         discard_failed_bash_observation(&invocation_directory);
-    }
-    if result.is_err()
-        && matches!(failure_fingerprint, FailureFingerprint::Remove)
-        && reconciliation_report
-            .journal_snapshot
-            .reservations()
-            .active_phases(reconciliation_report.invoking_worktree())
-            .next()
-            .is_some()
-    {
-        // A commit can leave the worktree clean. The next call must compare the history.
-        invalidate_worktree_fingerprint(
+        failure_fingerprint.apply(
             repository.common_directory(),
             reconciliation_report.invoking_worktree(),
         );
@@ -722,13 +709,13 @@ fn finish_drift_output(
 
 enum FailureFingerprint {
     Keep,
-    Remove,
+    MarkHistoryUnchecked,
 }
 
 impl FailureFingerprint {
     const fn before_observation(comparison: DriftComparisonChoice) -> Self {
         match comparison {
-            DriftComparisonChoice::FullPhaseStart => Self::Remove,
+            DriftComparisonChoice::FullPhaseStart => Self::MarkHistoryUnchecked,
             DriftComparisonChoice::CheapDelta => Self::Keep,
         }
     }
@@ -747,25 +734,31 @@ impl FailureFingerprint {
             },
         };
         match history {
-            ComparedHistory::ReportingPhase => Self::Remove,
+            ComparedHistory::ReportingPhase => Self::MarkHistoryUnchecked,
             ComparedHistory::NoReportingPhase => Self::Keep,
         }
     }
-}
 
-fn invalidate_after_failed_reconciliation(directory: &Path) {
-    if let Ok(context) = WorktreeContext::discover(directory)
-        && let Ok(worktree) = ledger::read_worktree_identity(context.administrative_directory())
-    {
-        invalidate_worktree_fingerprint(context.common_git_directory(), worktree);
+    fn apply_after_failed_reconciliation(self, directory: &Path) {
+        if matches!(self, Self::Keep) {
+            return;
+        }
+        if let Ok(context) = WorktreeContext::discover(directory)
+            && let Ok(worktree) = ledger::read_worktree_identity(context.administrative_directory())
+        {
+            self.apply(context.common_git_directory(), worktree);
+        }
     }
-}
 
-fn invalidate_worktree_fingerprint(common_directory: &Path, worktree: WorktreeId) {
-    fingerprint::invalidate_fingerprint(&fingerprint::fingerprint_cache_path(
-        common_directory,
-        worktree,
-    ));
+    fn apply(self, common_directory: &Path, worktree: WorktreeId) {
+        if matches!(self, Self::MarkHistoryUnchecked) {
+            // A commit can leave the worktree clean. The next check must compare the history.
+            fingerprint::mark_unchecked_history(&fingerprint::fingerprint_cache_path(
+                common_directory,
+                worktree,
+            ));
+        }
+    }
 }
 
 /// A broken symbolic link prevents the check even when its target does not exist.

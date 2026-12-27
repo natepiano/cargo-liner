@@ -11,6 +11,7 @@ use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::ADDED_PEAK_BYTES;
 use super::constants::ADDED_READ_BYTES;
+use super::constants::CHECK_TIMES;
 use super::constants::CLAUDE_ON;
 use super::constants::CURSOR_DISTANCE;
 use super::constants::DELIVERY_BYTES;
@@ -43,6 +44,7 @@ use super::report::Run;
 use super::scenarios;
 use super::step;
 use super::step::StepError;
+use super::test_settings;
 use super::usage::Count;
 use super::workspace::Workspace;
 use crate::config::SMALLEST_RECEIPT_CHECK;
@@ -67,15 +69,16 @@ enum GroupSettings {
 
 impl GroupSettings {
     fn text(&self) -> String {
+        let check_times = test_settings(CHECK_TIMES);
         match self {
             Self::Defaults => String::new(),
             Self::ClaudeOn => CLAUDE_ON.to_owned(),
             Self::SmallestChecks => format!(
-                "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
+                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n"
             ),
             Self::OneCheck => format!(
-                "{CLAUDE_ON}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
+                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n\
                  courier.attempt.read_bytes={DELIVERY_BYTES}\n"
             ),

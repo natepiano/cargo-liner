@@ -9,14 +9,13 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use rustix::fs as system_fs;
 use rustix::fs::Mode;
 use rustix::fs::OFlags;
 
 use super::constants::HOLD_RETRY;
-use super::constants::REMOVAL_LIMIT;
+use crate::budget::Clock;
 use crate::stream;
 use crate::support::file_place;
 
@@ -33,16 +32,14 @@ impl HeldFolder {
     /// Creates and locks the folder `path` below `base`, and removes the `files` of a process that
     /// ended. A link below `base` is an error.
     ///
-    /// Another process can hold the folder for a short time: `remove_left`, `is_held` and the drop
-    /// of an earlier holder do so. This takes the folder again until `REMOVAL_LIMIT` passes.
-    pub(super) fn take(
+    /// A previous holder can still remove its files. Wait up to `limit` for it.
+    pub(super) fn take_within(
         base: &Path,
         path: &Path,
         files: &'static [&'static str],
+        limit: Duration,
     ) -> Result<Self, HoldError> {
-        retry(REMOVAL_LIMIT, || {
-            Self::try_take(base, path.to_owned(), files)
-        })
+        retry(limit, || Self::try_take(base, path.to_owned(), files))
     }
 
     fn try_take(
@@ -132,10 +129,13 @@ fn retry(
     limit: Duration,
     mut take: impl FnMut() -> Result<HeldFolder, HoldError>,
 ) -> Result<HeldFolder, HoldError> {
-    let start = Instant::now();
+    let clock = Clock::current();
+    let start = clock.now();
     loop {
         match take() {
-            Err(HoldError::Held) if start.elapsed() < limit => thread::sleep(HOLD_RETRY),
+            Err(HoldError::Held) if clock.now().duration_since(start) < limit => {
+                thread::sleep(HOLD_RETRY);
+            },
             result => return result,
         }
     }
@@ -169,8 +169,6 @@ mod tests {
 
     const FILE: &str = "a.sock";
     const FOLDER: &str = "held";
-    /// The longest wait for the folder. A test that passes does not wait so long.
-    const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
     #[test]
     fn one_process_holds_the_folder_until_the_drop() {
@@ -228,20 +226,21 @@ mod tests {
     fn a_process_waits_for_the_removal_of_its_folder() {
         let parent = TempDir::new().unwrap();
         let path = parent.path().join(FOLDER);
-        let mut earlier = Some(HeldFolder::take(parent.path(), &path, &[FILE]).unwrap());
-        for (limit, tries) in [(Duration::ZERO, 1), (WAIT_LIMIT, 2)] {
+        let mut earlier =
+            Some(HeldFolder::take_within(parent.path(), &path, &[FILE], Duration::ZERO).unwrap());
+        for (limit, tries) in [(Duration::ZERO, 1), (Duration::MAX, 2)] {
             let mut count = 0;
             let result = super::retry(limit, || {
                 count += 1;
                 let result = HeldFolder::try_take(parent.path(), path.clone(), &[FILE]);
                 // The earlier holder removes its folder after the first try of the long wait.
-                if limit == WAIT_LIMIT {
+                if limit == Duration::MAX {
                     drop(earlier.take());
                 }
                 result
             });
             assert_eq!(count, tries);
-            assert_eq!(result.is_ok(), limit == WAIT_LIMIT);
+            assert_eq!(result.is_ok(), limit == Duration::MAX);
         }
         assert!(!path.exists());
     }

@@ -28,6 +28,11 @@ list-wrapper = 'cargo-tile-reader-path'
 platform     = 'cfg(target_os = "macos")'
 setup        = 'cargo-tile-reader-load'
 
+# The runner stops stalled tests because the test clock can stand still.
+[[profile.default.overrides]]
+filter       = 'package(cargo-courier)'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # The source-switch test needs a command pane that other reader tests cannot crowd.
 # The SIGKILL test needs an exclusive slot for its short writer-start deadline.
 [[profile.default.overrides]]

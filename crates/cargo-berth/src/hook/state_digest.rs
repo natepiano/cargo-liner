@@ -22,6 +22,7 @@ use super::told_record::HookReader;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::drift;
+use crate::drift::StoredWorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -96,12 +97,20 @@ impl StateHasher {
         // An edit hook publishes the same content again, so the file identity is not a change.
         self.content(&session::identity_mapping_path(&ledger_directory))?;
         self.path(&reader.told_record_path(&ledger_directory))?;
-        // A refused claim removes the drift fingerprint, so that the next call checks again.
+        // Removal and a new history mark must each cancel the previous quiet answer.
         let fingerprint = drift::fingerprint_cache_path(
             worktree_context.common_git_directory(),
             resolved.worktree_id,
         );
-        self.part(&[u8::from(fingerprint.try_exists().ok()?)]);
+        self.part(match fs::read(fingerprint) {
+            Err(error) if error.kind() == ErrorKind::NotFound => b"absent",
+            Err(_) => return None,
+            Ok(bytes) => match StoredWorkingTreeFingerprint::decode(&bytes) {
+                StoredWorkingTreeFingerprint::Available(_) => b"available",
+                StoredWorkingTreeFingerprint::HistoryUnchecked(_) => b"unchecked",
+                StoredWorkingTreeFingerprint::Unavailable => return None,
+            },
+        });
         Some(())
     }
 

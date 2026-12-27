@@ -54,6 +54,7 @@ use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::budget::tests;
 use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -106,17 +107,17 @@ impl Scene {
     }
 
     fn admit(&self, request: &AdmitRequest, now: Timestamp) -> Result<Admitted, AdmitRefusal> {
-        self.admit_within(fixture::WAIT, request, now)
+        self.admit_within(Deadline::after(fixture::WAIT), request, now)
     }
 
     fn admit_within(
         &self,
-        time: Duration,
+        deadline: Deadline,
         request: &AdmitRequest,
         now: Timestamp,
     ) -> Result<Admitted, AdmitRefusal> {
         let budget = &mut Budget {
-            deadline: Deadline::after(time),
+            deadline,
             ..fixture::budget()
         };
         let settings = &self.fixture.settings;
@@ -362,14 +363,13 @@ fn a_machine_without_timers_needs_no_timer_program() {
 
 #[test]
 fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
-    let scene = Scene::with_systemd_run("exec sleep 5");
-    let refusal = scene
-        .admit_within(
-            Duration::from_millis(1_200),
-            &batched(fixture::message("body")),
-            start(),
-        )
-        .unwrap_err();
+    let scene = Scene::with_systemd_run(tests::STOP);
+    let time = Duration::from_millis(1_200);
+    let deadline = tests::controlled(time);
+    let refusal = tests::after_signal(scene.programs.path(), deadline, time / 2, || {
+        scene.admit_within(deadline, &batched(fixture::message("body")), start())
+    })
+    .unwrap_err();
     assert!(
         matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
         "{refusal}"
@@ -467,7 +467,7 @@ fn only_an_earlier_deadline_starts_another_timer() {
     let scene = Scene::new();
     let quiet = Duration::from_mins(15);
     // The calendar time is in the future for the service manager.
-    let start = Timestamp::now();
+    let start = fixture::time("2100-01-01T00:00:00Z");
     for (seconds, body) in [(0, "first"), (60, "second")] {
         let mut request = batched(fixture::message(body));
         request.message.sent_at = start;
@@ -1274,7 +1274,7 @@ fn a_new_send_leaves_the_kept_item_of_its_id_and_ends_the_notice_about_the_other
 #[test]
 #[ignore = "it waits for the disk, which can be busy"]
 fn an_admission_with_real_flushes() {
-    let scene = Scene::of(Fixture::on_disk(), STARTS);
+    let scene = Scene::of(Fixture::new(), STARTS);
     let request = request(fixture::message("body"));
     let before = Instant::now();
     let (result, flushes) =

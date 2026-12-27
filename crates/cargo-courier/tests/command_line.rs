@@ -177,7 +177,8 @@ fn a_usage_error_of_measure_names_the_command() -> io::Result<()> {
              send-stored, send-direct-claude, claude-stored, hook-check, listen-idle, \
              listen-short, receipt-checks, status, prompt-record, urgent-deadline, wake-not-live, \
              restore-paused, limits, mailbox-full, receipts-day, cleanup, wake-empty, wake-batch, \
-             batches-20, repair, restore-130, traffic-day",
+             batches-20, repair, restore-130, traffic-day, codex-stored, send-direct-codex, \
+             codex-receipt-late, prompt-hold-settle",
         ),
         (
             &["measure", "startup"],

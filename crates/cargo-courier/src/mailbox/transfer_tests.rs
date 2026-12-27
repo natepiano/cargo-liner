@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::os::unix;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
@@ -20,6 +21,7 @@ use super::claim::StoredClaim;
 use super::cleanup;
 use super::cleanup::CleanupStep;
 use super::cleanup_tests;
+use super::constants::INDEX_FILE;
 use super::constants::MOVED_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::delivery::Delivered;
@@ -41,6 +43,7 @@ use super::fixture::FlushMode;
 use super::fixture::STARTS;
 use super::index::Index;
 use super::index::IndexEntry;
+use super::pending;
 use super::receipts;
 use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptResult;
@@ -53,6 +56,7 @@ use super::settlement::Terms;
 use super::transfer::Started;
 use super::transfer::Stopped;
 use super::transfer::Transfer;
+use crate::address::Address;
 use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -61,13 +65,17 @@ use crate::identity::Priority;
 use crate::message::Protection;
 use crate::message::SenderKey;
 use crate::message::StoredMessage;
+use crate::routing;
 use crate::routing::MailService;
 use crate::routing::RoutingError;
+use crate::shared_fixture;
 use crate::transport::ReceiptCheck;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
 use crate::wake;
 use crate::wake::pass;
+use crate::wake::timer::ArmedWake;
+use crate::wake::timer::WakeState;
 
 fn transfer(scene: &Scene) -> Transfer<'_> {
     Transfer {
@@ -180,6 +188,206 @@ fn repeated_moves_flush_the_schedule_folder() {
     start(&scene, 0);
     let ((), starts) = fixture::with_flushes(FlushMode::Counted, || start(&scene, 0));
     assert!(starts > 0);
+}
+
+#[test]
+fn a_second_start_finishes_each_interrupted_move() {
+    enum After {
+        Links,
+        Index,
+        Schedule,
+        FirstRemoval,
+    }
+
+    for step in [
+        After::Links,
+        After::Index,
+        After::Schedule,
+        After::FirstRemoval,
+    ] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let ids = ["first", "second"].map(|body| scene.add_new(body, delivery_tests::arrival()).id);
+        assert_eq!(list(&scene)[0]["waiting"], ids.len());
+        let texts = ids.map(|id| fs::read(scene.body_file(id)).unwrap());
+        let index = scene.mailbox.folder.join(INDEX_FILE);
+        let schedule = fixture::schedule_file(&scene.mailbox.folder);
+        let old_index = fs::read(&index).unwrap();
+        let old_schedule = fs::read(&schedule).unwrap();
+        start(&scene, ids.len());
+        assert_eq!(scene.state().0.counts.allocated_bytes, 0);
+
+        // Restore the names and records that the interrupted start did not change.
+        if matches!(step, After::Links) {
+            fs::write(index, old_index).unwrap();
+        }
+        if matches!(step, After::Links | After::Index) {
+            fs::write(schedule, old_schedule).unwrap();
+        }
+        let removed = usize::from(matches!(step, After::FirstRemoval));
+        for &id in &ids[removed..] {
+            fs::hard_link(moved_path(&scene, id), scene.body_file(id)).unwrap();
+        }
+        for count in [ids.len() - removed, 0] {
+            start(&scene, count);
+            let (schedule, _) = scene.state();
+            assert_eq!(schedule.writer_state(), WriterState::Taking);
+            assert_eq!(schedule.counts.routine.messages, 0);
+            assert_eq!(schedule.counts.routine.bytes, 0);
+            for (id, bytes) in ids.iter().zip(&texts) {
+                assert!(!scene.body_file(*id).exists());
+                let path = moved_path(&scene, *id);
+                assert_eq!(fs::metadata(&path).unwrap().nlink(), 1);
+                assert_eq!(&fs::read(path).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+/// A start left the old name in pending/ before the new message arrived.
+fn mail_after_interrupted_start(scene: &Scene) -> (MessageId, MessageId) {
+    let old = scene.add_new("old", delivery_tests::arrival()).id;
+    assert_eq!(list(scene)[0]["waiting"], 1);
+    start(scene, 1);
+    fs::hard_link(moved_path(scene, old), scene.body_file(old)).unwrap();
+    let waiting = scene.add_new("waiting", delivery_tests::arrival()).id;
+    (old, waiting)
+}
+
+#[test]
+fn a_start_moves_old_and_new_texts_and_counts_only_the_file_that_stays() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (old, waiting) = mail_after_interrupted_start(&scene);
+    let retained = fixture::message("retained");
+    let file = scene.body_file(retained.id);
+    let bytes = pending::to_bytes(&retained).unwrap();
+    fs::write(&file, &bytes).unwrap();
+    let blocks = |id| pending::allocated_bytes(&scene.mailbox.folder, id).unwrap();
+    let expected = blocks(retained.id);
+    scene.change(|schedule| {
+        schedule.counts.allocated_bytes = expected + blocks(waiting);
+    });
+    assert_eq!(list(&scene)[0]["waiting"], 1);
+    assert_eq!(
+        scene.state().0.counts.allocated_bytes,
+        expected + blocks(waiting)
+    );
+    start(&scene, 2);
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.counts.allocated_bytes, expected);
+    assert_eq!(schedule.counts.routine.messages, 0);
+    assert_eq!(index.entries, Vec::<IndexEntry>::new());
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    for id in [old, waiting] {
+        assert!(!scene.body_file(id).exists());
+        assert_eq!(moved_body(&scene, id).id, id);
+    }
+}
+
+#[test]
+fn a_start_releases_all_routine_usage_when_a_waiting_text_grows() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (old, waiting) = mail_after_interrupted_start(&scene);
+    assert_eq!(list(&scene)[0]["waiting"], 1);
+    let file = scene.body_file(waiting);
+    let mut changed: StoredMessage = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    changed.body.push_str(" for a reply");
+    fs::write(file, serde_json::to_vec(&changed).unwrap()).unwrap();
+
+    start(&scene, 2);
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.counts.routine.messages, 0);
+    assert_eq!(schedule.counts.routine.bytes, 0);
+    assert_eq!(moved_body(&scene, old).id, old);
+    assert_eq!(moved_body(&scene, waiting), changed);
+    for id in [old, waiting] {
+        assert!(!scene.body_file(id).exists());
+    }
+}
+
+#[test]
+fn a_second_start_removes_the_old_name_without_changing_the_schedule_or_index() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (old, waiting) = mail_after_interrupted_start(&scene);
+    let blocks = |id| pending::allocated_bytes(&scene.mailbox.folder, id).unwrap();
+    let expected = blocks(waiting);
+    let due = delivery_tests::due();
+    scene.change(|schedule| {
+        schedule.counts.allocated_bytes = expected + blocks(old);
+        schedule.wake = Some(ArmedWake {
+            armed_for: due,
+            unit:      "pass".to_owned(),
+            version:   schedule.version + 1,
+            state:     WakeState::Confirmed,
+        });
+    });
+    let folder = &scene.mailbox.folder;
+    let records = || {
+        [
+            fs::read(fixture::schedule_file(folder)).unwrap(),
+            fs::read(folder.join(INDEX_FILE)).unwrap(),
+        ]
+    };
+    let before = records();
+    start(&scene, 1);
+    assert!(!scene.body_file(old).exists());
+    assert!(scene.body_file(waiting).is_file());
+    assert_eq!(records(), before);
+}
+
+#[test]
+fn a_start_with_no_linked_text_needs_no_index() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let waiting = scene.add_new("waiting", delivery_tests::arrival()).id;
+    fs::create_dir(scene.mailbox.folder.join(MOVED_FOLDER)).unwrap();
+    fs::write(scene.mailbox.folder.join(INDEX_FILE), b"{").unwrap();
+    start(&scene, 0);
+    assert!(scene.body_file(waiting).is_file());
+}
+
+#[test]
+fn a_start_keeps_unrelated_and_protected_pending_files() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let indexed = scene.add_new("indexed", delivery_tests::arrival()).id;
+    scene.reserve_urgent(
+        delivery_tests::WriterState::Running,
+        delivery_tests::arrival(),
+    );
+    let reserved = scene.state().0.reservations[0].id;
+    let moved = scene.mailbox.folder.join(MOVED_FOLDER);
+    fs::create_dir(&moved).unwrap();
+    let alone = scene.body_file(MessageId::new());
+    let copy = MessageId::new();
+    let unknown = scene.body_file(indexed).with_file_name("unknown.json");
+    let files = [
+        &alone,
+        &scene.body_file(copy),
+        &scene.body_file(reserved),
+        &unknown,
+    ];
+    for file in files {
+        fs::write(file, b"x").unwrap();
+    }
+    fs::copy(scene.body_file(copy), moved_path(&scene, copy)).unwrap();
+    for id in [indexed, reserved] {
+        fs::hard_link(scene.body_file(id), moved_path(&scene, id)).unwrap();
+    }
+    fs::hard_link(&unknown, moved.join("unknown.json")).unwrap();
+    let finished = MessageId::new();
+    fs::write(moved_path(&scene, finished), b"moved").unwrap();
+    fs::hard_link(moved_path(&scene, finished), scene.body_file(finished)).unwrap();
+    start(&scene, 1);
+    assert!(!scene.body_file(finished).exists());
+    assert_eq!(fs::read(moved_path(&scene, finished)).unwrap(), b"moved");
+    assert!(scene.body_file(indexed).is_file());
+    for file in files {
+        assert_eq!(fs::read(file).unwrap(), b"x");
+    }
 }
 
 #[test]
@@ -625,7 +833,11 @@ fn check_move_at_each_flush(
             }
         }
         assert_eq!(copy.state().1, index);
-        start(&copy, index.entries.len());
+        let unfinished = messages
+            .iter()
+            .filter(|message| copy.body_file(message.id).exists())
+            .count();
+        start(&copy, unfinished);
         for moved in messages {
             assert_eq!(moved_body(&copy, moved.id), *moved);
             assert_eq!(copy.receipt(moved.id), None);
@@ -709,7 +921,7 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
                     .unwrap();
                 assert_eq!(copy.claims().as_slice(), std::slice::from_ref(&record));
             }
-            start(&copy, index.entries.len());
+            start(&copy, usize::from(copy.body_file(message.id).exists()));
             recovery_tests::recover(&copy, delivery_tests::due(), cleanup_tests::limit(&copy))
                 .unwrap();
             assert_eq!(moved_body(&copy, message.id), message);
@@ -731,6 +943,73 @@ fn each_flush_keeps_the_waiting_text_and_the_direct_check() {
     assert_eq!(alerts.len(), 1);
     assert!(alerts[0].contains(&format!("Direct message {}", direct.id)));
     assert!(alerts[0].contains("The last check did not end"));
+}
+
+#[test]
+fn cleanup_keeps_a_stopped_mailbox_without_a_staff_index() {
+    let Some(folder) = env::var_os("COURIER_TEST_CLEANUP_FOLDER") else {
+        let folder = fixture::folder();
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mailbox::transfer_tests::cleanup_keeps_a_stopped_mailbox_without_a_staff_index",
+            ])
+            .env("COURIER_TEST_CLEANUP_FOLDER", folder.path())
+            .env("STAFF_FILE", folder.path().join("staff.json"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("1 passed")
+        );
+        return;
+    };
+    let folder = Path::new(&folder);
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    scene.settings = shared_fixture::settings(folder);
+    let record = json!({"rows": [{
+        "id": fixture::MAILBOX.strip_prefix("staff-").unwrap(),
+        "kind": "unit",
+        "name": "builder",
+        "family": "claude",
+        "worktree": {"machine": shared_fixture::SERVER},
+    }]});
+    fs::write(folder.join("staff.json"), record.to_string()).unwrap();
+    let index = folder.join("staff.index.json");
+    list(&scene);
+    let before = scene.state().0;
+    assert_eq!(before.writer_state(), WriterState::Stopped);
+    let clean = |now| {
+        let terms = Terms {
+            settings: &scene.settings,
+            now,
+            quiet: Duration::ZERO,
+        };
+        cleanup::clean(
+            &scene.mailbox,
+            terms,
+            cleanup_tests::limit(&scene),
+            &mut fixture::budget(),
+        )
+        .unwrap()
+    };
+    assert!(!index.exists());
+    let result = clean(before.cleanup_due().unwrap());
+    assert!(!index.exists(), "cleanup built the staff index");
+    assert_eq!(result, CleanupStep::Done);
+    let after = scene.state().0;
+    assert_eq!(after.writer_generation, before.writer_generation);
+    assert_eq!(after.writer_state(), before.writer_state());
+
+    let address = Address::from(scene.mailbox.id());
+    let recipient =
+        routing::resolve_here(&address, &scene.settings, &mut fixture::budget()).unwrap();
+    assert_eq!(recipient.mail_service, MailService::Old);
+    assert!(index.is_file());
+    assert_eq!(clean(after.cleanup_due().unwrap()), CleanupStep::Emptied);
 }
 
 #[test]

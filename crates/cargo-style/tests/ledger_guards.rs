@@ -13,7 +13,9 @@ mod ticket_fixture;
 mod ticket_writer;
 
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
+use std::time::Duration;
 use std::time::Instant;
 
 use rusqlite::Connection;
@@ -738,13 +740,515 @@ fn an_unwaive_opens_what_its_judgment_withdrew() -> TestResult<()> {
 
 #[test]
 fn a_replaced_waive_opens_what_its_judgment_withdrew() -> TestResult<()> {
-    let root = private_directory("guard-replace-");
+    for (field, old, expected) in [
+        ("after", "", "waived||new"),
+        ("before", "", "waived|new|"),
+        ("text", "waived", "new||"),
+    ] {
+        let root = private_directory("guard-replace-");
+        let path = root.path().join("db");
+        let db = waived_ledger(&path)?;
+        db.execute_batch(
+            "UPDATE held_findings SET duplicate_of='finding' WHERE finding_id='other';
+             INSERT INTO rename_dispositions VALUES('waived','old',1,'old','blocked','');
+             INSERT INTO rename_dispositions VALUES('other','stay',1,'stay','blocked','');",
+        )?;
+        db.execute(
+            "UPDATE judgments SET verdict_detail='reason' WHERE id=?",
+            [MISSING],
+        )?;
+        let request =
+            json!({"restore":restoration(&db)?,"identity":"waived",(field):"new","person":""});
+        successful(&call(&path, "replace-held", &request)?)?;
+        assert_waive_ended(&db)?;
+        let fields =
+            "SELECT text||'|'||before||'|'||after FROM held_findings WHERE finding_id='waived'";
+        assert_eq!(text(&db, fields)?, expected);
+        let detail = format!("SELECT verdict_detail FROM judgments WHERE id={MISSING}");
+        let blocks = "SELECT group_concat(name ORDER BY name) FROM rename_dispositions";
+        let remaining = if field == "text" { "old,stay" } else { "stay" };
+        assert_eq!(text(&db, blocks)?, remaining);
+        let history = json!({(field):old});
+        assert_eq!(
+            text(&db, &detail)?,
+            format!("reason\nheld again\ncorrected finding waived at now {history}")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn replace_held_keeps_open_findings_and_both_old_texts() -> TestResult<()> {
+    for (state, proposal, ticket, previous, judgment) in [
+        ("unfiled", "", "reader", "", REMOVED),
+        ("unfiled", "", "outside", "", REMOVED),
+        ("unfiled", "", "1", "", HELD),
+        ("filed", "one.md", "1", "src/lib.rs", HELD),
+        ("filed", "one.md", "1", "middle.rs", EARLIER),
+    ] {
+        let root = private_directory("guard-open-");
+        let path = root.path().join("db");
+        let db = ledger(&path)?;
+        let cell = if state == "filed" {
+            "moved.rs"
+        } else {
+            "src/lib.rs"
+        };
+        db.execute(
+            "UPDATE held_findings SET state=?,proposal=?,ticket=?,person_read_by='ana',
+             path=?,followed_from=?,followed_at='then',before='old',after='new'",
+            [state, proposal, ticket, cell, previous],
+        )?;
+        db.execute("UPDATE judgments SET ticket='other' WHERE id=?", [REMOVED])?;
+        add_judgment(&db, EARLIER, "another.rs", "held")?;
+        add_judgment(&db, OTHER_TICKET, "unrelated.rs", "held")?;
+        db.execute(
+            "UPDATE judgments SET ticket='outside' WHERE id=?",
+            [OTHER_TICKET],
+        )?;
+        db.execute(
+            "UPDATE judgments SET recorded_at='tomorrow' WHERE id IN (?,?)",
+            [EARLIER, OTHER_TICKET],
+        )?;
+        db.execute("UPDATE judgments SET verdict_detail='first'", [])?;
+        let verdicts = "SELECT group_concat(id||verdict||recorded_at ORDER BY id) FROM judgments";
+        let original = text(&db, verdicts)?;
+        for (id, value) in [
+            ("finding", "line\nbreak"),
+            ("finding", "final"),
+            ("other", "second"),
+        ] {
+            let request = json!({"identity":id,"person":"","text":value,"before":"old","restore":{
+                "revision":revision(&db)?,"cells":[["rule",cell]],"recorded_at":"now","detail":""}});
+            successful(&call(&path, "replace-held", &request)?)?;
+        }
+        let fields = "SELECT json_array(state,proposal,ticket,created_at,updated_at,person_read_by,
+                      text,before,after) FROM held_findings WHERE finding_id='finding'";
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(&db, fields)?)?,
+            json!([
+                state, proposal, ticket, "then", "then", "", "final", "old", "new"
+            ])
+        );
+        assert_eq!(text(&db, verdicts)?, original);
+        let saved = "SELECT group_concat(id||':'||verdict_detail ORDER BY id)
+                     FROM judgments WHERE verdict_detail!='first'";
+        assert_eq!(
+            text(&db, saved)?,
+            format!(
+                "{judgment}:first\ncorrected finding finding at now {{\"text\":\"finding\"}}\n\
+                 corrected finding finding at now {{\"text\":\"line\\nbreak\"}}\n\
+                 corrected finding other at now {{\"text\":\"other\"}}"
+            )
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn replace_held_keeps_the_verdict_when_no_judgment_returns_to_held() -> TestResult<()> {
+    let root = private_directory("guard-replace-clean-");
     let path = root.path().join("db");
     let db = waived_ledger(&path)?;
-    let request =
-        json!({"restore":restoration(&db)?,"identity":"waived","after":"new","person":""});
+    db.execute("UPDATE judgments SET verdict='clean' WHERE id=?", [MISSING])?;
+    db.execute_batch("UPDATE held_findings SET duplicate_of='finding' WHERE finding_id='other'")?;
+    let request = json!({"restore":restoration(&db)?,"identity":"waived","person":"",
+        "text":"new","before":"old","after":"fixed"});
     successful(&call(&path, "replace-held", &request)?)?;
-    assert_waive_ended(&db)
+    assert_eq!(finding(&db, "waived")?, "unfiled||reader");
+    assert_eq!(finding(&db, "finding")?, "withdrawn||reader");
+    let history = json!({"text":"waived","before":"","after":""});
+    let query = "SELECT verdict||'|'||recorded_at||'|'||verdict_detail
+                 FROM judgments WHERE path='waived.rs'";
+    assert_eq!(
+        text(&db, query)?,
+        format!("clean|then|corrected finding waived at now {history}")
+    );
+    Ok(())
+}
+
+#[test]
+fn replace_held_history_survives_waive_and_unwaive() -> TestResult<()> {
+    let reason = r#"Keep the name.
+corrected finding abc yesterday
+corrected finding abc at yesterday {}
+corrected finding abc at yesterday {"text":42}
+corrected finding abc at yesterday {"other":"ignore"}
+corrected finding  at yesterday {"after":"ignore"}
+corrected finding abc at  {"before":"ignore"}"#;
+    for (ticket, recorded, decline) in [("outside", reason, "declined"), ("1", "held", reason)] {
+        let root = private_directory("guard-history-");
+        let path = root.path().join("db");
+        let db = waived_ledger(&path)?;
+        if ticket == "outside" {
+            db.execute_batch("UPDATE held_findings SET state='unfiled' WHERE finding_id='waived'")?;
+        } else {
+            add_ticket(&db)?;
+        }
+        db.execute(
+            "UPDATE held_findings SET ticket=? WHERE finding_id='waived'",
+            [ticket],
+        )?;
+        db.execute(
+            "UPDATE judgments SET ticket=? WHERE id=?",
+            params![ticket, MISSING],
+        )?;
+        let mut record = json!(["record", {
+            "rule":"rule","blob":"blob","scope":"scope","fingerprint":format!("fingerprint-{MISSING}"),
+            "path":"waived.rs","commit":"base","verdict":"held","detail":recorded,
+            "ticket":ticket,"worker":"worker","recorded_at":"then","declared":"","reads":"null",
+            "generation":0
+        }]);
+        let reply = ticket_operations(&path, std::slice::from_ref(&record))?;
+        assert_eq!(reply, json!([{"status":"applied"}]));
+        let query = "SELECT verdict_detail FROM judgments WHERE path='waived.rs'";
+        assert_eq!(text(&db, query)?, recorded);
+        let request =
+            json!({"restore":restoration(&db)?,"identity":"waived","person":"","text":"one"});
+        successful(&call(&path, "replace-held", &request)?)?;
+        let note = r#"corrected finding waived at now {"text":"waived"}"#;
+        assert_eq!(text(&db, query)?, format!("{recorded}\n{note}"));
+        let replacement = format!("New detail.\r\n{recorded}");
+        record[1]["detail"] = json!(replacement);
+        record[1]["recorded_at"] = json!("again");
+        let repeated = ticket_operations(&path, &[record])?;
+        assert_eq!(repeated, reply);
+        assert_eq!(text(&db, query)?, format!("{replacement}\n{note}"));
+        let waive = json!({"identities":["waived"],"actor":ticket,"provenance":"unit",
+                           "judgments":[[MISSING,"later"]],"detail":decline});
+        apply(&db, &path, "waive-held", waive)?;
+        assert_eq!(text(&db, query)?, format!("{decline}\n{note}"));
+        let undo = json!({"restore":restoration(&db)?,"identities":["waived"],"person":"ana"});
+        successful(&call(&path, "unwaive-held", &undo)?)?;
+        assert_eq!(text(&db, query)?, format!("held again\n{note}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn replace_held_refusals_keep_the_ledger() -> TestResult<()> {
+    let root = private_directory("guard-refused-");
+    let path = root.path().join("db");
+    let db = waived_ledger(&path)?;
+    add_ticket(&db)?;
+    add_finding(&db, "missing", "missing.rs", "")?;
+    add_finding(&db, "open", "src/lib.rs", "")?;
+    add_finding(&db, "fold", "src/lib.rs", "")?;
+    add_finding(&db, "protected", "src/lib.rs", "")?;
+    db.execute_batch(
+        "UPDATE held_findings SET state='built' WHERE finding_id='b';
+         UPDATE held_findings SET text='Move the whole file a.rs' WHERE finding_id='fold';
+         UPDATE held_findings SET state='waived',waive_provenance='person'
+         WHERE finding_id='protected';
+         UPDATE held_findings SET before='old' WHERE finding_id='waived';",
+    )?;
+    let original = std::fs::read(&path)?;
+    for (id, person, mut request, reason) in refusal_cases() {
+        request["identity"] = json!(id);
+        request["person"] = json!(person);
+        request["restore"] = restoration(&db)?;
+        if id == "protected" {
+            request["restore"]["revision"] = json!(-1);
+        }
+        let site = db.query_row(
+            "SELECT path FROM held_findings WHERE finding_id=?",
+            [id],
+            |row| row.get::<_, String>(0),
+        )?;
+        request["restore"]["cells"] = json!([["rule", site]]);
+        assert_refused(&call(&path, "replace-held", &request)?, reason);
+        assert_eq!(std::fs::read(&path)?, original, "{id}");
+    }
+    Ok(())
+}
+
+fn refusal_cases() -> [(&'static str, &'static str, Value, &'static str); 13] {
+    [
+        (
+            "waived",
+            "",
+            json!({"before":"old"}),
+            "waived: the finding already has this text",
+        ),
+        (
+            "open",
+            "",
+            json!({"text":"new"}),
+            "open: ticket 1 can still change the judgment",
+        ),
+        (
+            "waived",
+            "",
+            json!({"after":"different"}),
+            "waived: finding other is withdrawn as its duplicate",
+        ),
+        (
+            "waived",
+            "",
+            json!({"text":"Move the whole file example.rs"}),
+            "waived: a correction cannot make a fold",
+        ),
+        (
+            "fold",
+            "",
+            json!({"text":"new"}),
+            "fold: the text names the folded findings",
+        ),
+        (
+            "protected",
+            "",
+            json!({"text":"new"}),
+            "protected: cannot replace this waive",
+        ),
+        (
+            "a",
+            "",
+            json!({"text":"new"}),
+            "a: build ticket 1 still holds the finding",
+        ),
+        (
+            "b",
+            "",
+            json!({"text":"new"}),
+            "b: cannot replace a built finding",
+        ),
+        (
+            "finding",
+            "",
+            json!({"after":"new"}),
+            "finding: cannot replace a withdrawn finding",
+        ),
+        (
+            "missing",
+            "ana",
+            json!({"after":"new"}),
+            "cannot replace an open finding with --person",
+        ),
+        (
+            "missing",
+            "",
+            json!({"text":"new"}),
+            "missing: no judgment for the correction",
+        ),
+        (
+            "waived",
+            "",
+            json!({}),
+            "waived: expected text, before or after",
+        ),
+        (
+            "waived",
+            "",
+            json!({"after":"old\r\nmore"}),
+            "after text must replace the whole before span",
+        ),
+    ]
+}
+
+/// Use the same extension build directory as the ticket host test.
+fn ticket_operations(path: &Path, requests: &[Value]) -> TestResult<Value> {
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension");
+    let mut build = Command::new(env!("CARGO"));
+    build
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "build",
+            "--locked",
+            "--manifest-path",
+            "src/ticket/extension/Cargo.toml",
+            "--target-dir",
+        ])
+        .arg(&target);
+    let output = test_process::output_within(&mut build, Duration::from_secs(120))?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let library = target.join("debug").join(format!(
+        "libcargo_style_ticket{}",
+        std::env::consts::DLL_SUFFIX
+    ));
+    let script = r#"
+import json
+import sqlite3
+import sys
+
+db = sqlite3.connect(sys.argv[1])
+db.enable_load_extension(True)
+db.load_extension(sys.argv[2], entrypoint="sqlite3_styleticket_init")
+db.enable_load_extension(False)
+answers = []
+db.execute("BEGIN IMMEDIATE")
+for action, args in json.load(sys.stdin):
+    row = db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(args)))
+    answers.append(json.loads(row.fetchone()[0]))
+db.commit()
+print(json.dumps(answers))
+"#;
+    let mut command = Command::new("python3");
+    command
+        .args(["-I", "-B", "-S", "-c", script])
+        .arg(path)
+        .arg(library);
+    let process = test_process::TestProcess::start(&mut command)?;
+    successful(&process.output_with_input(&serde_json::to_vec(requests)?)?)
+}
+
+#[test]
+fn decide_finding_replace_checks_the_owner_before_the_write() -> TestResult<()> {
+    let root = private_directory("guard-decision-");
+    let path = root.path().join("db");
+    let db = waived_ledger(&path)?;
+    add_ticket(&db)?;
+    add_finding(&db, "open", "open.rs", "")?;
+    add_finding(&db, "filed", "filed.rs", "issue.md")?;
+    db.execute(
+        "UPDATE held_findings SET state='built' WHERE finding_id='b'",
+        [],
+    )?;
+    add_judgment(&db, EARLIER, "open.rs", "held")?;
+    add_judgment(&db, OTHER_TICKET, "pair.rs", "held")?;
+    db.execute(
+        "UPDATE judgments SET ticket='reader' WHERE id IN (?,?)",
+        [EARLIER, OTHER_TICKET],
+    )?;
+    add_finding(&db, "first", "pair.rs", "")?;
+    add_finding(&db, "third", "pair.rs", "")?;
+    for (id, value, cell) in [
+        ("open", "corrected", "open.rs"),
+        ("first", "second", "pair.rs"),
+        ("third", "first", "pair.rs"),
+    ] {
+        let mut correction = json!({"identity":id,"person":"","text":value,
+                                    "restore":restoration(&db)?});
+        correction["restore"]["cells"] = json!([["rule", cell]]);
+        successful(&call(&path, "replace-held", &correction)?)?;
+    }
+    let cases = [
+        (json!(["open"]), json!({"result":"corrected finding open"})),
+        (
+            json!(["filed"]),
+            json!({"result":"corrected finding filed"}),
+        ),
+        (
+            json!(["waived"]),
+            json!({"result":"replaced waived finding waived"}),
+        ),
+        (
+            json!(["waived", "ana"]),
+            json!({"result":"replaced waived finding waived; unwaived by ana"}),
+        ),
+        (
+            json!(["a"]),
+            json!({"refused":"a: build ticket 1 still holds the finding"}),
+        ),
+        (
+            json!(["open", "ana"]),
+            json!({"refused":"open: cannot replace an open finding with --person"}),
+        ),
+        (
+            json!(["b"]),
+            json!({"refused":"b: cannot replace a built finding"}),
+        ),
+        (
+            json!(["finding"]),
+            json!({"refused":"finding: cannot replace a withdrawn finding"}),
+        ),
+    ];
+    let (mut requests, mut expected): (Vec<_>, Vec<_>) = cases
+        .into_iter()
+        .map(|(args, answer)| (json!(["decide-finding-replace", args]), answer))
+        .unzip();
+    for line in [1, 2] {
+        let site = json!({"rule":"rule","path":"open.rs","line":line,"text":"corrected",
+                          "blob":"blob","change":["rename","",""]});
+        requests.push(json!([
+            "decide-finding-hold",
+            [["new", "alternate"], site, "reader"]
+        ]));
+    }
+    expected.push(json!({"result":{"identity":"open","anchor":"","change":"take_over"}}));
+    expected.push(
+        json!({"result":{"identity":"new","anchor":"","change":{"new":{
+        "rule":"rule","rule_blob":"blob","kind":"rename","before":"","after":""}}}}),
+    );
+    let site = json!({"rule":"rule","path":"pair.rs","line":1,"text":"first",
+                      "blob":"blob","change":["rename","",""]});
+    requests.push(json!([
+        "decide-finding-hold",
+        [["first", "alternate"], site, "reader"]
+    ]));
+    expected.push(json!({"result":{"identity":"third","anchor":"","change":"take_over"}}));
+    let answers = ticket_operations(&path, &requests)?;
+    assert_eq!(answers, json!(expected));
+    Ok(())
+}
+
+#[test]
+fn replace_held_prefers_the_current_site_and_keeps_a_waive_and_a_binding_rename() -> TestResult<()>
+{
+    let root = private_directory("guard-hold-order-");
+    let path = root.path().join("db");
+    let db = ledger(&path)?;
+    add_ticket(&db)?;
+    add_finding(&db, "binding", "c.rs", "")?;
+    db.execute_batch("UPDATE tickets SET state='checkpointed',checkpoint='tip'")?;
+    let mut plan = merge(&json!([]));
+    plan["moves"] = json!([{"identity":"binding","path":"c.rs","old_line":1,
+                            "from_commit":"base","line":2,"text":"renamed"}]);
+    apply(&db, &path, "merge", plan)?;
+    add_judgment(&db, MISSING, "a.rs", "held")?;
+    add_finding(&db, "first", "a.rs", "")?;
+    let follow = json!({"tip":"tip","renames":[],"removals":[],"moves":[{
+        "identity":"first","path":"b.rs","line":2,"from_path":"a.rs",
+        "from_line":1,"from_commit":"base"}]});
+    apply(&db, &path, "follow", follow)?;
+    for (id, value) in [("third", "first"), ("prior", "corrected")] {
+        add_finding(&db, id, "a.rs", "")?;
+        let mut correction = json!({"identity":id,"person":"","text":value,
+                                    "restore":restoration(&db)?});
+        correction["restore"]["cells"] = json!([["rule", "a.rs"]]);
+        successful(&call(&path, "replace-held", &correction)?)?;
+    }
+    add_finding(&db, "early", "tie.rs", "")?;
+    add_finding(&db, "late", "tie.rs", "")?;
+    db.execute_batch("UPDATE held_findings SET text='same' WHERE path='tie.rs'")?;
+    let waive = json!({"identities":["prior","late"],"actor":"reader","provenance":"unit",
+                       "judgments":[],"detail":""});
+    apply(&db, &path, "waive-held", waive)?;
+    let mut requests = Vec::new();
+    let mut expected_ids = Vec::new();
+    for (candidates, file, value, expected) in [
+        (["first", "alternate"], "a.rs", "first", "third"),
+        (["new", "alternate"], "a.rs", "corrected", "prior"),
+        (["binding", "alternate"], "c.rs", "binding", "binding"),
+        (["late", "early"], "tie.rs", "same", "late"),
+        (["new", "late"], "tie.rs", "same", "late"),
+        (["new", "alternate"], "tie.rs", "same", "early"),
+    ] {
+        let site = json!({"rule":"rule","path":file,"line":1,"text":value,
+                          "blob":"blob","change":["rename","",""]});
+        requests.push(json!(["decide-finding-hold", [candidates, site, "next"]]));
+        expected_ids.push(expected);
+    }
+    let answers = ticket_operations(&path, &requests)?;
+    for (index, expected) in expected_ids.iter().enumerate() {
+        assert_eq!(
+            answers[index],
+            json!({"result":{"identity":expected,"anchor":"","change":"take_over"}})
+        );
+    }
+    let mut hold = answers[1]["result"].clone();
+    hold["ticket"] = json!("next");
+    hold["path"] = json!("a.rs");
+    hold["line"] = json!(1);
+    hold["text"] = json!("corrected");
+    apply(&db, &path, "hold", hold)?;
+    let repeated = "SELECT group_concat(finding_id||':'||state) FROM held_findings
+                    WHERE path='a.rs' AND text='corrected'";
+    assert_eq!(text(&db, repeated)?, "prior:waived");
+    Ok(())
 }
 
 fn merge(restamps: &Value) -> Value {

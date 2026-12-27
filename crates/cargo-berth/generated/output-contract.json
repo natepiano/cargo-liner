@@ -3524,7 +3524,7 @@
             },
             {
               "const": "full_phase_start_fallback",
-              "description": "An absent or unreadable cache required the complete comparison.",
+              "description": "An absent, unreadable or marked cache required the complete comparison.",
               "type": "string"
             }
           ]
@@ -12514,7 +12514,7 @@
             },
             {
               "const": "full_phase_start_fallback",
-              "description": "An absent or unreadable cache required the complete comparison.",
+              "description": "An absent, unreadable or marked cache required the complete comparison.",
               "type": "string"
             }
           ]

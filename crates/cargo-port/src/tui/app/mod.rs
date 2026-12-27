@@ -6633,7 +6633,7 @@ mod tests {
         ) -> RootItem {
             RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(path),
-                name: Some(name.to_string()),
+                name: Some(name.to_string()).into(),
                 groups,
                 ..Workspace::default()
             }))
@@ -14077,7 +14077,7 @@ mod tests {
             ));
             let workspace = RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(workspace_dir.clone()),
-                name: Some("bevy".to_string()),
+                name: Some("bevy".to_string()).into(),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir),
                     name: PackageDeclaredName::Named("core".to_string()),
@@ -14132,7 +14132,7 @@ mod tests {
 
             let workspace = RootItem::Rust(RustProject::Workspace(Workspace {
                 path: AbsolutePath::from(workspace_dir.clone()),
-                name: Some("bevy".to_string()),
+                name: Some("bevy".to_string()).into(),
                 groups: vec![inline_group(vec![Package {
                     path: AbsolutePath::from(member_dir.clone()),
                     name: PackageDeclaredName::Named("core".to_string()),
@@ -19869,7 +19869,7 @@ mod tests {
     fn make_workspace_project(name: Option<&str>, path: &str) -> RootItem {
         RootItem::Rust(RustProject::Workspace(Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             ..Workspace::default()
         }))
     }
@@ -19881,7 +19881,7 @@ mod tests {
     ) -> RootItem {
         RootItem::Rust(RustProject::Workspace(Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             groups,
             ..Workspace::default()
         }))
@@ -19945,7 +19945,7 @@ mod tests {
     ) -> Workspace {
         Workspace {
             path: test_path(path),
-            name: name.map(String::from),
+            name: name.map(String::from).into(),
             worktree_status: status_for(worktree_marker, primary_abs_path),
             groups,
             ..Workspace::default()

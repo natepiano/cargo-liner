@@ -1,5 +1,7 @@
 //! The Codex route with a server on a local socket.
 
+#[path = "support/codex_faults.rs"]
+mod codex_faults;
 #[path = "support/codex_server.rs"]
 mod codex_server;
 #[path = "support/folder.rs"]
@@ -18,12 +20,16 @@ mod temporary_machine;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::io::Read;
+use std::io::Write;
+use std::net::Shutdown;
 use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Output;
 use std::process::Stdio;
 
-use codex_server::Behavior;
+use codex_faults::Behavior;
 use codex_server::CodexServer;
 use codex_server::QUEUE_ADD;
 use jiff::Timestamp;
@@ -108,16 +114,12 @@ impl Scene {
 
     /// Starts a server that has the thread of builder.
     fn owner(&self, behavior: Behavior) -> io::Result<CodexServer> {
-        CodexServer::start(&self.socket(), behavior, &[&self.thread])
+        behavior.start(&self.socket(), &[&self.thread])
     }
 
     /// Starts a server that has no thread.
     fn empty_server(&self) -> io::Result<CodexServer> {
-        CodexServer::start(
-            &self.socket(),
-            Behavior::Complete(self.history.clone()),
-            &[],
-        )
+        Behavior::Complete(self.history.clone()).start(&self.socket(), &[])
     }
 
     /// The one delivery record of builder.
@@ -270,16 +272,54 @@ fn a_conversation_with_no_known_account_gets_no_request() -> io::Result<()> {
     )
 }
 
-#[test]
-fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Result<()> {
-    let scene = Scene::new()?;
-    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+fn assert_closed_before_request(scene: &Scene, server: &CodexServer) -> io::Result<()> {
     let output = scene.send()?;
     assert_outcome(&output, "FAILED: ", 3);
     // The system decides which write of the client is the first one that fails.
     let line = String::from_utf8_lossy(&output.stdout);
     assert!(line.contains("Broken pipe"), "{line}");
     assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+    Ok(())
+}
+
+#[test]
+fn another_client_does_not_count_as_the_first_connection() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    let mut other = UnixStream::connect(scene.socket())?;
+    other.write_all(
+        b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    )?;
+    let request = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"other"}}}"#;
+    let length = u8::try_from(request.len()).map_err(io::Error::other)?;
+    // A mask of four zero bytes leaves the text unchanged.
+    other.write_all(&[0x81, 0x80 | length, 0, 0, 0, 0])?;
+    other.write_all(request)?;
+    other.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    other.read_to_end(&mut reply)?;
+    let reply = String::from_utf8_lossy(&reply);
+    assert!(reply.starts_with("HTTP/1.1 101 "), "{reply:?}");
+    assert_eq!(
+        reply.split_once("\r\n\r\n").map(|(_, frames)| frames),
+        Some("")
+    );
+
+    assert_closed_before_request(&scene, &server)?;
+    let requests = server.received("initialize");
+    assert_eq!(requests.len(), 2);
+    for params in requests {
+        assert_eq!(params["clientInfo"]["name"], env!("CARGO_PKG_NAME"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Result<()> {
+    let scene = Scene::new()?;
+    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    assert_closed_before_request(&scene, &server)?;
     drop(server);
     fs::remove_file(scene.socket())?;
 
@@ -407,7 +447,6 @@ mod standalone_client {
     use uuid::Uuid;
 
     use super::Behavior;
-    use super::CodexServer;
     use super::NO_SERVER;
     use super::QUEUE_ADD;
     use super::Scene;
@@ -480,27 +519,37 @@ mod standalone_client {
 
     #[test]
     fn a_client_without_the_server_gets_its_message_from_the_queue() -> io::Result<()> {
-        let scene = Scene::new()?;
-        let server = scene.empty_server()?;
-        let client = StandaloneClient::start(&scene)?;
-        client.command("write")?;
-        super::assert_outcome(&scene.send()?, "SENT: ", 0);
-        super::assert_one_request(&scene, &server);
+        for linked in [false, true] {
+            let scene = Scene::new()?;
+            if linked {
+                let sessions = scene.home().join("sessions");
+                let target = scene.machine.runtime().join("histories");
+                std::fs::rename(&sessions, &target)?;
+                symlink(target, sessions)?;
+            }
+            let server = scene.empty_server()?;
+            let client = StandaloneClient::start(&scene)?;
+            client.command("write")?;
+            super::assert_outcome(&scene.send()?, "SENT: ", 0);
+            super::assert_one_request(&scene, &server);
+        }
         Ok(())
     }
 
     #[test]
     fn a_thread_with_two_owners_gets_no_request() -> io::Result<()> {
-        let scene = Scene::new()?;
-        let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
-        let client = StandaloneClient::start(&scene)?;
-        client.command("write")?;
-        super::assert_outcome(
-            &scene.send()?,
-            "FAILED: more than one server can own the conversation",
-            3,
-        );
-        assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        for action in ["write", "both"] {
+            let scene = Scene::new()?;
+            let server = scene.owner(Behavior::Complete(scene.history.clone()))?;
+            let client = StandaloneClient::start(&scene)?;
+            client.command(action)?;
+            super::assert_outcome(
+                &scene.send()?,
+                "FAILED: more than one server can own the conversation",
+                3,
+            );
+            assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        }
         Ok(())
     }
 
@@ -508,11 +557,7 @@ mod standalone_client {
     fn another_app_server_with_the_history_gets_no_request() -> io::Result<()> {
         for action in ["write", "both"] {
             let scene = Scene::new()?;
-            let server = if action == "both" {
-                scene.owner(Behavior::Complete(scene.history.clone()))?
-            } else {
-                scene.empty_server()?
-            };
+            let server = scene.empty_server()?;
             let other = StandaloneClient::with_arguments(&scene, &["app-server"])?;
             other.command(action)?;
             super::assert_outcome(
@@ -527,18 +572,20 @@ mod standalone_client {
 
     #[test]
     fn two_clients_of_the_same_thread_get_no_request() -> io::Result<()> {
-        let scene = Scene::new()?;
-        let server = scene.empty_server()?;
-        let first = StandaloneClient::start(&scene)?;
-        let second = StandaloneClient::start(&scene)?;
-        first.command("write")?;
-        second.command("write")?;
-        super::assert_outcome(
-            &scene.send()?,
-            "FAILED: more than one server can own the conversation",
-            3,
-        );
-        assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        for action in ["write", "both"] {
+            let scene = Scene::new()?;
+            let server = scene.empty_server()?;
+            let first = StandaloneClient::start(&scene)?;
+            let second = StandaloneClient::start(&scene)?;
+            first.command("write")?;
+            second.command(action)?;
+            super::assert_outcome(
+                &scene.send()?,
+                "FAILED: more than one server can own the conversation",
+                3,
+            );
+            assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
+        }
         Ok(())
     }
 
@@ -575,7 +622,7 @@ mod standalone_client {
         let client = StandaloneClient::start(&scene)?;
         client.command("write")?;
         let change = Behavior::SwitchThread(Box::new(move || client.command("change")));
-        let server = CodexServer::start(&scene.socket(), change, &[])?;
+        let server = change.start(&scene.socket(), &[])?;
         super::assert_outcome(&scene.send()?, NO_SERVER, 3);
         assert_eq!(server.received("initialize").len(), 2);
         assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
