@@ -64,10 +64,9 @@ impl ProjectGitLayout {
     /// the frame read the layout on a worker thread first.
     pub(crate) fn read(abs_path: &Path) -> Self {
         let repo_presence = GitRepoPresence::of(abs_path);
-        let submodules = if repo_presence.is_in_repo() {
-            project::get_submodules(abs_path)
-        } else {
-            Vec::new()
+        let submodules = match repo_presence {
+            GitRepoPresence::InRepo => project::get_submodules(abs_path),
+            GitRepoPresence::OutsideRepo => Vec::new(),
         };
         Self {
             repo_presence,
@@ -282,10 +281,11 @@ fn fetch_project_details(req: ProjectDetailRequest<'_>, enrichment_jobs: Vec<imp
     // `emit_git_info` sends local Git metadata, including Git status, but skips
     // `first_commit`, which `schedule_git_first_commit_refreshes` handles separately
     // in batches by repository root.
-    if repo_presence.is_in_repo() {
-        emit_git_info(sender, &abs);
-    } else {
-        let _ = sender.send(BackgroundMsg::NoRepository { path: abs.clone() });
+    match repo_presence {
+        GitRepoPresence::InRepo => emit_git_info(sender, &abs),
+        GitRepoPresence::OutsideRepo => {
+            let _ = sender.send(BackgroundMsg::NoRepository { path: abs.clone() });
+        },
     }
 
     // Register all submodule fetches before the first network request can complete.
@@ -495,7 +495,7 @@ pub(super) fn phase1_discover(
                     target: PERF_LOG_TARGET,
                     elapsed_ms = tui_pane::perf_log_ms(repo_presence_started.elapsed().as_millis()),
                     path = %abs_path,
-                    in_repo = repo_presence.is_in_repo(),
+                    in_repo = matches!(repo_presence, GitRepoPresence::InRepo),
                     "phase1_repo_presence"
                 );
 
@@ -515,12 +515,13 @@ pub(super) fn phase1_discover(
 mod tests {
     use super::ProjectGitLayout;
     use crate::constants::GIT_DIR;
+    use crate::project::GitRepoPresence;
 
     #[test]
     fn git_layout_reads_the_repo_and_its_submodules() -> std::io::Result<()> {
         let scratch = tempfile::tempdir()?;
         let outside = ProjectGitLayout::read(scratch.path());
-        assert!(!outside.repo_presence.is_in_repo());
+        assert_eq!(outside.repo_presence, GitRepoPresence::OutsideRepo);
         assert!(outside.submodules.is_empty());
 
         std::fs::create_dir(scratch.path().join(GIT_DIR))?;
@@ -529,7 +530,7 @@ mod tests {
             "[submodule \"child\"]\n\tpath = child\n\turl = https://example.com/child\n",
         )?;
         let inside = ProjectGitLayout::read(scratch.path());
-        assert!(inside.repo_presence.is_in_repo());
+        assert_eq!(inside.repo_presence, GitRepoPresence::InRepo);
         let paths: Vec<_> = inside
             .submodules
             .iter()
