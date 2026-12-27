@@ -10,6 +10,7 @@ use super::cargo::VendoredPackage;
 use super::git;
 use super::git::CheckoutGitDirectory;
 use super::git::CheckoutInfo;
+use super::git::LiveWorktreeSelection;
 use super::git::WorktreeGroup;
 use super::git::WorktreeHealth;
 use super::nodes::ProjectFields;
@@ -164,10 +165,13 @@ impl RootItem {
                 if g.renders_as_group() {
                     return true;
                 }
-                g.single_live().is_some_and(|p| match p {
-                    RustProject::Workspace(ws) => ws.has_members() || !ws.vendored().is_empty(),
-                    RustProject::Package(pkg) => !pkg.vendored().is_empty(),
-                })
+                match g.live_selection() {
+                    LiveWorktreeSelection::Workspace(ws) => {
+                        ws.has_members() || !ws.vendored().is_empty()
+                    },
+                    LiveWorktreeSelection::Package(pkg) => !pkg.vendored().is_empty(),
+                    LiveWorktreeSelection::NoneLive | LiveWorktreeSelection::MultipleLive => false,
+                }
             },
         }
     }
@@ -335,43 +339,14 @@ impl RootItem {
     /// Borrowed `Path` for a member by group/member index (workspace
     /// member or single-live worktree-workspace member).
     pub(crate) fn member_path_ref(&self, group_index: usize, member_index: usize) -> Option<&Path> {
-        match self {
-            Self::Rust(RustProject::Workspace(ws)) => {
-                let group = ws.groups().get(group_index)?;
-                let member = group.members().get(member_index)?;
-                Some(member.path().as_path())
-            },
-            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
-                let group = worktree_group
-                    .single_live_workspace()?
-                    .groups()
-                    .get(group_index)?;
-                let member = group.members().get(member_index)?;
-                Some(member.path().as_path())
-            },
-            _ => None,
-        }
+        self.resolve_member(group_index, member_index)
+            .map(|member| member.path().as_path())
     }
 
     /// Borrowed `Path` for a vendored package by index.
     pub(crate) fn vendored_path_ref(&self, vendored_index: usize) -> Option<&Path> {
-        match self {
-            Self::Rust(RustProject::Workspace(ws)) => ws
-                .vendored()
-                .get(vendored_index)
-                .map(|p| p.path().as_path()),
-            Self::Rust(RustProject::Package(pkg)) => pkg
-                .vendored()
-                .get(vendored_index)
-                .map(|p| p.path().as_path()),
-            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => worktree_group
-                .single_live()?
-                .rust_info()
-                .vendored()
-                .get(vendored_index)
-                .map(|p| p.path().as_path()),
-            _ => None,
-        }
+        self.resolve_vendored(vendored_index)
+            .map(|package| package.path().as_path())
     }
 
     /// Resolve a member `Package` from this item (workspace member or
@@ -385,12 +360,17 @@ impl RootItem {
             Self::Rust(RustProject::Workspace(ws)) => {
                 ws.groups().get(group_index)?.members().get(member_index)
             },
-            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => worktree_group
-                .single_live_workspace()?
-                .groups()
-                .get(group_index)?
-                .members()
-                .get(member_index),
+            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
+                let LiveWorktreeSelection::Workspace(workspace) = worktree_group.live_selection()
+                else {
+                    return None;
+                };
+                workspace
+                    .groups()
+                    .get(group_index)?
+                    .members()
+                    .get(member_index)
+            },
             _ => None,
         }
     }
@@ -412,11 +392,17 @@ impl RootItem {
         match self {
             Self::Rust(RustProject::Workspace(ws)) => ws.vendored().get(vendored_index),
             Self::Rust(RustProject::Package(pkg)) => pkg.vendored().get(vendored_index),
-            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => worktree_group
-                .single_live()?
-                .rust_info()
-                .vendored()
-                .get(vendored_index),
+            Self::Worktrees(worktree_group) if !worktree_group.renders_as_group() => {
+                match worktree_group.live_selection() {
+                    LiveWorktreeSelection::Workspace(workspace) => {
+                        workspace.vendored().get(vendored_index)
+                    },
+                    LiveWorktreeSelection::Package(package) => {
+                        package.vendored().get(vendored_index)
+                    },
+                    LiveWorktreeSelection::NoneLive | LiveWorktreeSelection::MultipleLive => None,
+                }
+            },
             _ => None,
         }
     }

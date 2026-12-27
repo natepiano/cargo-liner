@@ -186,7 +186,7 @@ fn assert_external_git_refresh(file: &str, layout: GitLayout) -> Result<(), Box<
     std::fs::write(&path, "changed\n")?;
     let entry = ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(
-            crate::project::GitEventVisibilityCache::default(),
+            crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
         ),
         git_refresh_demand:   GitRefreshDemand::default(),
         label:                project.to_string(),

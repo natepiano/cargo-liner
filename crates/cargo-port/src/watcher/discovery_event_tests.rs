@@ -38,7 +38,7 @@ fn cargo_config_on_discovery_path_still_routes_to_metadata() -> Result<(), Box<d
     );
     let entry = ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(
-            crate::project::GitEventVisibilityCache::default(),
+            crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
         ),
         git_refresh_demand:   GitRefreshDemand::default(),
         label:                project.to_string(),

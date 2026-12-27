@@ -282,7 +282,7 @@ fn target_size_reaches_project_after_explicit_refresh() {
         project_path.clone(),
         ProjectEntry {
             git_event_visibility: std::sync::Mutex::new(
-                crate::project::GitEventVisibilityCache::default(),
+                crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
             ),
             git_refresh_demand:   GitRefreshDemand::default(),
             label:                "scratch-project".to_string(),

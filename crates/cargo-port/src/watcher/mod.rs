@@ -3,6 +3,7 @@
 //! unwatched. `DiskUsageTracker` supplies startup measurements and updates changed paths for the
 //! watcher.
 
+mod event_visibility_cache;
 mod events;
 mod probe;
 mod refresh;
