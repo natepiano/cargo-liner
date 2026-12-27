@@ -836,7 +836,11 @@ impl TargetIntegrationReachability {
             Ok(observation) => observation,
             Err(error) => {
                 return Ok((
-                    TargetObservation::NotRead(FailedGitRead::from(&error)),
+                    if error.is_clear_target_answer() {
+                        TargetObservation::ObjectUnknown
+                    } else {
+                        TargetObservation::NotRead(FailedGitRead::from(&error))
+                    },
                     Self {
                         by_ancestor:         HashMap::new(),
                         resolved_candidates: git::ResolvedBatchCommitCandidates::default(),
@@ -4651,36 +4655,30 @@ struct HolderMergeInputs<'holder> {
     reservations:      Vec<&'holder Reservation>,
 }
 
-/// A stale record needs the complete status. A failed read leaves the holder unread.
-enum RecordedExtentRejection {
-    CompleteStatusRequired,
-    NotRead(FailedGitRead),
-}
-
 impl HolderMergeInputs<'_> {
     /// The recorded extent of the holder, when it still gives the answer of this drift call.
     ///
     /// Each reservation of the holder must record a protected extent for the current inputs and
     /// keep it under the current claims, and each file that the call judges must have its recorded
     /// state. Any other record, such as an empty extent that can end a run, needs the complete
-    /// status. A failed status read gives a holder error without a second Git call.
+    /// status.
     fn recorded_extent(
         &self,
         repository: &git::RepositorySnapshot,
         reservations: &RetainedReservationSet,
         snapshot: &RepositorySnapshot,
         holder_status_read: HolderStatusRead<'_>,
-    ) -> Result<MergeExtent, RecordedExtentRejection> {
+    ) -> Option<MergeExtent> {
         let HolderStatusRead::JudgedFiles(judged_files) = holder_status_read else {
-            return Err(RecordedExtentRejection::CompleteStatusRequired);
+            return None;
         };
         if self.root == repository.repository_root() {
-            return Err(RecordedExtentRejection::CompleteStatusRequired);
+            return None;
         }
         let mut recorded: Option<&MergeExtentKey> = None;
         for reservation in &self.reservations {
             let MergeExtent::Protected { key, .. } = reservation.merge_extent() else {
-                return Err(RecordedExtentRejection::CompleteStatusRequired);
+                return None;
             };
             let unlanded = snapshot.reservation(reservation.id()).is_ok_and(|holder| {
                 matches!(
@@ -4699,11 +4697,11 @@ impl HolderMergeInputs<'_> {
                 || key.reservation_group != self.reservation_group
                 || recorded.is_some_and(|recorded| recorded != key)
             {
-                return Err(RecordedExtentRejection::CompleteStatusRequired);
+                return None;
             }
             recorded = Some(key);
         }
-        let recorded = recorded.ok_or(RecordedExtentRejection::CompleteStatusRequired)?;
+        let recorded = recorded?;
         // A claim can move a recorded file to another reservation of the holder. A share can then
         // become empty while its reservation has a changed file that no pass recorded.
         let extent = self.combined_extent(recorded.clone());
@@ -4711,28 +4709,20 @@ impl HolderMergeInputs<'_> {
             reservation_merge_extent(holder, reservations, snapshot, &extent)
                 != *holder.merge_extent()
         }) {
-            return Err(RecordedExtentRejection::CompleteStatusRequired);
+            return None;
         }
         let ForeignHolderRead::Judged(acting) = judged_files.wait() else {
-            return Err(RecordedExtentRejection::CompleteStatusRequired);
+            return None;
         };
-        let holder = self
-            .reservations
-            .first()
-            .ok_or(RecordedExtentRejection::CompleteStatusRequired)?
-            .actor()
-            .worktree;
+        let holder = self.reservations.first()?.actor().worktree;
         let ForeignHolderRead::Judged(files) =
             holder_read_in_worktree(acting, reservations, holder)
         else {
-            return Err(RecordedExtentRejection::CompleteStatusRequired);
+            return None;
         };
-        let current = drift::observe_merge_files(self.root, self.trunk, &files)
-            .map_err(RecordedExtentRejection::NotRead)?;
-        current
-            .agrees_on(&recorded.working_tree, &files)
+        drift::observe_merge_files(self.root, self.trunk, &files)
+            .is_ok_and(|current| current.agrees_on(&recorded.working_tree, &files))
             .then_some(extent)
-            .ok_or(RecordedExtentRejection::CompleteStatusRequired)
     }
 
     /// Reassemble the holder's complete surface from the recorded share of each reservation.
@@ -4824,14 +4814,11 @@ fn observe_merge_extent(
             .last_observed_key()
             .is_some_and(|key| key.left_branch.is_some())
     });
-    if !has_left_work {
-        match inputs.recorded_extent(repository, reservations, snapshot, holder_status_read) {
-            Ok(extent) => return Ok(extent),
-            Err(RecordedExtentRejection::NotRead(error)) => {
-                return Err(HolderReadFailure::NotRead(error));
-            },
-            Err(RecordedExtentRejection::CompleteStatusRequired) => {},
-        }
+    if !has_left_work
+        && let Some(extent) =
+            inputs.recorded_extent(repository, reservations, snapshot, holder_status_read)
+    {
+        return Ok(extent);
     }
     git_cost.worktree_status_queries += 1;
     let key = MergeExtentKey {

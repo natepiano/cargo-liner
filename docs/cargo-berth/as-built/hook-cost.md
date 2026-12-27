@@ -157,8 +157,8 @@ The files of the reservations come from the reservation set of the current prepa
 - no reservation of the holder is integrated;
 - `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
 
-If the recorded state differs, the comparison reads the complete status and records it.
-If the status read itself fails, the comparison reports the failure without another Git call.
+If the recorded state differs or the read of the selected files fails, the comparison reads the complete status.
+The complete status can prove an overlap on this call. If that read also fails, reconciliation records the failed command.
 A comparison also needs the complete status in these cases:
 
 - an active reservation of a worktree other than the holder contains a folder;
@@ -181,7 +181,7 @@ Known limits of the check for filter drivers:
 
 A full pass can have no answer about a holder: the read of its worktree failed, or its `HEAD` moved during the pass. The last extent of the holder then stays, but it does not have the new work.
 `check`, `claim` and the edit hook use `unread_holder::judge`.
-`drift` and the Bash hook use `unread_holder::judge_writes` after a comparison and `unread_holder::judge` if the comparison fails.
+`drift` and the Bash hook use `unread_holder::judge_writes` when the holder read fails.
 Both functions run after reconciliation without a lock.
 If Git cannot read the target, the holder's declaration determines the answer without a second read.
 Drift checks files that it can add to a reservation. A changed file that both units hold gives only a notice.
@@ -200,7 +200,11 @@ It reads `HEAD`, the status of these files and the files in the `HEAD` commit. I
 | Not readable, and the holder reserved none of the files | The change passes with the alert `holder_unread` |
 
 The second read is in process. It starts no Git process and waits for none. Where a read needs Git, for example for submodules, a filter driver or more than one merge base, the holder counts as not readable. A file that only the target has also counts as not readable, because a rename in the target can move work of the holder to it.
-The answers in the table are for `check`, `claim` and the edit hook. `drift` and the Bash hook add no file to a reservation where the table gives `holder_unread`. See [worktree-coordination.md](worktree-coordination.md).
+The table gives the answers for `check` and `claim`. The edit hook refuses the same changes.
+For files that drift can reserve, a refusal prevents acquisition for the call.
+After a failed holder read, drift checks committed files outside widening separately in process.
+It uses the prepared history and starts no Git process. An unresolved check requires another full comparison.
+See [worktree-coordination.md](worktree-coordination.md) for the conditions and limits.
 
 A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
 

@@ -450,6 +450,38 @@ impl std::error::Error for GitError {
 }
 
 impl GitError {
+    /// Git answered the lookup, but the reference cannot identify one commit.
+    pub(crate) fn is_clear_target_answer(&self) -> bool {
+        match self {
+            Self::SnapshotReadFailed(error) => error.is_clear_target_answer(),
+            Self::MissingCommitExpression { .. }
+            | Self::WrongCommitExpressionType { .. }
+            | Self::AmbiguousCommitExpression { .. }
+            | Self::InvalidReferenceName { .. } => true,
+            Self::RepositoryReadFailed { .. }
+            | Self::PathCase(_)
+            | Self::Io(_)
+            | Self::CommandFailed { .. }
+            | Self::LockRefused(_)
+            | Self::RecordedHeadUpdateBlocked(_)
+            | Self::InvalidOutput(..)
+            | Self::InvalidObjectId(..)
+            | Self::InvalidReservationPath(..)
+            | Self::InvalidPathEncoding(..)
+            | Self::InvalidBatchObjectCount { .. }
+            | Self::InvalidBatchObjectLine { .. }
+            | Self::InvalidObjectExpression { .. }
+            | Self::InvalidScopedHistoryLine { .. }
+            | Self::NonFastForwardBranchUpdate { .. }
+            | Self::BranchUpdateObjectUnavailable { .. }
+            | Self::UncountableCommitRange { .. }
+            | Self::ScopedCommitMissingFromTargetWalk { .. }
+            | Self::MissingTargetCommitHistory { .. }
+            | Self::ConcurrentReadWorkerPanicked { .. }
+            | Self::ScopedPatchWorkerPanicked { .. } => false,
+        }
+    }
+
     /// The quoted name of the file that no reservation can hold, when it caused this failure.
     pub(crate) fn unholdable_file(&self) -> Option<String> {
         match self {

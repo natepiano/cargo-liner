@@ -3973,7 +3973,11 @@ impl OutputEnvelope {
     /// Convert a drift envelope into the commit hook's silent-or-warning behavior.
     pub(crate) fn post_commit_rendering(&self) -> PostCommitRendering {
         let message = self.published_message();
-        if matches!(self.status, OutputStatus::Clear) && self.has_deferred_maintenance() {
+        if matches!(self.status, OutputStatus::Clear)
+            && (self.has_deferred_maintenance()
+                || matches!(&self.payload.facts,
+                OutputFacts::Drift(DriftOutcome::Checked(report)) if report.file_judgment.needs_recheck()))
+        {
             return PostCommitRendering::Warning(message);
         }
         match self.status {
