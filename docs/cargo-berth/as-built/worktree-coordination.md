@@ -12,7 +12,12 @@ Reconciliation reads each recorded local integration branch once, batches the re
 
 For a present non-trunk target checked out in a registered worktree, reconciliation keeps a cover reservation in that checkout. The cover targets the integration branch's own parent and protects the branch's whole committed diff plus dirty paths. An existing non-released reservation in that checkout with the same recorded parent target also covers it, regardless of its claim source. A new engine cover takes the checkout's coordination-run marker or creates and publishes one; it publishes no session mapping, so an unmapped session joins through the marker. The cover extent refreshes each pass as lanes land. Lanes targeting the branch settle only when an existing cover was observed at that branch's current tip in the pass. A cover created in the pass qualifies on the next pass. When the branch lands on its parent, the cover's empty extent ends its run. Missing targets need no cover; a present target checked out nowhere raises `target_uncovered`.
 
-Overlap containment compares a foreign holder's committed remainder with the acting checkout's HEAD. When the holder's recorded target differs from the acting target, it also limits that remainder to paths the holder would bring to the acting target's tip. Dirty paths always remain protected. A lane targeting its integration branch therefore sees no committed overlap from that branch's cover; a checkout acting from `main` meets the cover's full diff as an ordinary overlap. The edit check reads target refs from loose or packed files and keeps its lock-free path.
+Overlap containment compares a foreign holder's committed work with the acting checkout's HEAD.
+For different targets, it also checks which paths the holder would add to the acting target's tip.
+Dirty paths and earlier scopes that the current comparison cannot explain stay protected.
+A lane that targets its integration branch sees no committed overlap from that branch's cover.
+A checkout on `main` sees the full difference from the cover.
+The edit check reads loose or packed target refs without a lock.
 
 ### Storage
 
@@ -755,10 +760,28 @@ The caller must prove that a reservation is dead before it treats the reservatio
 
 **A failed Git read of a holder (List 6704).** Reconciliation keeps the failed command and its error with the target or worktree.
 If Git confirms that a local target branch is absent, the trunk still determines protection.
-If the configured upstream tracking ref is absent, the target stays unresolved. Reconciliation keeps the last extent without a new refusal.
-That extent can omit a later change by the holder.
+When Git cannot read the target commit, the target stays unresolved for integration and on the board (List 6722).
+Usually the configured upstream ref is absent. A checkpointed reservation stays open on `release` (exit code 9).
+Reservations for one worktree and target use the first available recorded trunk commit in ascending reservation ID order.
+If none is available and the upstream ref is absent, reconciliation tries the local target tip.
+With only the local tip, the comparison cannot find holder commits that the local tip already contains.
+Without either commit, reconciliation keeps the last extent and can miss a later change by the holder.
+A comparison during the outage can only add protection. It cannot prove an empty extent or a merge.
+An undo cannot remove protection. The optional `kept` field lists earlier scopes that the current comparison cannot explain.
+Containment preserves these scopes. Even a stacked checkout can temporarily lose access to an inherited file.
+A file that the holder only received or a local target that advances during the outage can cause an unnecessary stop.
+The next pass that can read both the target commit and the holder computes the extent again and removes excess protection.
+If the holder is gone, `kept` prevents `release` from treating the last HEAD as proof of all work.
+
+These commands can end protection earlier.
+
+- `release <id> --keep-work --why <reason>` keeps the work on its branch.
+- `release <id> --abandon --why <reason>` records a decision to discard the work.
+- `resolve <id> --retire-orphan --why <reason>` retires a confirmed orphan.
+- `retarget <id> --target <branch>` selects another target. The next pass removes excess protection if it can read that target and the holder.
+
 Git can report a damaged object or ref as missing. For a damaged ref, `git show-ref --verify --quiet` can return exit code 1.
-If Git cannot read the target or its fallback trunk, cargo-berth cannot compare the requested files.
+If Git fails to read a comparison commit, cargo-berth cannot compare the requested files.
 One invalid `branch.<name>.merge` value can prevent gix from reading upstreams for all holders, even on an unrelated branch.
 Until you correct the value, cargo-berth can refuse each file that these holders declared.
 The error does not identify the branch.
@@ -1007,7 +1030,18 @@ the absent holder's work head against its recorded observation.
 
 `RetainedReservationSet::apply` (`reservation/retention.rs`) folds one record into live reservation state, and the journal replay is its only production caller. Every consumer — board, gate, drift, integration — reads the set that replay folded rather than maintaining a parallel view. `RetainedReservationSet::replay`, the fold over a whole event list, is `#[cfg(test)]`: it is the reference the replay fold is tested against, and production code cannot call it.
 
-`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration. If the target branch has an upstream, only the upstream commit proves integration (`Upstream`). A local merge can therefore show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable. A branch without an upstream uses the local branch (`LocalOnly`). `IntegrationProofRef` does not fetch. Before a reservation ends as merged, a hand-run `board`, a `claim` or a `release` fetches the target's remote upstream ([rebase-settlement.md](rebase-settlement.md#upstream-confirmation)). `--integrated-as` recovery does not fetch. Checkpoints, `current_trunk`, reconciliation, scoped patch checks, merge extents, unchanged-scope releases, release and `--integrated-as` recovery use this commit. Drift records both the local target and its upstream.
+`IntegrationProofRef` (`git/refs/mod.rs`) selects the commit that proves integration.
+For a target with an upstream, only the upstream commit proves integration (`Upstream`).
+A local merge can show `not_integrated` before a push. An unreadable upstream leaves the evidence unavailable.
+A branch without an upstream uses the local branch (`LocalOnly`).
+`IntegrationProofRef` does not fetch.
+Before a reservation ends as merged, a manual `board`, `claim` or `release` fetches the remote upstream (see [rebase-settlement.md](rebase-settlement.md#upstream-confirmation)).
+`--integrated-as` recovery does not fetch.
+Checkpoints, `current_trunk`, reconciliation, scoped patch checks, unchanged-scope releases, `release` and `--integrated-as` recovery use the proof commit.
+Merge extents normally use this commit.
+When Git cannot read the target commit, comparisons with a recorded trunk commit or the local target tip can only add protection (List 6722).
+They do not count as complete observations.
+Drift records both the local target and its upstream.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -1879,7 +1913,19 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **Merging ends the run.** A run that has done work — an observation once found unmerged paths, its checkout committed past the phase start, or its claim is `ClaimSource::Enrolled` — ends on the first reconciliation that sees its checkout clean, with no net branch change, at a head its recorded target contains, and finds no unmerged path of the reservation on its claim branch. When that target has a remote upstream, the run ends only in a hand-run `board`, a `claim` or a `release` that fetched the upstream. A failed fetch keeps the run open. An uncommitted edit to `.claude/config/berth.toml` does not make a checkout dirty for this purpose, tracked or not. Reconciliation checkpoints it at that head and, when `judge_integration` returns `Integrated` for its `Empty` extent, settles it as integrated in one append, so it becomes the same released reservation settlement produces. Nothing in the ordinary workflow calls `release`: sessions commit and merge, and a first-touch reservation that waited for a release verb stayed active for days, widening across unrelated tasks and blocking every other run in its checkout. A clean tree can hide work in a stash or an ignored file, but in this repository `git stash` is denied and the tool has one user, so that risk does not justify a release step nobody runs. A clean claim that has not written yet keeps running, so a pre-edit check is never ended before its write lands.
 
-**A stacked checkout already holds the work it was stacked on.** A foreign holder protects only what its head would still bring to the acting checkout's HEAD — the paths `git merge-tree` of the two heads changes relative to that HEAD, plus its conflicted paths — plus the holder's uncommitted paths. A worktree branched from a holder's branch therefore edits those committed paths freely, while commits the holder makes afterwards stay protected. `ActingHeadContainment` in `reservation/containment.rs` observes only foreign checkouts with a blocking holder whose protection meets the requested paths, since containment can remove protection and never add it. For those it reads HEAD and, per distinct holder head, one merge-tree pair and one name-only diff from the trunk to the result tree before the decision. The diff is read in process through gix, with `git diff` only when Git is required. It reads nothing when no candidate holder has committed protection. The merge pairs go through one `git merge-tree --stdin` session per checkout, held with the pair cache in the `RepositorySnapshot`. The locked replay matches each holder by the head it observed; a holder whose head moved, whose extent has no key, or whose read failed keeps its complete protection. `RetainedReservationSet` carries the choice as `ForeignProtectionPolicy::{FullProtection, ExcludeContainedWork(ActingHeadContainment)}`, set by `with_acting_head_containment`. Check, claim, first touch, drift and enrollment all decide through this narrowing.
+**A stacked checkout already contains the commits of its base branch.**
+Containment compares the merge result with the acting HEAD. It protects changed and conflicted paths, dirty paths and scopes in `kept`.
+A stacked checkout can edit inherited files when the current comparison explains them. Later holder changes stay protected.
+`ActingHeadContainment` in `reservation/containment.rs` selects foreign holders whose protection overlaps the requested paths.
+It reads HEAD and compares each distinct holder head with the acting HEAD.
+It reads one merge pair and one name-only diff from the trunk to the result tree.
+It uses gix for the diff and calls `git diff` when necessary.
+It skips these reads when no candidate holder has committed protection.
+One `git merge-tree --stdin` session serves each checkout. The `RepositorySnapshot` caches the pairs.
+Under the lock, replay checks each holder against its observed head.
+A changed head, a missing key or a failed read preserves all protection.
+`RetainedReservationSet` stores the policy in `ForeignProtectionPolicy`. The method `with_acting_head_containment` selects `ExcludeContainedWork`.
+Check, claim, first touch, drift and enrollment use this policy.
 
 **Fail open for editing, closed for integration.** These have asymmetric costs. If the ledger is unreadable and editing is blocked, the tool has bricked the repository for everyone — a coordination aid that stops work is worse than no aid. If the ledger is unreadable and integration proceeds, an unverified merge lands on trunk. So the cheap-to-recover direction fails open and the expensive-to-recover direction fails closed.
 

@@ -90,6 +90,7 @@ use crate::output::PendingFiles;
 use crate::output::PendingPathsUnavailableCause;
 use crate::output::ProtectedPathAdvice;
 use crate::output::ReleaseDiagnostic;
+use crate::output::ReleaseNextStep;
 use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
@@ -1753,20 +1754,12 @@ fn outstanding_operation(
     let current_trunk = match release_repository_context.current_trunk() {
         Ok(trunk) => trunk,
         Err(diagnostic) => {
-            return judged_evidence_operation(
-                release_repository_context,
+            return evidence_operation(
+                release_repository_context.judging_branch.target(),
                 reservation,
-                reservation::judge_integration(
-                    &IntegrationEvidenceStatus::ObjectUnknown,
-                    release_repository_context.merge_extent,
-                ),
-                protected_tip,
+                IntegrationEvidenceStatus::ObjectUnknown,
+                protected_tip.clone(),
                 diagnostic,
-                JudgedBranch::Unread,
-                NextStep::OpenReason {
-                    evidence: &IntegrationEvidenceStatus::ObjectUnknown,
-                    notices:  Vec::new(),
-                },
             );
         },
     };
@@ -2728,7 +2721,7 @@ enum ReleaseNotice {
 }
 
 impl ReleaseNotice {
-    fn add_to(self, output: OutputEnvelope) -> OutputEnvelope {
+    fn add_to(self, output: OutputEnvelope, next_step: ReleaseNextStep) -> OutputEnvelope {
         match self {
             Self::UncommittedPathsOfRemovedWorktree {
                 worktree_root,
@@ -2738,7 +2731,7 @@ impl ReleaseNotice {
             Self::UnlandedAcceptedFiles {
                 reservation_id,
                 files,
-            } => output.with_unlanded_accepted_files(reservation_id, &files),
+            } => output.with_unlanded_accepted_files(reservation_id, &files, next_step),
             Self::UnconfirmedWork(reason) => output.with_unconfirmed_work(reason),
             Self::KeptTip(notices) => output.with_kept_tip_notices(notices),
             Self::NextReleaseMoves(notice) => output.with_kept_tip_notices(vec![notice]),
@@ -2850,6 +2843,36 @@ impl ReleasePayloadSeed {
         marker: CoordinationRunMarkerRetirement,
         session_mapping_publication: SessionIdentityMappingPublication,
     ) -> OutputEnvelope {
+        let next_step = self.next_step();
+        self.render(marker, session_mapping_publication, next_step)
+    }
+
+    /// Keep the commands for other outcomes, including a missing copy with `object_unknown`.
+    fn next_step(&self) -> ReleaseNextStep {
+        let Self::WithNotice { outcome, notice } = self else {
+            return ReleaseNextStep::Outcome;
+        };
+        match notice {
+            ReleaseNotice::NextReleaseMoves(_)
+                if matches!(outcome.as_ref(), Self::Outstanding { .. }) =>
+            {
+                ReleaseNextStep::Notice
+            },
+            ReleaseNotice::NextReleaseMoves(_) | ReleaseNotice::UnconfirmedWork(_)
+                if matches!(outcome.unlanded_file_report(), UnlandedFileReport::AllFiles) =>
+            {
+                ReleaseNextStep::Notice
+            },
+            _ => outcome.next_step(),
+        }
+    }
+
+    fn render(
+        self,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+        next_step: ReleaseNextStep,
+    ) -> OutputEnvelope {
         match self {
             Self::Outstanding {
                 reservation_id,
@@ -2878,7 +2901,8 @@ impl ReleasePayloadSeed {
                 &target,
             ),
             Self::WithNotice { outcome, notice } => {
-                notice.add_to(outcome.into_output(marker, session_mapping_publication))
+                let output = outcome.render(marker, session_mapping_publication, next_step);
+                notice.add_to(output, next_step)
             },
             Self::Checkpointed {
                 reservation_id,
@@ -2917,6 +2941,7 @@ impl ReleasePayloadSeed {
                 &target,
                 &protected_tip,
                 &diagnostic,
+                next_step,
             ),
             Self::AlreadySettled {
                 diagnostic,

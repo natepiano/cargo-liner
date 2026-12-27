@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `cargo-berth release <id>` ends a reservation with a checkpoint after its worktree is removed, when the target has the saved commit, also through a squash or a rebase. Before, it returned exit code 9. It returns exit code 8 when the target does not have the saved commit or later work of the holder on a reserved file, and it names that work. It returns exit code 9 when Git still lists the worktree or its recorded folder exists. Files without a commit at the last read are named and do not keep the reservation open (List 6218).
 
 - When `cargo-berth release` leaves a reservation open, its message names the branch and the commit that judge it. When a second `release` finds files that differ, the message also gives the reason and the next step. When the trunk has the work, the message explains when to merge the work into the recorded target instead of changing the target. It warns that a change of the target to the trunk followed by release ends file protection for units on the recorded target. If a branch setting selects that target, the message names the setting. The message lists only the files that the reservation holds or accepted, and it gives the number of other files. `pending_paths` in the JSON answer stays complete. A `release` also reads the remote when only the local target has the saved commit and the holder is at that commit. It also does so when the worktree of the holder is removed. It can then end the reservation without an earlier `git fetch`. An uncommitted change to a file of the reservation prevents this read. If the holder worktree still exists, the message asks for a commit first. If that read fails, the status is `target_unread`, and the exit code stays 8. The message still names the push even if a read of another target succeeds. With `CARGO_BERTH_NO_REMOTE_READ=1` it reads no remote, and the status stays `outstanding`. Before, the message listed all files without the branch and the reason (List 6298).
+- When the next `release` can move a reservation to its rewritten commits, an answer with the status `outstanding` or the evidence `not_integrated` no longer adds the usual `integrate`, `resolve --integrated-as` and `release --abandon` commands. With `not_integrated`, the message also omits them when a notice asks for a commit or names the branch that has the work. The notice gives the next step, and the message still names the pending files (List 6298).
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
 
@@ -213,6 +214,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A holder can also cause a false stop if it rewrites its branch, or merges the target or the unit's work before drift.
   A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
   In the target checkout, drift checks covers separately (List 6690).
+
+- When Git cannot read the target commit, comparisons can only add protection (List 6722). Usually the upstream ref is absent.
+  Without a recorded trunk commit or local target tip, cargo-berth can miss later changes.
+  A comparison with only the local tip misses holder commits already on that tip.
+  Even a stacked checkout can lose access to an inherited file.
+  The next pass that can read both target and holder removes excess protection.
+  To end protection earlier, use `release <id> --keep-work --why <reason>` or `release <id> --abandon --why <reason>`.
+  For a confirmed orphan, use `resolve <id> --retire-orphan --why <reason>`.
+  Alternatively, `retarget <id> --target <branch>` selects a readable target for the next pass.
 
 - A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
 
