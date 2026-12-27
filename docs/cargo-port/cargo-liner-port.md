@@ -188,24 +188,24 @@ The cargo-mend suite has fewer tests at 1 s or more than main, but the 1 s goal 
 - Git ignore rules set event visibility. An event in an ignored path, a target path or a Git lock file starts no Git refresh. `GitEventVisibilityCache` keeps the rules for the life of the watcher. It checks each rule file's size and time before use, and drops the rules of a replaced directory. A change to a shared `info/exclude` refreshes each linked checkout once.
 - Each shown event queues one Git refresh (`GitEventRefresh`, `GitRefreshRequest`). There is no immediate probe.
 - Disk totals update from the changed files and their hard-link aliases, with no new walk.
-- Git commands run without the shared metadata store lock. A test hook in `project/git/command.rs` checks the lock at each Git command start.
-- Traces carry a per-command Git read measure (`DiskReadBytes`) and a process disk-read observation.
+- Git commands run without the shared metadata store lock. A test hook in `project/git/support/mod.rs` checks the lock at each Git command start.
+- Traces carry a per-command Git read measure (`DiskReadBytes`) and a disk-read measure of the current task (`DiskReadMeasurement`).
 - Idle reads fell about 70% in three paired natedev traces. The remaining reads are not yet linked to shown events.
 
 **Files:**
 - `crates/cargo-port/src/watcher/event_visibility_cache.rs` caches checkout rules. `crates/cargo-port/src/project/git/checkout_event_visibility.rs` checks event visibility.
-- `crates/cargo-port/src/project/git/measured_output.rs` — Git output with the per-command read measure
-- `crates/cargo-port/src/project/git/command.rs` — Git command start and the lock test hook
-- `crates/cargo-port/src/process_observation/disk_reads.rs` — process disk-read observation
+- `crates/tui_pane/src/diagnostics/measured_output.rs` — `capture_measured_output` returns command output and the disk reads of the child.
+- `crates/cargo-port/src/project/git/support/mod.rs` — Git command start and the lock test hook
+- `crates/tui_pane/src/diagnostics/disk_reads.rs` — `DiskReadMeasurement` measures disk reads for the current task.
 - `crates/cargo-port/src/scan/disk_totals.rs` — disk totals from changed files and hard-link aliases
 - `crates/cargo-port/src/watcher/events.rs`, `refresh.rs`, `runtime.rs` — event routing and refresh demand
 - `crates/cargo-port/CHANGELOG.md` — entry
 
-**Binds later work:** The low-load idle read measurement uses `watcher/event_visibility_cache.rs`, `project/git/checkout_event_visibility.rs`, `measured_output.rs` and `process_observation/disk_reads.rs`. The fixed baseline is `bd55fde2d`.
+**Binds later work:** The low-load idle read measurement uses `watcher/event_visibility_cache.rs`, `project/git/checkout_event_visibility.rs`, `crates/tui_pane/src/diagnostics/measured_output.rs` and `crates/tui_pane/src/diagnostics/disk_reads.rs`. The fixed baseline is `bd55fde2d`.
 
 **Gotchas:**
 - On natedev at high load, swap-ins (`pswpin` about equal to `pgmajfault`) make up many idle reads. They are not app file reads.
-- Trace logging changes Git output capture in `measured_output::run`.
+- Trace logging changes Git output capture in `tui_pane::capture_measured_output`.
 - A trace run can hang and leave the traced app alive in its own process group.
 
 **Ruled out:** closing the idle-read gate on high-load measurements.
