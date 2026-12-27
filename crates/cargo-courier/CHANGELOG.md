@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refuse delivery while a possible Codex owner shows no command line.
 - Start a Codex server on Linux for a proven client. Limit memory and pause starts after three failures.
 - Refuse delivery when a possible Codex owner conflicts with a loaded thread or a proven client.
 - Raise the Codex history search limit to 16,384 entries.

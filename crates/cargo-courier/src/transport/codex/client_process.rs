@@ -118,7 +118,7 @@ fn client(
     }
     let mut variables = HomeVariables::default();
     process::visit_environment(pid, budget, |variable| variables.visit(variable))?;
-    // The environment of a process that ends is empty or cut.
+    // The kernel can cut the environment short when the process ends.
     process::executable(pid)?;
     let account = variables
         .account_home()
