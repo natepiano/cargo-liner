@@ -4,6 +4,8 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
+use serde_json::Map;
+use serde_json::Value;
 
 use super::publication;
 use super::store::Reply;
@@ -318,35 +320,224 @@ struct Restoration {
 }
 
 impl Restoration {
-    fn apply(&self, db: &Connection, ids: &[String]) -> Result<(), WriteError> {
-        publication::check_revision(db, self.revision)?;
-        for id in ids {
-            if db.execute(
-                "UPDATE main.held_findings SET state='unfiled',proposal='',build_ticket='',
-                 moved_from='',built_at='',updated_at=? WHERE finding_id=? AND state='waived'",
-                [&self.recorded_at, id],
-            )? != 1
-            {
-                return Err(Refused(format!("{id}: expected a waived finding")));
-            }
-        }
-        for (rule, path) in &self.cells {
-            let changed = db
-                .query_row(
-                    "UPDATE main.judgments SET verdict='held',verdict_detail=?,recorded_at=?
-                     WHERE verdict='waived' AND id=(SELECT id FROM main.active_judgments
-                     WHERE rule=? AND path=? ORDER BY recorded_at DESC,id DESC LIMIT 1)
-                     RETURNING id",
-                    [&self.detail, &self.recorded_at, rule, path],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(judgment) = changed {
-                open_held_cell(db, judgment, VerdictBefore::Other, &self.recorded_at)?;
-            }
+    fn reopen(&self, db: &Connection, id: &str) -> Result<(), WriteError> {
+        if db.execute(
+            "UPDATE main.held_findings SET state='unfiled',proposal='',build_ticket='',
+             moved_from='',built_at='',updated_at=? WHERE finding_id=? AND state='waived'",
+            [self.recorded_at.as_str(), id],
+        )? != 1
+        {
+            return Err(Refused(format!("{id}: expected a waived finding")));
         }
         Ok(())
     }
+
+    fn record_correction(
+        &self,
+        db: &Connection,
+        id: &str,
+        rule: &str,
+        cell: &str,
+        waived: bool,
+        note: &str,
+    ) -> Result<(), WriteError> {
+        let action = if waived {
+            newest_waive(db, rule, cell)?
+        } else {
+            CellRestoration::KeepVerdict
+        };
+        let judgment = match action {
+            CellRestoration::ReturnToHeld(key) => key,
+            CellRestoration::KeepVerdict => history_judgment(db, id, cell)?,
+        };
+        if !waived {
+            let owner = db
+                .query_row(
+                    "SELECT t.id FROM main.judgments j JOIN main.tickets t ON t.id=j.ticket
+                     WHERE j.id=? AND t.state NOT IN ('merged','dropped')",
+                    [judgment],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(ticket) = owner {
+                return Err(Refused(format!(
+                    "{id}: ticket {ticket} can still change the judgment"
+                )));
+            }
+        }
+        let mut detail = judgment_detail(db, judgment)?;
+        if waived {
+            self.reopen(db, id)?;
+        }
+        if matches!(action, CellRestoration::ReturnToHeld(_)) {
+            append_line(&mut detail, &self.detail);
+            append_line(&mut detail, note);
+            self.restore_cell(db, judgment, &detail)?;
+        } else {
+            append_line(&mut detail, note);
+            db.execute(
+                "UPDATE main.judgments SET verdict_detail=? WHERE id=?",
+                params![detail, judgment],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn restore_cell(&self, db: &Connection, judgment: i64, detail: &str) -> Result<(), WriteError> {
+        db.execute(
+            "UPDATE main.judgments SET verdict='held',verdict_detail=?,recorded_at=? WHERE id=?",
+            params![detail, self.recorded_at, judgment],
+        )?;
+        open_held_cell(db, judgment, VerdictBefore::Other, &self.recorded_at)?;
+        Ok(())
+    }
+}
+
+const CORRECTION_PREFIX: &str = "corrected finding ";
+
+fn is_correction(line: &str) -> bool {
+    let rest = line.strip_prefix(CORRECTION_PREFIX).unwrap_or_default();
+    let mut parts = rest.splitn(4, ' ');
+    let (Some(id), Some("at"), Some(time), Some(json)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Ok(fields) = serde_json::from_str::<Map<String, Value>>(json) else {
+        return false;
+    };
+    !id.is_empty()
+        && !time.is_empty()
+        && !fields.is_empty()
+        && fields.iter().all(|(key, value)| {
+            matches!(key.as_str(), "text" | "before" | "after") && value.is_string()
+        })
+}
+
+fn judgment_detail(db: &Connection, judgment: i64) -> Result<String, WriteError> {
+    let query = "SELECT verdict_detail FROM main.judgments WHERE id=?";
+    db.query_row(query, [judgment], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| Refused(format!("{judgment}: expected a held judgment")))
+}
+
+pub(super) fn with_corrections(detail: &str, previous: &str) -> String {
+    let mut result = detail.to_owned();
+    for line in previous.lines().filter(|line| is_correction(line)) {
+        append_line(&mut result, line);
+    }
+    result
+}
+
+fn append_line(detail: &mut String, line: &str) {
+    if !detail.is_empty() && !detail.ends_with('\n') {
+        detail.push('\n');
+    }
+    detail.push_str(line);
+}
+
+enum CellRestoration {
+    ReturnToHeld(i64),
+    KeepVerdict,
+}
+
+/// Only the newest active judgment can return to held.
+fn newest_waive(db: &Connection, rule: &str, path: &str) -> rusqlite::Result<CellRestoration> {
+    db.query_row(
+        "SELECT id FROM main.judgments WHERE verdict='waived' AND id=(
+         SELECT id FROM main.active_judgments WHERE rule=? AND path=?
+         ORDER BY recorded_at DESC,id DESC LIMIT 1)",
+        [rule, path],
+        |row| row.get(0).map(CellRestoration::ReturnToHeld),
+    )
+    .optional()
+    .map(|result| result.unwrap_or(CellRestoration::KeepVerdict))
+}
+
+fn split_span(text: &str) -> Vec<&str> {
+    text.split_terminator([
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ])
+    .collect()
+}
+
+pub(super) fn check_change(
+    rule: &str,
+    line: i64,
+    kind: &str,
+    before: &str,
+    after: &str,
+) -> Result<(), WriteError> {
+    if !matches!(kind, "rename" | "type" | "restructure") || line < 1 {
+        return Err(Refused(
+            "held finding requires a valid kind and positive line".into(),
+        ));
+    }
+    let before = before.replace("\r\n", "\n");
+    let after = after.replace("\r\n", "\n");
+    let span = split_span(&before);
+    let proposed = split_span(&after);
+    if !span.is_empty()
+        && proposed.len() > span.len()
+        && proposed.windows(span.len()).any(|window| window == span)
+    {
+        return Err(Refused(format!(
+            "{rule}: after text must replace the whole before span, not keep it with added lines"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn live_build(db: &Connection, ticket: &str) -> Result<bool, WriteError> {
+    if ticket.is_empty() {
+        return Ok(false);
+    }
+    db.query_row(
+        "SELECT state NOT IN ('merged','dropped') FROM tickets WHERE id=?",
+        [ticket],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Refused(format!("unknown ticket {ticket}")))
+}
+
+pub(super) fn refuse_build(db: &Connection, id: &str, ticket: &str) -> Result<(), WriteError> {
+    if live_build(db, ticket)? {
+        return Err(Refused(format!(
+            "{id}: build ticket {ticket} still holds the finding"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_open_replacement(
+    db: &Connection,
+    id: &str,
+    state: &str,
+    build: &str,
+    has_person: bool,
+) -> Result<(), WriteError> {
+    if !matches!(state, "unfiled" | "filed") {
+        return Err(Refused(format!("{id}: cannot replace a {state} finding")));
+    }
+    if has_person {
+        return Err(Refused(format!(
+            "{id}: cannot replace an open finding with --person"
+        )));
+    }
+    refuse_build(db, id, build)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(from = "String")]
+enum FieldChange {
+    #[default]
+    Keep,
+    Set(String),
+}
+
+impl From<String> for FieldChange {
+    fn from(value: String) -> Self { Self::Set(value) }
 }
 
 #[derive(Deserialize)]
@@ -354,27 +545,155 @@ impl Restoration {
 struct Replacement {
     restore:  Restoration,
     identity: String,
-    after:    String,
+    #[serde(default)]
+    text:     FieldChange,
+    #[serde(default)]
+    before:   FieldChange,
+    #[serde(default)]
+    after:    FieldChange,
     person:   String,
+}
+
+/// Prefer the judging ticket even if the finding moved or the rule generation changed.
+fn history_judgment(db: &Connection, id: &str, cell: &str) -> Result<i64, WriteError> {
+    db.query_row(
+        "SELECT coalesce(
+             (SELECT j.id FROM main.judgments j WHERE j.ticket=h.ticket AND j.rule=h.rule
+              AND j.path IN (h.path, nullif(h.followed_from,''))
+              ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1),
+             (SELECT j.id FROM main.judgments j WHERE j.ticket=h.ticket AND j.rule=h.rule
+              AND h.ticket!=?3 ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1),
+             (SELECT j.id FROM main.active_judgments j WHERE j.rule=h.rule AND j.path=?2
+              ORDER BY j.recorded_at DESC,j.id DESC LIMIT 1))
+         FROM main.held_findings h WHERE h.finding_id=?1",
+        [id, cell, NO_TICKET],
+        |row| row.get::<_, Option<i64>>(0),
+    )?
+    .ok_or_else(|| Refused(format!("{id}: no judgment for the correction")))
+}
+
+pub(super) fn is_fold(text: &str) -> bool { text.starts_with("Move the whole file ") }
+
+fn check_duplicate(db: &Connection, id: &str) -> Result<(), WriteError> {
+    let duplicate = db
+        .query_row(
+            "SELECT finding_id FROM main.held_findings WHERE duplicate_of=?1
+             AND finding_id!=?1 AND state='withdrawn' ORDER BY finding_id LIMIT 1",
+            [id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(other) = duplicate {
+        return Err(Refused(format!(
+            "{id}: finding {other} is withdrawn as its duplicate"
+        )));
+    }
+    Ok(())
+}
+
+fn changed_fields(
+    id: &str,
+    fields: [(&str, FieldChange, &mut String); 3],
+) -> Result<Map<String, Value>, WriteError> {
+    let mut old = serde_json::Map::new();
+    let mut supplied = false;
+    for (name, change, current) in fields {
+        if let FieldChange::Set(value) = change {
+            supplied = true;
+            if *current != value {
+                let previous = std::mem::replace(current, value);
+                let _ = old.insert(name.to_owned(), Value::String(previous));
+            }
+        }
+    }
+    if !supplied {
+        return Err(Refused(format!("{id}: expected text, before or after")));
+    }
+    if old.is_empty() {
+        return Err(Refused(format!("{id}: the finding already has this text")));
+    }
+    Ok(old)
 }
 
 pub(super) fn replace(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     let request: Replacement = serde_json::from_str(input)?;
     let id = &request.identity;
-    let provenance: String = db.query_row(
-        "SELECT waive_provenance FROM main.held_findings WHERE finding_id=?",
-        [id],
-        |row| row.get(0),
-    )?;
-    if matches!(provenance.as_str(), "ledger" | "person")
-        || (provenance != "unit" && request.person.trim().is_empty())
-    {
-        return Err(Refused(format!("{id}: cannot replace this waive")));
+    let restore = &request.restore;
+    let (state, build, provenance, rule, line, kind, mut text, mut before, mut after) = db
+        .query_row(
+            "SELECT state,build_ticket,waive_provenance,rule,line,kind,text,before,after
+             FROM main.held_findings WHERE finding_id=?",
+            [id],
+            |row| {
+                let field = |i: usize| row.get::<_, String>(i);
+                Ok((
+                    field(0)?,
+                    field(1)?,
+                    field(2)?,
+                    field(3)?,
+                    row.get(4)?,
+                    field(5)?,
+                    field(6)?,
+                    field(7)?,
+                    field(8)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| Refused(format!("unknown held finding {id}")))?;
+    let waived = state == "waived";
+    if waived {
+        if matches!(provenance.as_str(), "ledger" | "person")
+            || (provenance != "unit" && request.person.trim().is_empty())
+        {
+            return Err(Refused(format!("{id}: cannot replace this waive")));
+        }
+    } else {
+        check_open_replacement(db, id, &state, &build, !request.person.is_empty())?;
     }
-    request.restore.apply(db, std::slice::from_ref(id))?;
+    publication::check_revision(db, restore.revision)?;
+    let [(cell_rule, cell)] = restore.cells.as_slice() else {
+        return Err(Refused(format!("{id}: expected one finding cell")));
+    };
+    if cell_rule != &rule {
+        return Err(Refused(format!("{id}: expected rule {rule}")));
+    }
+    let folded = is_fold(&text);
+    let old = changed_fields(
+        id,
+        [
+            ("text", request.text, &mut text),
+            ("before", request.before, &mut before),
+            ("after", request.after, &mut after),
+        ],
+    )?;
+    check_change(&rule, line, &kind, &before, &after)?;
+    if folded && old.contains_key("text") {
+        return Err(Refused(format!("{id}: the text names the folded findings")));
+    }
+    if !folded && is_fold(&text) {
+        return Err(Refused(format!("{id}: a correction cannot make a fold")));
+    }
+    let names_changed = old.contains_key("before") || old.contains_key("after");
+    if names_changed && !folded {
+        check_duplicate(db, id)?;
+    }
+    let note = format!(
+        "{CORRECTION_PREFIX}{id} at {} {}",
+        restore.recorded_at,
+        serde_json::to_string(&old)?
+    );
+    restore.record_correction(db, id, &rule, cell, waived, &note)?;
+    if names_changed {
+        db.execute(
+            "DELETE FROM main.rename_dispositions WHERE finding_id=?",
+            [id],
+        )?;
+    }
     db.execute(
-        "UPDATE main.held_findings SET after=?,person_read_by='' WHERE finding_id=?",
-        [&request.after, id],
+        "UPDATE main.held_findings SET text=?,before=?,after=?,person_read_by=''
+         WHERE finding_id=?",
+        params![text, before, after, id],
     )?;
     if !request.person.is_empty() {
         db.execute(
@@ -417,10 +736,11 @@ pub(super) fn waive(db: &Connection, input: &str) -> Result<Reply, WriteError> {
         }
     }
     for (key, time) in request.judgments {
+        let detail = with_corrections(&request.detail, &judgment_detail(db, key)?);
         if db.execute(
             "UPDATE main.judgments SET verdict='waived',verdict_detail=?,recorded_at=?
              WHERE id=? AND verdict='held'",
-            params![request.detail, time, key],
+            params![detail, time, key],
         )? != 1
         {
             return Err(Refused(format!("{key}: expected a held judgment")));
@@ -439,7 +759,17 @@ struct Unwaive {
 
 pub(super) fn unwaive(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     let request: Unwaive = serde_json::from_str(input)?;
-    request.restore.apply(db, &request.identities)?;
+    let restore = &request.restore;
+    publication::check_revision(db, restore.revision)?;
+    for id in &request.identities {
+        restore.reopen(db, id)?;
+    }
+    for (rule, path) in &restore.cells {
+        if let CellRestoration::ReturnToHeld(judgment) = newest_waive(db, rule, path)? {
+            let detail = with_corrections(&restore.detail, &judgment_detail(db, judgment)?);
+            restore.restore_cell(db, judgment, &detail)?;
+        }
+    }
     for id in request.identities {
         db.execute(
             "UPDATE main.held_findings SET unwaived_by=? WHERE finding_id=?",

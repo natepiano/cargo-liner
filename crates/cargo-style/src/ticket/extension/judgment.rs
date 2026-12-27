@@ -58,9 +58,10 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
 }
 
 fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
-    let before: Option<String> = db
+    let (before, detail) = db
         .query_row(
-            r#"SELECT verdict FROM judgments WHERE rule=? AND path=? AND "commit"=? AND rule_blob=?
+            r#"SELECT verdict,verdict_detail FROM judgments
+               WHERE rule=? AND path=? AND "commit"=? AND rule_blob=?
                AND input_scope=? AND input_fingerprint=? AND ticket=? AND worker=?"#,
             [
                 &row.rule,
@@ -72,9 +73,17 @@ fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
                 &row.ticket,
                 &row.worker,
             ],
-            |stored| stored.get(0),
+            |stored| {
+                let verdict: String = stored.get(0)?;
+                let previous: String = stored.get(1)?;
+                Ok((
+                    VerdictBefore::of(Some(&verdict)),
+                    held::with_corrections(&row.detail, &previous),
+                ))
+            },
         )
-        .optional()?;
+        .optional()?
+        .unwrap_or_else(|| (VerdictBefore::Other, row.detail.clone()));
     let mut sql = String::from(
         r#"INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
            verdict,verdict_detail,ticket,worker,recorded_at,declared_scope,read_files,generation)
@@ -97,7 +106,7 @@ fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
             row.path,
             row.commit,
             row.verdict,
-            row.detail,
+            detail,
             row.ticket,
             row.worker,
             row.recorded_at,
@@ -107,13 +116,7 @@ fn record(db: &Connection, row: &Judgment) -> Result<(), WriteError> {
         ],
         |stored| stored.get(0),
     )?;
-    held::follow_verdict(
-        db,
-        judgment,
-        &row.verdict,
-        VerdictBefore::of(before.as_deref()),
-        &row.recorded_at,
-    )
+    held::follow_verdict(db, judgment, &row.verdict, before, &row.recorded_at)
 }
 
 /// Change a clean judgment to held. The correction names the findings of the caller and the
