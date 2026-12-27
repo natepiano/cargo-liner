@@ -4,6 +4,8 @@ use std::borrow::Borrow;
 
 use super::classification;
 use super::observation::ObservedDriftChanges;
+use super::provenance::FastForwardHolders;
+use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::reservation::DriftBlockingCoverage;
 use crate::reservation::Reservation;
@@ -51,6 +53,26 @@ impl<'a> WideningAdmission<'a> {
         }
     }
 
+    pub(super) const fn can_widen_at_head(&self) -> bool {
+        matches!(self.comparison_end, ComparisonEnd::OwnRange)
+    }
+
+    fn open_holders(&self, path: &ReservationScopePath) -> impl Iterator<Item = &Reservation> {
+        self.reservations.iter().filter(move |holder| {
+            !holder.is_terminal()
+                && classification::reservation_covers_path(holder, path, self.path_case)
+        })
+    }
+
+    pub(super) fn other_worktree_holders(
+        &self,
+        path: &ReservationScopePath,
+    ) -> impl Iterator<Item = ReservationId> {
+        self.open_holders(path)
+            .filter(move |holder| holder.actor().worktree != self.subject.actor().worktree)
+            .map(Reservation::id)
+    }
+
     /// Return `WideningPathAdmission::Admitted` only for `DriftBlockingCoverage::Unclaimed`
     /// paths that `ObservedDriftChanges::carries_work`.
     ///
@@ -58,6 +80,8 @@ impl<'a> WideningAdmission<'a> {
     /// that does not end at a sibling's `protected_checkpoint`. A dirty path, or a commit
     /// the subject makes later, classifies as before: a path B dirties again after A's
     /// checkpoint still widens B.
+    /// `FastForwardHolders` excludes a path that HEAD introduced if a holder in
+    /// another worktree belongs to the set and declares the path.
     ///
     /// An earlier commit's path is `CommittedEarlier` only if no open reservation
     /// declares it. `DriftCoverageProbe` omits work that the acting `HEAD` contains,
@@ -66,6 +90,7 @@ impl<'a> WideningAdmission<'a> {
         &self,
         reservation_scope_path: &ReservationScopePath,
         drift_blocking_coverage: &DriftBlockingCoverage,
+        fast_forward_holders: &FastForwardHolders,
     ) -> WideningPathAdmission {
         if !matches!(drift_blocking_coverage, DriftBlockingCoverage::Unclaimed)
             || !self.changes.carries_work(reservation_scope_path)
@@ -76,24 +101,20 @@ impl<'a> WideningAdmission<'a> {
             .changes
             .committed_only(self.subject.id(), reservation_scope_path)
         {
-            match self.comparison_end {
-                ComparisonEnd::SiblingCheckpoint => return WideningPathAdmission::Excluded,
-                ComparisonEnd::OwnRange
-                    if !self.changes.head_commit_introduced(reservation_scope_path) =>
-                {
-                    if self.reservations.iter().any(|holder| {
-                        !holder.is_terminal()
-                            && classification::reservation_covers_path(
-                                holder,
-                                reservation_scope_path,
-                                self.path_case,
-                            )
-                    }) {
-                        return WideningPathAdmission::Excluded;
-                    }
-                    return WideningPathAdmission::CommittedEarlier;
-                },
-                ComparisonEnd::OwnRange => {},
+            if !self.can_widen_at_head() {
+                return WideningPathAdmission::Excluded;
+            }
+            if !self.changes.head_commit_introduced(reservation_scope_path) {
+                if self.open_holders(reservation_scope_path).next().is_some() {
+                    return WideningPathAdmission::Excluded;
+                }
+                return WideningPathAdmission::CommittedEarlier;
+            }
+            if self
+                .other_worktree_holders(reservation_scope_path)
+                .any(|id| fast_forward_holders.contains(id))
+            {
+                return WideningPathAdmission::Excluded;
             }
         }
         WideningPathAdmission::Admitted(UnheldWideningPath(reservation_scope_path.clone()))

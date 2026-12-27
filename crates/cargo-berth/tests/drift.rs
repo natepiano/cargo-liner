@@ -5395,6 +5395,196 @@ fn holder_merge_that_drops_the_lane_change_keeps_only_the_original_incident() {
     assert_eq!(open[0]["incident_id"], incident, "{board}");
 }
 
+#[derive(Clone, Copy)]
+enum LaneEffect {
+    Unchanged,
+    Incursion,
+    Widened(&'static str),
+}
+
+fn assert_fast_forward_scopes(fixture: &HolderMerge, expected: &[&str], outcome: LaneEffect) {
+    let output = first_drift_after_holder_merge(fixture);
+    let report = json_output(&output);
+    let effects = report["payload"]["data"]["results"]
+        .as_array()
+        .expect("drift results")
+        .iter()
+        .filter_map(|result| result["effects"].as_array())
+        .flatten()
+        .collect::<Vec<_>>();
+    let message = report["message"].as_str().expect("drift message");
+    match outcome {
+        LaneEffect::Unchanged => {
+            assert_success(&output);
+            assert!(effects.is_empty(), "{report}");
+            assert!(!message.contains(HELD_PATH), "{report}");
+            assert!(!message.contains(FREE_PATH), "{report}");
+        },
+        LaneEffect::Incursion => {
+            assert_eq!(report["status"], "incursion", "{report}");
+            assert_eq!(effects.len(), 1, "{report}");
+            let entered = incursion_for(&incursion_effects(&report), HELD_PATH);
+            assert_eq!(
+                entered["foreign_reservation_ids"],
+                serde_json::json!([fixture.holder_id])
+            );
+            assert!(
+                message.contains(&format!("entered {HELD_PATH} held by")),
+                "{report}"
+            );
+            assert!(!message.contains("Widened reservation"), "{report}");
+        },
+        LaneEffect::Widened(path) => {
+            assert_success(&output);
+            assert_eq!(effects.len(), 1, "{report}");
+            assert_eq!(effects[0]["kind"], "widened", "{report}");
+            assert_eq!(
+                effects[0]["added_scopes"],
+                serde_json::json!([{"kind":"file","path":path}])
+            );
+        },
+    }
+    let board = run_berth(
+        &fixture.lane,
+        &["board", "--reservation", &fixture.lane_id, "--json"],
+    );
+    let response = json_output(&board);
+    let scopes = response["payload"]["data"]["race_extent"]["scopes"]
+        .as_array()
+        .expect("the board should list the lane scopes");
+    assert_eq!(scopes.len(), expected.len(), "{scopes:?}");
+    for path in expected {
+        assert!(
+            scopes.contains(&serde_json::json!({"kind": "file", "path": path})),
+            "{scopes:?}"
+        );
+    }
+}
+
+#[test]
+fn holder_merge_fast_forward_keeps_recorded_work_with_the_holder() {
+    let fixture = HolderMerge::at_phase_start();
+    fixture.record_later_work();
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    assert_fast_forward_scopes(&fixture, &["own.txt"], LaneEffect::Unchanged);
+}
+
+#[test]
+fn holder_merge_fast_forward_keeps_unrecorded_work_with_the_holder() {
+    let fixture = HolderMerge::at_phase_start();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    assert_fast_forward_scopes(&fixture, &["own.txt"], LaneEffect::Incursion);
+}
+
+#[test]
+fn holder_merge_fast_forward_keeps_checkpointed_work_with_the_holder() {
+    let fixture = HolderMerge::at_phase_start();
+    fixture.checkpoint();
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    assert_fast_forward_scopes(&fixture, &["own.txt"], LaneEffect::Unchanged);
+}
+
+#[test]
+fn holder_merge_fast_forward_keeps_work_with_the_holder_after_its_branch_advances() {
+    let fixture = HolderMerge::at_phase_start();
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    commit_path_without_hooks(&fixture.holder, FREE_PATH, "later work\n");
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    assert_fast_forward_scopes(&fixture, &["own.txt"], LaneEffect::Unchanged);
+}
+
+#[test]
+fn holder_merge_fast_forward_widens_for_a_later_lane_commit() {
+    let fixture = HolderMerge::at_phase_start();
+    fixture.record_later_work();
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    commit_path_without_hooks(&fixture.lane, HELD_PATH, "lane work\n");
+    assert_fast_forward_scopes(
+        &fixture,
+        &["own.txt", HELD_PATH],
+        LaneEffect::Widened(HELD_PATH),
+    );
+}
+
+#[test]
+fn holder_merge_fast_forward_widens_for_an_uncommitted_lane_edit() {
+    let fixture = HolderMerge::at_phase_start();
+    fixture.record_later_work();
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    dirty_source(&fixture.lane, HELD_PATH);
+    assert_fast_forward_scopes(
+        &fixture,
+        &["own.txt", HELD_PATH],
+        LaneEffect::Widened(HELD_PATH),
+    );
+}
+
+fn receive_peer_commit(lane: &Path, path: &str) {
+    let directory = tempdir().expect("peer worktree parent should exist");
+    let peer = add_worktree(lane, directory.path(), PRODUCTION_BRANCH);
+    commit_path_without_hooks(&peer, path, "peer work\n");
+    GIT.run_without_hooks(lane, ["merge", "--ff-only", PRODUCTION_BRANCH]);
+}
+
+#[test]
+fn holder_merge_fast_forward_widens_for_a_received_commit_on_the_second_parent() {
+    let fixture = HolderMerge::at_phase_start();
+    receive_peer_commit(&fixture.lane, HELD_PATH);
+    merge_without_hooks(&fixture.holder, RECEIVING_BRANCH);
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    assert_fast_forward_scopes(
+        &fixture,
+        &["own.txt", HELD_PATH],
+        LaneEffect::Widened(HELD_PATH),
+    );
+}
+
+#[test]
+fn holder_merge_fast_forward_widens_for_a_received_commit_beside_a_sibling_checkpoint() {
+    let fixture = HolderMerge::at_phase_start();
+    let sibling = claim(&fixture.lane, &format!("file:{FREE_PATH}"), SECOND_RUN);
+    commit_path_without_hooks(&fixture.lane, FREE_PATH, "sibling work\n");
+    checkpoint_reservation(&fixture.lane, &sibling);
+    receive_peer_commit(&fixture.lane, FREE_PATH);
+    assert_fast_forward_scopes(
+        &fixture,
+        &["own.txt", FREE_PATH],
+        LaneEffect::Widened(FREE_PATH),
+    );
+}
+
+#[test]
+fn holder_merge_fast_forward_widens_for_a_lane_commit_the_holder_receives() {
+    let fixture = HolderMerge::at_phase_start();
+    commit_path_without_hooks(&fixture.lane, HELD_PATH, "lane work\n");
+    GIT.run_without_hooks(&fixture.holder, ["merge", "--ff-only", RECEIVING_BRANCH]);
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    assert_fast_forward_scopes(
+        &fixture,
+        &["own.txt", HELD_PATH],
+        LaneEffect::Widened(HELD_PATH),
+    );
+}
+
+#[test]
+fn holder_merge_fast_forward_keeps_both_files_when_two_holder_branches_advance() {
+    let fixture = HolderMerge::at_phase_start();
+    let (_directory, peer) = foreign_worktree(&fixture.repository, PRODUCTION_BRANCH);
+    claim(&peer, &format!("file:{FREE_PATH}"), THIRD_RUN);
+    fs::write(fixture.holder.join(FREE_PATH), "peer work\n").expect("write peer file");
+    git(&fixture.holder, &["add", FREE_PATH]);
+    commit_path_without_hooks(&fixture.holder, HELD_PATH, "holder work\n");
+    GIT.run_without_hooks(&fixture.lane, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    GIT.run_without_hooks(&peer, ["merge", "--ff-only", ACTIVE_BRANCH]);
+    commit_path_without_hooks(&fixture.holder, "later.txt", "holder work\n");
+    commit_path_without_hooks(&peer, "other.txt", "peer work\n");
+    assert_success(&run_berth(&fixture.holder, &["board", "--json"]));
+    assert_success(&run_berth(&peer, &["board", "--json"]));
+    assert_fast_forward_scopes(&fixture, &["own.txt"], LaneEffect::Unchanged);
+}
+
 #[test]
 fn holder_merge_by_fast_forward_keeps_the_incursion_without_proof_of_authorship() {
     for remove_holder in [false, true] {
