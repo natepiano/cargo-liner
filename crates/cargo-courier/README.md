@@ -241,11 +241,12 @@ A timer gives `--version` to name itself. A person can omit it. The due work alw
 The command does the work in this order:
 
 1. Deliver each urgent message alone.
-2. Look for the receipt of each earlier delivery.
+2. Look for the receipt of each earlier delivery of stored mail.
 3. Try the rejected urgent deliveries again, and then the rejected routine deliveries.
 4. Deliver one group of routine messages.
-5. Remove what expired.
-6. Send the notices to the senders and the alerts to the owner.
+5. Look for the receipt of each earlier direct message. Send a notice or an alert only when the last check finds no proof.
+6. Remove what expired.
+7. Send the other notices to the senders and the other alerts to the owner.
 
 `courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
 A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
@@ -373,7 +374,7 @@ These causes are no fault and give no alert:
 - the limit of messages to the recipient is reached
 - the message is a notice or an alert of the delivery service
 
-A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A confirmed delivery of stored mail ends it too. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
+A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A delivery of stored mail that `send` or `wake` confirms ends it too. A confirmation through `review` or a recovery does not end it. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
 Direct mail and stored mail both give the alert about files that are too large, and they share the one alert of the recipient. The alert has the cause with its numbers.
 The delivery that finds the third failure of a Codex server opens an alert for direct or stored mail.
 The alert names the account, the cause and the peak memory use.
@@ -382,7 +383,7 @@ An open alert for the recipient covers this failure.
 A start that the pause refuses gives no alert.
 An alert about a delivery to the owner is stored too. It waits in `pending/` of the owner until a delivery there works, and a failure of its own delivery gives no second alert.
 
-One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
+One search of the session records of Claude accepts at most 131,072 bytes. It can read one more byte to find a larger size. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
 An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
 These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. An alert that has no file when the time of the command ends is not stored. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
@@ -706,6 +707,7 @@ The server proves ownership when it has the thread loaded.
 On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
 A client of this account that writes only this thread’s history proves ownership.
 A client that also writes another history is a possible owner.
+The command reads the command line of each `codex` process that writes this thread’s history. It reads the environment only of a client that writes no other history. When the system gives an empty text for one of them, the proof stops. Stored mail waits. Direct mail gives `FAILED`, or `PENDING` with `--id`.
 
 After it connects to a server, the command reports several owners and writes nothing in these cases.
 If neither socket answers, the command reports no server in these cases.
@@ -772,6 +774,7 @@ Direct mail can give either result below.
 - `FAILED: all places for Codex servers are in use`
 - `FAILED: the Codex server of this account ended 3 times; the next start is possible at <time>`
 
+With `--id`, an earlier command can have sent the message, so the result is `PENDING` with the same cause.
 In both cases, stored mail waits without a try.
 All commands of the user share the lock `$XDG_RUNTIME_DIR/cargo-courier-codex.lock`, even with different state folders.
 A start holds this lock until the server accepts the connection, so other starts wait.
@@ -806,7 +809,7 @@ A damaged delivery record in the mailbox also gives these messages, at any time.
 
 ### Later checks of direct mail
 
-When `send` ends with no proof that the conversation read a direct message, it prints `submitted` or `unknown`. It then stores a delivery record in the mailbox of the recipient, and the timer of this mailbox does the later checks.
+When `send` ends with no proof that the conversation read a direct message, it tries to store a delivery record in the mailbox of the recipient. It then prints `submitted` or `unknown`. With a stored record, the timer of this mailbox does the later checks.
 The record has the message ID, the sender, the recipient, a checksum and the position in the transcript. It never has the text of the message. A proof removes the record and gives no notice.
 After the last check with no proof, the sender gets one urgent notice, and the record is removed. The notice says one of these results:
 
