@@ -947,7 +947,7 @@ fn shown_name_width_counts_only_the_rows_on_screen() -> anyhow::Result<()> {
     let member = package(&scratch.path().join("proof/member"), "member", 1 << 30)?;
     let workspace = Workspace {
         path: AbsolutePath::from(scratch.path().join("proof")),
-        name: Some("proof".to_string()),
+        name: Some("proof".to_string()).into(),
         groups: vec![MemberGroup::Named {
             name:    LONG_NAME.to_string(),
             members: vec![member],
