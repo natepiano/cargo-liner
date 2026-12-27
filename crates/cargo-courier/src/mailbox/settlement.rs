@@ -772,10 +772,10 @@ impl Sent {
     /// The time of the next receipt check. Before the first check, the process of the submission
     /// has the whole time of a delivery.
     pub(super) fn next_check(&self, settings: &Settings) -> Timestamp {
-        let offsets = &settings.receipts.check_offsets;
+        let ages = &settings.receipts.check_ages;
         let wait = match self.checks_done {
             0 => settings.delivery.timeout,
-            done => offsets.get(done).copied().unwrap_or_default(),
+            done => ages.get(done).copied().unwrap_or_default(),
         };
         self.submitted_at.plus(wait)
     }

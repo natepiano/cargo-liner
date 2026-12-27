@@ -205,7 +205,7 @@ pub(super) const TABLE_HEAD: &str = "\
 // settings
 /// Slow file calls must not make two receipt checks due at one time.
 /// Keep receipts past the last check and all retry delays.
-pub(super) const CHECK_TIMES: &str = "courier.receipt.check_offsets_seconds=0 1000000 2000000 3000000 4000000\n\
+pub(super) const CHECK_AGES: &str = "courier.receipt.check_age_seconds=0 1000000 2000000 3000000 4000000\n\
     courier.receipt.keep_hours=1200\n";
 pub(super) const CLAUDE_ON: &str = "courier.route.claude=on\n";
 /// The Codex route with the default time limits.

@@ -100,7 +100,7 @@
 - Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
 - Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
 - Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
-- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
+- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_age_seconds` take their defaults.
 - Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
 - Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
@@ -142,7 +142,7 @@
 - Store an alert about a delivery to the owner too. It waits in the mailbox of the owner.
 - End `send` at most 5 seconds after `courier.urgent.total_seconds`, or after the time limit of routine mail when that is larger. The alerts take at most 4.5 seconds after the result line. An alert that has no file at this end is not stored, and the next failure tries again.
 - Name the facts of the stored messages that another program can read. They stay the same in each version.
-- Look for the proof of a direct message also after the end of `send`, at the times of `courier.receipt.check_offsets_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
+- Look for the proof of a direct message also after the end of `send`, at the check ages in `courier.receipt.check_age_seconds`. Without a proof, the sender gets one urgent notice that says if the message can be sent again.
 - Move a damaged delivery record of a direct message to `damaged/` of the mailbox, and send one alert to the owner.
 - Say in the `SEND_ACTION` line of a direct message if a later check follows.
 - Name the missing settings of one file in one line on stderr. Before, each missing setting had its own line.

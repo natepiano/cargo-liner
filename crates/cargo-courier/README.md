@@ -788,7 +788,7 @@ An idle conversation records the message as a `user` record. A conversation at w
 A record of the input queue never makes a message `confirmed`. For direct mail it proves `submitted`, and the checks continue. A notice about direct mail also uses it. For stored mail it changes nothing.
 A conversation with no transcript, or with two different ones, gets no delivery.
 
-`courier.receipt.check_offsets_seconds` gives the times of the checks after the submission. Direct mail uses the times that come after the end of `send`. More numbers give more checks.
+`courier.receipt.check_age_seconds` lists the check ages in seconds. Each age measures the time from submission to the check. The first check comes directly after the submission and uses the first age, also when this age is not 0. Direct mail uses only the ages that fall after `send` ends. More numbers give more checks.
 The default for both Claude and Codex is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a message up to 15 minutes later, and the last check can still find it.
 During `send`, direct mail has one check each second until its time limit `courier.urgent.total_seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
 

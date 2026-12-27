@@ -184,15 +184,15 @@ pub(super) const TEMPORARY_EXPIRE_MINUTES: Whole = Whole {
 };
 
 // receipts
+pub(super) const RECEIPT_CHECK_AGES: SecondsList = SecondsList {
+    key:     "courier.receipt.check_age_seconds",
+    order:   ListOrder::Ascending,
+    default: &[0, 30, 90, 300, 900],
+};
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
     limits:  Limits::from(SMALLEST_RECEIPT_CHECK),
     default: 1_048_576,
-};
-pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {
-    key:     "courier.receipt.check_offsets_seconds",
-    order:   ListOrder::Ascending,
-    default: &[0, 30, 90, 300, 900],
 };
 pub(super) const RECEIPT_CHECK_SECONDS: Whole = Whole {
     key:     "courier.receipt.check_seconds",

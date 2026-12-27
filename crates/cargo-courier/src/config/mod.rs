@@ -33,8 +33,8 @@ use constants::MAILBOX_URGENT_MESSAGES;
 use constants::OWNER_ALERT_DUTY;
 use constants::PEER_CONNECT_TIMEOUT;
 use constants::PRODUCER_QUIET;
+use constants::RECEIPT_CHECK_AGES;
 use constants::RECEIPT_CHECK_BYTES;
-use constants::RECEIPT_CHECK_OFFSETS;
 use constants::RECEIPT_CHECK_SECONDS;
 use constants::RECEIPT_KEEP_HOURS;
 use constants::RECEIPT_PAGE_BYTES;
@@ -192,9 +192,9 @@ pub(crate) struct QuietSettings {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReceiptSettings {
+    /// Each check age measures the time from submission to the check.
+    pub(crate) check_ages:    Vec<Duration>,
     pub(crate) check_bytes:   u64,
-    /// The time of each check after the submission.
-    pub(crate) check_offsets: Vec<Duration>,
     pub(crate) check_timeout: Duration,
     pub(crate) keep:          Duration,
     pub(crate) page_bytes:    u64,
@@ -375,7 +375,7 @@ impl Settings {
             .delivery
             .retry_delays
             .iter()
-            .chain(self.receipts.check_offsets.last())
+            .chain(self.receipts.check_ages.last())
             .fold(Duration::ZERO, |sum, delay| sum.saturating_add(*delay));
         if self.receipts.check_bytes > self.delivery.read_bytes {
             Some(RelatedRule::ReceiptCheckFitsAttempt)
@@ -421,7 +421,7 @@ impl Settings {
             },
             RelatedRule::ReceiptsOutlastRetries => {
                 self.receipts.keep = hours(RECEIPT_KEEP_HOURS.default);
-                self.receipts.check_offsets = RECEIPT_CHECK_OFFSETS.default();
+                self.receipts.check_ages = RECEIPT_CHECK_AGES.default();
                 self.delivery.retry_delays = RETRY_DELAYS.default();
                 RECEIPT_KEEP_HOURS.key
             },
@@ -468,8 +468,8 @@ impl From<&mut SettingReader<'_>> for MailboxSettings {
 impl From<&mut SettingReader<'_>> for ReceiptSettings {
     fn from(reader: &mut SettingReader<'_>) -> Self {
         Self {
+            check_ages:    reader.read(&RECEIPT_CHECK_AGES),
             check_bytes:   reader.read(&RECEIPT_CHECK_BYTES),
-            check_offsets: reader.read(&RECEIPT_CHECK_OFFSETS),
             check_timeout: Duration::from_secs(reader.read(&RECEIPT_CHECK_SECONDS)),
             keep:          hours(reader.read(&RECEIPT_KEEP_HOURS)),
             page_bytes:    reader.read(&RECEIPT_PAGE_BYTES),
@@ -552,7 +552,7 @@ courier.route.codex=off
 {}={}
 courier.urgent.total_seconds=30
 courier.attempt.read_bytes=2097152
-courier.receipt.check_offsets_seconds=0 30 90 300 900
+courier.receipt.check_age_seconds=0 30 90 300 900
 courier.receipt.check_bytes=1048576
 courier.receipt.check_seconds=2
 courier.receipt.keep_hours=24
@@ -777,7 +777,7 @@ max_keys=256
             ("courier.slots.urgent=0", "not in the range 1..8"),
             ("courier.batch.bytes=-1", "not a whole number"),
             (small_check.as_str(), check_reason.as_str()),
-            ("courier.receipt.check_offsets_seconds=0 30 30", "ascending"),
+            ("courier.receipt.check_age_seconds=0 30 30", "ascending"),
             ("courier.retry.delays_seconds=", "empty"),
             ("courier.alert.duty=", "empty"),
             ("courier.route.codex=yes", "not `off` or `on`"),
@@ -949,7 +949,7 @@ max_keys=256
             ),
             (
                 "courier.receipt.keep_hours=1\ncourier.retry.delays_seconds=3000 500\n\
-                 courier.receipt.check_offsets_seconds=0 101",
+                 courier.receipt.check_age_seconds=0 101",
                 &["courier.receipt.keep_hours"],
             ),
             // The reset of the batch size breaks the rule for the mailbox size.

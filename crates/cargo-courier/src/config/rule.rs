@@ -72,7 +72,7 @@ pub(crate) enum RelatedRule {
     ReceiptCheckFitsAttempt,
     #[error(
         "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and the last \
-         number of courier.receipt.check_offsets_seconds"
+         number of courier.receipt.check_age_seconds"
     )]
     ReceiptsOutlastRetries,
 }

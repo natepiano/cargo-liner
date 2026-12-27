@@ -11,7 +11,7 @@ use super::claim::ClaimFile;
 use super::claude_scenarios;
 use super::constants::ADDED_PEAK_BYTES;
 use super::constants::ADDED_READ_BYTES;
-use super::constants::CHECK_TIMES;
+use super::constants::CHECK_AGES;
 use super::constants::CLAUDE_ON;
 use super::constants::CURSOR_DISTANCE;
 use super::constants::DELIVERY_BYTES;
@@ -69,16 +69,16 @@ enum GroupSettings {
 
 impl GroupSettings {
     fn text(&self) -> String {
-        let check_times = test_settings(CHECK_TIMES);
+        let check_ages = test_settings(CHECK_AGES);
         match self {
             Self::Defaults => String::new(),
             Self::ClaudeOn => CLAUDE_ON.to_owned(),
             Self::SmallestChecks => format!(
-                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
+                "{CLAUDE_ON}{check_ages}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n"
             ),
             Self::OneCheck => format!(
-                "{CLAUDE_ON}{check_times}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
+                "{CLAUDE_ON}{check_ages}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n\
                  courier.attempt.read_bytes={DELIVERY_BYTES}\n"
             ),
@@ -251,10 +251,10 @@ fn submit(
 fn wake_later(attempt: &Attempt, claim: ClaimFile) -> Result<ClaimFile, StepError> {
     let [wake, ..] = WAKE;
     let settings = attempt.settings();
-    let offsets = &settings.receipts.check_offsets;
-    let second = offsets.get(1).ok_or_else(|| StepError::Unexpected {
+    let ages = &settings.receipts.check_ages;
+    let second = ages.get(1).ok_or_else(|| StepError::Unexpected {
         step:  "read the time of the second check".to_owned(),
-        found: format!("{offsets:?}"),
+        found: format!("{ages:?}"),
     })?;
     claim.submit_earlier(*second)?;
     let output = attempt.run(wake, &WAKE, b"")?;

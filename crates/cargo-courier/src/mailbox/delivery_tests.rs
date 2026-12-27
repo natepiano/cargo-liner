@@ -572,8 +572,8 @@ impl Scene {
 
     /// The times of the checks after the first one, for a submission at `due`.
     pub(super) fn later_checks(&self) -> Vec<Timestamp> {
-        let offsets = self.settings.receipts.check_offsets.iter().skip(1);
-        offsets.map(|offset| due().plus(*offset)).collect()
+        let ages = self.settings.receipts.check_ages.iter().skip(1);
+        ages.map(|age| due().plus(*age)).collect()
     }
 
     /// The time of the last check, for a submission at `due`.
@@ -1358,26 +1358,23 @@ fn a_check_that_loses_its_claim_stores_no_route() {
 }
 
 #[test]
-fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
+fn the_check_ages_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     let fixture = Fixture::new();
     let defaults = fixture::settings(fixture.root());
-    let mut offsets = defaults.receipts.check_offsets;
-    offsets.push(*offsets.last().unwrap() + Duration::from_mins(1));
-    // Full checks before the last offset need all bytes of the attempt. The records of the mailbox
-    // and the settings file use some of them, so the last one of these checks gets the rest.
-    let check_bytes = defaults.delivery.read_bytes / (offsets.len() as u64 - 1);
-    let seconds: Vec<_> = offsets
-        .iter()
-        .map(|offset| offset.as_secs().to_string())
-        .collect();
+    let mut ages = defaults.receipts.check_ages;
+    ages.push(*ages.last().unwrap() + Duration::from_mins(1));
+    // Full checks before the last check age need all bytes of the attempt.
+    // The mailbox records and settings file use some bytes. The last of these checks gets the rest.
+    let check_bytes = defaults.delivery.read_bytes / (ages.len() as u64 - 1);
+    let seconds: Vec<_> = ages.iter().map(|age| age.as_secs().to_string()).collect();
     let file = format!(
-        "courier.receipt.check_offsets_seconds={}\ncourier.receipt.check_bytes={check_bytes}\n",
+        "courier.receipt.check_age_seconds={}\ncourier.receipt.check_bytes={check_bytes}\n",
         seconds.join(" ")
     );
     fs::write(fixture.root().join("send.conf"), &file).unwrap();
     let scene = Scene::open(fixture.root());
     let settings = &scene.settings;
-    assert_eq!(settings.receipts.check_offsets, offsets);
+    assert_eq!(settings.receipts.check_ages, ages);
     assert_eq!(settings.receipts.check_bytes, check_bytes);
     assert_eq!(settings.bytes_read, file.len() as u64);
 
@@ -1429,7 +1426,7 @@ fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     let result = scene.check(&transport, delivery, *last);
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     let before = reads.lock().unwrap().clone();
-    assert_eq!(before.len(), offsets.len() - 1);
+    assert_eq!(before.len(), ages.len() - 1);
     let (rest, full) = before.split_last().unwrap();
     assert!(full.iter().all(|read| *read == check_bytes), "{before:?}");
     assert!((1..check_bytes).contains(rest), "{before:?}");

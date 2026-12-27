@@ -244,15 +244,15 @@ impl DeliveryContext<'_> {
             // Another process can have stored a later position.
             sent.route = stored.route;
         }
-        let offsets = &self.settings.receipts.check_offsets;
+        let ages = &self.settings.receipts.check_ages;
         let elapsed = self.now.since(sent.submitted_at);
-        let passed = offsets.iter().filter(|offset| **offset <= elapsed).count();
+        let passed = ages.iter().filter(|age| **age <= elapsed).count();
         sent.checks_done = passed
             .max(sent.checks_done.saturating_add(1))
             .max(stored.checks_done);
         sent.read_bytes_left = left;
         let next_check_fits = left.saturating_sub(reserve.hard()) > reserve.start();
-        if checks == Checks::Open && sent.checks_done < offsets.len() && next_check_fits {
+        if checks == Checks::Open && sent.checks_done < ages.len() && next_check_fits {
             Checks::Open.claim(facts, sent).save(&lock)?;
             return Ok(Delivered::Submitted);
         }
