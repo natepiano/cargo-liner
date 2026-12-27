@@ -554,6 +554,7 @@ mod tests {
     #[test]
     fn the_readme_has_the_longest_times_after_the_limit_and_after_the_result() {
         let time = DELIVERY_SETTLEMENT_TIME + ALERT_TIME;
+        assert!(time <= Duration::from_secs(5));
         for sentence in [
             format!("`send` ends at most {} seconds after ", time.as_secs() + 1),
             format!(

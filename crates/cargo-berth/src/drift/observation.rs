@@ -25,6 +25,7 @@ use crate::git;
 use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
+use crate::git::FailedGitRead;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
@@ -184,6 +185,14 @@ pub(super) enum ObservedDriftChanges {
 }
 
 impl ObservedDriftChanges {
+    /// Only a full comparison with a reporting reservation can include committed work.
+    pub(super) fn compared_history(&self) -> ComparedHistory {
+        match self {
+            Self::Cheap(_) => ComparedHistory::NoReportingPhase,
+            Self::Full(full) => ComparedHistory::for_reservation_count(full.committed.len()),
+        }
+    }
+
     /// Remove received commits before classification; dirty paths remain independent writes.
     pub(super) fn select_unit_writes(
         &mut self,
@@ -531,19 +540,15 @@ impl FingerprintObservation {
         )
     }
 
-    /// Whether this comparison can name the call it ran for as the author of the paths it observed.
+    /// Whether drift can identify this call as the writer.
     ///
-    /// [`DriftComparisonMode::FullPhaseStartFallback`] is recorded when a caller asked for a cheap
-    /// comparison and [`fingerprint::read_fingerprint`] had no cached fingerprint to answer it
-    /// with, so [`observe`] substituted a phase-start comparison. That reports every path
-    /// uncommitted since the phase began, whoever wrote it and however long ago, so it cannot
-    /// support the statement a post-write incursion makes: that this call entered a foreign
-    /// reservation. Protecting a free path rests on no such statement -- an unreserved path dirty
-    /// in this worktree is this worktree's to protect whenever it was written -- so the first-touch
-    /// claim still runs and only the accusation is withheld.
+    /// A cheap request uses [`DriftComparisonMode::FullPhaseStartFallback`] when no usable
+    /// fingerprint exists or a reporting reservation needs a check of marked history.
+    /// This comparison includes earlier writes. A first claim can protect a free file,
+    /// but it cannot attribute an incursion to this call without a baseline.
+    /// Without a reporting reservation, a marked fingerprint still supplies that baseline.
     ///
-    /// [`DriftComparisonMode::FullPhaseStart`] is a deliberate `--full` request rather than a
-    /// substitution, and the post-commit hook making it is naming its own phase's commits.
+    /// The post-commit hook requests [`DriftComparisonMode::FullPhaseStart`] for its own commits.
     pub(super) const fn post_write_authorship(&self) -> PostWriteAuthorship {
         match self.comparison {
             DriftComparisonMode::FullPhaseStartFallback => PostWriteAuthorship::Indeterminate,
@@ -558,7 +563,7 @@ impl FingerprintObservation {
 pub(super) enum PostWriteAuthorship {
     /// The comparison carries a baseline taken for this call, so its paths are this call's writes.
     ThisCall,
-    /// The comparison stood in for a missing baseline, so its paths may predate this call.
+    /// With a missing or marked baseline, the full comparison can include earlier writes.
     Indeterminate,
 }
 
@@ -580,32 +585,62 @@ impl PostWriteClaimSubject {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ComparedHistory {
+    ReportingPhase,
+    NoReportingPhase,
+}
+
+impl ComparedHistory {
+    const fn for_reservation_count(count: usize) -> Self {
+        match count {
+            0 => Self::NoReportingPhase,
+            _ => Self::ReportingPhase,
+        }
+    }
+}
+
+/// A failed comparison can hide a committed write only when it read a reservation's phase.
+#[derive(Debug)]
+pub(super) struct FailedComparison {
+    pub(super) error:            DriftFingerprintError,
+    pub(super) compared_history: ComparedHistory,
+}
+
 pub(super) fn observe(
     choice: DriftComparisonChoice,
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reservation_ids: &[ReservationId],
     cache_path: &Path,
-) -> Result<FingerprintObservation, DriftFingerprintError> {
-    match choice {
-        DriftComparisonChoice::CheapDelta => match fingerprint::read_fingerprint(cache_path) {
-            StoredWorkingTreeFingerprint::Available(previous) => {
-                observe_cheap(repository, &previous)
-            },
-            StoredWorkingTreeFingerprint::Unavailable => observe_full(
-                repository,
-                reservations,
-                reservation_ids,
-                DriftComparisonMode::FullPhaseStartFallback,
-            ),
+) -> Result<FingerprintObservation, FailedComparison> {
+    let comparison = match choice {
+        DriftComparisonChoice::CheapDelta => {
+            match (fingerprint::read_fingerprint(cache_path), reservation_ids) {
+                (StoredWorkingTreeFingerprint::Available(previous), _)
+                | (StoredWorkingTreeFingerprint::HistoryUnchecked(previous), []) => {
+                    return observe_cheap(repository, &previous).map_err(|error| {
+                        FailedComparison {
+                            error,
+                            compared_history: ComparedHistory::NoReportingPhase,
+                        }
+                    });
+                },
+                (
+                    StoredWorkingTreeFingerprint::HistoryUnchecked(_)
+                    | StoredWorkingTreeFingerprint::Unavailable,
+                    _,
+                ) => DriftComparisonMode::FullPhaseStartFallback,
+            }
         },
-        DriftComparisonChoice::FullPhaseStart => observe_full(
-            repository,
-            reservations,
-            reservation_ids,
-            DriftComparisonMode::FullPhaseStart,
-        ),
-    }
+        DriftComparisonChoice::FullPhaseStart => DriftComparisonMode::FullPhaseStart,
+    };
+    observe_full(repository, reservations, reservation_ids, comparison).map_err(|error| {
+        FailedComparison {
+            error,
+            compared_history: ComparedHistory::for_reservation_count(reservation_ids.len()),
+        }
+    })
 }
 
 fn observe_cheap(
@@ -754,10 +789,10 @@ pub(crate) fn observe_merge_working_tree(
     repository: &RepositorySnapshot,
     repository_root: &Path,
     trunk: &GitObjectId,
-) -> Result<WorkingTreeFingerprint, String> {
+) -> Result<WorkingTreeFingerprint, FailedGitRead> {
     let output = repository
         .working_tree_status_at(repository_root)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| FailedGitRead::from(&error))?;
     merge_fingerprint(&output, repository_root, trunk)
 }
 
@@ -766,9 +801,9 @@ pub(crate) fn observe_merge_files(
     repository_root: &Path,
     trunk: &GitObjectId,
     files: &[ReservationScopePath],
-) -> Result<WorkingTreeFingerprint, String> {
+) -> Result<WorkingTreeFingerprint, FailedGitRead> {
     let output = RepositorySnapshot::file_status_at(repository_root, files)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| FailedGitRead::from(&error))?;
     merge_fingerprint(&output, repository_root, trunk)
 }
 
@@ -776,13 +811,13 @@ fn merge_fingerprint(
     output: &CheckoutStatus,
     repository_root: &Path,
     trunk: &GitObjectId,
-) -> Result<WorkingTreeFingerprint, String> {
+) -> Result<WorkingTreeFingerprint, FailedGitRead> {
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
-        .map_err(|error| error.output_at(&output.source).to_string())?;
+        .map_err(|error| FailedGitRead::Diagnostic(error.output_at(&output.source).to_string()))?;
     if !status.staged.is_empty()
         && let TrunkMergeIndex::Pending { own_paths } =
             git::TrunkMergeIndex::observe(repository_root, trunk)
-                .map_err(|error| error.to_string())?
+                .map_err(|error| FailedGitRead::from(&error))?
     {
         status.staged.retain(|path| own_paths.contains(path));
     }

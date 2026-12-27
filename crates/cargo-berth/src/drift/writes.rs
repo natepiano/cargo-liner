@@ -14,6 +14,7 @@ use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::HeadAttachment;
 use crate::git::LocalTargetUpstream;
+use crate::git::PathLogHistory;
 use crate::git::PhaseMergeHistory;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::ScopedPatchTargetHistory;
@@ -209,6 +210,7 @@ impl CommittedWriteSelection {
             target,
             &ancestry.path_log_boundary(&starts),
             paths,
+            PathLogHistory::Simplified,
         );
         let output = git_output::completed_git_output(invocation)?;
         let mut commits = git_output::parse_incursion_path_log(&output.output.stdout)

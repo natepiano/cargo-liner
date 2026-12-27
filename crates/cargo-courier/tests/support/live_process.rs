@@ -11,17 +11,41 @@ use std::time::Duration;
 use std::time::Instant;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
-/// The longest wait for a step of a process. A test that passes does not wait so long.
-pub(crate) const WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// The runner limits tests. A measurement limits each wait itself.
+#[derive(Clone, Copy)]
+pub(super) enum WaitLimit {
+    Runner,
+    Measurement(Duration),
+}
+
+impl WaitLimit {
+    const fn for_run(testing: bool) -> Self {
+        if testing {
+            Self::Runner
+        } else {
+            Self::Measurement(Duration::from_secs(30))
+        }
+    }
+
+    #[cfg(all(debug_assertions, not(test)))]
+    pub(super) fn current() -> Self { Self::for_run(super::testing()) }
+
+    #[cfg(any(test, not(debug_assertions)))]
+    pub(super) const fn current() -> Self { Self::for_run(cfg!(test)) }
+}
 
 /// Asks `next` again after a short time until it gives a value.
 pub(crate) fn poll<T>(mut next: impl FnMut() -> io::Result<Option<T>>) -> io::Result<T> {
+    let limit = WaitLimit::current();
     let start = Instant::now();
     loop {
         if let Some(value) = next()? {
             return Ok(value);
         }
-        if start.elapsed() > WAIT_LIMIT {
+        if let WaitLimit::Measurement(time) = limit
+            && start.elapsed() > time
+        {
             return Err(ErrorKind::TimedOut.into());
         }
         thread::sleep(POLL_INTERVAL);

@@ -21,6 +21,7 @@ mod writes;
 
 pub(crate) use execution::ForeignHeldFiles;
 pub(crate) use execution::execute;
+pub(crate) use fingerprint::StoredWorkingTreeFingerprint;
 pub(crate) use fingerprint::WorkingTreeFingerprint;
 pub(crate) use fingerprint::fingerprint_cache_path;
 pub(crate) use git_output::unparsed_working_tree_changed_paths;

@@ -801,11 +801,20 @@ error. Repair that cause first, then repeat the command. For example, the lock
 file `earlier-claims.lock` cannot be opened. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
-`check` and `claim` return `status = "holder_unread"` and `exit_code = 6` when a
-worktree with a reservation could not be read, moved during the check, or has work
-in a requested file that no reservation protects yet. `blocked_by` names the open
-reservations of that worktree, `message` names the folder and the cause, and
-`payload.kind` is `no_facts`. Nothing is reserved. Repeat the command.
+`check`, `claim` and `drift` return `status = "holder_unread"` and `exit_code = 6` when a failed holder read alone prevents acquisition.
+Git can fail to read the worktree or its target branch. The worktree can also move during the check.
+The second read can find work in a requested file that no reservation protects yet.
+`blocked_by` includes the open reservations of the refusing holder. `message` names the folder and the cause.
+A `drift` refusal also says not to release a reservation before the next check.
+The call reserves no files. Repeat the command.
+
+`check` and `claim` return `payload.kind = "no_facts"` for this refusal.
+`drift` keeps its usual `drift` payload unless the comparison itself failed. In that case it returns `no_facts`.
+A collision, an incursion, ambiguous attribution, an unknown phase start or a refused scope acquisition takes priority over `holder_unread` in the drift status.
+An unknown phase start gives `object_unknown` and exit code 1. The message still states the refusal.
+A notice about a file that both units hold leaves the status and exit code unchanged.
+A notice about a committed file outside widening also leaves the status and exit code unchanged.
+The message says that the next check compares the file again, and that no reservation must be released before it.
 
 If the worktree is not readable and did not reserve a requested file, the command
 succeeds. `payload.alerts` then has the alert `holder_unread`, one time in 24 hours
@@ -1079,6 +1088,8 @@ An alert, a widening or a different notice is no cause.
 If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
 The check finds an incursion again only when its file changes again or the check compares the complete phase.
 A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+If a full comparison also gives a refusal or a recheck notice, drift marks the fingerprint instead.
+With a reservation, the next check then also compares the complete phase.
 The check can then find an incursion that came through a commit again, without a file change.
 The line of a cause is then absent if the reader already received it.
 An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.

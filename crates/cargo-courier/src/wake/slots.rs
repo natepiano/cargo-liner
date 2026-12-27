@@ -170,9 +170,10 @@ impl Slots {
     }
 
     fn lock(&self, budget: &Budget) -> Result<MailboxLock, SlotError> {
-        Ok(MailboxLock::acquire(
+        Ok(MailboxLock::with_clock(
             &self.folder,
             budget.deadline.remaining()?,
+            budget.deadline.clock,
         )?)
     }
 

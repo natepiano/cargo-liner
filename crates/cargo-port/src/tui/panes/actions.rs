@@ -28,6 +28,7 @@ use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CiPagination;
 use crate::project::GithubRunCount;
+use crate::project::LiveWorktreeSelection;
 use crate::project::ProjectCiData;
 use crate::project::ProjectCiInfo;
 use crate::project::RootItem;
@@ -180,9 +181,11 @@ fn root_launch_path_context(app: &App, node_index: usize) -> LaunchPathContext {
             context.strip_source_prefix = Some(group.primary.root_directory_name().into_string());
             context
         },
-        RootItem::Worktrees(group) => match group.single_live() {
-            Some(RustProject::Workspace(_)) => root_label_context(app, node_index),
-            Some(RustProject::Package(_)) | None => LaunchPathContext::default(),
+        RootItem::Worktrees(group) => match group.live_selection() {
+            LiveWorktreeSelection::Workspace(_) => root_label_context(app, node_index),
+            LiveWorktreeSelection::Package(_)
+            | LiveWorktreeSelection::NoneLive
+            | LiveWorktreeSelection::MultipleLive => LaunchPathContext::default(),
         },
     }
 }
@@ -226,6 +229,7 @@ fn worktree_label(app: &App, node_index: usize, worktree_index: usize) -> Option
     };
     group
         .entry(worktree_index)
+        .into_option()
         .map(|entry| entry.root_directory_name().into_string())
 }
 

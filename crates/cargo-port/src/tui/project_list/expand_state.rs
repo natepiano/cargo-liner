@@ -12,6 +12,7 @@
 
 use super::visible_rows::ExpandKey;
 use crate::project::AbsolutePath;
+use crate::project::LiveWorktreeSelection;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
 use crate::project::RustProject;
@@ -123,11 +124,11 @@ pub(super) fn collect_expansion_containers(
                     }
                 }
             },
-            // `worktree_group.single_live()` renders as a plain workspace, so
-            // `compute_visible_rows` keys its named groups with `ExpandKey::Group`, not
-            // `ExpandKey::WorktreeGroup`.
+            // When `live_selection()` returns `LiveWorktreeSelection::Workspace`,
+            // `compute_visible_rows` renders a plain workspace. Its named groups use
+            // `ExpandKey::Group` instead of `ExpandKey::WorktreeGroup`.
             RootItem::Worktrees(worktree_group) => {
-                if let Some(RustProject::Workspace(ws)) = worktree_group.single_live() {
+                if let LiveWorktreeSelection::Workspace(ws) = worktree_group.live_selection() {
                     for (gi, member_group) in ws.groups().iter().enumerate() {
                         if member_group.is_named() {
                             out.push((

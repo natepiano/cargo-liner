@@ -227,6 +227,7 @@ In each other case, a command can read more, and the code has no limit for the n
 Each recovery step then has 512 × 131,073 + `courier.attempt.read_bytes` = 69,206,528 bytes for its reads. The reads of claims, receipt pages and the repeat record are not in this number.
 One step repairs `courier.wake.cleanup_entries` reservations and claims at most.
 No new step starts after 30 seconds.
+A step that already runs, such as a slow disk write, can end later.
 
 ## `wake`
 
@@ -684,9 +685,28 @@ The Courier then gets no approval from the check, and the sender refuses the req
 
 The account server must run before delivery. The command starts no server.
 The staff record must name the account, also for a `codex:<id>` address.
-The server must have the thread loaded, or one Linux client must have its history file open for writing.
-Two different history files open for writing in one client give no proof of ownership.
+The server proves ownership when it has the thread loaded.
+On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
+A client of this account that writes only this thread’s history proves ownership.
+A client that also writes another history is a possible owner.
+
+The command reports several owners and writes nothing in these cases.
+
+- Another app server writes this history.
+- A client of another account writes only this history.
+- Two or more programs prove ownership.
+- A possible owner exists alongside a proven owner.
+
+Otherwise, the command reports no owner if no program proves ownership.
 A new standalone client opens its history file on its first turn. Until then, stored mail waits and direct mail fails.
+
+The history search counts up to 16,384 entries across the folders of a thread.
+More entries stop mail to that thread.
+Every search counts each entry directly in `archived_sessions/`, including folders.
+More than 16,384 entries there stop mail to all threads.
+The same limit applies to `prompt settle` and each wake pass.
+Above the limit, neither can prove the turn from the history.
+Without proof, a hold delays routine mail for one quiet period.
 
 The command saves the end of the newest history file before submission.
 Only an `item_completed` event for a `UserMessage` in that thread can confirm the delivery.
@@ -807,7 +827,7 @@ A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
 
 `measure <scenario> --out <path> [--runs <number>]` runs other commands of the program and reports what each of them uses.
 The folder `--out` must be absent or empty, and its absolute path must not have a `:`, which ends a folder name in `PATH`. `--runs` repeats the scenario, and its default is 1.
-Each run has its own machine, and `limits` has one for each group of cases. A machine is a folder with its own settings, staff record and state. No command gets a variable or a path of the caller, and no message goes to a real conversation. `measure` itself does the work of the Claude Courier and of the recipient, so no time in the report is the time of a model.
+Each run has its own machine, and `limits` has one for each group of cases. A machine is a folder with its own settings, staff record and state. No command gets a variable or a path of the caller, and no message goes to a real conversation. `measure` does the work of the Claude Courier, the Codex server and the recipient. The report excludes model time.
 At the end, `measure` removes the machines. A signal that stops `measure` can leave folders with the name `courier-<process ID>-<number>` in `--out` and in `/tmp`. Remove them by hand.
 The command returns 0 for success, 2 for a usage error, and 3 when a run or a case failed. The first failed run is the last one.
 When `--out` has a file or a link with the name of a report file at the end, it stays as it is, and the command returns 3.
@@ -837,6 +857,20 @@ When `--out` has a file or a link with the name of a report file at the end, it 
 | `repair` | `repair` of a mailbox whose last pass failed |
 | `restore-130` | `restore` of 130 mailboxes whose timers all exist |
 | `traffic-day` | The mail of one day for 8 mailboxes. Each hour has four routine messages and one urgent message for each mailbox. It takes several minutes. |
+| `codex-stored` | A Codex server receives stored messages of 512 bytes and 16 KiB, then two messages in one notice near 32 KiB. |
+| `send-direct-codex` | A Codex server receives direct urgent messages of 512 bytes and 16 KiB. |
+| `codex-receipt-late` | One submission and five receipt checks. The history shows the input just before the last check. |
+| `prompt-hold-settle` | `send` stores routine mail for a Codex thread. Then `prompt hold` and `prompt settle` process a user turn. |
+
+The Codex scenarios use a private account and thread.
+On Linux, `codex-stored`, `send-direct-codex` and `codex-receipt-late` check the owner of the thread.
+The number of Codex processes that the user runs changes the results of these three scenarios.
+For each later receipt check, `codex-receipt-late` moves the submission time in the private claim back by one interval.
+The system clock stays unchanged.
+
+In `prompt-hold-settle`, the result `settled prompt holds` is 1 when the history proves the user turn.
+A result of 0 means the run found no proof and the hold remains.
+That row is invalid. Repeat the measurement.
 
 ### Report of `measure`
 

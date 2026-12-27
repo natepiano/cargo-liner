@@ -87,7 +87,7 @@ pub(in crate::project) const GIT_SUBMODULE_BRANCH_KEY: &str = "branch";
 pub(in crate::project) const GIT_SUBMODULE_PATH_KEY: &str = "path";
 pub(in crate::project) const GIT_SUBMODULE_URL_KEY: &str = "url";
 
-// `GitEventVisibilityCache` reads tracked paths and configuration sources.
+// `CheckoutEventVisibility` reads tracked paths and configuration sources.
 pub(super) const GIT_LS_FILES_COMMAND: &str = "ls-files";
 pub(super) const GIT_CACHED_ARG: &str = "--cached";
 pub(super) const GIT_NULL_ARG: &str = "-z";

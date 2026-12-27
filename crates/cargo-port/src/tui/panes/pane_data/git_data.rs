@@ -565,7 +565,7 @@ pub(super) fn build_git_detail_fields(app: &App, abs_path: &Path) -> GitDetailFi
     let checkout = app.project_list.git_info_for(abs_path);
 
     let head = checkout.map_or(HeadProbe::Awaiting, |info| HeadProbe::Probed(&info.head));
-    let bisect = checkout.and_then(|info| info.bisect.clone());
+    let bisect = checkout.and_then(|info| info.bisect.progress().cloned());
     let local_main_probe = repo_info.map_or(RepoBranchProbe::Awaiting, |repo| {
         RepoBranchProbe::Probed(&repo.local_main_branch)
     });

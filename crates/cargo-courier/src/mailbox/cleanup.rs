@@ -64,6 +64,7 @@ use crate::process::Liveness;
 use crate::process::Pid;
 use crate::process::ProcessError;
 use crate::routing;
+use crate::routing::IndexBuild;
 use crate::routing::MailService;
 
 /// What one call of the cleanup left.
@@ -589,7 +590,7 @@ impl Sweep<'_> {
         unknown_entry.map(|()| CleanupStep::Done)
     }
 
-    /// Keep the stop until the staff record sends new mail elsewhere.
+    /// Keep the stop until a current staff index shows that new mail goes elsewhere.
     fn keep_generation(&self, budget: &mut Budget) -> bool {
         let schedule = &self.books.schedule;
         if schedule.writer_state() == WriterState::Taking || schedule.cleanup_due().is_none() {
@@ -706,7 +707,9 @@ fn clean_files(
     limit: usize,
     budget: &mut Budget,
 ) -> Result<CleanupStep, MailboxError> {
-    clean_with_service(mailbox, terms, limit, budget, &routing::mail_service)
+    clean_with_service(mailbox, terms, limit, budget, &|id, settings, budget| {
+        routing::mail_service(id, IndexBuild::Forbidden, settings, budget)
+    })
 }
 
 pub(super) fn clean_with_service(

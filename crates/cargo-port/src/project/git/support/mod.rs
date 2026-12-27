@@ -1,4 +1,5 @@
 mod ahead_behind;
+mod branches;
 
 use std::error::Error;
 use std::fmt;
@@ -9,7 +10,13 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
+pub(crate) use ahead_behind::AheadBehind;
 pub(super) use ahead_behind::parse_ahead_behind;
+pub(super) use branches::AbbreviatedHeadProbe;
+pub(crate) use branches::HeadBranch;
+pub(crate) use branches::TrackedRef;
+pub(super) use branches::get_current_branch;
+pub(super) use branches::get_upstream_branch;
 use tui_pane::DiskReadBytes;
 use tui_pane::DiskReadMeasurement;
 use tui_pane::PERF_LOG_TARGET;
@@ -207,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn git_output_logged_fails_on_a_non_zero_exit() {
+    fn git_output_logged_fails_on_a_non_zero_exit() -> Result<(), &'static str> {
         let tmp = tempfile::tempdir().expect("create runner fixture");
         crate::test_support::init_git_repo(tmp.path());
         let missing = git_output_logged(
@@ -231,7 +238,9 @@ mod tests {
             ),
             Ok(GitAnswer::No)
         ));
-        let head = super::super::branches::get_current_branch(tmp.path()).expect("current branch");
+        let AbbreviatedHeadProbe::SymbolicBranch(head) = get_current_branch(tmp.path()) else {
+            return Err("expected a named branch in the test repository");
+        };
         let reference = format!("refs/heads/{head}");
         assert!(matches!(
             git_answer_logged(
@@ -250,5 +259,6 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
     }
 }

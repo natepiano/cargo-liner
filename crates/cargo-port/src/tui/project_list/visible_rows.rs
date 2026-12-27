@@ -2,6 +2,7 @@ use tui_pane::ExpansionModel;
 
 use crate::project::AbsolutePath;
 use crate::project::GitStatus;
+use crate::project::LiveWorktreeSelection;
 use crate::project::MemberGroup;
 use crate::project::ProjectFields;
 use crate::project::RootItem;
@@ -168,15 +169,18 @@ impl ProjectList {
                 RootItem::Worktrees(worktree_group) => {
                     if worktree_group.renders_as_group() {
                         emit_worktree_group(&mut visible_rows, ni, worktree_group, expanded);
-                    } else if let Some(rust_project) = worktree_group.single_live() {
-                        if let RustProject::Workspace(ws) = rust_project {
-                            emit_groups(&mut visible_rows, ni, ws.groups(), expanded);
+                    } else {
+                        match worktree_group.live_selection() {
+                            LiveWorktreeSelection::Workspace(workspace) => {
+                                emit_groups(&mut visible_rows, ni, workspace.groups(), expanded);
+                                emit_vendored_rows(&mut visible_rows, ni, workspace.vendored());
+                            },
+                            LiveWorktreeSelection::Package(package) => {
+                                emit_vendored_rows(&mut visible_rows, ni, package.vendored());
+                            },
+                            LiveWorktreeSelection::NoneLive
+                            | LiveWorktreeSelection::MultipleLive => {},
                         }
-                        emit_vendored_rows(
-                            &mut visible_rows,
-                            ni,
-                            rust_project.rust_info().vendored(),
-                        );
                     }
                 },
             }

@@ -2419,6 +2419,11 @@ impl OutputEnvelope {
     /// Return how the drift check of this response ended.
     pub(crate) const fn drift_check_end(&self) -> DriftCheckEnd {
         match &self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(report))
+                if report.file_judgment.withheld() =>
+            {
+                DriftCheckEnd::ClaimRefused
+            },
             OutputFacts::Drift(DriftOutcome::Checked(report)) => match &report.scope_acquisition {
                 DriftScopeAcquisition::Permitted => DriftCheckEnd::Completed,
                 DriftScopeAcquisition::RefusedToSecondRun { .. } => DriftCheckEnd::ClaimRefused,
@@ -2428,6 +2433,14 @@ impl OutputEnvelope {
             ) => DriftCheckEnd::WorktreeMismatch,
             _ => DriftCheckEnd::NotCompleted,
         }
+    }
+
+    /// This notice applies to each failed read, even if the reader saw it before.
+    pub(crate) fn drift_holder_notice(&self) -> Option<&str> {
+        let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
+            return (self.status == OutputStatus::HolderUnread).then_some(self.message.as_str());
+        };
+        report.file_judgment.notice()
     }
 
     /// Return the run that acquired coverage for a successful check.
@@ -3319,6 +3332,8 @@ impl OutputEnvelope {
             OutputStatus::DriftAttributionRequired
         } else if has_unknown_phase_start {
             OutputStatus::ObjectUnknown
+        } else if report.file_judgment.withheld() {
+            OutputStatus::HolderUnread
         } else {
             OutputStatus::Clear
         };
@@ -3329,6 +3344,8 @@ impl OutputEnvelope {
             DriftScopeAcquisition::RefusedToSecondRun { .. }
         ) {
             BerthExit::UsageError
+        } else if status == OutputStatus::HolderUnread {
+            BerthExit::BlockedByContention
         } else {
             BerthExit::Clear
         };
@@ -3978,7 +3995,11 @@ impl OutputEnvelope {
     /// Convert a drift envelope into the commit hook's silent-or-warning behavior.
     pub(crate) fn post_commit_rendering(&self) -> PostCommitRendering {
         let message = self.published_message();
-        if matches!(self.status, OutputStatus::Clear) && self.has_deferred_maintenance() {
+        if matches!(self.status, OutputStatus::Clear)
+            && (self.has_deferred_maintenance()
+                || matches!(&self.payload.facts,
+                OutputFacts::Drift(DriftOutcome::Checked(report)) if report.file_judgment.needs_recheck()))
+        {
             return PostCommitRendering::Warning(message);
         }
         match self.status {
@@ -6589,6 +6610,9 @@ fn drift_message(report: &DriftReport) -> String {
     }
     if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
         statements.push(rejection.to_string());
+    }
+    if let Some(message) = report.file_judgment.notice() {
+        statements.push(message.to_owned());
     }
     if statements.is_empty() {
         return if report.results.is_empty() {

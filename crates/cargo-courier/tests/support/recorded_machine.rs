@@ -12,7 +12,10 @@ use super::temporary_machine::TemporaryMachine;
 /// The machine of each staff member with its index and with `settings`. It runs the executable
 /// `program`.
 pub(crate) fn new(program: &str, settings: &str) -> io::Result<TemporaryMachine> {
-    let machine = TemporaryMachine::new(THERE, program)?;
+    prepare(TemporaryMachine::new(THERE, program)?, settings)
+}
+
+pub(crate) fn prepare(machine: TemporaryMachine, settings: &str) -> io::Result<TemporaryMachine> {
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         machine.add_recorder(program, "")?;
     }

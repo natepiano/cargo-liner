@@ -1,4 +1,4 @@
-//! Writes that stay complete when the writer or the machine stops.
+//! The installed program keeps writes complete when the writer or the machine stops.
 //!
 //! `File::sync_all` calls `fsync` on Linux and `F_FULLFSYNC` on macOS.
 
@@ -28,6 +28,8 @@ use super::constants::TEMPORARY_SUFFIX;
 #[cfg(test)]
 use super::fixture;
 use super::lock::MailboxLock;
+#[cfg(all(debug_assertions, not(test)))]
+use crate::budget::TestClock;
 use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::message::Timestamp;
 
@@ -122,7 +124,7 @@ pub(super) fn link(lock: &MailboxLock, names: &[(PathBuf, PathBuf)]) -> Result<(
     names.first().map_or(Ok(()), |(_, to)| flush_parent(to))
 }
 
-fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
+pub(super) fn is_same_file(first: &Path, second: &Path) -> Result<bool, DurableError> {
     let place = |path: &Path| {
         fs::symlink_metadata(path)
             .map(|metadata| (metadata.dev(), metadata.ino()))
@@ -267,7 +269,14 @@ fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {
 }
 
 #[cfg(not(test))]
-fn flush(file: &File) -> io::Result<()> { file.sync_all() }
+fn flush(file: &File) -> io::Result<()> {
+    // A busy disk can make tests miss deadlines. The installed program always flushes.
+    #[cfg(debug_assertions)]
+    if matches!(TestClock::selected(), TestClock::StillWithoutFlush) {
+        return Ok(());
+    }
+    file.sync_all()
+}
 
 #[cfg(test)]
 fn flush(file: &File) -> io::Result<()> { fixture::flush(file) }

@@ -206,6 +206,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `drift --full` no longer adds a file to the reservation of a unit when the unit takes a commit of another unit by fast-forward and that unit still reserves the file. Before, two open reservations then held the same file (List 6690).
 
+- After a two-parent merge, the first `drift --full` can accept an undeclared file that matches the version from an ordinary new holder.
+  Before, drift reported a collision for such a file.
+  One live or protected tip must account for the commits and the file version, even through a nested merge.
+  A merge that combines changes from the holder and the target or another unit can still cause a false collision.
+  A holder can also cause a false stop if it rewrites its branch, or merges the target or the unit's work before drift.
+  A fast-forward, rebase, cherry-pick or squash of unrecorded work still causes a collision for an ordinary new holder.
+  In the target checkout, drift checks covers separately (List 6690).
+
+- A failed Git read could hide an overlap. cargo-berth now reports the failure and withholds files it cannot safely reserve. It checks unresolved committed files again without blocking other reservations (List 6704).
+
 - `drift --full` no longer lists a file as unreserved when a unit merges an earlier commit from another unit that still reserves the file. The message still names files that no open reservation declares (List 6683).
 
 - cargo-berth now keeps the saved copy of a commit if a file or folder move on the target hides a missing change. Before, it could remove the last saved copy of a commit although a part of the change was on no target commit (List 6663).

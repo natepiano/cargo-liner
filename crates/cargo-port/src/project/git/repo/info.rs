@@ -16,9 +16,11 @@ use crate::project::git::branches;
 use crate::project::git::branches::ResolvedBranch;
 use crate::project::git::checkout::CommitDate;
 use crate::project::git::constants::GIT_REMOTE_UPSTREAM;
-use crate::project::git::discovery;
-use crate::project::git::discovery::GitRepositoryRoot;
+use crate::project::git::head_state;
 use crate::project::git::probes;
+use crate::project::git::repository_root;
+use crate::project::git::repository_root::GitRepositoryRoot;
+use crate::project::git::support;
 use crate::project::git::support::GitReadError;
 
 /// Remote configuration is one read: a failure invalidates the listing.
@@ -90,12 +92,13 @@ impl RepoInfo {
     /// worktree. Excludes `first_commit`, which is handled by
     /// `schedule_git_first_commit_refreshes` batched by repo root.
     pub(crate) fn get(probe_path: &Path) -> Option<Self> {
-        let GitRepositoryRoot::Detected(repo_root) = discovery::git_repo_root(probe_path) else {
+        let GitRepositoryRoot::Detected(repo_root) = repository_root::git_repo_root(probe_path)
+        else {
             return None;
         };
         let active_config = config::active_config();
 
-        // `branches::resolve_head_state`, `branches::get_upstream_branch` and the
+        // `head_state::resolve_head_state`, `support::get_upstream_branch` and the
         // default-branch probe supply `RemoteResolveContext` because
         // `remote::build_remote_info` uses it to resolve `RemoteInfo::tracked_ref`
         // and compute `RemoteInfo::ahead_behind`. Linked checkouts reuse this
@@ -103,8 +106,8 @@ impl RepoInfo {
         let ((head, current_upstream), default_branch, local_main_branch) =
             std::thread::scope(|scope| {
                 let current = scope.spawn(|| {
-                    let head = branches::resolve_head_state(&repo_root);
-                    let tracked_ref = branches::get_upstream_branch(&repo_root, &head);
+                    let head = head_state::resolve_head_state(&repo_root);
+                    let tracked_ref = support::get_upstream_branch(&repo_root, head.branch_name());
                     (head, tracked_ref)
                 });
                 let default = scope.spawn(|| branches::get_default_branch(&repo_root));
@@ -177,10 +180,26 @@ fn run_independent_probes<A: Send, B: Send>(
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use super::RepoInfo;
+    use super::ResolvedBranch;
     use super::run_independent_probes;
 
     const TEST_CALLER_POOL_THREADS: usize = 1;
     const TEST_CALLER_POOL_CREATION_FAILURE: &str = "create probe caller pool";
+
+    #[test]
+    fn corrupt_head_makes_repository_metadata_unreadable() {
+        let corrupt = tempfile::tempdir().expect("fixture");
+        crate::test_support::init_git_repo(corrupt.path());
+        std::fs::write(corrupt.path().join(".git/HEAD"), "garbage\n").expect("corrupt HEAD");
+        let repo = RepoInfo::get(corrupt.path()).expect("repository");
+        assert!(matches!(
+            repo.remotes,
+            crate::project::RemoteList::Unreadable
+        ));
+        assert_eq!(repo.origin_kind(), crate::project::GitOrigin::Unreadable);
+        assert_eq!(repo.local_main_branch, ResolvedBranch::Unreadable);
+    }
 
     #[test]
     fn independent_git_probes_run_outside_the_callers_rayon_pool() {

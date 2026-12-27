@@ -64,8 +64,28 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 Full drift reads the history of committed files with a foreign holder before it applies containment.
 This includes the first full drift after a merge when the lane already contains the holder's work.
 It also includes full drift in a target checkout that received files from a holder.
-With a usable phase start, drift runs one `git log` and reads the commit ranges in parallel.
-Drift can also compare merges. The claim time check uses this history without another Git call.
+Reconciliation can first record a holder's work on a file that no holder protected at the first read.
+This can start a history read during full drift after a commit.
+It can also start one in the Bash hook when the fingerprint is absent, unreadable or marked for a history check.
+For new holders alone, drift skips the attribution read when each phase is linear and starts at the local target without an upstream or cover.
+With a usable phase start, drift reads the commit ranges and path logs in parallel.
+It runs one simplified `git log` for files with known holders.
+It runs one `git log --full-history` for files with new holders to retain commits that a merge rejected.
+Only a call with both kinds needs both logs.
+They share the anchors, ranges, target membership, covers and holder chains.
+If the log for new holders fails or times out, drift keeps their blockers and continues.
+Known holders keep their stops, but one incident can hold evidence from both logs. A failure of the simplified log ends drift with an error.
+For ordinary new holders, drift compares versions only for tips whose first-parent lines pass the commit check.
+The tips share one history. A linear phase needs no merge base comparison.
+The version comparison runs in process and starts no Git command.
+Drift can use `git rev-list --parents` for ranges and `git rev-list` for commit origins.
+It can also use `git rev-list --first-parent` for each holder's history.
+Merge comparisons can use `git merge-tree` and `git diff-tree`.
+The claim time check uses this history without another Git call.
+
+Before full drift widens a reservation to a committed file, it checks if `HEAD` came by a fast-forward to the claim branch of a holder.
+This check reads the reflog and the file of each claim branch in process.
+It starts no Git process, except one `git rev-list --first-parent` for each interval that needs Git.
 
 ### Saved merges
 
@@ -157,7 +177,8 @@ The files of the reservations come from the reservation set of the current prepa
 - no reservation of the holder is integrated;
 - `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
 
-If one of these is false, the comparison reads the complete status and records it.
+If the recorded state differs or the read of the selected files fails, the comparison reads the complete status.
+The complete status can prove an overlap on this call. If that read also fails, reconciliation records the failed command.
 A comparison also needs the complete status in these cases:
 
 - an active reservation of a worktree other than the holder contains a folder;
@@ -179,8 +200,14 @@ Known limits of the check for filter drivers:
 ### The second read of a holder
 
 A full pass can have no answer about a holder: the read of its worktree failed, or its `HEAD` moved during the pass. The last extent of the holder then stays, but it does not have the new work.
-`unread_holder::judge` closes this gap for `check`, `claim` and the edit hook. It runs after the pass and holds no lock.
-It reads such a holder one more time, but only for the requested files that no other rule judges. The caller does not hold these files, and the usual overlap rule does not protect them for the holder. That rule permits earlier work of the holder that the `HEAD` of the caller contains, for example in a worktree on top of the holder's branch. The second read judges such a file (`ReservationFacts::scopes_protected_from`).
+`check`, `claim` and the edit hook use `unread_holder::judge`.
+`drift` and the Bash hook use `unread_holder::judge_writes` when the holder read fails.
+Both functions run after reconciliation without a lock.
+If Git cannot read the target, the holder's declaration determines the answer without a second read.
+Drift checks files that it can add to a reservation. A changed file that both units hold gives only a notice.
+That notice requires no second read and does not prevent drift from adding other files.
+The second read covers files that the caller does not hold and the overlap rule does not protect.
+These include earlier changes that the caller's `HEAD` already contains (`ReservationFacts::scopes_protected_from`).
 It reads `HEAD`, the status of these files and the files in the `HEAD` commit. If the holder reserved one of the files, it also reads them in the claim branch. Then it reads `HEAD` again (`RepositorySnapshot::holder_files`).
 
 | Result | Answer |
@@ -193,6 +220,12 @@ It reads `HEAD`, the status of these files and the files in the `HEAD` commit. I
 | Not readable, and the holder reserved none of the files | The change passes with the alert `holder_unread` |
 
 The second read is in process. It starts no Git process and waits for none. Where a read needs Git, for example for submodules, a filter driver or more than one merge base, the holder counts as not readable. A file that only the target has also counts as not readable, because a rename in the target can move work of the holder to it.
+The table gives the answers for `check` and `claim`. The edit hook refuses the same changes.
+For files that drift can reserve, a refusal prevents acquisition for the call.
+After a failed holder read, drift checks committed files outside widening separately in process.
+It uses the prepared history and starts no Git process. An unresolved check requires another full comparison.
+See [worktree-coordination.md](worktree-coordination.md) for the conditions and limits.
+
 A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
@@ -224,6 +257,8 @@ The number of judged files has no limit, but the read uses the complete status w
 A changed file of another worktree that the comparison does not judge is not recorded by this call.
 The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
 Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateHasher::journal` in `hook/state_digest.rs`), so the note then stays valid longer.
+Each digest reads the drift fingerprint once to distinguish an absent file, an unmarked file and a file with unchecked history.
+This read starts no Git process.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
 Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms. This measurement is older than the check for filter drivers (List 6409). With a configured driver, that check looks up the `filter` attribute of each tracked file that the status selects. It reads the metadata only of a file that uses the driver or whose attributes are not readable.
