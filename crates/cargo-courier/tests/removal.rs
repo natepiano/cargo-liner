@@ -1078,9 +1078,15 @@ fn a_measurement_removes_only_its_own_folders() -> io::Result<()> {
         file:        "courier-1-2",
         folder:      "courier-1-3",
     };
+    let sockets = Names {
+        file_link:   "c1-0",
+        folder_link: "c1-1",
+        file:        "c1-2",
+        folder:      "c1-3",
+    };
     let temporary = sandbox.temporary_folder();
     let planted = [
-        sandbox.plant(&temporary, &other)?,
+        sandbox.plant(&temporary, &sockets)?,
         sandbox.plant(&state(&sandbox, ""), &other)?,
     ];
     let before = names(&temporary)?;

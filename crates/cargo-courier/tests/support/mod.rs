@@ -33,6 +33,12 @@ pub(super) fn courier_with(
         .env("XDG_RUNTIME_DIR", path("run"))
         .env("CONF_DIR", path("config"))
         .env("STAFF_FILE", path("staff.json"));
+    // The default temporary folder on macOS is too long for the sockets of a measurement.
+    let temporary;
+    if words.first() == Some(&"measure") {
+        temporary = TempDir::new_in("/tmp")?;
+        command.env("TMPDIR", temporary.path());
+    }
     #[cfg(debug_assertions)]
     set_clock(&mut command);
     command
