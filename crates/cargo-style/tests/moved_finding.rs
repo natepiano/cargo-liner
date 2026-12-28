@@ -7,14 +7,17 @@ mod support;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
+use serde_json::json;
 use support::TestResult;
 
 const PATH: &str = "crates/alpha/src/lib.rs";
+const MISSING: &str = "missing-file-keeps-decision-open";
 const TARGET: &str = "fn find_in_group() {\n    inspect_members();\n}\n";
 const OTHER: &str = "fn other_group() {}\n";
 
@@ -81,7 +84,173 @@ fn check_change(change: &Change) -> TestResult<()> {
         &directory,
         &ledger,
         &format!("{PATH} is gone. Its code may have moved and needs a new reading."),
-    )
+    )?;
+    Ok(())
+}
+
+#[test]
+fn a_filed_finding_waits_when_the_struct_is_gone() -> TestResult<()> {
+    // The function keeps the name in the crate, but no struct remains.
+    check_missing_struct("fn Parent() {}\n")
+}
+
+#[test]
+fn a_filed_finding_waits_when_its_field_moves_to_an_existing_struct() -> TestResult<()> {
+    check_missing_struct("pub struct Parent {\n    old: u32,\n}\n")
+}
+
+fn check_missing_struct(destination: &str) -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-missing-struct-");
+    let root = fixture.path();
+    restore(root, "next/follow-withdrawals")?;
+    let directory = root.join(MISSING);
+    let repo = directory.join("repo");
+    let other = repo.join("crates/alpha/src/other.rs");
+    fs::copy(&other, repo.join(PATH))?;
+    fs::write(&other, "pub struct Parent {}\n")?;
+    let judged = commit(&repo, "Read the field in lib.rs")?;
+    fs::remove_file(repo.join(PATH))?;
+    fs::write(&other, destination)?;
+    let ledger = sync_change(&directory, "Remove lib.rs")?;
+    ledger.execute("UPDATE tickets SET base = ?1", [&judged])?;
+    ledger.execute("UPDATE held_findings SET anchor_commit = ?1", [judged])?;
+    let reply = assert_wait_on_unchanged_ledger(
+        root,
+        &directory,
+        &ledger,
+        &format!("{PATH} is gone. Its code may have moved and needs a new reading."),
+    )?;
+    let notes = &reply["notes"];
+    assert_eq!(notes[0]["kind"], "follow");
+    assert_eq!(
+        notes[0]["outcome"]["declaration"]["status"],
+        "declaration_gone_from_file"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unfiled_finding_is_withdrawn_when_its_file_is_gone() -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-unfiled-removal-");
+    let root = fixture.path();
+    restore(root, "next/follow-withdrawals")?;
+    let directory = root.join(MISSING);
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute("UPDATE held_findings SET state = 'unfiled', proposal = ''", [])?;
+    let id: String =
+        ledger.query_row("SELECT finding_id FROM held_findings", [], |row| row.get(0))?;
+    let tip: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;
+    let rules = directory.join("rules.json");
+    fs::write(&rules, r#"{"rules":{}}"#)?;
+    let request = json!({"operation":"follow","tip":tip,"ids":[id],"rules":rules});
+    let plan = ticket(&directory, "checkpoint", &request)?;
+    assert_eq!(
+        plan["findings"][0]["declaration"]["status"],
+        "declaration_removed"
+    );
+    assert_eq!(plan["removals"], json!([id]));
+    let change = json!({
+        "revision": plan["observed"]["ledger_revision"]["revision"],
+        "recorded_at": "now", "tip": tip, "moves": plan["moves"],
+        "renames": plan["renames"], "removals": plan["removals"]
+    });
+    ticket(&directory, "follow", &change)?;
+    let withdrawn: bool = ledger.query_row(
+        "SELECT state = 'withdrawn' AND declaration_gone_at = ?1 FROM held_findings",
+        [tip],
+        |row| row.get(0),
+    )?;
+    assert!(withdrawn);
+    Ok(())
+}
+
+fn ticket(directory: &Path, action: &str, request: &Value) -> TestResult<Value> {
+    let output = support::output_with_input(
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["ticket", action, "--repo"])
+            .arg(directory.join("repo"))
+            .arg("--ledger")
+            .arg(directory.join("ledger.sqlite")),
+        &serde_json::to_vec(request)?,
+    )?;
+    if !output.status.success() {
+        return Err(String::from_utf8(output.stderr)?.into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[test]
+fn a_recorded_withdrawal_closes_the_decision_and_renumbers() -> TestResult<()> {
+    check_recorded_withdrawal(MISSING)
+}
+
+#[test]
+fn a_recorded_withdrawal_refreshes_the_decision_and_keeps_the_other_finding() -> TestResult<()> {
+    check_recorded_withdrawal("missing-file-allows-other-finding")
+}
+
+fn check_recorded_withdrawal(case: &str) -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-recorded-withdrawal-");
+    let root = fixture.path();
+    restore(root, "next/follow-withdrawals")?;
+    let directory = root.join(case);
+    let issue = directory.join("proposals/decision.md");
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    let withdrawn = ledger.execute(
+        "UPDATE held_findings SET state='withdrawn', declaration_gone_at=(SELECT tip FROM sync),
+         updated_at='2100-01-01T00:00:00.000000+00:00' WHERE path=?1",
+        [PATH],
+    )?;
+    assert_eq!(withdrawn, 1);
+    let mut expected = Vec::new();
+    let proposal = if case == MISSING {
+        // The follow step needs a filed finding. Give it a separate decision.
+        let other = issue.with_file_name("other.md");
+        fs::copy(&issue, &other)?;
+        ledger.execute(
+            "INSERT INTO held_findings (finding_id,rule,path,line,text,kind,before,after,
+                 rule_blob,ticket,state,proposal,created_at,updated_at,anchor_commit)
+             SELECT '2fa0f17c1be2e13d',rule,'crates/alpha/src/other.rs',line,text,kind,before,
+                 after,rule_blob,ticket,'filed',?1,created_at,created_at,anchor_commit
+             FROM held_findings WHERE path=?2",
+            [other.to_str().ok_or("invalid decision path")?, PATH],
+        )?;
+        let reason =
+            "nothing left to build: withdrawn: 5439809667f674c8 (declaration gone at eafbae4)";
+        expected.push(json!({"kind":"close","issue":issue,"reason":reason}));
+        expected.push(json!({"kind":"renumber"}));
+        other
+    } else {
+        expected.push(json!({"kind":"refresh","issue":issue,"parent":"fixture parent"}));
+        issue
+    };
+    let unit = "519c25c8-ef68-5f96-9d3b-e397387e64cd";
+    let rule = "local:docs/style/names.md";
+    let pin = "67a13f64a58d93d70a208fb9aec299943ca7c9dc";
+    let findings = ["2fa0f17c1be2e13d"];
+    expected.extend([
+        json!({"kind":"advance_ticket_counter","value":2}),
+        json!({"kind":"ticket_add","row":{
+            "id":"2","unit":unit,"kind":"proposal","family":"names","crate":"crates/alpha",
+            "files":["crates/alpha/src/other.rs"],"finding_ids":findings,
+            "proposal":proposal,"proposals":[proposal],"cells":[],"sites":[],
+            "rule":"","rules":[rule],"rule_blobs":{(rule):pin}
+        }}),
+        json!({"kind":"ticket_assign","ticket":"2","branch":"refs/heads/style-unit"}),
+        json!({"kind":"start","issue":proposal}),
+        json!({"kind":"clear_sync_wait","unit":unit}),
+    ]);
+    let state = tempfile::tempdir_in(root)?;
+    let reply = next(root, &directory, unit, state.path())?;
+    assert_eq!(reply["effects"], Value::Array(expected));
+    assert_eq!(reply["status"], "selected");
+    let ticket = &reply["ticket"];
+    assert_eq!(ticket["kind"], "proposal");
+    assert_eq!(ticket["proposal"], json!(proposal));
+    assert_eq!(ticket["finding_ids"], json!(findings));
+    Ok(())
 }
 
 #[test]
@@ -118,7 +287,8 @@ fn check_two_destinations(old_file: &str) -> TestResult<()> {
         &ledger,
         "Code from crates/alpha/src/lib.rs moved to crates/alpha/src/other.rs or \
          crates/alpha/src/third.rs. It needs a new reading.",
-    )
+    )?;
+    Ok(())
 }
 
 fn restore(root: &Path, group: &str) -> TestResult<()> {
@@ -150,7 +320,7 @@ fn assert_wait_on_unchanged_ledger(
     directory: &Path,
     ledger: &Connection,
     reason: &str,
-) -> TestResult<()> {
+) -> TestResult<Value> {
     let unit: String = ledger.query_row("SELECT unit FROM tickets", [], |row| row.get(0))?;
     let state = tempfile::tempdir_in(root)?;
     let first = next(root, directory, &unit, state.path())?;
@@ -166,13 +336,13 @@ fn assert_wait_on_unchanged_ledger(
         )),
         "{first}"
     );
-    assert!(
-        notes.iter().any(|note| {
-            note["kind"] == "finding_wait" && note["path"] == PATH && note["reason"] == reason
-        }),
-        "{first}"
-    );
-    Ok(())
+    let mut waits = notes.iter().filter(|note| note["kind"] == "finding_wait");
+    let wait = waits.next().ok_or("missing finding_wait")?;
+    assert_eq!(wait["path"], PATH);
+    assert_eq!(wait["reason"], reason);
+    assert_eq!(wait["count"], 1);
+    assert!(waits.next().is_none(), "{first}");
+    Ok(first)
 }
 
 fn commit(repo: &Path, message: &str) -> TestResult<String> {

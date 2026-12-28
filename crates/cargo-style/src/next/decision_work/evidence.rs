@@ -20,6 +20,7 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::next::constants::NO_MAGIC_VALUES_RULE_STEM;
+use crate::next::follow::missing_file_reason;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
@@ -92,9 +93,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let tip = self.tip;
         let path = &row.path;
         if source.blob(tip, path)?.is_none() {
-            return Ok(FindingDisposition::Wait(format!(
-                "{path} is gone. Its code may have moved and needs a new reading."
-            )));
+            return Ok(FindingDisposition::Wait(missing_file_reason(path)));
         }
         let held = match admission.site {
             SiteReading::Unobserved => return Ok(FindingDisposition::Available),
