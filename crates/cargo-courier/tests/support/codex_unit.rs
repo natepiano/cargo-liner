@@ -26,7 +26,7 @@ use super::temporary_machine::TemporaryMachine;
 
 pub(super) const DEFAULT_SECONDS: u32 = 15 * 60;
 pub(super) const DEFAULT_SERVER: u32 = 128;
-pub(super) const DEFAULT_SLICE: u32 = 544;
+pub(super) const DEFAULT_SLICE: u32 = 288;
 pub(super) const MIB: u32 = 1 << 20;
 pub(super) const ON: &str = "courier.route.codex=on\n";
 pub(super) const READER: &str = "staff-s00000000007";
@@ -64,6 +64,9 @@ if [ -z "$timer" ]; then
                 exec 3< release || exit 1
                 echo started > launch
                 read -r answer <&3 || exit 1
+                if [ -f deactivating ]; then
+                    printf '\n%s loaded deactivating stop-sigterm Server\n' "${3#--unit=}" >> active
+                fi
             fi
             [ ! -f fail ] || exit 1
             for word; do socket=${word#unix://}; done
