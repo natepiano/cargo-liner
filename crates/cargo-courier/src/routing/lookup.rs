@@ -139,6 +139,12 @@ pub(crate) struct Recipient {
 }
 
 impl Recipient {
+    /// No staff row names this conversation or its machine.
+    pub(crate) const fn has_assumed_machine(&self) -> bool {
+        matches!(self.machine, RecipientMachine::Assumed(_))
+            && matches!(self.mail_service, MailService::NotRecorded)
+    }
+
     /// The machine that a delivery uses.
     pub(crate) const fn machine(&self) -> &MachineName {
         let (RecipientMachine::Recorded(name) | RecipientMachine::Assumed(name)) = &self.machine;

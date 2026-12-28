@@ -12686,6 +12686,61 @@ mod merge_extent {
         assert_board_stage(&fixture, &saved, "outstanding");
     }
 
+    /// No worktree has the target branch, so no cover protects its work and the usual end of
+    /// landed work waits. The end of the old reservation cancels the order of the successor, so no
+    /// comparison for it can follow the release, and the journal opens again (List 3093).
+    #[test]
+    fn a_stale_release_on_an_uncovered_target_is_followed_by_no_successor_comparison() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["branch", "integration", "main"]);
+        let id = save_checkpoint(&fixture);
+        succeed(&berth(
+            &fixture.holder,
+            &["retarget", &id, "--target", "integration", "--json"],
+            FIRST_RUN,
+        ));
+        age_claims(trunk);
+        let successor = berth(
+            &fixture.outsider,
+            &[
+                "claim",
+                "file:branch.rs",
+                "--run",
+                SECOND_RUN,
+                "--after",
+                &id,
+                "--overlap-why",
+                "the saved work lands first",
+                "--json",
+            ],
+            SECOND_RUN,
+        );
+        succeed(&successor);
+        let successor = json(&successor)["payload"]["data"]["reservation_id"].clone();
+        GIT.run(trunk, ["branch", "--force", "integration", "holder"]);
+        assert_board_stage(&fixture, &id, "released");
+        // The board shows the successor only in a section for reservations that no order holds.
+        let successor = successor.as_str().expect("claim should return an id");
+        assert_board_stage(&fixture, successor, "active");
+
+        let journal = read_journal(trunk);
+        let release = journal
+            .iter()
+            .position(|event| event["op"] == "release" && event["reservation_id"] == id.as_str())
+            .expect("the pass should release the reservation");
+        assert_eq!(
+            journal[release]["disposition"]["kind"], "unchanged_scopes",
+            "{}",
+            journal[release]
+        );
+        let comparisons = journal[release..]
+            .iter()
+            .filter(|event| event["predecessor_reservation_id"] == id.as_str())
+            .collect::<Vec<_>>();
+        assert!(comparisons.is_empty(), "{comparisons:?}");
+    }
+
     /// The target changed the landed line again, so only its history proves the landing. The file
     /// without a reservation prevents the usual end of landed work.
     #[test]

@@ -13,6 +13,7 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::Conversation;
 use super::body;
 use super::constants::MAX_PROJECTS;
 use super::constants::RECORD_FIELD_BYTES;
@@ -402,7 +403,19 @@ fn a_linked_project_folder_has_the_same_transcript() {
 #[test]
 fn a_conversation_needs_exactly_one_transcript() {
     let fixture = Fixture::new(EARLIER);
+    let sessions = fixture.folder.path().join("missing");
+    let look = |id| {
+        Conversation::in_folders(
+            &sessions,
+            fixture.folder.path(),
+            id,
+            tests::ample().deadline,
+        )
+    };
+    assert_eq!(look("c-other"), Conversation::Incomplete);
+    assert_eq!(look(SESSION), Conversation::Exists);
     fixture.add_transcript("other", EARLIER);
+    assert_eq!(look(SESSION), Conversation::Exists);
     let result = fixture.find();
     assert!(matches!(result, Err(RouteError::SeveralTranscripts)));
 

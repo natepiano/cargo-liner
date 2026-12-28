@@ -102,7 +102,8 @@ pub(super) const ZONE_FILE: &str = "user_zone.conf";
 
 // limits
 /// The limits of a time that has no upper limit.
-const SHORTEST: Limits<f64> = Limits::from(0.001);
+const SHORTEST: Limits<f64> = Limits::from(SHORTEST_SECONDS);
+const SHORTEST_SECONDS: f64 = 0.001;
 
 // log
 pub(super) const LOG_FILES: Whole = Whole {
@@ -222,6 +223,18 @@ pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
 /// The minimum of `RECEIPT_CHECK_BYTES`. It is enough for a group of the default size in which JSON
 /// escapes no character.
 pub(crate) const SMALLEST_RECEIPT_CHECK: u64 = claude::smallest_check(BATCH_BYTES.default);
+
+// recipient
+pub(super) const SEARCH_INTERVAL: Whole = Whole {
+    key:     "courier.recipient.search_interval_milliseconds",
+    limits:  Limits::between(1, 1_000),
+    default: 100,
+};
+pub(super) const SEARCH_TIME: Seconds = Seconds {
+    key:     "courier.recipient.search_seconds",
+    limits:  Limits::between(SHORTEST_SECONDS, 30.0),
+    default: Duration::from_secs(2),
+};
 
 // repeats
 pub(super) const RECEIVER_RATE_COUNT: Whole = Whole {

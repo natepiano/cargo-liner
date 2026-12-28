@@ -16,6 +16,7 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
+use super::IdTrace;
 use super::Mailbox;
 use super::MailboxError;
 use super::admission;
@@ -1574,6 +1575,16 @@ fn a_stop_at_each_flush_leaves_a_known_state() {
         let copy = copies.join(flush.to_string());
         let mailbox = fixture::open_at(&copy, settings, budget).unwrap();
         assert_eq!(left(&mailbox.folder), expected, "flush {flush}");
+
+        let trace =
+            mailbox::id_trace(&mailbox, request.message.id, &mut fixture::budget()).unwrap();
+        let expected_trace = match expected {
+            Left::Nothing => IdTrace::Absent,
+            Left::Reservation | Left::FinalFile | Left::IndexAhead | Left::Message => {
+                IdTrace::Present
+            },
+        };
+        assert_eq!(trace, expected_trace, "flush {flush}");
 
         // The same message again finishes each state with one version of the records.
         let again = admission::admit(&mailbox, &request, start(), &timers, settings, budget);

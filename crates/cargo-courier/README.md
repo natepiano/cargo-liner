@@ -49,7 +49,9 @@ With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
 A `--to` address of `user`, `uds:` or `worker:` is refused.
-A `session:` or `codex:` address needs the ID of a conversation, which is a lower-case UUID. Each other ID, such as `session:undefined`, is refused.
+Use a lower-case UUID for the conversation ID in a `session:` or `codex:` address.
+`send` refuses other forms, such as `session:undefined`.
+For a local `session:` address without a current staff row, `send` also checks whether Claude knows the conversation.
 A value that is the name of an option of the command needs the form `--summary=--urgent`. Only `--text` takes such a value as the next word.
 
 ## Results of `send`
@@ -73,6 +75,7 @@ The mailbox on the recipient’s machine stores all other mail. This machine tri
 | The command with `--id` failed, but an earlier one can have stored the message | `PENDING` | `unknown` |
 | The limit of messages to the recipient is reached for a direct message without `--id`. Nothing was sent, and the first line gives the time from which the next message can go | `FAILED` | `failed` |
 | The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
+| The complete local search finds no Claude session record or transcript for a new message | `REFUSED` | none |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
 | The repeat guard held a direct or stored copy. The command sent no message | `HELD` | none |
 
@@ -95,7 +98,19 @@ A step that already started, such as a slow disk write, can end later.
 The count has its own read allowance. If the count fails, `send` prints the cause on stderr and continues delivery.
 `courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
 Routine mail has the time limit `--timeout`, or `delivery_timeout` without this option. When this limit is larger than `courier.urgent.total_seconds`, routine mail can run longer: the command then ends at most 5 seconds after the larger limit.
+The local Claude search uses at most half the remaining time for urgent or routine mail.
+After the first check and any `--id` lookup, `send` compares the remaining search time with `courier.recipient.search_seconds`.
+If too little time remains, `send` continues without waiting.
+If the search deadline passes during a wait or check, `send` continues with the remaining message time.
 A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
+
+### Read limits for `send`
+
+Each look for a local Claude conversation has a separate allowance of 131,072 bytes for session records.
+The search checks transcript paths without reading transcript contents.
+The defaults permit at most 21 looks, or 2,752,512 bytes of records.
+With `--id`, one mailbox lookup can also read up to the remaining attempt allowance.
+These reads leave the delivery allowance unchanged.
 
 ### Repeat a `send`
 
@@ -392,7 +407,7 @@ An open alert for the recipient covers this failure.
 A start that the pause refuses gives no alert.
 An alert about a delivery to the owner is stored too. It waits in `pending/` of the owner until a delivery there works, and a failure of its own delivery gives no second alert.
 
-One search of the session records of Claude accepts at most 131,072 bytes. It can read one more byte to find a larger size. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
+One delivery search of the session records of Claude accepts at most 131,072 bytes. It can read one more byte to find a larger size. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
 An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
 These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. An alert that has no file when the time of the command ends is not stored. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
@@ -614,14 +629,28 @@ It reads the index in the folder of the record and writes nothing.
 | --- | --- |
 | `<name>` | The staff member with this current or former name, in upper or lower case |
 | `staff:<id>` | The staff member with this ID |
-| `session:<id>` | The Claude conversation with this ID, which is a lower-case UUID |
+| `session:<id>` | The Claude conversation with this lower-case UUID. Local sends check for a conversation without a current staff row. |
 | `codex:<id>` | The Codex conversation with this ID, which is a lower-case UUID |
 
 `machine` is the machine in the staff record.
-A conversation that no staff member has can be on another machine or absent. Its line has `assumed_machine` in place of `machine`.
+When no staff row names a conversation, `staff-index lookup` prints `assumed_machine` in place of `machine`.
+The conversation can be absent or on another machine. Use `--machine <alias>` to name that machine.
+
+For a new local message to such a Claude conversation, `send` checks session records first.
+A record counts even after the process ends. Without a record, `send` checks for a transcript in each project folder.
+One match in either source lets the message proceed immediately.
+After a complete check finds nothing, `send` repeats the check because the sender can know the ID before Claude writes the record.
+With `--id`, `send` checks the mailbox before it waits.
+A reservation, index entry or receipt for that ID from any sender lets the usual route decide the result.
+A mailbox read error also ends the search and lets the usual route continue.
+The final check starts when the search time ends or after the last scheduled wait, even if the clock stops.
+If that check finds nothing, `send` refuses the message and stores nothing.
+An incomplete check lets the message proceed. This includes a missing folder, a damaged record or a limit that stops the search.
+Staff addresses, current staff conversations, remote destinations and Codex conversations skip this search.
+
 Each of these addresses gives `REFUSED`:
 
-- An address that names no staff member or more than one.
+- A staff name or staff ID that identifies no staff member or more than one.
 - The address of a worker.
 - A staff member whose row gives no agent family or no known machine.
 - An address of a form that the program does not deliver to, such as `user`.
@@ -809,7 +838,7 @@ During `send`, direct mail has one check each second until its time limit `couri
 Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most. The default is 1,048,576.
 This limit is also valid for the last check. It can miss an input that comes after more bytes of other records, and the delivery is then `uncertain`.
 The smallest value of `courier.receipt.check_bytes` is 147,466, which is enough for the record of a group with the default `courier.batch.bytes`. For larger groups, or for text with many quotes or line ends, increase it.
-All checks of one attempt share `courier.attempt.read_bytes`. Its default and its largest value are 2,097,152. When too few bytes are left for one more check of stored mail, the delivery is `uncertain` before the last check.
+All receipt checks of one attempt share `courier.attempt.read_bytes`. Its default and its largest value are 2,097,152. When too few bytes are left for one more check of stored mail, the delivery is `uncertain` before the last check.
 `courier.receipt.check_bytes` must be at most `courier.attempt.read_bytes`. If it is larger, both settings take their defaults.
 
 A stored message with no proof after the last check stays in the mailbox, and the program does not send it again.
@@ -870,7 +899,8 @@ Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `statu
 
 ## Log
 
-The commands write one JSON line for each result to `log/courier.jsonl` in the state folder.
+The commands record mailbox results as JSON lines in `log/courier.jsonl` in the state folder.
+When the local Claude search refuses a message, `send` writes no log line.
 For direct urgent mail, only a held copy gets an admission line with the outcome `repeat_held`.
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
@@ -913,6 +943,13 @@ Routine mail leaves the places of `courier.mailbox.urgent_messages` free.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
 A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
+
+These settings in `send.conf` control the local Claude conversation search.
+
+| Setting | Default | Range |
+| --- | ---: | --- |
+| `courier.recipient.search_seconds` | 2 | 0.001 to 30 seconds |
+| `courier.recipient.search_interval_milliseconds` | 100 | 1 to 1,000 whole milliseconds between checks |
 
 These settings in `send.conf` control the servers that the command starts on Linux.
 

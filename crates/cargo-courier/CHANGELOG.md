@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refuse new local mail to an unlisted Claude conversation when a complete search finds no session record or transcript.
 - Report the refusal of a Codex server that closes the connection before the upgrade request.
 - Refuse delivery while a possible Codex owner shows no command line.
 - Start a Codex server on Linux for a proven client. Limit memory and pause starts after three failures.
