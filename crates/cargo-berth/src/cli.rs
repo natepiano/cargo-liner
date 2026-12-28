@@ -126,6 +126,7 @@ use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
 use crate::verb::check;
 use crate::verb::check::CheckRequest;
+use crate::verb::check::HeldFilePolicy;
 use crate::verb::claim;
 use crate::verb::claim::CheckReservationSelection;
 use crate::verb::claim::ClaimCoordinationRunSelection;
@@ -549,6 +550,9 @@ struct PathArguments {
 /// Edit-check paths and the reservation the caller intends to continue.
 #[derive(Debug, Args)]
 struct CheckArguments {
+    /// Accept files that the selected reservation already declares before checking for conflicts.
+    #[arg(long)]
+    accept_held:    bool,
     /// The paths for this check.
     #[command(flatten)]
     path_arguments: PathArguments,
@@ -1211,6 +1215,9 @@ enum CommandOutputOwnership {
 impl CheckArguments {
     fn recovery_command_line(&self) -> RecoveryCommandLine {
         let mut options = Vec::new();
+        if self.accept_held {
+            options.push("--accept-held".into());
+        }
         if let Some(reservation) = self.reservation {
             options.extend(["--reservation".into(), reservation.to_string().into()]);
         }
@@ -1230,6 +1237,11 @@ impl CheckArguments {
         self.path_arguments
             .into_declared_scopes(recovery)
             .map(|declared_scopes| CheckRequest {
+                held_file_policy: if self.accept_held {
+                    HeldFilePolicy::AcceptDeclared
+                } else {
+                    HeldFilePolicy::CheckConflicts
+                },
                 declared_scopes,
                 reservation_selection,
             })

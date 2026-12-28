@@ -848,6 +848,14 @@ impl RetainedReservationSet {
         Some(reservations)
     }
 
+    /// A partial replay can omit the settled reservations of other worktrees.
+    pub(crate) fn has_settled_history(&self, worktree: WorktreeId) -> bool {
+        match &self.facts.history_coverage {
+            HistoryCoverage::Complete => true,
+            HistoryCoverage::Partial(history) => !history.worktrees.contains(&worktree),
+        }
+    }
+
     /// Whether both sets hold the same settled history. A set with less history can give fewer
     /// facts at the same journal position.
     pub(crate) fn shares_history_with(&self, other: &Self) -> bool {

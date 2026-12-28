@@ -714,6 +714,25 @@ A successful new-reservation `claim` has `payload.data.target`; a first-touch `c
 
 Journal `claim.target` is absent only on records written before claims recorded a target, which replay as `unrecorded`; every claim the engine appends carries it. The `retarget` operation records `reservation_id`, `target`, `source`, and `target_commit`; `unrecorded_targets_pinned` records one `target` for every unrecorded reservation then present.
 
+`cargo-berth check --accept-held` first validates the caller's identity.
+The session map must name the selected reservation. The worktree marker must name its run.
+An explicit `--reservation` must match the selection for this early answer.
+The reservation must be active with `race_extent.status` equal to `editing`.
+Each requested path must have a file scope in that reservation. A file that drift added qualifies.
+Neither a tree request nor a tree scope qualifies.
+
+When these conditions hold, the command returns `clear` and exits with code 0 before reconciliation or conflict checks.
+This applies even if another worktree protects a file or the repository has a default answer.
+`payload.data.acquisition` gives `kind: "already_held"`, `reservation_id`, `coordination_run_id` and `phase_start_head`.
+Both `marker_publication.status` and `session_mapping_publication.status` are `published`.
+The early answer takes no lock and writes nothing.
+At startup, both `check` and `board` can save a replay checkpoint or the session index.
+The ordinary check runs if the read fails or a record has an unknown format or an incomplete last line.
+An inactive explicit reservation still causes a refusal.
+
+The reservation can end immediately after the read.
+The edit hook checks each write again. The early answer never replaces that check.
+
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
 When a new claim records only answers, its message says that this worktree may
@@ -1119,6 +1138,58 @@ The hook omits the field when it cannot check protection. Examples include a mis
 For dirty files, the hook omits the field if it cannot read a foreign holder’s folder or determine whether the folder exists.
 This applies even when the last known protection covers none of the dirty files.
 If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
+
+The hook usually includes `hookSpecificOutput.berth.changed_file_holders` with `foreign_held_files`.
+First-touch acquisition discards the replay. A later incursion check in the same call can supply a new snapshot.
+Without that snapshot, the hook keeps `foreign_held_files` and omits `changed_file_holders`.
+The hook also omits the report if the snapshot lacks local history or the journal length check fails.
+Use the board when `changed_file_holders` is absent.
+
+The holder report describes the state after the hook finishes its changes. It uses the dirty paths from the same Git status.
+
+- `files` lists each dirty path that another worktree protects, in path order.
+  `reservation_ids` gives all those holders in ID order. `held_here` means an active local reservation covers the path.
+  A foreign holder still counts when this HEAD contains its work or the caller owns the foreign reservation.
+- `holders` gives one entry per foreign ID. The board supplies the same worktree root and branch.
+  A detached branch has `kind: "detached"` and `head`.
+- `released_here` lists dirty paths in path order when only ended local reservations cover them.
+  `last_activity_at` gives the latest board activity time among those reservations.
+  `released_here` names reservations of this worktree ID, so a new worktree in a removed worktree’s folder starts with none.
+
+The lists have no length limit. All three lists are empty when no path qualifies.
+The hook skips a quiet note that lacks this member.
+
+Example of a Bash answer with two dirty files
+
+```json
+{
+  "continue": true,
+  "hookSpecificOutput": {
+    "hookEventName": "PostToolUse",
+    "berth": {
+      "stop": false,
+      "foreign_held_files": ["src/lib.rs"],
+      "changed_file_holders": {
+        "files": [
+          {"path": "src/lib.rs", "reservation_ids": ["01a2bb2a-fb03-7bc1-a425-8d3a28b98018"], "held_here": false}
+        ],
+        "holders": [
+          {
+            "reservation_id": "01a2bb2a-fb03-7bc1-a425-8d3a28b98018",
+            "holder": {
+              "worktree_root": "/work/repo/unit-b",
+              "branch": {"kind": "attached", "reference": "refs/heads/unit-b"}
+            }
+          }
+        ],
+        "released_here": [
+          {"path": "docs/notes.md", "last_activity_at": "2026-12-28T09:41:07.120Z"}
+        ]
+      }
+    }
+  }
+}
+```
 
 ## Drift outcomes
 

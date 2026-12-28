@@ -1,6 +1,7 @@
 //! Atomic first-touch edit claims with one blocked-path reconciliation retry.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::claim;
 use super::claim::CheckAcquisitionDecision;
@@ -13,6 +14,7 @@ use super::claim::FirstTouchConflictHandling;
 use super::claim::FirstTouchConflictOutcome;
 use super::claim::FirstTouchObservation;
 use super::claim::PhaseReservationCandidate;
+use super::claim::ReservationAcquisition;
 use super::refusal;
 use crate::answer::OverlapApprover;
 use crate::config::BerthConfig;
@@ -32,6 +34,7 @@ use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
+use crate::ledger::ReplayPosition;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::ResolvedJournalMutationActor;
@@ -49,8 +52,16 @@ use crate::scope::PathCaseError;
 use crate::session;
 use crate::unread_holder;
 
+/// How a check treats files that the selected reservation declares.
+#[derive(Clone, Copy)]
+pub(crate) enum HeldFilePolicy {
+    CheckConflicts,
+    AcceptDeclared,
+}
+
 /// A parsed edit check with lexically valid requested paths.
 pub(crate) struct CheckRequest {
+    pub(crate) held_file_policy:      HeldFilePolicy,
     /// The exact paths the edit operation proposes to modify.
     pub(crate) declared_scopes:       DeclaredReservationScopeSet,
     /// How locked first-touch validation selects the reservation to continue.
@@ -80,6 +91,8 @@ enum MergeObservationRequirement {
 
 /// A prerequisite that failed before an overlap decision could be reached.
 enum CheckDecisionError {
+    /// The worktree has no configuration file.
+    Unconfigured(PathBuf),
     /// The ledger snapshot could not be read.
     Ledger(LedgerError),
     /// The repository's path-case rule could not be determined.
@@ -108,6 +121,7 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
 impl CheckDecisionError {
     fn into_output(self, context: &WorktreeContext) -> OutputEnvelope {
         match self {
+            Self::Unconfigured(path) => OutputEnvelope::unconfigured(CommandVerb::Check, &path),
             Self::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Check, &error),
             Self::PathCase(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error),
             Self::ReservationReplay(error) => {
@@ -160,13 +174,39 @@ fn execute_at(
     };
     let scopes = check_request.declared_scopes.clone();
     let mut capacity_recovery = ClaimCapacityRecovery::default();
-    let output = execute_with_capacity_recovery(
+    let inputs = CheckInputs::read(
         &ledger,
-        &repository,
-        check_request,
-        recovery_command_line,
-        &mut capacity_recovery,
+        repository.context(),
+        check_request.declared_scopes.clone(),
     );
+    let selection = check_request.reservation_selection;
+    if matches!(
+        check_request.held_file_policy,
+        HeldFilePolicy::AcceptDeclared
+    ) && !matches!(selection, CheckReservationSelection::EditHook)
+        && let Ok(inputs) = &inputs
+        && let Some(accepted) = inputs.accept_declared(
+            &ledger,
+            repository.context(),
+            selection,
+            recovery_command_line,
+        )
+    {
+        return OutputEnvelope::clear_check(accepted.scopes, accepted.acquisition, None);
+    }
+    let output = match inputs
+        .and_then(|inputs| inputs.decide(&repository, selection, recovery_command_line))
+    {
+        Ok(decision) => execute_with_capacity_recovery(
+            decision,
+            &ledger,
+            &repository,
+            check_request,
+            recovery_command_line,
+            &mut capacity_recovery,
+        ),
+        Err(error) => error.into_output(repository.context()),
+    };
     let answer = capacity_recovery.into_output(output);
     if let Some(run) = answer.checked_run() {
         hook::mark_hooked(&repository, scopes, run);
@@ -175,27 +215,13 @@ fn execute_at(
 }
 
 fn execute_with_capacity_recovery(
+    first_decision: CheckDecision,
     ledger: &Ledger,
     repository: &RepositorySnapshot,
     check_request: CheckRequest,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
 ) -> OutputEnvelope {
-    let first_decision = match decide(
-        ledger,
-        repository,
-        check_request.declared_scopes.clone(),
-        check_request.reservation_selection,
-        recovery_command_line,
-    ) {
-        Ok(Enrollment::Enrolled(check_decision)) => check_decision,
-        Ok(Enrollment::Unconfigured {
-            expected_configuration_path,
-        }) => {
-            return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
-        },
-        Err(error) => return error.into_output(repository.context()),
-    };
     if let CheckAcquisitionDecision::HeldBySelectedReservation(held) = first_decision.acquisition {
         let (acquisition, scopes) = held.publish(repository.context());
         return OutputEnvelope::clear_check(scopes, acquisition, None);
@@ -292,30 +318,19 @@ fn reconcile_and_retry(
         },
         Err(error) => return error.into_output(CommandVerb::Check),
     };
-    let retried_decision = match decide(
-        ledger,
-        repository,
-        declared_scopes.clone(),
-        reservation_selection,
-        recovery_command_line,
-    ) {
-        Ok(Enrollment::Enrolled(check_decision)) => check_decision,
-        Ok(Enrollment::Unconfigured {
-            expected_configuration_path,
-        }) => {
-            return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path)
-                .with_alerts(reconciliation_report.alerts)
-                .with_retention_maintenance(&reconciliation_report.retention_maintenance)
-                .with_automatic_releases(&reconciliation_report.settlements);
-        },
-        Err(error) => {
-            return error
-                .into_output(repository.context())
-                .with_alerts(reconciliation_report.alerts)
-                .with_retention_maintenance(&reconciliation_report.retention_maintenance)
-                .with_automatic_releases(&reconciliation_report.settlements);
-        },
-    };
+    let retried_decision =
+        match CheckInputs::read(ledger, repository.context(), declared_scopes.clone()).and_then(
+            |inputs| inputs.decide(repository, reservation_selection, recovery_command_line),
+        ) {
+            Ok(decision) => decision,
+            Err(error) => {
+                return error
+                    .into_output(repository.context())
+                    .with_alerts(reconciliation_report.alerts)
+                    .with_retention_maintenance(&reconciliation_report.retention_maintenance)
+                    .with_automatic_releases(&reconciliation_report.settlements);
+            },
+        };
     // A configured default answer records itself under the lock before the edit is protected.
     let output =
         if retried_decision.conflicts.is_empty() || retried_decision.default_answer.is_some() {
@@ -425,102 +440,188 @@ fn render_acquisition(
     }
 }
 
-fn decide(
-    ledger: &Ledger,
-    repository: &RepositorySnapshot,
-    declared_scopes: DeclaredReservationScopeSet,
-    reservation_selection: CheckReservationSelection,
-    recovery_command_line: &RecoveryCommandLine,
-) -> Result<Enrollment<CheckDecision>, CheckDecisionError> {
-    let worktree_context = repository.context();
-    let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())
-        .map_err(LedgerError::from)
-        .map_err(CheckDecisionError::Ledger)?
-    {
-        Enrollment::Enrolled(configuration) => configuration,
-        Enrollment::Unconfigured {
-            expected_configuration_path,
-        } => {
-            return Ok(Enrollment::Unconfigured {
+struct CheckInputs {
+    configuration:      BerthConfig,
+    reservations:       ReservationFacts,
+    position:           ReplayPosition,
+    path_case:          PathCase,
+    acquisition_scopes: ReservationScopeSet,
+    scopes:             ReservationScopeSet,
+    caller_identity:    ResolvedEditAuthorization,
+}
+
+struct AcceptedFiles {
+    acquisition: ReservationAcquisition,
+    scopes:      ReservationScopeSet,
+}
+
+impl CheckInputs {
+    fn read(
+        ledger: &Ledger,
+        worktree_context: &WorktreeContext,
+        declared_scopes: DeclaredReservationScopeSet,
+    ) -> Result<Self, CheckDecisionError> {
+        let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())
+            .map_err(LedgerError::from)
+            .map_err(CheckDecisionError::Ledger)?
+        {
+            Enrollment::Enrolled(configuration) => configuration,
+            Enrollment::Unconfigured {
                 expected_configuration_path,
-            });
-        },
-    };
-    let reservations = ledger
-        .with_validated_reservation_facts(|facts, _| facts.cloned().map_err(Clone::clone))
-        .map_err(CheckDecisionError::Ledger)?;
-    let path_case = PathCase::read(worktree_context.common_git_directory())
-        .map_err(CheckDecisionError::PathCase)?;
-    // Refusal follows the full declared edit, including every child of a tree scope.
-    // First-touch acquisition separately retains its exact-file scope contract.
-    let acquisition_scopes = declared_scopes.clone().into_exact_file_antichain(path_case);
-    let scopes = declared_scopes.into_minimal_antichain(path_case);
-    let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
-    let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
-    let caller_identity =
-        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
-    let edit_authorization = if edit_hook {
-        claim::edit_hook_authorization(
+            } => {
+                return Err(CheckDecisionError::Unconfigured(
+                    expected_configuration_path,
+                ));
+            },
+        };
+        let (reservations, position) = ledger
+            .with_validated_reservation_facts(|facts, position| {
+                (facts.cloned().map_err(Clone::clone), position)
+            })
+            .map_err(CheckDecisionError::Ledger)?;
+        let path_case = PathCase::read(worktree_context.common_git_directory())
+            .map_err(CheckDecisionError::PathCase)?;
+        // Refusal follows the full declared edit, including every child of a tree scope.
+        // First-touch acquisition separately retains its exact-file scope contract.
+        let acquisition_scopes = declared_scopes.clone().into_exact_file_antichain(path_case);
+        let scopes = declared_scopes.into_minimal_antichain(path_case);
+        let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
+        let caller_identity =
+            ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
+        Ok(Self {
+            configuration,
+            reservations,
+            position,
+            path_case,
+            acquisition_scopes,
+            scopes,
+            caller_identity,
+        })
+    }
+
+    fn accept_declared(
+        &self,
+        ledger: &Ledger,
+        context: &WorktreeContext,
+        selection: CheckReservationSelection,
+        recovery: &RecoveryCommandLine,
+    ) -> Option<AcceptedFiles> {
+        if !ReplayPosition::matches_length(ledger.journal_path(), self.position.end_offset()) {
+            return None;
+        }
+        let held = CheckAcquisitionDecision::accept_declared(
+            &self.reservations,
+            &self.configuration.repository_trunk().ok()?,
+            &self.scopes,
+            selection,
+            self.caller_identity,
+            self.path_case,
+            context,
+        )?;
+        // The ordinary check reports identity errors in its usual order.
+        validate_caller(&self.reservations, self.caller_identity, context, recovery).ok()?;
+        let (acquisition, scopes) = held.already_published();
+        Some(AcceptedFiles {
+            acquisition,
+            scopes,
+        })
+    }
+
+    fn decide(
+        self,
+        repository: &RepositorySnapshot,
+        reservation_selection: CheckReservationSelection,
+        recovery_command_line: &RecoveryCommandLine,
+    ) -> Result<CheckDecision, CheckDecisionError> {
+        let Self {
+            configuration,
+            reservations,
+            path_case,
+            acquisition_scopes,
+            scopes,
+            caller_identity,
+            ..
+        } = self;
+        let worktree_context = repository.context();
+        let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
+        let edit_authorization = if edit_hook {
+            claim::edit_hook_authorization(
+                &reservations,
+                caller_identity,
+                &acquisition_scopes,
+                path_case,
+                &worktree_context.ledger_directory(),
+            )
+            .map_err(CheckDecisionError::AmbiguousEditHookOwners)
+        } else {
+            Ok(caller_identity)
+        };
+        let repository = check_repository_observation(repository);
+        let acting_head_containment = ActingHeadContainment::observe_for_edit(
+            &reservations,
+            &repository,
+            *edit_authorization.as_ref().unwrap_or(&caller_identity),
+            &scopes,
+            path_case,
+        );
+        let reservations = reservations.with_acting_head_containment(acting_head_containment);
+        validate_caller(
             &reservations,
             caller_identity,
-            &acquisition_scopes,
-            path_case,
-            &worktree_context.ledger_directory(),
-        )
-        .map_err(CheckDecisionError::AmbiguousEditHookOwners)
-    } else {
-        Ok(caller_identity)
-    };
-    let repository = check_repository_observation(repository);
-    let acting_head_containment = ActingHeadContainment::observe_for_edit(
-        &reservations,
-        &repository,
-        *edit_authorization.as_ref().unwrap_or(&caller_identity),
-        &scopes,
-        path_case,
-    );
-    let reservations = reservations.with_acting_head_containment(acting_head_containment);
+            worktree_context,
+            recovery_command_line,
+        )?;
+        let resolved_edit_authorization = edit_authorization?;
+        let conflicts =
+            reservations.conflicts_for_edit(&scopes, resolved_edit_authorization, path_case);
+        let acquisition = if conflicts.is_empty()
+            && resolved_edit_authorization == caller_identity
+            && !session::command_selection_needs_publication(&worktree_context.ledger_directory())
+            && let Ok(repository_trunk) = configuration.repository_trunk()
+        {
+            claim::selected_reservation_check_acquisition(
+                &reservations,
+                &repository_trunk,
+                acquisition_scopes,
+                reservation_selection,
+                resolved_edit_authorization,
+                path_case,
+            )
+        } else {
+            CheckAcquisitionDecision::NeedsLockedDecision
+        };
+        let merge_observation =
+            merge_observation_requirement(&reservations, resolved_edit_authorization.worktree_id);
+        Ok(CheckDecision {
+            acquisition,
+            scopes,
+            reservations,
+            conflicts,
+            merge_observation,
+            approver: configuration.overlap_approver(worktree_context.repository_root()),
+            default_answer: configuration.default_answer,
+            requester: resolved_edit_authorization
+                .journal_mutation_actor_for(resolved_edit_authorization.coordination_run_id),
+        })
+    }
+}
+
+fn validate_caller(
+    reservations: &ReservationFacts,
+    caller_identity: ResolvedEditAuthorization,
+    worktree_context: &WorktreeContext,
+    recovery_command_line: &RecoveryCommandLine,
+) -> Result<(), CheckDecisionError> {
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         caller_identity,
         worktree_context,
         recovery_command_line,
     );
-    coordination_identity::validate_coordination_identity(&reservations, &identity_validation)
+    coordination_identity::validate_coordination_identity(reservations, &identity_validation)
         .map_err(CheckDecisionError::from)?;
-    validate_edit_worktree_occupancy(&reservations, worktree_context, caller_identity)
+    validate_edit_worktree_occupancy(reservations, worktree_context, caller_identity)
         .map_err(CheckDecisionError::from)?;
-    let resolved_edit_authorization = edit_authorization?;
-    let conflicts =
-        reservations.conflicts_for_edit(&scopes, resolved_edit_authorization, path_case);
-    let acquisition = if conflicts.is_empty()
-        && resolved_edit_authorization == caller_identity
-        && !session::command_selection_needs_publication(&worktree_context.ledger_directory())
-        && let Ok(repository_trunk) = configuration.repository_trunk()
-    {
-        claim::selected_reservation_check_acquisition(
-            &reservations,
-            &repository_trunk,
-            acquisition_scopes,
-            reservation_selection,
-            resolved_edit_authorization,
-            path_case,
-        )
-    } else {
-        CheckAcquisitionDecision::NeedsLockedDecision
-    };
-    let merge_observation =
-        merge_observation_requirement(&reservations, resolved_edit_authorization.worktree_id);
-    Ok(Enrollment::Enrolled(CheckDecision {
-        acquisition,
-        scopes,
-        reservations,
-        conflicts,
-        merge_observation,
-        approver: configuration.overlap_approver(worktree_context.repository_root()),
-        default_answer: configuration.default_answer,
-        requester: resolved_edit_authorization
-            .journal_mutation_actor_for(resolved_edit_authorization.coordination_run_id),
-    }))
+    Ok(())
 }
 
 /// A live holder in another worktree requires a merge observation.
@@ -596,6 +697,7 @@ mod cost_tests {
 
     use super::CheckRequest;
     use super::CheckReservationSelection;
+    use super::HeldFilePolicy;
     use super::check_repository_observation;
     use super::execute_at;
     use crate::config::Enrollment;
@@ -1851,6 +1953,7 @@ mod cost_tests {
         Ok(execute_at(
             root,
             CheckRequest {
+                held_file_policy: HeldFilePolicy::CheckConflicts,
                 declared_scopes: DeclaredReservationScopeSet::parse(
                     vec![PathBuf::from(file)],
                     ScopeKind::File,

@@ -4,6 +4,9 @@ use std::borrow::Borrow;
 use std::borrow::Cow;
 use std::collections::HashSet;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
 use super::observation::FingerprintObservation;
@@ -27,13 +30,17 @@ use super::selection::ResolvedDriftSubjects;
 use super::widening::UnheldWideningPath;
 use super::widening::WideningAdmission;
 use super::widening::WideningPathAdmission;
+use crate::board::HolderBranch;
+use crate::board::holder_branch;
 use crate::coordination_identity::IssuingWorktreeRun;
+use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
 use crate::ledger::BlockedIncursionPath;
 use crate::ledger::BlockedIncursionPathSet;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimSource;
 use crate::ledger::CollisionPathSet;
 use crate::ledger::ForeignReservationIdSet;
@@ -50,6 +57,7 @@ use crate::reservation::EditBlockingStatus;
 use crate::reservation::IncursionObservation;
 use crate::reservation::MergeExtent;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
@@ -104,6 +112,153 @@ impl ForeignPathWriteOrigin {
         } else {
             Self::WorkingTree
         }
+    }
+}
+
+/// The foreign file list and the holder report use the same dirty paths.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct CheckedBashFiles {
+    pub(super) foreign_held_files:   Vec<ReservationScopePath>,
+    #[serde(default, skip_serializing_if = "HolderReport::is_unknown")]
+    pub(super) changed_file_holders: HolderReport,
+}
+
+impl Default for CheckedBashFiles {
+    fn default() -> Self {
+        Self {
+            foreign_held_files:   Vec::new(),
+            changed_file_holders: HolderReport::Known(ChangedFileHolders::default()),
+        }
+    }
+}
+
+impl CheckedBashFiles {
+    pub(crate) const fn has_holder_report(&self) -> bool { !self.changed_file_holders.is_unknown() }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(untagged)]
+pub(super) enum HolderReport {
+    Known(ChangedFileHolders),
+    #[default]
+    Unknown,
+}
+
+impl HolderReport {
+    const fn is_unknown(&self) -> bool { matches!(self, Self::Unknown) }
+
+    pub(super) fn collect(
+        reservations: &RetainedReservationSet,
+        worktree: WorktreeId,
+        paths: &[ReservationScopePath],
+    ) -> Self {
+        if !reservations.has_settled_history(worktree) {
+            return Self::Unknown;
+        }
+        Self::Known(ChangedFileHolders::collect(
+            reservations.checkpoint(),
+            worktree,
+            paths,
+        ))
+    }
+}
+
+enum LocalCoverage<'a> {
+    None,
+    Active,
+    Ended(&'a RecordedAt),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(super) struct ChangedFileHolders {
+    files:         Vec<HeldFile>,
+    holders:       Vec<FileHolder>,
+    released_here: Vec<ReleasedFile>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct HeldFile {
+    path:            ReservationScopePath,
+    reservation_ids: WireOrderedReservationIds,
+    held_here:       bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct FileHolder {
+    reservation_id: ReservationId,
+    holder:         HolderLocation,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct HolderLocation {
+    worktree_root: CanonicalWorktreeRoot,
+    branch:        HolderBranch,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ReleasedFile {
+    path:             ReservationScopePath,
+    last_activity_at: RecordedAt,
+}
+
+impl ChangedFileHolders {
+    /// Match the script's literal Git paths, including files whose foreign work is in HEAD.
+    fn collect(
+        facts: &ReservationFacts,
+        worktree: WorktreeId,
+        paths: &[ReservationScopePath],
+    ) -> Self {
+        let mut result = Self::default();
+        let mut named = HashSet::new();
+        for path in paths {
+            let bytes = path.as_str().as_bytes();
+            let mut foreign = Vec::new();
+            let mut local = LocalCoverage::None;
+            for reservation in facts.iter() {
+                if reservation.actor().worktree == worktree {
+                    if reservation.scopes().covers_path(bytes) {
+                        local = match (local, reservation.lifecycle()) {
+                            (LocalCoverage::Active, _) | (_, ReservationLifecycle::Active) => {
+                                LocalCoverage::Active
+                            },
+                            (LocalCoverage::Ended(latest), _) => {
+                                LocalCoverage::Ended(latest.max(reservation.last_activity_at()))
+                            },
+                            (LocalCoverage::None, _) => {
+                                LocalCoverage::Ended(reservation.last_activity_at())
+                            },
+                        };
+                    }
+                } else if reservation.protects_path_in_worktree(worktree, bytes) {
+                    foreign.push(reservation.id());
+                    if named.insert(reservation.id()) {
+                        result.holders.push(FileHolder {
+                            reservation_id: reservation.id(),
+                            holder:         HolderLocation {
+                                worktree_root: reservation.worktree_root().clone(),
+                                branch:        holder_branch(reservation.head_snapshot()),
+                            },
+                        });
+                    }
+                }
+            }
+            if !foreign.is_empty() {
+                result.files.push(HeldFile {
+                    path:            path.clone(),
+                    reservation_ids: WireOrderedReservationIds::sorted(foreign),
+                    held_here:       matches!(local, LocalCoverage::Active),
+                });
+            } else if let LocalCoverage::Ended(last_activity_at) = local {
+                result.released_here.push(ReleasedFile {
+                    path:             path.clone(),
+                    last_activity_at: last_activity_at.clone(),
+                });
+            }
+        }
+        result
+            .holders
+            .sort_by_cached_key(|entry| entry.reservation_id.wire_ordering_key());
+        result
     }
 }
 

@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Bash hook reports foreign holders and local releases for dirty paths in `changed_file_holders`.
+- `check --accept-held` accepts files that the selected active reservation declares before it checks for conflicts.
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the
   integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).

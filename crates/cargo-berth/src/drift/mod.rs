@@ -19,6 +19,7 @@ mod unchanged_files;
 mod widening;
 mod writes;
 
+pub(crate) use classification::CheckedBashFiles;
 pub(crate) use execution::ForeignHeldFiles;
 pub(crate) use execution::execute;
 pub(crate) use fingerprint::StoredWorkingTreeFingerprint;

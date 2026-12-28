@@ -141,6 +141,9 @@ use lifecycle_templates::INITIALIZED_REFTABLE_REPOSITORY;
 use lifecycle_templates::INITIALIZED_REPOSITORY;
 use lifecycle_templates::RUN_ENVIRONMENT;
 use pause_pipe::PausePipe;
+use serde_json::Value;
+use serde_json::from_slice;
+use serde_json::from_str;
 use tempfile::TempDir;
 use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
@@ -157,6 +160,7 @@ const HELD_LOCK_TOLERANCE: Duration = Duration::from_millis(50);
 const GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
+const BASH_BASELINE_PATH: &str = ".git/cargo-berth-bash.json";
 const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const PAUSING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
@@ -1660,6 +1664,7 @@ fn a_session_checks_its_held_path_without_waiting_for_the_mutation_lock() {
     let claimed = json_output(&claimed);
     let acquisition = &claimed["payload"]["data"]["acquisition"];
     assert_eq!(acquisition["kind"], "appended");
+    assert_accepted_without_writes(root, "held.rs", session, acquisition);
     let expected = run_berth_with_session(root, &["check", "file:held.rs", "--json"], session);
     assert_success(&expected);
     let expected_json = json_output(&expected);
@@ -1829,26 +1834,76 @@ fn fast_path_declines_a_partially_covered_tree() {
     );
 }
 
-#[test]
-fn fast_path_declines_a_retained_foreign_conflict_on_its_held_path() {
+fn empty_bash_baseline(root: &Path) -> PathBuf {
+    let baseline = root.join(BASH_BASELINE_PATH);
+    fs::write(&baseline, br#"{"hooked":{},"files":{}}"#).expect("write a baseline without marks");
+    baseline
+}
+
+fn assert_accepted_without_writes(root: &Path, path: &str, session: &str, expected: &Value) {
+    empty_bash_baseline(root);
+    let snapshot = || {
+        [
+            JOURNAL_PATH,
+            SESSION_MAPPING_PATH,
+            MARKER_PATH,
+            BASH_BASELINE_PATH,
+        ]
+        .map(|file| fs::read(root.join(file)).expect("read check state"))
+    };
+    let before = snapshot();
+    let lines = read_journal(root).len();
+    let output = check_at_held_mutation_lock(
+        root,
+        &["check", "--accept-held", path, "--json"],
+        session,
+        HeldLockCheck::NoAttempt,
+    );
+    assert_success(&output);
+    let answer = json_output(&output);
+    assert_eq!(answer["status"], "clear");
+    let acquisition = &answer["payload"]["data"]["acquisition"];
+    assert_eq!(acquisition["kind"], "already_held");
+    for key in ["reservation_id", "coordination_run_id", "phase_start_head"] {
+        assert!(expected[key].is_string(), "{expected}");
+        assert_eq!(acquisition[key], expected[key]);
+    }
+    for key in ["session_mapping_publication", "marker_publication"] {
+        assert_eq!(acquisition[key]["status"], "published");
+    }
+    assert_eq!(read_journal(root).len(), lines);
+    assert_eq!(snapshot(), before);
+}
+
+const CONFLICT_SESSION: &str = "conflict-session";
+
+fn conflicting_check() -> (TempDir, TempDir, Output, Value) {
     let repository = initialized_repository();
     let root = repository.path();
-    assert_success(&run_berth_with_session(
-        root,
-        &["check", "file:held.rs", "--json"],
-        "conflict-session",
-    ));
-    let (_directory, foreign) = foreign_worktree(&repository, "conflicting-holder");
+    let local =
+        run_berth_with_session(root, &["check", "file:held.rs", "--json"], CONFLICT_SESSION);
+    assert_success(&local);
+    let (directory, foreign) = foreign_worktree(&repository, "conflicting-holder");
     let holder = claim(&foreign, "file:foreign.rs", SECOND_RUN);
     assert_success(&holder);
     fs::write(foreign.join("held.rs"), "foreign dirty work\n").expect("dirty foreign path");
     assert_success(&run_berth(root, &["board", "--json"]));
+    (
+        repository,
+        directory,
+        holder,
+        json_output(&local)["payload"]["data"]["acquisition"].clone(),
+    )
+}
+
+#[test]
+fn fast_path_declines_a_retained_foreign_conflict_on_its_held_path() {
+    let (repository, _directory, holder, local) = conflicting_check();
+    let root = repository.path();
+    assert_accepted_without_writes(root, "held.rs", CONFLICT_SESSION, &local);
     let before = fs::read(root.join(JOURNAL_PATH)).expect("journal before refusal");
-    let checked = run_berth_with_session(
-        root,
-        &["check", "file:held.rs", "--json"],
-        "conflict-session",
-    );
+    let checked =
+        run_berth_with_session(root, &["check", "file:held.rs", "--json"], CONFLICT_SESSION);
     assert_eq!(checked.status.code(), Some(1));
     let envelope = json_output(&checked);
     assert_eq!(envelope["status"], "blocked_by_overlap");
@@ -1862,6 +1917,197 @@ fn fast_path_declines_a_retained_foreign_conflict_on_its_held_path() {
         "check",
         &envelope,
     );
+}
+
+#[test]
+fn accepting_held_files_skips_the_default_answer() {
+    let (repository, _directory, holder, local) = conflicting_check();
+    let root = repository.path();
+    let path = root.join(CONFIGURATION_PATH);
+    let configuration = fs::read_to_string(&path).expect("read configuration");
+    fs::write(
+        path,
+        format!("default_answer = \"first_ready\"\n{configuration}"),
+    )
+    .expect("configure the default answer");
+    assert_accepted_without_writes(root, "held.rs", CONFLICT_SESSION, &local);
+    let ordinary = run_berth_with_session(root, &["check", "held.rs", "--json"], CONFLICT_SESSION);
+    assert_success(&ordinary);
+    assert_eq!(
+        json_output(&ordinary)["payload"]["data"]["answered"][0],
+        reservation_id(&holder)
+    );
+}
+
+#[test]
+fn accepting_a_drift_file_skips_the_explicit_widen() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let session = "drift-session";
+    let local = run_berth_with_session(root, &["check", "seed.rs", "--json"], session);
+    assert_success(&local);
+    let acquisition = &json_output(&local)["payload"]["data"]["acquisition"];
+    let id = acquisition["reservation_id"].as_str().expect("reservation");
+    fs::write(root.join("extra.rs"), "extra").expect("write a new file");
+    let drift = run_berth_with_session(
+        root,
+        &["drift", "--full", "--reservation", id, "--json"],
+        session,
+    );
+    assert_success(&drift);
+    assert_eq!(json_output(&drift)["status"], "widened");
+    assert_accepted_without_writes(root, "extra.rs", session, acquisition);
+    let before = journal_events(root, "widen").len();
+    let ordinary = run_berth_with_session(root, &["check", "extra.rs", "--json"], session);
+    assert_success(&ordinary);
+    assert_eq!(journal_events(root, "widen").len(), before + 1);
+}
+
+#[test]
+fn an_incomplete_journal_record_preserves_the_ordinary_check() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let session = "partial-record";
+    let claim = run_berth_with_session(root, &["claim", "file:held", "--json"], session);
+    assert_success(&claim);
+    let journal = root.join(JOURNAL_PATH);
+    let mut bytes = fs::read(&journal).expect("read journal");
+    bytes.extend_from_slice(br#"{"schema_version":"#);
+    let check = |arguments: &[&str]| {
+        fs::write(&journal, &bytes).expect("write an incomplete record");
+        let baseline = empty_bash_baseline(root);
+        let output = run_berth_with_session(root, arguments, session);
+        let saved: Value =
+            from_slice(&fs::read(baseline).expect("read baseline")).expect("decode baseline");
+        (output, saved)
+    };
+    let (ordinary, baseline) = check(&["check", "file:held", "--json"]);
+    let (optional, after) = check(&["check", "--accept-held", "file:held", "--json"]);
+    assert_eq!(optional.status.code(), ordinary.status.code());
+    assert_eq!(json_output(&optional), json_output(&ordinary));
+    assert_eq!(optional.stdout, ordinary.stdout);
+    assert_eq!(optional.stderr, ordinary.stderr);
+    assert_eq!(after, baseline);
+    if ordinary.status.success() {
+        assert!(after["hooked"]["held"].is_string());
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum OrdinaryCheck {
+    NewSession,
+    Undeclared,
+    TreeHolder,
+    TreeRequest,
+    Outstanding,
+    Released,
+}
+
+// Use the journal to distinguish the selected reservation from every other reservation.
+fn normalized_check_answer(root: &Path, answer: &Value) -> Value {
+    let canonical = root.canonicalize().expect("resolve the worktree");
+    let mut text = answer
+        .to_string()
+        .replace(canonical.to_str().expect("canonical path"), "{root}")
+        .replace(root.to_str().expect("worktree path"), "{root}");
+    for (index, event) in read_journal(root).iter().enumerate() {
+        for field in [
+            "/reservation_id",
+            "/actor/run",
+            "/actor/worktree",
+            "/actor/repository",
+            "/event_id",
+            "/phase_start_head",
+            "/trunk_at_claim",
+            "/at",
+        ] {
+            if let Some(value) = event.pointer(field).and_then(Value::as_str) {
+                text = text.replace(value, &format!("{{{index}{field}}}"));
+            }
+        }
+    }
+    from_str(&text).expect("normalized check answer")
+}
+
+fn ordinary_check_result(
+    case: OrdinaryCheck,
+    options: &[&str],
+) -> (Option<i32>, Value, usize, bool) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let session = "ordinary-check";
+    let mut arguments = vec!["check", "--json"];
+    arguments.extend_from_slice(options);
+    let id;
+    if !matches!(case, OrdinaryCheck::NewSession) {
+        let scope = match case {
+            OrdinaryCheck::Undeclared => "file:other",
+            OrdinaryCheck::TreeHolder => "tree:held",
+            _ => "file:held",
+        };
+        if matches!(case, OrdinaryCheck::Outstanding) {
+            git(root, &["switch", "--quiet", "-c", "phase"]);
+            commit_file(root, "held", "phase work\n", "phase work");
+        }
+        let local = run_berth_with_session(root, &["claim", scope, "--json"], session);
+        assert_success(&local);
+        if matches!(case, OrdinaryCheck::Outstanding | OrdinaryCheck::Released) {
+            id = reservation_id(&local);
+            if matches!(case, OrdinaryCheck::Outstanding) {
+                let release = run_berth_with_session(root, &["release", &id, "--json"], session);
+                assert_reservation_open(&release);
+                assert_eq!(json_output(&release)["status"], "outstanding");
+            } else {
+                assert_success(&run_berth_with_session(
+                    root,
+                    &["release", &id, "--abandon", "--why", "finished", "--json"],
+                    session,
+                ));
+            }
+            arguments.extend(["--reservation", id.as_str()]);
+        }
+    }
+    arguments.push(if matches!(case, OrdinaryCheck::TreeRequest) {
+        "tree:held"
+    } else {
+        "file:held"
+    });
+    let baseline = empty_bash_baseline(root);
+    let before = journal_events(root, "claim").len();
+    let output = run_berth_with_session(root, &arguments, session);
+    let answer = json_output(&output);
+    let claims = journal_events(root, "claim").len() - before;
+    if matches!(case, OrdinaryCheck::Released | OrdinaryCheck::Outstanding) {
+        assert!(!output.status.success());
+        assert_eq!(claims, 0);
+    } else {
+        assert_success(&output);
+    }
+    let saved: Value = from_slice(&fs::read(baseline).expect("read baseline")).expect("baseline");
+    (
+        output.status.code(),
+        normalized_check_answer(root, &answer),
+        claims,
+        saved["hooked"]["held"].is_string(),
+    )
+}
+
+#[test]
+fn accepting_held_files_preserves_other_checks() {
+    for case in [
+        OrdinaryCheck::NewSession,
+        OrdinaryCheck::Undeclared,
+        OrdinaryCheck::TreeHolder,
+        OrdinaryCheck::TreeRequest,
+        OrdinaryCheck::Outstanding,
+        OrdinaryCheck::Released,
+    ] {
+        assert_eq!(
+            ordinary_check_result(case, &["--accept-held"]),
+            ordinary_check_result(case, &[]),
+            "{case:?}"
+        );
+    }
 }
 
 #[test]
