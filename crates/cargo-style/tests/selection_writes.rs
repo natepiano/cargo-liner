@@ -40,7 +40,7 @@ struct Selection {
 
 impl Selection {
     fn restore(group: &str) -> TestResult<Self> {
-        let root = cargo_berth_test_support::fixture_tempdir("selection-writes-");
+        let root = test_process::private_directory("selection-writes-");
         fs::create_dir(root.path().join("home"))?;
         let output = support::restore(root.path(), &format!("next/{group}"))?;
         assert!(

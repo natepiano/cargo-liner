@@ -9,12 +9,11 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 use support::TestResult;
+use support::test_process;
 
 const PATH: &str = "crates/alpha/src/lib.rs";
 const FILE: &str = "crates/alpha/src/other.rs";
@@ -48,7 +47,7 @@ fn next_keeps_a_finding_open_when_its_file_disappears() -> TestResult<()> {
 }
 
 fn check_change(change: &Change) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-moved-finding-");
+    let fixture = test_process::private_directory("cargo-style-moved-finding-");
     let root = fixture.path();
     restore(root, "next/decision-waive-absent-sites")?;
     let directory = root.join("site-moved");
@@ -100,7 +99,7 @@ fn a_filed_file_rename_waits_for_each_missing_source() -> TestResult<()> {
         (FILE, "group.rs", RENAME),
         (TESTS, "group_tests.rs", PAIR),
     ] {
-        let fixture = fixture_tempdir("cargo-style-missing-file-rename-");
+        let fixture = test_process::private_directory("cargo-style-missing-file-rename-");
         let root = fixture.path();
         restore(root, "next/follow-withdrawals")?;
         let directory = root.join(MISSING);
@@ -138,7 +137,7 @@ fn a_filed_file_rename_waits_for_each_missing_source() -> TestResult<()> {
 
 #[test]
 fn a_missing_companion_prevents_a_waiver_after_the_ticket_drops() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-dropped-rename-");
+    let fixture = test_process::private_directory("cargo-style-dropped-rename-");
     let root = fixture.path();
     restore(root, "next/site-after-queue-drop")?;
     let directory = root.join("site-after-queue-drop");
@@ -203,7 +202,7 @@ fn a_filed_finding_waits_when_its_field_moves_to_an_existing_struct() -> TestRes
 }
 
 fn check_missing_struct(destination: &str) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-missing-struct-");
+    let fixture = test_process::private_directory("cargo-style-missing-struct-");
     let root = fixture.path();
     restore(root, "next/follow-withdrawals")?;
     let directory = root.join(MISSING);
@@ -235,7 +234,7 @@ fn check_missing_struct(destination: &str) -> TestResult<()> {
 
 #[test]
 fn an_unfiled_finding_is_withdrawn_when_its_file_is_gone() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-unfiled-removal-");
+    let fixture = test_process::private_directory("cargo-style-unfiled-removal-");
     let root = fixture.path();
     restore(root, "next/follow-withdrawals")?;
     let directory = root.join(MISSING);
@@ -299,7 +298,7 @@ fn a_recorded_withdrawal_refreshes_the_decision_and_keeps_the_other_finding() ->
 }
 
 fn check_recorded_withdrawal(case: &str) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-recorded-withdrawal-");
+    let fixture = test_process::private_directory("cargo-style-recorded-withdrawal-");
     let root = fixture.path();
     restore(root, "next/follow-withdrawals")?;
     let directory = root.join(case);
@@ -371,7 +370,7 @@ fn a_comment_in_the_old_file_cannot_hide_a_move_to_two_files() -> TestResult<()>
 }
 
 fn check_two_destinations(old_file: &str) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-two-destinations-");
+    let fixture = test_process::private_directory("cargo-style-two-destinations-");
     let root = fixture.path();
     restore(root, "next/waiver-releases-rank")?;
     let directory = root.join("waiver-releases-rank");
@@ -461,12 +460,11 @@ fn commit(repo: &Path, message: &str) -> TestResult<String> {
 }
 
 fn git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = FixtureCommand::new("git")
-        .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(arguments)
-        .output()?;
+    let output = test_process::output(
+        test_process::git_command()
+            .current_dir(repo)
+            .args(arguments),
+    )?;
     if !output.status.success() {
         return Err(String::from_utf8(output.stderr)?.into());
     }
@@ -474,26 +472,27 @@ fn git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
 }
 
 fn next(root: &Path, directory: &Path, unit: &str, state: &Path) -> TestResult<Value> {
-    let output = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
-        .current_dir(directory)
-        .env("PATH", search::path()?)
-        .env("HOME", root.join("home"))
-        .env("CONF_DIR", root.join("home/.claude/config"))
-        .env("TMPDIR", root.join("temp"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
-        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("STAFF_FILE", root.join("staff.json"))
-        .env(support::STATE_DIRECTORY, state)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["next", "--repo"])
-        .arg(directory.join("repo"))
-        .arg("--ledger")
-        .arg(directory.join("ledger.sqlite"))
-        .args(["--unit", unit, "--state"])
-        .arg(directory.join("state.json"))
-        .output()?;
+    let output = test_process::output(
+        Command::new(env!("CARGO_BIN_EXE_cargo-style"))
+            .current_dir(directory)
+            .env("PATH", search::path()?)
+            .env("HOME", root.join("home"))
+            .env("CONF_DIR", root.join("home/.claude/config"))
+            .env("TMPDIR", root.join("temp"))
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
+            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+            .env("STAFF_FILE", root.join("staff.json"))
+            .env(support::STATE_DIRECTORY, state)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["next", "--repo"])
+            .arg(directory.join("repo"))
+            .arg("--ledger")
+            .arg(directory.join("ledger.sqlite"))
+            .args(["--unit", unit, "--state"])
+            .arg(directory.join("state.json")),
+    )?;
     if !output.status.success() {
         return Err(String::from_utf8(output.stderr)?.into());
     }

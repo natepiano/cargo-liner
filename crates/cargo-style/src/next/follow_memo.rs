@@ -95,6 +95,8 @@ impl FollowMemos {
         }
     }
 
+    // The key omits Git attributes and Git environment settings, so changes can leave an old
+    // answer until the finding, its rule or the code changes.
     pub(super) fn key(&self, site: &HeldSite) -> MemoKey {
         match &self.inputs {
             RunInputs::Digest(inputs) => MemoKey::Digest(digest(&(inputs, site))),
