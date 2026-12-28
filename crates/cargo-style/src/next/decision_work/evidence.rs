@@ -12,6 +12,7 @@ use crate::binding::BindingScan;
 use crate::binding::Pair;
 use crate::coverage::NewerJudgment;
 use crate::coverage::SupersedingJudgments;
+use crate::declaration_reading::DeclarationReader;
 use crate::declaration_reading::FilingEligibility;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
@@ -97,22 +98,23 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         }
         let held = match admission.site {
             SiteReading::Unobserved => return Ok(FindingDisposition::Available),
-            SiteReading::UnreadDeclaration(held) => {
-                if let FindingAnchor::Anchored(anchor) =
-                    RuleFindingReader::prove_anchor(&held.finding.anchor, source)?
-                {
-                    let destinations = self.destinations(source, tip, row, &anchor.commit)?;
-                    if !destinations.is_empty() {
-                        let targets = destinations.join(" or ");
-                        return Ok(FindingDisposition::Wait(format!(
-                            "Code from {path} moved to {targets}. It needs a new reading."
-                        )));
-                    }
-                }
-                held
-            },
-            SiteReading::ReadDeclaration(held) => held,
+            SiteReading::UnreadDeclaration(held) | SiteReading::ReadDeclaration(held) => held,
         };
+        if let Some(missing) = DeclarationReader::missing_rename_source(source, tip, held)? {
+            return Ok(FindingDisposition::Wait(missing_file_reason(&missing)));
+        }
+        if matches!(admission.site, SiteReading::UnreadDeclaration(_))
+            && let FindingAnchor::Anchored(anchor) =
+                RuleFindingReader::prove_anchor(&held.finding.anchor, source)?
+        {
+            let destinations = self.destinations(source, tip, row, &anchor.commit)?;
+            if !destinations.is_empty() {
+                let targets = destinations.join(" or ");
+                return Ok(FindingDisposition::Wait(format!(
+                    "Code from {path} moved to {targets}. It needs a new reading."
+                )));
+            }
+        }
         if matches!(admission.rank, FindingRank::Unopposed) {
             return Ok(FindingDisposition::Available);
         }

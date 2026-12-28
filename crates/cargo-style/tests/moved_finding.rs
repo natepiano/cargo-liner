@@ -17,6 +17,9 @@ use serde_json::json;
 use support::TestResult;
 
 const PATH: &str = "crates/alpha/src/lib.rs";
+const FILE: &str = "crates/alpha/src/other.rs";
+const TESTS: &str = "crates/alpha/src/other_tests.rs";
+const PAIR: &str = "Rename other.rs to group.rs and other_tests.rs to group_tests.rs.";
 const MISSING: &str = "missing-file-keeps-decision-open";
 const TARGET: &str = "fn find_in_group() {\n    inspect_members();\n}\n";
 const OTHER: &str = "fn other_group() {}\n";
@@ -83,8 +86,108 @@ fn check_change(change: &Change) -> TestResult<()> {
         root,
         &directory,
         &ledger,
+        PATH,
         &format!("{PATH} is gone. Its code may have moved and needs a new reading."),
     )?;
+    Ok(())
+}
+
+#[test]
+fn a_filed_file_rename_waits_for_each_missing_source() -> TestResult<()> {
+    const RENAME: &str = "Rename other.rs to group.rs.";
+    for (missing, destination, instruction) in [
+        (FILE, "nested/other.rs", RENAME),
+        (FILE, "group.rs", RENAME),
+        (TESTS, "group_tests.rs", PAIR),
+    ] {
+        let fixture = fixture_tempdir("cargo-style-missing-file-rename-");
+        let root = fixture.path();
+        restore(root, "next/follow-withdrawals")?;
+        let directory = root.join(MISSING);
+        let repo = directory.join("repo");
+        fs::write(repo.join(TESTS), OTHER)?;
+        let judged = commit(&repo, "Read the files before the rename")?;
+        let src = repo.join("crates/alpha/src");
+        fs::create_dir(src.join("nested"))?;
+        fs::rename(repo.join(missing), src.join(destination))?;
+        let ledger = sync_change(&directory, "Move one rename source")?;
+        ledger.execute(
+            "UPDATE tickets SET base = ?1, files = json_array(?2)",
+            [judged.as_str(), FILE],
+        )?;
+        let filed = ledger.execute(
+            "UPDATE held_findings SET path=?1, anchor_commit=?2, kind='rename',
+             before='other.rs', after=?3 WHERE state='filed'",
+            [FILE, &judged, instruction],
+        )?;
+        assert_eq!(filed, 1);
+        let reply = assert_wait_on_unchanged_ledger(
+            root,
+            &directory,
+            &ledger,
+            FILE,
+            &format!("{missing} is gone. Its code may have moved and needs a new reading."),
+        )?;
+        let effects = reply["effects"].as_array().ok_or("missing effects")?;
+        assert!(effects.iter().all(|effect| effect["kind"] != "renumber"));
+        let notes = reply["notes"].as_array().ok_or("missing notes")?;
+        assert!(notes.iter().all(|note| note["kind"] != "follow"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_missing_companion_prevents_a_waiver_after_the_ticket_drops() -> TestResult<()> {
+    let fixture = fixture_tempdir("cargo-style-dropped-rename-");
+    let root = fixture.path();
+    restore(root, "next/site-after-queue-drop")?;
+    let directory = root.join("site-after-queue-drop");
+    let repo = directory.join("repo");
+    fs::write(repo.join(TESTS), OTHER)?;
+    let judged = commit(&repo, "Read the rename and its companion")?;
+    fs::remove_file(repo.join(TESTS))?;
+    fs::write(repo.join(FILE), "pub struct Parent {\n    new: u32,\n}\n")?;
+    let ledger = sync_change(&directory, "Change the field and remove the companion")?;
+    git(&repo, &["update-ref", "refs/heads/style-unit", "HEAD"])?;
+    let fingerprint = git(&repo, &["rev-parse", &format!("HEAD:{FILE}")])?;
+    ledger.execute("UPDATE tickets SET files=json_array(?1)", [FILE])?;
+    ledger.execute("UPDATE tickets SET base=?1 WHERE id='1'", [&judged])?;
+    let filed = ledger.execute(
+        "UPDATE held_findings SET path=?1, anchor_commit=?2, kind='rename', before='other.rs',
+         after=?3 WHERE build_ticket='7' AND state='filed'",
+        [FILE, &judged, PAIR],
+    )?;
+    assert_eq!(filed, 1);
+    // Judgment 2 has the original fingerprint. Keep higher rank coverage current.
+    let judgments = ledger.execute(
+        r#"INSERT INTO judgments(rule,rule_blob,input_scope,input_fingerprint,path,"commit",
+                verdict,verdict_detail,ticket,worker,recorded_at)
+           SELECT h.rule,h.rule_blob,'file',j.input_fingerprint,h.path,h.anchor_commit,
+                  'held','',h.ticket,'fixture',h.created_at
+           FROM held_findings h JOIN judgments j ON j.path=h.path WHERE j.id=2
+           UNION ALL
+           SELECT rule,rule_blob,'file',?1,path,(SELECT tip FROM sync),
+                  'clean','','','fixture','2099-01-01T00:00:00+00:00' FROM held_findings"#,
+        [&fingerprint],
+    )?;
+    assert_eq!(judgments, 2);
+    ledger.execute(
+        r#"UPDATE judgments SET "commit"=(SELECT tip FROM sync), input_fingerprint=?1 WHERE id=2"#,
+        [&fingerprint],
+    )?;
+    let reply = assert_wait_on_unchanged_ledger(
+        root,
+        &directory,
+        &ledger,
+        FILE,
+        &format!("{TESTS} is gone. Its code may have moved and needs a new reading."),
+    )?;
+    assert_eq!(
+        reply["notes"][0]["outcome"]["declaration"],
+        json!({"status":"kept_for_open_build","ticket":"7"})
+    );
+    assert_eq!(reply["effects"][0]["kind"], "ticket_drop");
+    assert_eq!(reply["effects"][0]["ticket"], "7");
     Ok(())
 }
 
@@ -118,6 +221,7 @@ fn check_missing_struct(destination: &str) -> TestResult<()> {
         root,
         &directory,
         &ledger,
+        PATH,
         &format!("{PATH} is gone. Its code may have moved and needs a new reading."),
     )?;
     let notes = &reply["notes"];
@@ -285,6 +389,7 @@ fn check_two_destinations(old_file: &str) -> TestResult<()> {
         root,
         &directory,
         &ledger,
+        PATH,
         "Code from crates/alpha/src/lib.rs moved to crates/alpha/src/other.rs or \
          crates/alpha/src/third.rs. It needs a new reading.",
     )?;
@@ -319,6 +424,7 @@ fn assert_wait_on_unchanged_ledger(
     root: &Path,
     directory: &Path,
     ledger: &Connection,
+    path: &str,
     reason: &str,
 ) -> TestResult<Value> {
     let unit: String = ledger.query_row("SELECT unit FROM tickets", [], |row| row.get(0))?;
@@ -338,7 +444,7 @@ fn assert_wait_on_unchanged_ledger(
     );
     let mut waits = notes.iter().filter(|note| note["kind"] == "finding_wait");
     let wait = waits.next().ok_or("missing finding_wait")?;
-    assert_eq!(wait["path"], PATH);
+    assert_eq!(wait["path"], path);
     assert_eq!(wait["reason"], reason);
     assert_eq!(wait["count"], 1);
     assert!(waits.next().is_none(), "{first}");

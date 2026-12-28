@@ -61,7 +61,7 @@ fn declaration_reading_matches_python() -> TestResult<()> {
 }
 
 #[test]
-fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult<()> {
+fn only_an_unfiled_file_rename_withdraws_after_a_merge_into_the_parent() -> TestResult<()> {
     const QUOTAS: &str = "src/rate_limit/quotas.rs";
     const PARENT: &str = "src/rate_limit.rs";
     const FUNCTION: &str = "pub fn check() {}";
@@ -108,7 +108,17 @@ fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult
         "declaration": QUOTAS,
         "evidence": "no_outside_evidence"
     });
-    assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
+    let check_missing_source = || -> TestResult<()> {
+        assert_eq!(
+            file_rename_answer(root, FINDING)?["declaration"]["status"],
+            "declaration_not_read"
+        );
+        ledger.execute("UPDATE held_findings SET state='unfiled', proposal=''", [])?;
+        assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
+        ledger.execute("UPDATE held_findings SET state='filed', proposal='decision.md'", [])?;
+        Ok(())
+    };
+    check_missing_source()?;
 
     ledger.execute(
         "UPDATE held_findings SET path=?1, followed_from=?2, followed_from_line=1,
@@ -116,7 +126,7 @@ fn file_rename_withdraws_after_its_source_merges_into_the_parent() -> TestResult
          after='Rename quotas.rs to github.rs.'",
         params![PARENT, QUOTAS, tip],
     )?;
-    assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
+    check_missing_source()?;
 
     ledger.execute("INSERT INTO tickets VALUES ('1', '', '', 'assigned')", [])?;
     ledger.execute("UPDATE held_findings SET build_ticket='1'", [])?;

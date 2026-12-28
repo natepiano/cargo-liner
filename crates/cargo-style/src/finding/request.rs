@@ -59,6 +59,7 @@ use crate::outside_rename::OutsideReader;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::OutsideSourceFailure;
 use crate::relocation_ledger::LinkedBuild;
+use crate::relocation_ledger::RelocationFindingState;
 use crate::rename_admission;
 use crate::rename_admission::AdmissionError;
 use crate::rename_admission::PolicyInput;
@@ -636,9 +637,14 @@ impl RuleFindingReader {
             .map_err(relocation_failure(finding, read, tip))?;
         let same_declaration = if removed_file.is_some() {
             match &held.relocation.build {
-                LinkedBuild::NoOpenBuild => Ok(SameDeclaration::NotRead {
-                    cause: NotReadCause::Unread,
-                }),
+                LinkedBuild::NoOpenBuild => {
+                    if matches!(held.relocation.finding, RelocationFindingState::Filed { .. }) {
+                        removed_file = None;
+                    }
+                    Ok(SameDeclaration::NotRead {
+                        cause: NotReadCause::Unread,
+                    })
+                },
                 LinkedBuild::Open { ticket } => {
                     removed_file = None;
                     Ok(SameDeclaration::OpenBuild {
