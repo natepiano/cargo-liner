@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
+  The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.
+  The interactive board, argument errors and calls that end before ledger discovery produce no line.
+  A missing directory, a failed write, the 1 MiB limit or an interrupted call can prevent a record.
+  Debug builds require `CARGO_BERTH_SLOW_CALL_MS` to enable the recorder.
+
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the
   integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).

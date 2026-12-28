@@ -172,6 +172,11 @@ impl PreparationWait {
             .is_some_and(|wait| wait.recorded.load(Ordering::Relaxed))
     }
 
+    fn lock_journal(self, file: File) -> io::Result<FileLock> {
+        let _step = GateStep::JournalLockWait.enter();
+        self.lock(file)
+    }
+
     /// Lock `file`, which this process needs to continue.
     ///
     /// A hook that does not get the lock is stopped, for a lock error also.
@@ -837,10 +842,12 @@ impl<'a> ReplayCheckpoint<'a> {
             if !self.needs_rebuild(&mut journal_file, journal_path)? {
                 return Ok(SavedState::Ready);
             }
-            let locked = wait.lock(journal_file).map_err(FileOperationError::at(
-                LOCK_JOURNAL_FOR_REBUILD,
-                journal_path,
-            ))?;
+            let locked = wait
+                .lock_journal(journal_file)
+                .map_err(FileOperationError::at(
+                    LOCK_JOURNAL_FOR_REBUILD,
+                    journal_path,
+                ))?;
             let FileLock::Locked(mut journal_file) = locked else {
                 return Ok(SavedState::Rebuilding);
             };
@@ -1473,7 +1480,7 @@ fn is_refresh_due(start: Option<&SmallStart>) -> bool {
 /// at the limit of the process.
 fn lock_for_rebuild(journal_file: File, journal_path: &Path) -> Result<File, JournalError> {
     PreparationWait::for_this_process()
-        .lock(journal_file)
+        .lock_journal(journal_file)
         .and_then(|locked| match locked {
             FileLock::Locked(journal_file) => Ok(journal_file),
             FileLock::Busy => Err(ErrorKind::TimedOut.into()),
