@@ -2291,7 +2291,6 @@ fn replace_outdated_managed_hook(trunk_reference: &FullRefName) {
     }) else {
         return;
     };
-    slow_call::remember_directory(&worktree_context.ledger_directory());
     if let Err(error) = gate::install::replace_outdated_reference_transaction_hook(
         worktree_context.common_git_directory(),
         worktree_context.repository_root(),
@@ -2413,7 +2412,6 @@ fn refresh_managed_hook_after_trunk_deletion(
             return;
         },
     };
-    slow_call::remember_directory(&worktree_context.ledger_directory());
     // `git pack-refs --prune` reports every loose ref it removes as a deletion, but only after
     // writing that ref to `packed-refs`. A trunk that still resolves was packed, not deleted.
     match git::reference_lookup(

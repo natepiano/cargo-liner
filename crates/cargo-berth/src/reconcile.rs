@@ -2260,6 +2260,7 @@ pub(crate) fn observe_edit_path(
     path_case: PathCase,
     position: ReplayPosition,
 ) -> Option<DisjointEditObservation> {
+    let _step = GateStep::EditPathObservation.enter();
     if (path_case == PathCase::Insensitive && !edit_scope.path.as_str().is_ascii())
         || reservations.foreign_protection_overlaps(edit_scope, acting_worktree, path_case)
         || !permit::pending_branch_rewrite_markers(repository.common_directory())

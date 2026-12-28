@@ -85,7 +85,6 @@ impl BoardModelSource for ReconciledBoardSource {
         self.automatic_releases
             .extend(report.settlements.iter().cloned());
         self.stale_unlanded.clone_from(&report.stale_unlanded);
-        let _step = GateStep::Decision.enter();
         BoardModel::build(&self.invocation_directory, &report).map_err(BoardRefreshFailure::Model)
     }
 }

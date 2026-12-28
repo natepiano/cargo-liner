@@ -82,7 +82,10 @@ fn prepare_once(
         {
             return;
         },
-        Err(_) => wait.lock(directory_file),
+        Err(_) => {
+            let _step = GateStep::EngineLockWait.enter();
+            wait.lock(directory_file)
+        },
     };
     // Keep the lock until the version is recorded.
     let Ok(FileLock::Locked(_lock)) = locked else {
