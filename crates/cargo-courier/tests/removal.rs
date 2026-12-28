@@ -25,6 +25,8 @@ mod request_replies;
 mod review_claims;
 #[path = "support/sandbox.rs"]
 mod sandbox;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 #[path = "support/temporary_machine.rs"]

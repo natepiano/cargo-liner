@@ -7,6 +7,8 @@ use std::process::Output;
 
 use tempfile::TempDir;
 
+use crate::short_folder;
+
 /// Runs the program in an empty home folder with no program of the machine in its `PATH`. The
 /// standard input has the bytes of `input`, and so has the file `input` in the working folder.
 pub(super) fn courier(words: &[&str], input: &[u8]) -> io::Result<Output> {
@@ -36,7 +38,7 @@ pub(super) fn courier_with(
     // The default temporary folder on macOS is too long for the sockets of a measurement.
     let temporary;
     if words.first() == Some(&"measure") {
-        temporary = TempDir::new_in("/tmp")?;
+        temporary = short_folder::create()?;
         command.env("TMPDIR", temporary.path());
     }
     #[cfg(debug_assertions)]

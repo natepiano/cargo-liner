@@ -14,6 +14,8 @@ mod request;
 mod request_replies;
 #[path = "support/review_claims.rs"]
 mod review_claims;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 #[path = "support/tree.rs"]

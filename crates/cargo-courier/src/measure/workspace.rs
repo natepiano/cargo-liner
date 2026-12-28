@@ -151,6 +151,7 @@ mod tests {
     use super::parent_limit;
     use super::runtime_name;
     use crate::measure::constants::CODEX_HOME;
+    use crate::short_folder;
     use crate::transport::codex::CONTROL_SOCKET;
 
     const KNOWN: &str = "known";
@@ -204,7 +205,7 @@ mod tests {
 
     #[test]
     fn the_longest_socket_still_fits_after_a_hundred_runs() -> io::Result<()> {
-        let root = TempDir::new_in("/tmp")?;
+        let root = short_folder::create()?;
         let limit = parent_limit(root.path());
         let parent = root
             .path()
