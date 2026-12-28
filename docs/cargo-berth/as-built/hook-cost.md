@@ -678,7 +678,7 @@ The fixtures live in `crates/cargo-berth/tests/support/fixtures`.
 
 - `RepositoryTemplate` in `repository_template.rs` builds a repository in the fixture cache once per build of a test binary. `instantiate()` restores a private copy and renews its repository and worktree identities. [Fixture cache and scratch roots](test-git-and-discovery.md#fixture-cache-and-scratch-roots)
 - `IntegrationRepository::from_template(template: RepositoryTemplate) -> Self` (`integration_repository.rs`) prepares the integration pair once per template through `PreparedIntegrationPair`: the `integration` checkout and its first hooked commit. Each copy renews both checkout identities.
-- `DirectorySnapshot` (`directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases with no processes.
+- `DirectorySnapshot` (`tests/support/fixtures/shared/directory_snapshot.rs`) holds a directory tree in memory. `capture`, `replace_text` and `restore` let a fixture built once start several cases. Restoration starts no process, except to run each new cached hook one time.
 
 `crates/cargo-berth/tests`:
 

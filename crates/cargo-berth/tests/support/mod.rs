@@ -1,12 +1,9 @@
 #![expect(
     dead_code,
-    reason = "Each integration target uses part of the fixture and Git APIs."
-)]
-#![expect(
-    unused_imports,
-    reason = "Each integration target uses part of the fixture exports."
+    reason = "Each root compiles unused fixture methods and Git child helpers."
 )]
 
+#[expect(unused_imports, reason = "Each root uses only some fixture exports.")]
 pub(crate) mod fixtures;
 
 #[path = "../../src/git"]
@@ -22,11 +19,41 @@ pub(crate) mod git {
 
     #[path = "../../tests/support/fixtures/command_deadline.rs"]
     mod fixture_commands;
+    #[path = "../../tests/support/fixtures/test_process_group.rs"]
+    mod test_process_group;
+
+    use std::io;
+    use std::process::Child;
+    use std::process::Output;
+    use std::time::Duration;
 
     pub(crate) use fixture_commands::ChildDeadlineExt;
     pub(crate) use fixture_commands::CommandDeadlineExt;
-    pub(crate) use fixture_commands::TestProcessGroup;
     pub(crate) use fixture_commands::command_output;
-    pub(crate) use fixture_commands::fixture_output_with_deadline;
     pub(crate) use fixture_commands::with_spawn_lock;
+    pub(crate) use test_process_group::TestProcessGroup;
+
+    use crate::fixtures::FixtureCommand;
+
+    /// Capture a fixture whose full setup needs a caller-selected deadline.
+    ///
+    /// # Errors
+    /// Returns a spawn error, a named timeout, or a pipe error.
+    pub(crate) fn fixture_output_with_deadline(
+        command: &mut FixtureCommand,
+        deadline: Duration,
+    ) -> io::Result<Output> {
+        child::command_output(command.command_mut(), deadline)
+    }
+
+    impl TestProcessGroup {
+        /// Access the owned child to supply a hook payload or inspect readiness.
+        pub(crate) const fn child_mut(&mut self) -> &mut Child { self.process.child_mut() }
+
+        /// Collect output after the test continues its shim, ending remaining descendants.
+        ///
+        /// # Errors
+        /// Returns a named timeout or an I/O error when the child or its pipes fail.
+        pub(crate) fn wait_with_output(self) -> io::Result<Output> { self.output_with_input(&[]) }
+    }
 }

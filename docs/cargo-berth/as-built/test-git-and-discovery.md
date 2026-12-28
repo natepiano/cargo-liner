@@ -10,14 +10,15 @@ Every git a cargo-berth test starts runs with git's auto maintenance off. Porcel
 
 The unit tests and the integration tests share `crates/cargo-berth/tests/support/fixtures`.
 
-- `git_driver/mod.rs`:
-  - `AUTO_MAINTENANCE_DISABLED_CONFIGURATION` is the const table `[("maintenance.auto", "false"), ("gc.auto", "0")]`.
-  - `pub(crate) fn disable_git_auto_maintenance(&mut FixtureCommand)` sets it as `GIT_CONFIG_COUNT=2` with fixed slots `GIT_CONFIG_KEY_0`/`_1` and `GIT_CONFIG_VALUE_0`/`_1`. It replaces an ambient `GIT_CONFIG_COUNT` instead of appending to it, so the test process's own overlay does not carry into test processes.
-  - `mod.rs` exports `fixture_git_command`. This function creates a `FixtureCommand` for Git and disables automatic maintenance. The unit tests use it in `git/fixture.rs`, `board/test_support.rs`, `gate/rewrite.rs` and `worktree/liveness.rs`. The tests in `ledger/test_support.rs`, `reconcile.rs` and `git/reachability.rs` also use it.
-  - `pub fn git_command(executable)` builds on `fixture_git_command`, names the built binary in `CARGO_BERTH_EXECUTABLE` and clears `CLAUDE_CODE_SESSION_ID`. Every `GitDriver` method reaches it through `prepare`. Its doc records the detached-maintenance races.
-  - `GitDriver::stdout` answers `rev-parse` of `HEAD`, `main` or `integration` (short or full name) from the loose ref files or `packed-refs` without starting git (`fixture_reference_read`). Any other expression, or a ref it cannot read, starts git.
-- `fixture_command.rs`: `FixtureCommand` wraps a private `std::process::Command`. `spawn`, `status` and `output` take the shared spawn lock (`with_spawn_lock`, the same lock product code uses; see [check-under-load.md](check-under-load.md)), and `output` uses the bounded child runtime. Test support starts every fixture command through it, so no fixture child forks during another command's pipe setup.
-- `berth_command.rs`: `berth_command(executable) -> FixtureCommand` applies `disable_git_auto_maintenance` to the `cargo-berth` under test.
+The unit tests mount `shared/mod.rs`. The 19 integration roots mount `fixtures/mod.rs` through `tests/support/mod.rs`. The integration module uses `mod shared;` for the same Git constructors.
+
+- `shared/git_driver.rs` defines `AUTO_MAINTENANCE_DISABLED_CONFIGURATION`. The table sets `maintenance.auto=false` and `gc.auto=0`.
+  - `pub(super) fn disable_git_auto_maintenance` replaces the inherited Git configuration count with `GIT_CONFIG_COUNT=2`. It writes the keys and values in slots 0 and 1.
+  - `fixture_git_command` creates a Git command and disables automatic maintenance.
+  - `git_command` sets `CARGO_BERTH_EXECUTABLE` and clears `CLAUDE_CODE_SESSION_ID`. `GitDriver::prepare` uses this constructor.
+- `integration_driver/output.rs` adds `GitDriver::stdout`. It reads loose or packed references for `rev-parse` of `HEAD`, `main` and `integration`. It accepts short and full branch names. Git handles other expressions and unreadable references.
+- `shared/fixture_command.rs` keeps the standard command private. `spawn` and `output` use the shared spawn lock. The integration method `status` in `integration_command.rs` calls `spawn` and bounds the wait.
+- In `shared/berth_command.rs`, `berth_command` applies `disable_git_auto_maintenance` to the `cargo-berth` under test.
 - `repository_template.rs`: the `RepositoryTemplate::build` field doc requires the build to return with no process it started still running in the root, and names `git_command`, `GitDriver` and `berth_command` as the way to start them.
 
 The setting travels through the inherited environment. Git hands it to managed hooks. cargo-berth's own git (`git/command.rs`) strips only `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and `GIT_PREFIX`, and its retention-ref hook suppression appends after an inherited `GIT_CONFIG_COUNT`, so the gate merges and rebases a test's `cargo-berth` runs also start no maintenance.
@@ -67,7 +68,7 @@ Four tests run `cargo-berth` in a temporary directory that must not resolve to a
 | `an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update` | `tests/gate.rs` | the `ceiling` parameter of `run_berth_with_input_and_environment` |
 | `a_tool_call_outside_any_repository_states_nothing_to_the_hook` | `tests/hooks.rs` | `spawn_hook_verb_with_ceiling` for the hook, inline for the direct `drift --json` |
 
-`spawn_hook_verb_with_ceiling` (`tests/support/reader_compat_hooks.rs`) sits beside the unchanged `spawn_hook_verb`; both call `spawn_hook_verb_for_discovery` with a private `RepositoryDiscovery::{Inherited, Ceiling(&Path)}`.
+`spawn_hook_verb_with_ceiling` (`tests/support/fixtures/hook_command.rs`) sits beside the unchanged `spawn_hook_verb`; both call `spawn_hook_verb_for_discovery` with a private `RepositoryDiscovery::{Inherited, Ceiling(&Path)}`.
 
 ## Invariants
 
@@ -87,7 +88,7 @@ Four tests run `cargo-berth` in a temporary directory that must not resolve to a
 - **git 2.54 hides the race.** Its forking parent deletes the lock before `commit` returns. The dev shell supplies no git, so CI runs the runner image's `/usr/bin/git`, which changes with the image. Reproduce with git 2.55 first on `PATH`.
 - **The regression test ignores machine configuration.** `fixture_git_command` sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`. This also protects direct test runs.
 - **The gate trace test is the one exception.** It starts `cargo-berth` with `Command::new(executable)` and a wrapped `PATH` in `tests/gate.rs`, so its git runs maintenance. It runs in a private copy, not a template, so no reader can see that child.
-- **One direct `git` command remains.** `check_reuses_merge_pairs_across_decision_passes` (`verb/check.rs`) calls `std::process::Command::new("git")`. It starts git with auto maintenance on and outside the spawn lock.
+- **One test builds direct `git` commands.** `check_reuses_merge_pairs_across_decision_passes` (`verb/check.rs`) calls `std::process::Command::new("git")`. These commands run with auto maintenance on. `bounded_status` starts them under the spawn lock.
 - **The scratch check has a gap.** A test that nextest ends through `terminate-after` also ends the wrapper, so nothing checks that test's root.
 - **A fixture that needs no repository above it depends on the ceiling.** With `GIT_CEILING_DIRECTORIES` at the scratch root's parent, a fixture that runs git in its scratch root finds no repository. A fixture that expects the enclosing checkout must make its own repository.
 - **A fixture `.git` needs three entries.** A test that makes a bare `.git` directory must also create `HEAD`, `objects/` and `refs/`, or discovery skips it.
@@ -102,7 +103,7 @@ Four tests run `cargo-berth` in a temporary directory that must not resolve to a
 
 - **Why the fix sits in the shared constructors:** template builds live in six test files (`board`, `compaction`, `edges`, `gate`, `lifecycle`, `liveness`), and the same detached runs had already broken fixtures in `ledger` and `drift`. One environment setting applied where commands are built covers all of them, so no fixture needs a config block of its own.
 - **Why the environment and not repository config:** `GIT_CONFIG_COUNT` reaches git before `git init` writes any config, reaches hooks and cargo-berth's own git with no `git config` call per repository, and leaves nothing in a template that `instantiate` would copy. Per-repository config misses hooks, cargo-berth's git and any repository that does not set it.
-- **Why unit tests are covered too:** with only the integration helpers fixed, a `GIT_TRACE2` over a full cargo-berth test run still held 323 detached maintenance starts, every one from a fixture helper in cargo-berth's own unit-test binary. One exported constructor in the existing dev-dependency covers them, and a full run traces 0 maintenance starts.
+- **Why unit tests are covered too:** with only the integration helpers fixed, a `GIT_TRACE2` over a full cargo-berth test run still held 323 detached maintenance starts, every one from a fixture helper in cargo-berth's own unit-test binary. The unit and integration tests now use the same local constructor. A full run recorded no maintenance starts.
 - **Why template readers stay unlocked:** the race was a process left running after the build, not a reader-writer conflict. `instantiate` only copies a template once `.complete` exists (each liveness test, run alone, changed no file under it), so once the build leaves nothing running the template is immutable and readers need no lock.
 - **Why discovery checks for a git directory:** an empty `.git` directory is not a repository to git, and accepting one let a test outside any repository resolve to a ledger under whatever sat above its temp directory. `HEAD`, `objects/` and `refs/` are the entries git itself requires.
 - **Why ceilings follow git's rules:** a user or test that bounds git's discovery with `GIT_CEILING_DIRECTORIES` bounds cargo-berth's the same way, including git's treatment of the invocation directory, relative entries and the empty entry that disables later canonicalization. An absolute entry that cannot canonicalize is kept as given; it cannot match a canonical ancestor of an existing directory and bounds nothing.

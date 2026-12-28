@@ -1,68 +1,59 @@
-#![allow(
-    clippy::expect_used,
-    reason = "tests should stop immediately when git or a fixture is wrong"
-)]
+//! Fixtures for the integration tests.
 
-//! Fixtures for the unit tests and integration tests of cargo-berth.
-
-mod berth_command;
-mod constants;
-mod directory_snapshot;
-mod fixture_cache;
-mod fixture_command;
-mod fixture_directory;
-mod git_driver;
-mod git_trace;
 mod hook_command;
 mod hook_history;
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod integration_command;
+mod integration_constants;
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod integration_driver;
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod integration_repository;
 mod journal_records;
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod recorded_history;
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod repository_template;
-mod scratch_repository;
+mod shared;
 
-pub use berth_command::berth_command;
-pub use berth_command::use_git_read_subprocess;
-pub use constants::BLOCKED_BY_ORDERING_EXIT_CODE;
-pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
-pub use constants::CONFIGURATION_PATH;
-pub use constants::FIRST_RUN;
-pub use constants::MAIN_COORDINATION_RUN_ID;
-pub use constants::PENDING_PREFIX;
-pub use constants::RESERVATION_OPEN_EXIT_CODE;
-pub use constants::RESERVATION_UNJUDGED_EXIT_CODE;
-pub use constants::SECOND_RUN;
-pub use constants::SESSION_ENVIRONMENT;
-pub use constants::UNKNOWN_RESERVATION_ID;
-pub use constants::USAGE_ERROR_EXIT_CODE;
-pub use directory_snapshot::DirectorySnapshot;
-pub use fixture_cache::FIXTURE_CACHE_ROOT_ENV;
-pub use fixture_cache::fixture_cache_root;
-pub use fixture_command::FixtureCommand;
-pub use fixture_directory::fixture_tempdir;
-pub use git_driver::EXECUTABLE_ENVIRONMENT;
-pub use git_driver::GitDriver;
-pub use git_driver::OptionalLocks;
-pub use git_driver::fixture_git_command;
-pub(crate) use git_driver::fixture_git_command_with_program;
-pub use git_driver::git_command;
-pub use git_driver::remove_loose_object;
-pub use git_trace::GitTraceError;
-pub use git_trace::capture_git_trace;
 pub use hook_command::AmbientHarnessSession;
 pub use hook_command::spawn_hook_verb;
 pub use hook_command::spawn_hook_verb_with_ceiling;
 pub use hook_history::ObservedIncursion;
 pub use hook_history::ReleasedWorkEvidence;
+pub use integration_command::use_git_read_subprocess;
+pub use integration_constants::BLOCKED_BY_ORDERING_EXIT_CODE;
+pub use integration_constants::CONFIGURATION_PATH;
+pub use integration_constants::FIRST_RUN;
+pub use integration_constants::MAIN_COORDINATION_RUN_ID;
+pub use integration_constants::PENDING_PREFIX;
+pub use integration_constants::RESERVATION_OPEN_EXIT_CODE;
+pub use integration_constants::RESERVATION_UNJUDGED_EXIT_CODE;
+pub use integration_constants::SECOND_RUN;
+pub use integration_constants::UNKNOWN_RESERVATION_ID;
+pub use integration_constants::USAGE_ERROR_EXIT_CODE;
+pub use integration_driver::remove_loose_object;
 pub use integration_repository::CrossTargetOrdering;
 pub use integration_repository::CrossTargetPair;
 pub use integration_repository::IntegrationRepository;
 pub use integration_repository::assert_reservation_open;
-pub use integration_repository::assert_success;
-pub use integration_repository::board_reservation_entries;
 pub use integration_repository::board_reservation_ids;
 pub use integration_repository::claim_id;
-pub use integration_repository::copy_git_repository_seed;
 pub use integration_repository::deferring_run_path;
 pub use integration_repository::deferring_run_scope;
 pub use integration_repository::journal_events;
@@ -76,15 +67,30 @@ pub use integration_repository::reservation_row;
 pub use integration_repository::worktree_identity_and_marker_run;
 pub use integration_repository::write_file;
 pub use journal_records::HOLDER_MERGE_EXTENT_OBSERVED;
-pub use journal_records::MERGE_EXTENT_OBSERVED;
 pub use journal_records::is_merge_extent_observation;
 pub use journal_records::observes_merge_extent_of;
 pub use recorded_history::copy_recorded_repository;
 pub use recorded_history::relocate_tree;
 pub use recorded_history::save_recorded_history;
-pub use recorded_history::write_recorded_state;
 pub use repository_template::LedgerFixture;
 pub use repository_template::LedgerTemplate;
 pub use repository_template::RepositoryTemplate;
 pub use repository_template::TemplateBuildTiming;
-pub use scratch_repository::build_scratch_repository;
+pub use shared::DirectorySnapshot;
+pub use shared::FixtureCommand;
+pub use shared::GitDriver;
+pub use shared::OptionalLocks;
+pub use shared::assert_success;
+pub use shared::berth_command;
+pub use shared::build_scratch_repository;
+pub use shared::capture_git_trace;
+pub use shared::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
+pub use shared::constants::SESSION_ENVIRONMENT;
+pub use shared::copy_git_repository_seed;
+pub use shared::fixture_cache::FIXTURE_CACHE_ROOT_ENV;
+pub use shared::fixture_cache_root;
+pub use shared::fixture_git_command;
+pub use shared::fixture_tempdir;
+pub use shared::git_driver::EXECUTABLE_ENVIRONMENT;
+pub(crate) use shared::git_driver::fixture_git_command_with_program;
+pub use shared::git_driver::git_command;

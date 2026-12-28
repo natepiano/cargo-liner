@@ -28,8 +28,8 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+use super::integration_constants::JOURNAL_PATH;
 use crate::fixtures::DirectorySnapshot;
-use crate::fixtures::constants::JOURNAL_PATH;
 use crate::fixtures::fixture_cache_root;
 use crate::fixtures::fixture_tempdir;
 

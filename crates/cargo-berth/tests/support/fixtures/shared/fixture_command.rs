@@ -6,11 +6,9 @@ use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::Child;
 use std::process::Command;
-use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
 
-use crate::git::ChildDeadlineExt as _;
 use crate::git::command_output;
 use crate::git::with_spawn_lock;
 
@@ -58,26 +56,9 @@ impl FixtureCommand {
         self
     }
 
-    /// Set child environment variables.
-    pub fn envs<I, K, V>(&mut self, variables: I) -> &mut Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: AsRef<OsStr>,
-        V: AsRef<OsStr>,
-    {
-        self.command.envs(variables);
-        self
-    }
-
     /// Remove one child environment variable.
     pub fn env_remove(&mut self, name: impl AsRef<OsStr>) -> &mut Self {
         self.command.env_remove(name);
-        self
-    }
-
-    /// Remove the inherited environment.
-    pub fn env_clear(&mut self) -> &mut Self {
-        self.command.env_clear();
         self
     }
 
@@ -116,12 +97,6 @@ impl FixtureCommand {
     /// # Errors
     /// Returns a spawn, timeout, or pipe error.
     pub fn output(&mut self) -> io::Result<Output> { command_output(&mut self.command) }
-
-    /// Wait for a child using its configured streams and the fixture deadline.
-    ///
-    /// # Errors
-    /// Returns a spawn or wait error.
-    pub fn status(&mut self) -> io::Result<ExitStatus> { self.spawn()?.bounded_wait() }
 
     pub(crate) const fn command_mut(&mut self) -> &mut Command { &mut self.command }
 }

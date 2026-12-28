@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use super::GitDriver;
+use crate::fixtures::GitDriver;
 
 /// A sequence editor command that writes the lines of the rebase list in the opposite order.
 const REVERSE_REBASE_LIST: &str =

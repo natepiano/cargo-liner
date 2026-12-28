@@ -1,21 +1,15 @@
 //! Bounded standard-library command and child waits for fixtures.
 
 #[path = "spawn_observation.rs"]
-mod spawn_observation;
-#[path = "test_process_group.rs"]
-mod test_process_group;
+pub(super) mod spawn_observation;
 
 use std::io;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
-use std::time::Duration;
 
-pub(crate) use spawn_observation::SpawnContention;
-pub(crate) use spawn_observation::observe_spawn_contention;
 pub(crate) use spawn_observation::with_spawn_lock;
-pub(crate) use test_process_group::TestProcessGroup;
 
 use super::child as child_process;
 use super::child::ChildProcess;
@@ -101,17 +95,6 @@ impl CommandDeadlineExt for FixtureCommand {
 ///
 /// # Errors
 /// Returns a named timeout, spawn error, or pipe error.
-pub(crate) fn command_output(command: &mut Command) -> std::io::Result<Output> {
+pub(crate) fn command_output(command: &mut Command) -> io::Result<Output> {
     child_process::command_output(command, GIT_COMMAND_DEADLINE)
-}
-
-/// Capture a fixture whose full setup needs a caller-selected deadline.
-///
-/// # Errors
-/// Returns a spawn error, a named timeout, or a pipe error.
-pub fn fixture_output_with_deadline(
-    command: &mut FixtureCommand,
-    deadline: Duration,
-) -> std::io::Result<Output> {
-    child_process::command_output(command.command_mut(), deadline)
 }

@@ -3,9 +3,10 @@
 //! A test that runs the same scenario under several cases pays for the shared
 //! setup in every case when each builds its own repository. `DirectorySnapshot`
 //! captures what that setup left under one root and writes it back before each
-//! case, with no processes. Git records a linked worktree and its repository by
-//! absolute path, so a snapshot is restored at the root it was captured from,
-//! unless `DirectorySnapshot::replace_text` first rewrites each recorded path.
+//! case. Restoration starts no process, except to run each new cached hook one time.
+//! Git records a linked worktree and its repository by absolute path, so a
+//! snapshot is restored at the root it was captured from, unless
+//! `DirectorySnapshot::replace_text` first rewrites each recorded path.
 
 use std::fs;
 use std::fs::File;
@@ -157,12 +158,12 @@ impl DirectorySnapshot {
 
 /// An executable inode owned by the fixture cache and never rewritten by a copy.
 /// Callers replacing an installed hook must unlink its private name before writing.
-struct ImmutableShellExecutable {
+pub(in super::super) struct ImmutableShellExecutable {
     source: PathBuf,
 }
 
 impl ImmutableShellExecutable {
-    fn prepare(contents: &[u8], permissions: Permissions) -> Self {
+    pub(in super::super) fn prepare(contents: &[u8], permissions: Permissions) -> Self {
         let mut identity = DefaultHasher::new();
         contents.hash(&mut identity);
         permissions.mode().hash(&mut identity);
@@ -200,7 +201,7 @@ impl ImmutableShellExecutable {
         Self { source }
     }
 
-    fn link(&self, destination: &Path) {
+    pub(in super::super) fn link(&self, destination: &Path) {
         if destination.exists() {
             fs::remove_file(destination).expect("previous executable name should unlink");
         }
@@ -213,25 +214,5 @@ impl ImmutableShellExecutable {
                 }
             })
             .expect("fixture should link its executable or copy it across filesystems");
-    }
-}
-
-impl DirectorySnapshot {
-    /// Install a shared shell script whose first execution is paid once per body.
-    ///
-    /// The script body is immutable. Replacing this path unlinks the old name;
-    /// mutable arguments belong in environment variables or private data files.
-    ///
-    /// # Panics
-    /// Panics if the executable cannot be prepared, linked or copied.
-    pub fn write_shared_shell_script(path: &Path, script: &str) {
-        let body = script
-            .strip_prefix("#!/bin/sh\n")
-            .expect("a shared shell script should name /bin/sh");
-        let guarded = format!(
-            "#!/bin/sh\nif [ \"${{CARGO_BERTH_TEST_EXECUTABLE_WARMUP:-}}\" = 1 ]; then exit 0; fi\n{body}"
-        );
-        ImmutableShellExecutable::prepare(guarded.as_bytes(), Permissions::from_mode(0o755))
-            .link(path);
     }
 }
