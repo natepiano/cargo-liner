@@ -42,14 +42,15 @@ Root changes rebuild the index.
 `ProjectPathLookup::{Found, UnknownPath, StaleRoute}` distinguishes lookup outcomes.
 Render-time lookups do not repeatedly search all roots.
 
-`tui/app/navigation/cache.rs` owns application cache refresh decisions.
+`tui/app/mod.rs` owns application cache refresh decisions.
 `tui/panes/data.rs` defines `DetailCacheKey` and `DetailCacheState::{Cleared, Current(key)}`.
 Selection converts to that named state at the application boundary.
 `detail_is_current` and `set_detail_stamp` consume the state directly.
 A generation change rebuilds selected Package, Git, and Targets data together.
 
 Visible-row, disk, and column caches have their own validity keys.
-`tui/panes/project_list/disk.rs` computes disk totals without cloning a child vector for each node.
+`visible_disk_total` in `tui/project_list/list.rs` sums disk use for visible roots and skips deleted projects.
+The sum does not clone any child vector.
 
 ## Timing and calibration
 

@@ -61,15 +61,18 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `tui/terminal/` | Owns terminal setup, event processing, child commands, and tree persistence. |
 | `tui/input/` | Routes keys and launches editors or terminals. |
 | `tui/interaction/` | `hit_resolution.rs` identifies the target. `click_mode.rs` routes clicks and focus. `viewport.rs` updates cursor and hover positions. |
-| `tui/hit_test.rs` | Defines `HoverTarget` and hit-test order. |
+| `tui/hit_test.rs` | Defines `HoverTarget`. |
+| `tui/constants.rs` | Defines `HITTABLE_Z_ORDER`, the hit-test order. |
 | `tui/integration/` | Adapts application actions and panes to framework interfaces. |
 | `tui/keymap/` | Loads defaults, migrations, overrides, and resolved actions. |
-| `tui/keymap_ui/` | Supplies keymap editor policy. |
+| `tui/integration/framework_keymap/app_context.rs` | Supplies keymap editor policy. |
 | `tui/overlays/` | Owns Finder visibility and return focus. |
 | `tui/finder/` | Builds search results and dispatches selected results. |
 | `tui/settings.rs` | Supplies application settings to the framework settings interface. |
 | `tui/startup_services.rs` | Selects production services or quiet test substitutes. |
-| `tui/messages.rs` | Defines asynchronous completion protocols. |
+| `scan/background.rs` | Defines `BackgroundMsg`. |
+| `tui/terminal/processes.rs` | Defines `CiFetchMsg` and `CleanMsg`. |
+| `tui/app/mod.rs` | Defines `OwnedRunEvent`. |
 | `tui/theme_roles.rs` | Supplies application colors and the final selection pass. |
 | `tui/dismiss_target.rs` | Distinguishes toast and Deleted-project dismissal. |
 | `tui/test_support/` | Supplies deterministic application and drawn-buffer fixtures. |

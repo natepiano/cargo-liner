@@ -9,7 +9,7 @@ Paths below are relative to `crates/cargo-port/src/`.
 
 `tui/state/ci.rs` owns the CI state and its display selection.
 `scan/ci_cache.rs` combines cached and fetched run data.
-`project/info.rs` defines `GithubRunCount::{Loading, Known, Unavailable}`.
+`project/ci_history.rs` defines `GithubRunCount::{Loading, Known, Unavailable}`.
 A failed request retains a known count.
 
 `tui/panes/ci/data.rs` defines pane data and empty states.
