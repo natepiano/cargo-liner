@@ -9,8 +9,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Output;
 
-use crate::fixtures::GitDriver;
 use crate::fixtures::git_driver;
+use crate::fixtures::git_driver::GitDriver;
 use crate::git::CommandDeadlineExt as _;
 
 impl GitDriver {
@@ -82,7 +82,7 @@ impl GitDriver {
     ///
     /// Panics when git cannot be started.
     #[must_use]
-    pub fn succeeds(self, repository_root: &Path, arguments: &[&str]) -> bool {
+    pub(crate) fn succeeds(self, repository_root: &Path, arguments: &[&str]) -> bool {
         let (mut command, _) = self.prepare(repository_root, arguments);
         command.bounded_status().expect("git should run").success()
     }
@@ -94,7 +94,7 @@ impl GitDriver {
     ///
     /// Panics when git cannot be started.
     #[must_use]
-    pub fn output_without_hooks<Arguments, Argument>(
+    pub(crate) fn output_without_hooks<Arguments, Argument>(
         self,
         repository_root: &Path,
         arguments: Arguments,

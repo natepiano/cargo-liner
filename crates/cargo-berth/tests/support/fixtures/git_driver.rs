@@ -8,7 +8,7 @@ use std::process::Output;
 use super::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::SESSION_ENVIRONMENT;
-use crate::fixtures::FixtureCommand as Command;
+use super::fixture_command::FixtureCommand as Command;
 use crate::git::CommandDeadlineExt as _;
 
 /// Names a specific `cargo-berth` for a managed hook, ahead of the installed one.

@@ -5,7 +5,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use crate::fixtures::GitDriver;
+use crate::fixtures::git_driver::GitDriver;
 
 /// A sequence editor command that writes the lines of the rebase list in the opposite order.
 const REVERSE_REBASE_LIST: &str =
@@ -16,7 +16,7 @@ impl GitDriver {
     ///
     /// # Panics
     /// Panics when the rebase fails.
-    pub fn rebase_in_reverse_order(self, checkout: &Path, base: &str) {
+    pub(crate) fn rebase_in_reverse_order(self, checkout: &Path, base: &str) {
         let rebase = self.output_with_environment(
             checkout,
             &["rebase", "--quiet", "-i", base],
@@ -35,7 +35,7 @@ impl GitDriver {
     /// # Panics
     /// Panics when a Git command or a fixture file fails.
     #[must_use]
-    pub fn commit_library_target_from_base(
+    pub(crate) fn commit_library_target_from_base(
         self,
         repository_root: &Path,
         phase_start_head: &str,
@@ -73,7 +73,7 @@ impl GitDriver {
     /// # Panics
     /// Panics when a Git command or a fixture file fails.
     #[must_use]
-    pub fn commit_competitor_scope(
+    pub(crate) fn commit_competitor_scope(
         self,
         repository_root: &Path,
         scope_path: &str,
@@ -144,7 +144,7 @@ impl GitDriver {
     /// # Panics
     /// Panics when a Git command or a fixture file fails.
     #[must_use]
-    pub fn advance_trunk(self, repository_root: &Path, marker: &str) -> String {
+    pub(crate) fn advance_trunk(self, repository_root: &Path, marker: &str) -> String {
         let advancing_source = format!("src/advanced-{marker}.rs");
         let message = format!("{marker} advance past the proof");
         fs::write(

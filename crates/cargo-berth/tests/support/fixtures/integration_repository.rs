@@ -15,8 +15,14 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::berth_command;
 use super::constants::REPOSITORY_DIRECTORY_NAME;
+use super::constants::SESSION_ENVIRONMENT;
+use super::directory_snapshot::DirectorySnapshot;
 use super::exit_code;
+use super::fixture_directory;
+use super::git_driver::GitDriver;
+use super::git_driver::OptionalLocks;
 use super::integration_constants::CONFIGURATION_PATH;
 use super::integration_constants::FIRST_RUN;
 use super::integration_constants::JOURNAL_PATH;
@@ -26,13 +32,8 @@ use super::integration_constants::SECOND_RUN;
 use super::recorded_history;
 use super::repository_seed;
 use super::repository_template::IdentityRenewal;
-use crate::fixtures;
-use crate::fixtures::DirectorySnapshot;
-use crate::fixtures::GitDriver;
-use crate::fixtures::LedgerTemplate;
-use crate::fixtures::OptionalLocks;
-use crate::fixtures::RepositoryTemplate;
-use crate::fixtures::SESSION_ENVIRONMENT;
+use super::repository_template::LedgerTemplate;
+use super::repository_template::RepositoryTemplate;
 use crate::git::CommandDeadlineExt as _;
 
 /// The linked checkouts within an integration pair build.
@@ -168,7 +169,7 @@ impl IntegrationRepository {
         write_file(root, "README.md", "initial\n");
         git.run(root, ["add", "README.md"]);
         git.run(root, ["commit", "--quiet", "-m", "initial"]);
-        fixtures::assert_success(&berth_output(executable, root, &["init", "--json"]));
+        exit_code::assert_success(&berth_output(executable, root, &["init", "--json"]));
         git.run(root, ["add", "--force", CONFIGURATION_PATH]);
         // The gate's unreserved-trunk test proves these hooks write no state.
         git.run_without_hooks(
@@ -196,7 +197,7 @@ impl IntegrationRepository {
         write_file(root, "staged.rs", "base\n");
         git.run(root, ["add", "."]);
         git.run(root, ["commit", "--quiet", "-m", "base"]);
-        let initialized = fixtures::berth_command(executable)
+        let initialized = berth_command::berth_command(executable)
             .args(["init", "--json"])
             .current_dir(root)
             .env("CARGO_BERTH_RUN", FIRST_RUN)
@@ -204,7 +205,7 @@ impl IntegrationRepository {
             .env_remove("CARGO_BERTH_BYPASS")
             .bounded_output()
             .expect("fixture init should run");
-        fixtures::assert_success(&initialized);
+        exit_code::assert_success(&initialized);
         let mut contents =
             fs::read_to_string(&configuration).expect("initialized git config should read");
         contents.push_str("\n[core]\n hooksPath = /dev/null\n");
@@ -306,7 +307,7 @@ impl IntegrationRepository {
         git.run(root, ["config", "branch.cross-x.cargoBerthTarget", "main"]);
         let run = |checkout: &Path, arguments: &[&str]| {
             let output = berth_output(executable, checkout, arguments);
-            fixtures::assert_success(&output);
+            exit_code::assert_success(&output);
             output
         };
         let first_run = FIRST_RUN;
@@ -432,7 +433,7 @@ impl IntegrationRepository {
     pub fn write_recorded_template(&self, root: &Path) {
         let relocations =
             recorded_history::copy_recorded_repository(self.executable, root, self.root());
-        fixtures::relocate_tree(root, &relocations);
+        recorded_history::relocate_tree(root, &relocations);
     }
 
     /// Prepare the active cover and committed lane before testing either landing mode.
@@ -443,7 +444,7 @@ impl IntegrationRepository {
         let repository = Self::new(executable);
         let lane = repository.lane("landing-lane", "integration");
         let claimed = repository.claim(&lane, "file:lane.txt", FIRST_RUN, None);
-        fixtures::assert_success(&claimed);
+        exit_code::assert_success(&claimed);
         let _ = repository.board();
         let lane_id = json(&claimed)["payload"]["data"]["reservation_id"].clone();
         let cover_id = repository.cover_claims()[0]["reservation_id"].clone();
@@ -479,7 +480,7 @@ impl IntegrationRepository {
     pub fn build_covered_branch_hook(root: &Path, executable: &'static str) {
         let repository = Self::new(executable);
         let lane = repository.lane("cover-hook-lane", "integration");
-        fixtures::assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
+        exit_code::assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
         // Observe the cover before the merge: a later board could settle it.
         drop(repository.board());
         let cover = repository.cover_claims()[0]["reservation_id"].clone();
@@ -492,7 +493,7 @@ impl IntegrationRepository {
             .git_driver()
             .run(&repository.integration, ["add", "integration.txt"]);
         // Preserve the fixture's ordering without waiting for Git's timestamp resolution.
-        fixtures::assert_success(&repository.git_driver().output_with_environment(
+        exit_code::assert_success(&repository.git_driver().output_with_environment(
             &repository.integration,
             &[
                 "-c",
@@ -744,7 +745,7 @@ impl IntegrationRepository {
     #[must_use]
     pub fn board(&self) -> Value {
         let output = self.run(self.root(), &["board", "--json"]);
-        fixtures::assert_success(&output);
+        exit_code::assert_success(&output);
         json(&output)
     }
 
@@ -805,7 +806,7 @@ impl IntegrationRepository {
             own_claim.extend(["--target", target]);
         }
         own_claim.push("--json");
-        fixtures::assert_success(&self.run(checkout, &own_claim));
+        exit_code::assert_success(&self.run(checkout, &own_claim));
         self.run(
             checkout,
             &[
@@ -886,7 +887,7 @@ impl IntegrationRepository {
 /// Run `cargo-berth` in `checkout` without the `CARGO_BERTH_RUN` and `CARGO_BERTH_SESSION_ID` of
 /// this process.
 fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
-    fixtures::berth_command(executable)
+    berth_command::berth_command(executable)
         .args(arguments)
         .current_dir(checkout)
         .env_remove("CARGO_BERTH_RUN")
@@ -1158,8 +1159,8 @@ impl PreparedIntegrationPair {
         build_main: impl FnOnce(&Path),
     ) -> IntegrationRepository {
         let prepared = Self::prepare(executable, name, build_main);
-        let repository = fixtures::fixture_tempdir(prefix);
-        let worktrees = fixtures::fixture_tempdir("worktrees-");
+        let repository = fixture_directory::fixture_tempdir(prefix);
+        let worktrees = fixture_directory::fixture_tempdir("worktrees-");
         let repository_root =
             fs::canonicalize(repository.path()).expect("repository should resolve");
         let worktree_root = fs::canonicalize(worktrees.path()).expect("worktrees should resolve");

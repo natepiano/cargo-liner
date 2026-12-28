@@ -5,8 +5,8 @@ use std::path::Path;
 use std::process::Output;
 use std::process::Stdio;
 
-use crate::fixtures;
-use crate::fixtures::SESSION_ENVIRONMENT;
+use super::berth_command;
+use super::constants::SESSION_ENVIRONMENT;
 use crate::git::TestProcessGroup;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -76,7 +76,7 @@ fn spawn_hook_verb_for_discovery(
     ambient_session: &AmbientHarnessSession<'_>,
     discovery: RepositoryDiscovery<'_>,
 ) -> TestResult<Output> {
-    let mut command = fixtures::berth_command(executable);
+    let mut command = berth_command::berth_command(executable);
     command
         .args(["hook", hook_event])
         .current_dir(working_directory)

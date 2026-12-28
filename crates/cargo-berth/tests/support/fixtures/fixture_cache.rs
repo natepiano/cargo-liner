@@ -9,8 +9,8 @@ use std::process::Child;
 use std::process::Stdio;
 use std::sync::OnceLock;
 
+use super::fixture_command::FixtureCommand;
 use super::fixture_directory::PRIVATE_MODE;
-use crate::fixtures::FixtureCommand;
 
 /// The fixture cache selected by the setup script or the test wrapper.
 pub const FIXTURE_CACHE_ROOT_ENV: &str = "CARGO_BERTH_FIXTURE_ROOT";

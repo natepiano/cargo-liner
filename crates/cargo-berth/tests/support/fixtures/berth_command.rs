@@ -3,8 +3,8 @@
 use std::ffi::OsStr;
 
 use super::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use super::fixture_command::FixtureCommand as Command;
 use super::git_driver;
-use crate::fixtures::FixtureCommand as Command;
 
 /// Start the `cargo-berth` under test with the fixture's coordination state.
 ///

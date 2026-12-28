@@ -6,9 +6,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitStatus;
 
+use super::directory_snapshot::DirectorySnapshot;
 use super::directory_snapshot::ImmutableShellExecutable;
-use crate::fixtures::DirectorySnapshot;
-use crate::fixtures::FixtureCommand;
+use super::fixture_command::FixtureCommand;
 use crate::git::ChildDeadlineExt as _;
 
 impl FixtureCommand {
@@ -36,7 +36,7 @@ impl DirectorySnapshot {
     ///
     /// # Panics
     /// Panics if the executable cannot be prepared, linked or copied.
-    pub fn write_shared_shell_script(path: &Path, script: &str) {
+    pub(crate) fn write_shared_shell_script(path: &Path, script: &str) {
         let body = script
             .strip_prefix("#!/bin/sh\n")
             .expect("a shared shell script should name /bin/sh");

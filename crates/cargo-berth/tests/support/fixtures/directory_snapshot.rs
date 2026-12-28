@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 
 use super::fixture_cache;
-use crate::fixtures::FixtureCommand as Command;
+use super::fixture_command::FixtureCommand as Command;
 use crate::git::CommandDeadlineExt as _;
 
 /// The files and directories under one root, with each file's permissions.

@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::constants::REPOSITORY_DIRECTORY_NAME;
+use super::directory_snapshot::DirectorySnapshot;
 use super::fixture_cache;
-use crate::fixtures;
-use crate::fixtures::DirectorySnapshot;
+use super::fixture_directory;
 
 /// The lock that gives one process ownership of a fixture build.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -81,7 +81,7 @@ pub fn copy_git_repository_seed<E: Debug>(
     prepare_fixture_build(&builds, &[&source], || {
         build(&source).expect("plain Git seed should build");
     });
-    let repository = fixtures::fixture_tempdir("git-seed-");
+    let repository = fixture_directory::fixture_tempdir("git-seed-");
     let destination = fs::canonicalize(repository.path()).expect("seed destination should resolve");
     let mut snapshot = DirectorySnapshot::capture(&source);
     drop(snapshot.replace_text(&source.to_string_lossy(), &destination.to_string_lossy()));

@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_TRACE2_EVENT_ENVIRONMENT;
-use crate::fixtures::FixtureCommand;
+use super::fixture_command::FixtureCommand;
 
 /// A failure to run a traced command or read, parse, or write its trace.
 #[derive(Debug)]
