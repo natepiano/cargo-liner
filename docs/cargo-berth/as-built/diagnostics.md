@@ -96,7 +96,8 @@ It omits the commands for those files until the reservation moves to the rewritt
 | The trunk has the work, and it is the claim branch. | "The trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | Only the local trunk has the work, and it is the claim branch. | "The local trunk <trunk> contains this work, but the recorded target <target> does not. Merge the work into <target>. Then run `cargo-berth release <id>`." |
 | This repository has no copy of the remote branch of the target. | "Reservation <id>: a merge into <target> is not confirmed, because this repository has no copy of <copy>. Run `git fetch <remote>`, then try again." |
-| Git cannot prove or disprove the merge for a different reason. | "Integrate the pending changes. Run `cargo-berth release <id>`." |
+| Git cannot judge the saved commit and gives a cause. | The message gives the cause and the retry command. If replay fails, it also names the failed Git command and the `--keep-work` command. |
+| Git cannot judge the saved commit and gives no cause. | "Integrate the pending changes. Run `cargo-berth release <id>`." |
 
 If the setting of the claim branch names the recorded target, a text with the `retarget` command ends with this sentence:
 

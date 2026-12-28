@@ -11,6 +11,7 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationJudgingBranch;
 use crate::output;
+use crate::output::CheckpointDetail;
 use crate::output::PendingFiles;
 use crate::reservation;
 use crate::reservation::IntegrationEvidenceStatus;
@@ -28,13 +29,19 @@ pub(super) fn open_reason(
     protected_tip: &ProtectedReservationTip,
     evidence: &IntegrationEvidenceStatus,
     pending_files: &PendingFiles,
+    checkpoint_detail: &CheckpointDetail,
 ) -> String {
     let id = reservation.id();
     let target = context.judging_branch.target().short_name();
     match evidence {
         IntegrationEvidenceStatus::ObjectUnknown => {
-            missing_copy(context, id).unwrap_or_else(|| {
-                format!("Integrate the pending changes. Run `cargo-berth release {id}`.")
+            missing_copy(context, id).unwrap_or_else(|| match checkpoint_detail {
+                CheckpointDetail::Unjudged(cause) => cause.clone(),
+                CheckpointDetail::None
+                | CheckpointDetail::BusyLedger
+                | CheckpointDetail::AcceptedFiles(_) => {
+                    format!("Integrate the pending changes. Run `cargo-berth release {id}`.")
+                },
             })
         },
         IntegrationEvidenceStatus::Integrated { .. } => {

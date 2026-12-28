@@ -314,8 +314,6 @@ pub(super) const GIT_REMOTE_BRANCH_FORMAT_ARG: &str =
 pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
 pub(super) const GIT_ROOT_ARG: &str = "--root";
-/// List merge changes separately for each parent.
-pub(super) const GIT_SEPARATE_MERGE_DIFF_ARG: &str = "--diff-merges=separate";
 /// Print a submodule change as its two commits.
 pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
 /// Make `show-ref` check the exact ref name.

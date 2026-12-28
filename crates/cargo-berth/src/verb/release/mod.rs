@@ -705,7 +705,8 @@ fn evidence_step_action(
         Some(CheckpointEvidenceStep::PhaseLine) => {
             let _ = write!(
                 message,
-                " {KEEP_HEAD_STEP} Then put your own commits directly on the start commit, for example with `git rebase --onto`. Run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
+                " {KEEP_HEAD_STEP} Then put your own commits directly on the start commit, for example with `git rebase --onto`. Run `cargo-berth release {reservation_id}`. {} If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`.",
+                kept_tip::keep_work_step(reservation_id)
             );
             None
         },
@@ -1858,7 +1859,7 @@ impl ReleaseRepositoryContext<'_> {
                 }
                 let keep_work = keep_work_command(self.reservation.id());
                 unavailable(&format!(
-                    ". `git {command}` failed. If it fails again after a retry, run `{keep_work}`. This ends the reservation and keeps the work on its branch"
+                    ". `git {command}` failed. If it fails again after a retry, run `{keep_work}`. This ends the reservation and keeps the work"
                 ))
             },
             Err((ScopedPatchComparisonError::Git(error), subject)) => Err(git_diagnostic(
@@ -2509,7 +2510,7 @@ fn judged_evidence_operation(
         if matches!(judgment, ReservationIntegrationJudgment::Outstanding { .. })
             && !matches!(diagnostic, ReleaseDiagnostic::Conclusive)
         {
-            CheckpointDetail::Unjudged(diagnostic.message(reservation.id(), "remains outstanding"))
+            CheckpointDetail::Unjudged(diagnostic.recovery(reservation.id()))
         } else {
             CheckpointDetail::None
         };
@@ -2530,6 +2531,7 @@ fn judged_evidence_operation(
                     protected_tip,
                     evidence,
                     &pending_files,
+                    &checkpoint_detail,
                 )),
                 *evidence,
             ),

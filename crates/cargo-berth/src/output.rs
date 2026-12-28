@@ -1994,13 +1994,17 @@ impl ReleaseDiagnostic {
 
     /// Name the cause of an inconclusive comparison and the next command.
     pub(crate) fn message(&self, id: ReservationId, state: &str) -> String {
+        let recovery = self.recovery(id);
+        format!("Reservation {id} {state}. {recovery}")
+    }
+
+    /// Give the cause and the next command after the reservation state.
+    pub(crate) fn recovery(&self, id: ReservationId) -> String {
         let detail = match self {
             Self::RemovedHolderWithKeptWork { root, paths } => {
                 let detail = MergeExtent::kept_work_detail(paths);
                 let steps = Reservation::absent_holder_recovery_steps(id);
-                return format!(
-                    "Reservation {id} {state}. The holder worktree {root} is gone. {detail} {steps}"
-                );
+                return format!("The holder worktree {root} is gone. {detail} {steps}");
             },
             Self::HolderUnavailable(root) => format!(
                 "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
@@ -2014,8 +2018,10 @@ impl ReleaseDiagnostic {
             Self::GitFailure(error) => Self::no_known_missing_object(error.trim_end_matches('.')),
             Self::Conclusive => Self::no_known_missing_object(Self::UNVERIFIED_INTEGRATION),
         };
-        format!("Reservation {id} {state}. {detail} Run `cargo-berth release {id}` again.")
+        format!("{detail}{}", Self::retry_step(id))
     }
+
+    fn retry_step(id: ReservationId) -> String { format!(" Run `cargo-berth release {id}` again.") }
 
     /// State `reason`, and that Git names no missing object.
     fn no_known_missing_object(reason: &str) -> String {
@@ -4885,6 +4891,25 @@ impl OutputEnvelope {
         }
     }
 
+    /// Remove the [`ReleaseDiagnostic::retry_step`] from `cause` if `prior_message` has the
+    /// command. Also remove the sentence of [`release_after_landing`] if either text has the
+    /// command. [`ReleaseDiagnostic::RemovedHolderWithKeptWork`] has no retry step, so `cause` can
+    /// keep that sentence.
+    fn checkpoint_recovery(id: ReservationId, cause: &str, prior_message: &str) -> String {
+        let retry = ReleaseDiagnostic::retry_step(id);
+        let prior_retry = prior_message.contains(&format!("`cargo-berth release {id}`"));
+        let recovery = if prior_retry || cause.contains(&retry) {
+            cause.replace(&format!(" {}", release_after_landing(id)), "")
+        } else {
+            cause.to_owned()
+        };
+        if prior_retry {
+            recovery.replace(&retry, "")
+        } else {
+            recovery
+        }
+    }
+
     /// Use the comparison of the second pass, or name the cause and the next command.
     fn checkpoint_comparison(
         &self,
@@ -4906,16 +4931,19 @@ impl OutputEnvelope {
             return format!("{failure} {missing}");
         }
         if let CheckpointDetail::Unjudged(cause) = &self.checkpoint_detail {
-            return format!("{failure} {cause}");
+            let recovery = Self::checkpoint_recovery(id, cause, prior_message);
+            return format!("{failure} Reservation {id} remains outstanding. {recovery}");
         }
         match &self.payload.facts {
+            OutputFacts::Release(ReleasePayload::EvidenceRevalidated {
+                evidence: IntegrationEvidenceStatus::ObjectUnknown,
+                ..
+            }) => {
+                let recovery = Self::checkpoint_recovery(id, &self.message, prior_message);
+                format!("{failure} {recovery}")
+            },
             OutputFacts::Release(
-                ReleasePayload::TargetUnread { .. }
-                | ReleasePayload::TargetUncovered { .. }
-                | ReleasePayload::EvidenceRevalidated {
-                    evidence: IntegrationEvidenceStatus::ObjectUnknown,
-                    ..
-                },
+                ReleasePayload::TargetUnread { .. } | ReleasePayload::TargetUncovered { .. },
             ) => format!("{failure} {}", self.message),
             OutputFacts::Release(
                 ReleasePayload::Outstanding { .. } | ReleasePayload::EvidenceRevalidated { .. },

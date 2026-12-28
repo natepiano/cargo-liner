@@ -698,7 +698,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Otherwise, a failed replay stops the comparison before the position or the phase parts can hide the failure.
   Only `release` names the failed Git command when that failure prevents a verdict.
   If it fails again after a retry, use `release <id> --keep-work --why <reason>`.
-  This ends the open reservation and keeps the work on its branch.
+  This ends the reservation and keeps the work.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.

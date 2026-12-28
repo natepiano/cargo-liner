@@ -185,7 +185,7 @@ A file name that is not valid makes the move wait in each later pass. A claim of
 If neither HEAD nor the protected tip contains the other, `release <id>` names the cause and the next command (`waiting_rewrite_notice`):
 
 - For a wait that a later pass can end, it says to run `release <id>` again. It does not tell the user to move commits. If the next release gives the same message with the same protected tip, Git cannot compare the commits, so the message also names `release <id> --keep-work --why <why>`.
-- For a file name, it names the file and the ref that keeps the new commit. The user first keeps a branch on HEAD. Then the user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work on its branch.
+- For a file name, it names the file and the ref that keeps the new commit. The user first keeps a branch on HEAD. Then the user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work.
 - If Git cannot read the history of the rewrite, there is no such notice. `separate_head_notice` names HEAD, the protected tip and the next command. It first says to keep a branch on HEAD. The same is true for a rewrite that does not have all the protected work.
 
 Under the lock, `RewriteReconciliationPreflight::project` checks each `RewriteSubjectValidation { reservation_id, subject }` against the locked replay and then applies accepted resnapshots with `with_pending_resnapshots`, before repository observation. A changed subject rejects the transaction without appending, and `retry_rewrite_reconciliation` retries the whole attempt up to three times. Retention refs move to the accepted tips, and markers are rewritten (`update_branch_rewrite_markers`, temp file plus rename) or deleted (`delete_branch_rewrite_markers`), only in the committed action after the append succeeds.
@@ -262,6 +262,9 @@ Both steps below require coverage without a change or conflict.
    cargo-berth checks for lost restorations only if this step gives `Contiguous`.
    A shared main commit and a phase commit outside the first-parent line of main must both change the reserved file.
    A phase merge changes a file if the result differs from any parent.
+   When the holder merges main, Git can list an additional file against the second parent.
+   The same can happen when the holder merges two holder branches.
+   The extra check can only cause a refusal.
    The file must match at the phase start and the protected tip.
    cargo-berth replays the protected tip from each shared first-parent commit that changed a restored file.
    If the check finds a missing restoration or an unresolved conflict, it returns `Separated` and skips the check of separate files.
@@ -274,7 +277,7 @@ Otherwise, a failed replay gives `Unavailable` before any position can give a ve
 Comparisons print nothing. Only `release` names `git merge-tree` or `git diff` when that command fails and prevents a verdict.
 Run `cargo-berth release <id>` again.
 If the same command fails again, run `cargo-berth release <id> --keep-work --why 'Keep the saved work'`.
-This ends the open reservation and keeps the work on its branch.
+This ends the reservation and keeps the work.
 
 Main can merge the first phase commit and include the text of the second phase commit in a commit with a different patch.
 If main has another unmatched commit in the same file, the check cannot identify the commit with that text.
@@ -307,8 +310,11 @@ These four histories can avoid the restoration check.
 1. A later unrelated merge edits `g`. Git omits the merge from the patch list, so the first check counts it as a copy.
    The new target can therefore pass after the previous target failed.
 2. The shared main commit that changed `f` also edited `g`. That commit alone can prove the position.
-3. Main made no independent edit of `g` before the merge. The merge matches the holder in `g`, so Git can omit it.
-   The first check counts it as a copy.
+3. Main changes `f`. The holder edits `g`, merges main and restores the old text of `f` by hand.
+   The holder then commits a change outside the reservation.
+   Main merges the holder's merge commit and puts its own text back in `f`. Main makes no independent edit of `g`.
+   Only `g` has a net change. Git can omit the main merge because it matches the holder in `g`.
+   The first check counts the merge as a copy. The comparison returns `Equivalent` despite the loss in `f`.
 4. Two unmatched phase merges bring changes to different files. A direct edit between them prevents a single interval.
    The position stays `Unproven`, but separate files can prove the phase.
 

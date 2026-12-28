@@ -2860,6 +2860,7 @@ mod merge_extent {
     const SECOND_FILE: &str = "held/two.txt";
     const SECOND_FILE_BASE: &str =
         "old\n1\n2\n3\n4\n5\n6\n7\nside\n8\n9\n10\n11\n12\n13\n14\nlast\n";
+    const REAL_MERGE_REPLAY: &str = "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*";
 
     /// Whether `main` has the commits of a phase when its first release starts.
     #[derive(Clone, Copy, Debug)]
@@ -7425,8 +7426,33 @@ mod merge_extent {
     }
 
     #[test]
+    fn failed_replay_with_a_pending_file_names_the_command_and_keeps_the_reservation() {
+        let (fixture, id) = shared_checkpoint(SharedHistory::MainAndSide);
+        write(&fixture.holder, FIRST_FILE, "pending edit\n");
+        let release = berth_with_git_fixture(
+            fixture.trunk(),
+            &["release", &id, "--json"],
+            REAL_MERGE_REPLAY,
+            "exit 128",
+        );
+        let answer = assert_release_answer(&release, RESERVATION_OPEN_EXIT_CODE, "open");
+        let data = &answer["payload"]["data"];
+        assert_eq!(data["status"], "outstanding");
+        assert_eq!(data["pending_paths"], serde_json::json!([FIRST_FILE]));
+        let message = answer["message"].as_str().expect("release message");
+        for command in [
+            "`git merge-tree`".to_owned(),
+            format!("`cargo-berth release {id} --keep-work --why 'Keep the saved work'`"),
+            format!("`cargo-berth release {id}`"),
+        ] {
+            assert_eq!(message.matches(command.as_str()).count(), 1, "{message}");
+        }
+        assert!(message.contains("`git merge-tree` failed"), "{message}");
+    }
+
+    #[test]
     fn shared_history_real_merge_failure_keeps_the_reservation() {
-        let pattern = "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*";
+        let pattern = REAL_MERGE_REPLAY;
         let (fixture, id) = assert_history_read_failure_keeps_reservation(pattern);
         let trunk = fixture.trunk();
         let release =
@@ -7437,7 +7463,7 @@ mod merge_extent {
         assert_eq!(
             answer["message"],
             format!(
-                "Reservation {id} remains outstanding. Git could not compare the scoped patches for {} and {}. `git merge-tree` failed. If it fails again after a retry, run `cargo-berth release {id} --keep-work --why 'Keep the saved work'`. This ends the reservation and keeps the work on its branch. No Git object is known to be missing. Run `cargo-berth release {id}` again.",
+                "Reservation {id} remains outstanding. Git could not compare the scoped patches for {} and {}. `git merge-tree` failed. If it fails again after a retry, run `cargo-berth release {id} --keep-work --why 'Keep the saved work'`. This ends the reservation and keeps the work. No Git object is known to be missing. Run `cargo-berth release {id}` again.",
                 tip.trim(),
                 current.trim()
             )
