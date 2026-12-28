@@ -274,6 +274,8 @@ pub(super) const GIT_NO_SHOW_SIGNATURE_ARG: &str = "--no-show-signature";
 pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
 /// Do not start the text conversion program of the user.
 pub(super) const GIT_NO_TEXT_CONVERSION_ARG: &str = "--no-textconv";
+/// Read only the listed commits in the supplied order.
+pub(super) const GIT_NO_WALK_UNSORTED_ARG: &str = "--no-walk=unsorted";
 /// Leave `FETCH_HEAD` unchanged.
 pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
 /// Exclude the commits of each later revision from a revision walk.

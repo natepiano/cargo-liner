@@ -681,6 +681,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without a scoped patch copy, a merge can count as a copy even after an earlier main edit to the same file.
   The protected tip must reach a parent after the first that the phase start does not reach.
   This includes commits from other units.
+  Before counting an unmatched phase merge, cargo-berth checks whether main lost a file that the holder restored to its original state.
   The check keeps a fast-forward proof if it succeeds after the check excludes unrelated merges.
   A direct edit between two phase merges after an earlier main edit can still cause a false refusal.
   After a fast-forward, a direct edit and an unrelated merge of the same file can still cause a false refusal.
