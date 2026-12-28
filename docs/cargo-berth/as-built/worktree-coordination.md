@@ -1081,8 +1081,10 @@ Main can also cause a false refusal when the holder never edits the restored fil
 5. Main edits another line of `g` and merges H in commit K.
 6. Main repeats `b`. Replay from the first main edit would restore `a`.
 
-The holder merges list `f`, but their first parents do not lead to the latest shared main commit.
-The check skips the second replay. That replay could show that main alone repeated `b`.
+The first holder merge and the target have `b` in `f`.
+Replay from that merge gives `a`, the value at the phase tip.
+The coverage check therefore refuses to count K as a phase merge.
+The restoration check does not run.
 Verify that K contains the work.
 Use `resolve <id> --integrated-as <commit>` with the full commit ID of K.
 To keep the work on its branch for later, use `release <id> --keep-work --why <reason>`.

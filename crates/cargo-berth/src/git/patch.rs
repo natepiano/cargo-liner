@@ -3244,8 +3244,14 @@ mod tests {
         ));
     }
 
+    enum ReplayTarget {
+        WithoutPhaseWork,
+        WithSeparateParts,
+        DescendantOfTip,
+    }
+
     fn phase_with_failed_replay(
-        target_branch: &str,
+        history: ReplayTarget,
     ) -> FixtureResult<(PatchEquivalenceFixture, GitObjectId, GitObjectId)> {
         let fixture = PatchEquivalenceFixture::numbered_phase()?;
         let base =
@@ -3253,8 +3259,19 @@ mod tests {
         fixture.first_phase_edit()?;
         fixture.commit_main_edit()?;
         fixture.git(&["merge", "--no-ff", "-m", "merge main", "main"])?;
-        let tip = refs::head_object_id(fixture.root())?;
-        fixture.git(&["switch", target_branch])?;
+        let tip = if matches!(history, ReplayTarget::WithSeparateParts) {
+            fixture.second_phase_edit()?
+        } else {
+            refs::head_object_id(fixture.root())?
+        };
+        if !matches!(history, ReplayTarget::DescendantOfTip) {
+            fixture.git(&["switch", "main"])?;
+        }
+        if matches!(history, ReplayTarget::WithSeparateParts) {
+            fixture.first_phase_edit()?;
+            fixture.direct_edit()?;
+            fixture.second_phase_edit()?;
+        }
         fixture.write(SECONDARY_PATH, "later edit\n")?;
         let target = fixture.commit("later edit")?;
 
@@ -3283,9 +3300,8 @@ mod tests {
         Ok((fixture, tip, target))
     }
 
-    #[test]
-    fn a_failed_replay_stops_the_proof_by_parts() -> FixtureResult {
-        let (fixture, tip, target) = phase_with_failed_replay("main")?;
+    fn check_failed_replay_target(history: ReplayTarget) -> FixtureResult {
+        let (fixture, tip, target) = phase_with_failed_replay(history)?;
         assert_eq!(
             fixture.compare_primary(&tip, &target)?,
             ScopedPatchComparison::Unavailable
@@ -3294,8 +3310,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_replay_stops_the_proof_by_parts() -> FixtureResult {
+        check_failed_replay_target(ReplayTarget::WithSeparateParts)
+    }
+
+    #[test]
+    fn a_failed_replay_gives_no_verdict_for_missing_work() -> FixtureResult {
+        check_failed_replay_target(ReplayTarget::WithoutPhaseWork)
+    }
+
+    #[test]
     fn ancestry_proves_the_tip_even_when_replay_fails() -> FixtureResult {
-        let (fixture, tip, target) = phase_with_failed_replay("phase")?;
+        let (fixture, tip, target) = phase_with_failed_replay(ReplayTarget::DescendantOfTip)?;
         let status = reservation::integration_status(
             fixture.root(),
             &ProtectedPhaseStartHead::from(fixture.phase_start_head.clone()),
@@ -3634,10 +3660,13 @@ mod tests {
             self.commit("w")
         }
 
-        fn two_phase_edits(&self) -> FixtureResult<(GitObjectId, GitObjectId)> {
-            let first = self.first_phase_edit()?;
+        fn second_phase_edit(&self) -> FixtureResult<GitObjectId> {
             self.edit_primary_line(10, "second edit")?;
-            Ok((first, self.commit("h2")?))
+            self.commit("h2")
+        }
+
+        fn two_phase_edits(&self) -> FixtureResult<(GitObjectId, GitObjectId)> {
+            Ok((self.first_phase_edit()?, self.second_phase_edit()?))
         }
 
         fn earlier_main_edit(&self) -> FixtureResult {
