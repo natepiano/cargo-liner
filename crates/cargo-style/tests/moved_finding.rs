@@ -118,7 +118,10 @@ fn sync_change(directory: &Path, message: &str) -> TestResult<Connection> {
     let repo = directory.join("repo");
     let tip = commit(&repo, message)?;
     for branch in ["main", "style/main"] {
-        git(&repo, &["update-ref", &format!("refs/heads/{branch}"), &tip])?;
+        git(
+            &repo,
+            &["update-ref", &format!("refs/heads/{branch}"), &tip],
+        )?;
     }
     let ledger = Connection::open(directory.join("ledger.sqlite"))?;
     ledger.execute("UPDATE sync SET tip = ?1", [&tip])?;
