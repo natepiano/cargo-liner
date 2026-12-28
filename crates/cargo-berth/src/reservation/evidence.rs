@@ -19,6 +19,8 @@ use crate::git::GitError;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::ScopedPatchComparison;
+use crate::git::ScopedPatchComparisonError;
+use crate::git::ScopedPatchTargetHistory;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
 use crate::ids::ReservationId;
@@ -298,39 +300,30 @@ pub(crate) fn integration_status(
     prior_integration_status: PriorIntegrationStatus,
 ) -> Result<IntegrationEvidenceStatus, GitError> {
     let ancestry = git::reachability(repository_root, protected_tip.as_ref(), trunk_oid)?;
-    integration_from_ancestry(
-        repository_root,
-        phase_start_head,
-        scopes,
-        protected_tip,
-        trunk_oid,
-        prior_integration_status,
-        ancestry,
-    )
+    integration_from_ancestry(trunk_oid, prior_integration_status, ancestry, || {
+        git::scoped_patch_equivalence(
+            repository_root,
+            phase_start_head.as_ref(),
+            scopes,
+            protected_tip.as_ref(),
+            trunk_oid,
+        )
+    })
 }
 
-fn integration_from_ancestry(
-    repository_root: &Path,
-    phase_start_head: &ProtectedPhaseStartHead,
-    scopes: &ReservationScopeSet,
-    protected_tip: &ProtectedReservationTip,
+fn integration_from_ancestry<E>(
     trunk_oid: &GitObjectId,
     prior_integration_status: PriorIntegrationStatus,
     ancestry: Reachability,
-) -> Result<IntegrationEvidenceStatus, GitError> {
+    compare: impl FnOnce() -> Result<ScopedPatchComparison, E>,
+) -> Result<IntegrationEvidenceStatus, E> {
     match ancestry {
         Reachability::Ancestor => Ok(IntegrationEvidenceStatus::Integrated {
             trunk_oid: trunk_oid.clone(),
             proof:     IntegrationProof::ProtectedTipAncestor,
             witness:   IntegrationWitness::EvaluatedTrunk,
         }),
-        Reachability::NotAncestor => match git::scoped_patch_equivalence(
-            repository_root,
-            phase_start_head.as_ref(),
-            scopes,
-            protected_tip.as_ref(),
-            trunk_oid,
-        )? {
+        Reachability::NotAncestor => match compare()? {
             ScopedPatchComparison::Equivalent => Ok(IntegrationEvidenceStatus::Integrated {
                 trunk_oid: trunk_oid.clone(),
                 proof:     IntegrationProof::ScopedPatchEquivalent,
@@ -355,26 +348,40 @@ pub(crate) fn outstanding_integration_status<'a>(
     previous_trunk_oid: &'a GitObjectId,
     current_trunk_oid: &GitObjectId,
     prior: PriorIntegrationStatus,
-) -> Result<IntegrationEvidenceStatus, (GitError, &'a GitObjectId)> {
+) -> Result<IntegrationEvidenceStatus, (ScopedPatchComparisonError, &'a GitObjectId)> {
     let ancestry =
         Reachability::for_release(repository_root, protected_tip.as_ref(), current_trunk_oid)
-            .map_err(|error| (error, protected_tip.as_ref()))?;
-    let status = integration_from_ancestry(
-        repository_root,
-        phase_start_head,
-        scopes,
-        protected_tip,
-        current_trunk_oid,
-        prior,
-        ancestry,
-    )
-    .map_err(|error| (error, phase_start_head.as_ref()))?;
+            .map_err(|error| {
+                (
+                    ScopedPatchComparisonError::Git(error),
+                    protected_tip.as_ref(),
+                )
+            })?;
+    let status = integration_from_ancestry(current_trunk_oid, prior, ancestry, || {
+        git::compare_scoped_patch(
+            repository_root,
+            phase_start_head.as_ref(),
+            scopes,
+            protected_tip.as_ref(),
+            current_trunk_oid,
+            ScopedPatchTargetHistory::NeedsGitQueries,
+        )
+    })
+    .map_err(|error| {
+        let error = match error {
+            ScopedPatchComparisonError::Git(GitError::Io(_)) => {
+                ScopedPatchComparisonError::CoverageUnavailable
+            },
+            other => other,
+        };
+        (error, phase_start_head.as_ref())
+    })?;
     if !matches!(status, IntegrationEvidenceStatus::NotIntegrated) {
         return Ok(status);
     }
     let previous =
         Reachability::for_release(repository_root, previous_trunk_oid, current_trunk_oid)
-            .map_err(|error| (error, previous_trunk_oid))?;
+            .map_err(|error| (ScopedPatchComparisonError::Git(error), previous_trunk_oid))?;
     match previous {
         Reachability::Ancestor => Ok(IntegrationEvidenceStatus::NotIntegrated),
         Reachability::NotAncestor => Ok(IntegrationEvidenceStatus::TrunkRewritten),

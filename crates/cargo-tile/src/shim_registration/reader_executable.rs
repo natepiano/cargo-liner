@@ -8,22 +8,23 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
-/// Use the copy that `setup_reader.py` loads outside the build directory for Foundation.
+use super::native_fixture;
+
+/// Use the reader copy that nextest loads for Foundation.
 pub(super) fn stage(source: &Path) -> io::Result<PathBuf> {
-    // `setup_reader.py setup` verifies and loads the path in `NEXTEST_ENV` before these tests
-    // start.
+    let cache = native_fixture::test_cache()?.join("readers");
     if let Some(reader) = std::env::var_os("CARGO_TILE_TEST_READER_EXECUTABLE") {
         return Ok(PathBuf::from(reader));
     }
-    staged_path(&mut stage_command(source))
+    stage_in(source, &cache)
 }
 
-/// Give the isolated staging tests a private cache for `setup_reader.py stage`.
+/// Stage the reader in the supplied cache.
 fn stage_in(source: &Path, cache: &Path) -> io::Result<PathBuf> {
     staged_path(stage_command(source).arg(cache))
 }
 
-/// Let `setup_reader.py stage` own the default cache directory.
+/// Supply the source before the required cache argument.
 fn stage_command(source: &Path) -> Command {
     let mut command = Command::new("python3");
     command
@@ -118,5 +119,17 @@ fn run_staging_case(case: &str) -> io::Result<()> {
             String::from_utf8_lossy(&output.stderr).into_owned(),
         ));
     }
+    Ok(())
+}
+
+/// Check the reader that nextest loads or the test stages.
+#[test]
+fn staged_reader_stays_in_the_build_folder() -> io::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("reader");
+    fs::write(&source, b"reader")?;
+    let reader = stage(&source)?;
+    assert!(reader.starts_with(env!("CARGO_TARGET_TMPDIR")));
+    assert!(reader.is_file());
     Ok(())
 }

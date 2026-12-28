@@ -13,6 +13,8 @@ mod state_directory;
 mod test_process;
 #[path = "support/test_result.rs"]
 mod test_result;
+#[path = "support/wal.rs"]
+mod wal;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -31,6 +33,8 @@ use tempfile::TempDir;
 use test_process::TestProcess;
 use test_process::private_directory;
 use test_result::TestResult;
+use wal::WalSnapshot;
+use wal::read_wal;
 
 const REPOSITORY_NAME: &str = "repository";
 const ALL_FACTS: [&str; 6] = [
@@ -160,8 +164,19 @@ fn coverage_ledger(path: &Path, commit: &str) -> TestResult<()> {
     Ok(())
 }
 
-fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Vec<u8>> {
+fn prepare_coverage(fixture: &RepositoryFixture, rules: &Value) -> TestResult<()> {
     let root = fixture.directory.path();
+    let commit = fixture.commit_files(&[("sample.rs", SAMPLE_SOURCE)])?;
+    coverage_ledger(&root.join("ledger.sqlite"), &commit)?;
+    std::fs::write(root.join("rules.json"), serde_json::to_vec(rules)?)?;
+    Ok(())
+}
+
+fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Output> {
+    let root = fixture.directory.path();
+    let ledger = root.join("ledger.sqlite");
+    let before = std::fs::read(&ledger)?;
+    let wal = read_wal(&ledger)?;
     let output = test_process::output(
         reader(state)
             .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
@@ -170,24 +185,23 @@ fn coverage_reply(fixture: &RepositoryFixture, state: &Path) -> TestResult<Vec<u
             .arg("--repo")
             .arg(fixture.repository())
             .arg("--ledger")
-            .arg(root.join("ledger.sqlite"))
+            .arg(&ledger)
             .arg("--rules")
             .arg(root.join("rules.json")),
     )?;
     assert_success(&output);
-    Ok(output.stdout)
+    assert_eq!(std::fs::read(&ledger)?, before);
+    assert_eq!(read_wal(&ledger)?, wal);
+    Ok(output)
 }
 
 fn assert_coverage_uses_legacy_store(
     fixture: &RepositoryFixture,
     unavailable: &Path,
 ) -> TestResult<()> {
-    let root = fixture.directory.path();
-    let commit = fixture.commit_files(&[("sample.rs", SAMPLE_SOURCE)])?;
-    coverage_ledger(&root.join("ledger.sqlite"), &commit)?;
-    std::fs::write(root.join("rules.json"), br#"{"rules":{}}"#)?;
-    let fresh = coverage_reply(fixture, unavailable)?;
-    assert_eq!(coverage_reply(fixture, &fixture.state())?, fresh);
+    prepare_coverage(fixture, &json!({"rules": {}}))?;
+    let fresh = coverage_reply(fixture, unavailable)?.stdout;
+    assert_eq!(coverage_reply(fixture, &fixture.state())?.stdout, fresh);
 
     let database = Connection::open(fixture.database())?;
     let mut stored: Vec<u8> =
@@ -205,7 +219,7 @@ fn assert_coverage_uses_legacy_store(
     drop(database);
 
     stored.push(b'\n');
-    let warm = coverage_reply(fixture, &fixture.state())?;
+    let warm = coverage_reply(fixture, &fixture.state())?.stdout;
     assert_eq!(warm, stored);
     assert_eq!(
         serde_json::from_slice::<Value>(&warm)?,
@@ -224,6 +238,104 @@ fn assert_coverage_uses_legacy_store(
     )?;
     assert_eq!(reading, "legacy-reading");
     assert_eq!(last_use, 1);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_fact_database_does_not_change_the_reply() -> TestResult<()> {
+    let fixture = RepositoryFixture::new()?;
+    prepare_coverage(&fixture, &json!({"rules": {}}))?;
+    let fresh = coverage_reply(&fixture, &fixture.state())?;
+    assert_eq!(fresh.status.code(), Some(0));
+    let database = fixture.database();
+    let connection = Connection::open(&database)?;
+    let summaries: i64 =
+        connection.query_row("SELECT count(*) FROM cell_summaries", [], |row| row.get(0))?;
+    assert_eq!(summaries, 1);
+    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let root_page: i64 = connection.query_row(
+        "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'cell_summaries'",
+        [],
+        |row| row.get(0),
+    )?;
+    drop(connection);
+    assert_eq!(read_wal(&database)?, WalSnapshot::Absent);
+    let mut bytes = std::fs::read(&database)?;
+    let truncated = bytes[..bytes.len() / 2].to_vec();
+    let page_size = usize::try_from(page_size)?;
+    let start = (usize::try_from(root_page)? - 1) * page_size;
+    bytes[start..start + page_size].fill(0xA5);
+    for (damage, image) in [("truncated", truncated), ("cell_summaries", bytes)] {
+        assert_eq!(read_wal(&database)?, WalSnapshot::Absent);
+        std::fs::write(&database, image)?;
+        let reply = coverage_reply(&fixture, &fixture.state())?;
+        assert_eq!(reply.status, fresh.status, "{damage}");
+        assert_eq!(reply.stdout, fresh.stdout, "{damage}");
+        assert_ne!(reply.stderr, [] as [u8; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_code_identity_is_calculated_again() -> TestResult<()> {
+    let fixture = RepositoryFixture::new()?;
+    let repository = fixture.repository();
+    std::fs::create_dir_all(repository.join("docs/style"))?;
+    let judged = fixture.commit_files(&[
+        (
+            "docs/style/modules.md",
+            b"---\ntier: C\nfamily: modules\ninput_scope: file\n---\n\nCheck modules.\n",
+        ),
+        ("sample.rs", b"// At judgment.\nfn sample() { sample(); }\n"),
+    ])?;
+    let objects = git_input(
+        &repository,
+        &["rev-parse", "HEAD:sample.rs", "HEAD:docs/style/modules.md"],
+        &[],
+    )?;
+    let (blob, pin) = objects.split_once('\n').ok_or("missing rule blob")?;
+    let rule = "local:docs/style/modules.md";
+    prepare_coverage(
+        &fixture,
+        &json!({"rules": {(rule): {
+            "tier": "C", "family": "modules", "input_scope": "file",
+            "blob": pin, "identities": {(pin): pin},
+            "surface": null, "reach": null, "mechanism": null
+        }}}),
+    )?;
+    let ledger = Connection::open(fixture.directory.path().join("ledger.sqlite"))?;
+    // Without ledger_revision, a cell summary cannot bypass the blob comparison.
+    ledger.execute_batch("DROP TABLE ledger_revision")?;
+    let inserted = ledger.execute(
+        "INSERT INTO judgments VALUES (
+            1, ?1, 'sample.rs', 'read', '2026-01-01T00:00:00Z', ?2,
+            ?3, ?4, 'clean', 'file', 'rule', 'null'
+        )",
+        [rule, pin, blob, &judged],
+    )?;
+    assert_eq!(inserted, 1);
+    drop(ledger);
+
+    let fresh = coverage_reply(&fixture, &fixture.state())?;
+    let database = fixture.database();
+    let identity = || {
+        Connection::open(&database)?.query_row(
+            "SELECT identity FROM blob_code_identities WHERE blob_id = ?1",
+            [blob],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    let original = identity()?;
+    let changed = Connection::open(&database)?.execute(
+        "UPDATE blob_code_identities SET identity = 'invalid' WHERE blob_id = ?1",
+        [blob],
+    )?;
+    assert_eq!(changed, 1);
+    let reply = coverage_reply(&fixture, &fixture.state())?;
+    assert_eq!(reply.status, fresh.status);
+    assert_eq!(reply.stdout, fresh.stdout);
+    assert_eq!(reply.stderr, fresh.stderr);
+    assert_eq!(identity()?, original);
     Ok(())
 }
 

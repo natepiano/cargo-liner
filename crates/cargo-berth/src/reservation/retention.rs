@@ -618,8 +618,8 @@ pub(crate) enum WorktreeOccupancy<'reservations> {
 enum SuccessorComparisonPredecessor<'reservations> {
     /// The comparison is evidence for the orders of this predecessor.
     Measured(&'reservations mut Reservation),
-    /// The predecessor ended with no later Git check. The orders that wait for it are cancelled, so
-    /// the comparison has no effect.
+    /// The predecessor is released with `ReleaseRevalidationSubject::None`. This cancels the
+    /// orders that wait for it, so the comparison has no effect.
     OrdersCancelled,
 }
 
@@ -2607,6 +2607,8 @@ impl ReservationFacts {
     /// Find the predecessor of a saved successor comparison.
     ///
     /// Earlier programs could write the comparison after the release of the same pass (List 3093).
+    /// Return `OrdersCancelled` if the predecessor is released with
+    /// `ReleaseRevalidationSubject::None` and `subject` is its current proof subject.
     fn successor_comparison_predecessor_mut(
         &mut self,
         predecessor_reservation_id: ReservationId,
