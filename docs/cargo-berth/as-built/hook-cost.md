@@ -372,7 +372,8 @@ That check skips coverage if no scoped target commit would remain or no protecte
 If the copies remain separate, a second position check can exclude omitted merges.
 It needs a known copy and the coverage result.
 An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
-Neither check runs coverage replays for a rename within the reservation.
+An initial or new `Unproven` can also require coverage before the check counts unmatched phase merges.
+The checks skip coverage replays for a rename within the reservation.
 Coverage can run even when the replay from the phase start already reports missing work.
 
 1. A replay from the real merge base starts up to two processes, `git merge-tree` and `git diff`.
@@ -389,23 +390,31 @@ One evaluation can compare a historical candidate and then the current target.
 If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 The parent reads cost up to two more processes in that evaluation.
 
-### The cost of an omitted merge
+### The cost of finding phase merges
 
-After `Separated`, the check can run `git rev-list <protected_tip> ^<phase_start>` once per comparison.
-It runs only if all three conditions hold.
+The check can run `git rev-list <protected_tip> ^<phase_start>` once per whole phase comparison.
+The initial position must be `Separated` or `Unproven`.
+All these conditions apply.
 
+- The protected work has no unmatched commit or protected rename.
 - No remaining scoped target commit is a patch copy or brought one.
-- At least one omitted merge brought no patch copy.
-- The phase start or the protected tip reaches a later parent of a scoped merge. A later parent is a parent after the first.
+- The phase start or the protected tip reaches a parent after the first of a remaining scoped merge.
+- After `Separated`, a different remaining merge must be an omitted merge without a patch copy.
+  An initial `Unproven` needs no omitted merge.
 
 The command lists commits that the protected tip reaches and the phase start does not.
 A scoped merge with one of these commits as a later parent then counts as a known copy.
-This adds at most one process per comparison, or two for a historical candidate and the current target.
+One evaluation starts at most two such processes, one for a historical candidate and one for the current target.
+Each nonempty phase part adds a comparison but starts no such process.
+The target reaches every parent of its merges and no commit in a part.
+After `Separated`, the check first excludes omitted merges without copies.
+Only an initial or new `Unproven` can then require removal of phase merges from the unmatched set.
+Both steps use the same list.
+An initial `Unproven` can start the lookup and the coverage processes above.
 If the position check proves the work directly, the comparison starts no more processes.
 Some phases get their proof from their parts, or from a later comparison with the current target.
 Such a phase can start coverage checks before it gets that proof.
-Each earlier comparison with separate copies can add one coverage check.
-One comparison uses one coverage result for both checks, so the limit of `2 + 1 + 2N` stays the same.
+All position checks in one comparison share one coverage result.
 
 These commands and hooks can reach the check:
 

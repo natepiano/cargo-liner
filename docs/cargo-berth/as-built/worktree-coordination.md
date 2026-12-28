@@ -976,11 +976,16 @@ first checks the whole phase.
    on the candidate commit. No protected file can have a conflict or change.
 2. The target commits that brought the work must follow each other in the
    first-parent history of the affected files.
-   Git omits a merge from its patch list if its files match those of one parent.
-   If copies remain separate, the check for the complete change can exclude omitted merges that brought no known copy.
-   The target must have a known copy. Coverage must find no change or conflict.
-   If no scoped target commit is a patch copy or brought one, the check looks for a merge of phase commits.
-   A scoped merge then counts as a copy if the protected tip reaches a later parent and the phase start does not.
+   Git can omit a merge from its patch list when the affected files match one parent.
+   Git still lists the merge if the only matching parent is an excluded commit outside the merge bases and named boundaries.
+   A phase merge has a parent after the first that the protected tip reaches and the phase start does not.
+   If copies remain separate, the check can exclude omitted merges that brought no known copy.
+   This step requires a known patch copy or a phase merge. The check then computes the position again.
+   If the initial or new position is `Unproven`, the check can count unmatched phase merges as copies.
+   This step requires no unmatched protected commit. It preserves an existing proof by fast-forward.
+   Both steps require coverage without a change or conflict. The replay from the phase start must still pass.
+
+See [the false refusal for two phase merges](rebase-settlement.md#historical-trunk-candidate).
 
 When different commits brought different files of one change, `separate_paths_position` excludes only shared history.
 An omitted merge outside that shared history still separates the two parts of the change.
@@ -1003,10 +1008,10 @@ Even with all target commits, the check can accept the extra text that the sixth
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
-After `Separated`, the check can run one more `git rev-list` per comparison ([hook-cost.md](hook-cost.md#the-cost-of-an-omitted-merge)).
+One evaluation can start up to two extra `git rev-list` processes to identify phase merges ([hook-cost.md](hook-cost.md#the-cost-of-finding-phase-merges)).
 
 The following coverage check runs if the first position check would ignore shared history or exclude a holder merge.
-It also runs if the copies stay separate and the check can exclude an omitted merge.
+It also runs before the check excludes an omitted merge or counts an unmatched phase merge.
 One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
@@ -1080,6 +1085,9 @@ Seven limits remain.
   The same applies at main if the holder started the claim with a detached `HEAD`.
   The reservation then ends, and the commit with the line stays in a saved ref ([Kept commits](#kept-commits)).
 - Main can merge the holder's work and remove a line that the holder kept.
+  For example, main changes a line and the holder takes that commit by fast-forward.
+  The holder restores the original line and edits another line.
+  Main can keep its own text by hand in the merge and accept the other edit.
   A later merge misses this loss only if main's history includes the holder commit that kept the line.
 - A holder rename can make replay follow another file that main moved outside the reservation.
   Without an intervening main change, both checks can miss the holder's edit to that file.
@@ -1095,6 +1103,9 @@ Seven limits remain.
 - Main can take a commit by fast-forward and take its revert by fast-forward or a merge with `--no-ff`, directly or through another branch.
   Main then copies the commit again.
   Both checks accept the text, because main made the last decision.
+  For example, main takes an edit by fast-forward and merges a holder commit that restores the original line and edits another line.
+  Main then repeats the first edit in a direct commit.
+  Both this loss and the manual loss in limit 2 can occur with or without a later unrelated merge.
 - Main can copy work before the holder removes part of it in a later commit.
   If the copies on main follow each other, `resolve --integrated-as` and automatic release can both accept.
   One intervening commit can give the same result.
@@ -1252,6 +1263,8 @@ One `git rev-list` serves all kept commits of a full pass. If a branch still has
   - If replay finds the full change, `prove_saved_work` checks the current target first.
     If that proof fails, it searches for a historical candidate and checks that commit if it finds one.
     Each comparison can add a parent read and up to `2 + 1 + 2N` processes for shared history.
+    Each whole phase comparison can also run one `git rev-list <protected_tip> ^<phase_start>` to identify merges of phase commits.
+    A phase part skips this read because the target reaches none of its commits.
     The number N of listed commits has no limit, so one proof has no fixed process limit.
 
   All proofs of one pass use one `git merge-tree --stdin` process, so a later proof starts one process less. If Git must read the history, each proof can start a few more. A commit in the target history needs none, because the full pass reads that history in process one time for each target commit. If that read needs Git, the usual proof runs. If the last commit of a range has a proof, one `git rev-list` reads the range. Then each other commit of the range gets a proof, until one fails or the pass has no proof left.
