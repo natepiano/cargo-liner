@@ -337,10 +337,10 @@ impl Selection {
             let hits = counts["hits"].as_u64().ok_or("missing hit count")?;
             let misses = counts["misses"].as_u64().ok_or("missing miss count")?;
             assert_eq!(misses, 0, "{name}");
-            let stored: u64 =
+            let stored: u32 =
                 self.store()?
                     .query_row("SELECT count(*) FROM follow_memos", [], |row| row.get(0))?;
-            assert!(hits > 0 && hits == stored);
+            assert!(hits > 0 && hits == u64::from(stored));
         }
         if matches!(trace, WriteTrace::Available) {
             // A cold call must show the anonymous file that stores a fresh memo.
