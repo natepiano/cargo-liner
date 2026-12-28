@@ -17,12 +17,15 @@ use super::failure_alert::ConditionChange;
 use super::failure_alert::FailureAlerts;
 use super::options::IdSource;
 use super::options::Timeout;
+use super::recipient_search;
+use super::recipient_search::SearchDecision;
 use super::report;
 use crate::address::Address;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::cli::recipient_options::RecipientOptions;
 use crate::config::Settings;
+use crate::constants::MACHINE;
 use crate::identity::Family;
 use crate::identity::MachineName;
 use crate::identity::MessageId;
@@ -101,6 +104,14 @@ pub(super) struct Decision {
 }
 
 impl Decision {
+    const fn without_delivery(report: Report, deadline: Deadline) -> Self {
+        Self {
+            report,
+            deadline,
+            alert_facts: AlertFacts::without_delivery(),
+        }
+    }
+
     /// Opens and ends the alerts to the owner. An error here changes no result, so only stderr has
     /// it.
     pub(super) fn tell_owner(self, now: Timestamp, settings: &Settings) {
@@ -190,25 +201,16 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     let MessageEnds { sender, recipient } = match ends {
         Ok(ends) => ends,
         Err(error) => {
-            return Decision {
-                report:      lookup_report(error, id_source, id),
-                deadline:    budget.deadline,
-                alert_facts: AlertFacts::without_delivery(),
-            };
+            let report = lookup_report(error, id_source, id);
+            return Decision::without_delivery(report, budget.deadline);
         },
     };
     let priority = message::priority(draft.urgent, &draft.body, recipient.role);
-    let time_limit = match priority {
-        Priority::Routine => {
-            budget.deadline = routine_end;
-            routine_time
-        },
-        Priority::Urgent => {
-            budget.deadline = urgent_end;
-            urgent_time
-        },
+    let (deadline, time_limit) = match priority {
+        Priority::Routine => (routine_end, routine_time),
+        Priority::Urgent => (urgent_end, urgent_time),
     };
-    let deadline = budget.deadline;
+    budget.deadline = deadline;
     let message = StoredMessage {
         id,
         sender_family: sender.sender.family(),
@@ -223,6 +225,18 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
     };
 
     let route = MessageRoute::new(&message, &recipient, settings);
+    if matches!(route, MessageRoute::Direct | MessageRoute::MailboxHere)
+        && recipient.has_assumed_machine()
+        && recipient_search::decide(&message, id_source, &settings.recipient_search, &budget)
+            == SearchDecision::Refuse
+    {
+        let detail = format!(
+            "no session record or transcript on this machine has {}. The message is not stored. \
+             Use {MACHINE} to name another machine.",
+            message.to
+        );
+        return Decision::without_delivery(Report::new(Outcome::Refused, detail), deadline);
+    }
     let request = AdmitRequest {
         message,
         quiet: recipient.quiet_period,

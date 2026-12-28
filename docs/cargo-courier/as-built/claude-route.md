@@ -22,6 +22,40 @@ When the caller permits a build, routing can rebuild the index and repeat the lo
 
 `MailboxThere` starts `cargo-courier receive` through SSH. The sender waits for the ready line before it sends request bytes. `NotSent` means no request byte left. A valid reply counts even if the write failed. After `ReplyLost`, the sender uses `retry` with the same ID. The receiver can attempt admission again or report a stored result. It checks the recipient before admission and reports its read cost.
 
+### The local conversation search
+
+After `decide` sets the priority deadline, `recipient_search` checks local Claude conversation addresses that no current staff row names.
+Both `Direct` and `MailboxHere` use this check before they count, store or deliver mail.
+The search takes no lock or delivery slot. It contacts no socket or Courier.
+Staff addresses, conversations with a staff row, remote mail and Codex conversations skip the search.
+
+1. Search the session records for the conversation ID. A record counts even without a socket or a running process.
+2. If no record matches, search the project folders for the transcript name. One match suffices even if another project has a copy.
+3. After the first complete miss with `--id`, check the mailbox for that ID.
+
+`mailbox::id_trace` checks reservations in the schedule, then the index, then the current receipt pages.
+It reads the schedule again after the index to find the receipt pages.
+This order follows a message from reservation to receipt while another process updates the mailbox.
+A trace from any sender or a read error ends the search. The usual route decides the result.
+
+A match in either source suffices. An incomplete search also lets delivery proceed.
+A missing or unreadable folder, a damaged or unreadable record, a deadline or a read limit can prevent a complete search.
+The limits are 256 records, 131,072 bytes per look and 4,096 project entries.
+Claude can remove a record after the directory read. The search skips that record.
+The recipient search checks its deadline before each open because a failed open can bypass the file reader.
+
+The sender can know the ID before Claude writes the record.
+The search has half the remaining message time. Each look has its own read allowance.
+After the first complete miss and any mailbox lookup, the search needs at least `courier.recipient.search_seconds` left in its half.
+With less time, the search returns `Incomplete` without waiting.
+The command waits up to `courier.recipient.search_interval_milliseconds` before each new look.
+The maximum number of waits equals the search time divided by the interval, rounded up.
+The look after the last wait is final even if the clock stops. The waits cover the full search time.
+If the clock reaches the end of the search time earlier, the next look is final.
+Only a complete miss on the final look permits refusal.
+If the search deadline passes first, the original route continues.
+A refusal creates no mailbox state, log entry or alert.
+
 ### The transport
 
 `src/transport/route.rs` defines `Transport`. `ClaudeTransport` in `claude/claude_transport.rs` and `CodexTransport` in `codex/codex_transport.rs` implement it.
@@ -88,7 +122,7 @@ Before reporting either result, the sender tries to save a `DirectClaim` in `del
 ## Limits and gotchas
 
 - `SendLimit` allows 24 places per pair and frees one every three seconds. Check the limits in `transport/claude/constants.rs` after a client update. Read the clock under the lock. A damaged record or excessive future time counts as full. A stopped write does not return a place. Other senders share the recipient queue.
-- `LargestSearch` retains the largest complete session search or a limit stop. Above 98,304 bytes it triggers a [machine alert](mailbox-and-wake.md#recipient-and-machine-alerts). A search accepts at most 131,072 bytes and can read one more byte to detect a larger size. A larger size blocks delivery. A complete search at or below 98,304 bytes clears the mark if no larger search takes precedence.
+- `LargestSearch` retains the largest complete session search during delivery or a limit stop. Above 98,304 bytes it triggers a [machine alert](mailbox-and-wake.md#recipient-and-machine-alerts). A search accepts at most 131,072 bytes and can read one more byte to detect a larger size. A larger size blocks delivery. A complete search at or below 98,304 bytes clears the mark if no larger search takes precedence.
 - A process can change session ID. Its queue can disappear at exit while its transcript still shows the enqueue record. Check the original [process identity](bounded-reads-and-processes.md#process-identity).
 - Keep `body::encode` consistent with Claude tag escaping. Check `tests/fixtures/claude_frame/cases.json` after client updates. Keep socket paths short for macOS.
 - `SETTINGS_VERSION` must match for remote storage. The README lists the mailbox fields that other programs read. Update that contract with the code.
