@@ -21,7 +21,7 @@ The [send path](claude-route.md) describes how mail reaches a mailbox. The [Code
 | `pending/<message>.json` | The complete immutable message, also while a claim holds it |
 | `delivery/<delivery>.json` | One `StoredClaim` or direct delivery record, without the body |
 | `receipts/<priority>/<page>.json` | Results by message ID |
-| `repeat.json` | Counts of copies by sender and text |
+| `repeat.json` | Counts of direct, stored and held copies by sender and text |
 | `damaged/` | Items that need the owner |
 | `moved/<message>.json` | Waiting messages that `move start` took out of this service |
 
@@ -42,7 +42,8 @@ The [send path](claude-route.md) describes how mail reaches a mailbox. The [Code
 5. Under the lock, `store` reads the records again and checks the writer generation. If a pass used the wake, the writer can release the lock and arm another timer.
 6. The writer takes the reservation, publishes the file and adds the index entry. After the commit it retires the unused timer and returns `Stored { due, wait }`.
 
-On failure, `withdraw` takes back the repeat count and reservation if the file never reached its final name. With a published file, `Unsettled` leaves the wake for recovery.
+If the file never reached its final name, `withdraw` releases the reservation.
+It removes the count only if this admission added it or replaced the reservation that owned it. With a published file, `Unsettled` leaves the wake for recovery.
 
 ### Receipts and copies
 
@@ -50,7 +51,24 @@ On failure, `withdraw` takes back the repeat count and reservation if the file n
 
 `result::lookup(&Mailbox, &ResultQuery, &mut Budget) -> Result<StoredResult, ResultError>` takes no lock. It checks the receipt pages first. A confirmation decides at once. A failure applies to an indexed message only while the same delivery claims it. Otherwise the index gives `Saved` or `Claimed`. If the entry has gone, a second receipt lookup catches a concurrent completion. A sender or recipient mismatch gives `Unknown`.
 
-`repeat.rs` hashes the sender key and body together. The last copy sets the window. The record keeps the last four IDs per text, including held copies. A known ID keeps its copy number. The threshold copy and later copies give `Hold`. Protected mail bypasses the count. A full record drops the text with the oldest last copy.
+`repeat.rs` hashes the sender key and body together. Direct and stored mail share one count.
+The record keeps the last four IDs per text, including held copies. A known ID adds no copy.
+It keeps its decision unless the guard removes an earlier copy of the same text. Then the guard can let a held copy pass.
+Each new copy starts the window again. The threshold copy and later copies give `Hold`.
+Protected mail skips the count. A full record drops the text with the oldest last copy.
+For both stored and direct mail, the writer renames a temporary file to `repeat.json` without flushing the file or the folder.
+A machine stop can remove or damage the record. The guard treats a missing, empty or damaged record as empty.
+It stops no mail and sends no alert to the owner for this damage.
+
+`direct::count` runs after the ID and time checks. It has a separate read allowance.
+The count starts no new step after 100 ms or the message deadline, whichever comes first. A disk write can end later.
+The count checks the writer state under the mailbox lock. It releases the lock before delivery.
+A held copy gets an admission log entry. After a delivery error, the sender tries to remove its new count. It prints any removal error on stderr. An uncertain result keeps it.
+A stopped mailbox or a count error gives a cause on stderr. Direct delivery continues without a count.
+
+If the mailbox has no schedule, the count first checks for timer support. With support, `Mailbox::open_with_cleanup` creates the mailbox with the window end in its first schedule.
+The count keeps the earlier of the cleanup deadline and the window end. It starts no timer.
+`restore` can arm this wake. Cleanup keeps the mailbox until the last window ends and then removes the empty mailbox files.
 
 ### Deadlines, slots and batches
 

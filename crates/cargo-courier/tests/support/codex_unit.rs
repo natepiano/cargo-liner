@@ -30,14 +30,8 @@ pub(super) const DEFAULT_SLICE: u32 = 544;
 pub(super) const MIB: u32 = 1 << 20;
 pub(super) const ON: &str = "courier.route.codex=on\n";
 pub(super) const READER: &str = "staff-s00000000007";
-const SEND: &[&str] = &[
-    "send",
-    "--to",
-    "builder",
-    "--urgent",
-    "--text",
-    "check the map",
-];
+const SEND: &[&str] = &["send", "--to", "builder", "--urgent", "--text"];
+const DEFAULT_TEXT: &str = "check the map";
 
 // Keep the timer calls separate. Preserve the argument boundaries of each server call.
 const MANAGER: &str = r#"
@@ -244,9 +238,12 @@ impl Account {
         CodexServer::start(&self.machine.runtime().join("ready"), behavior, &[])
     }
 
-    pub(super) fn direct(&self) -> Command {
+    pub(super) fn direct(&self) -> Command { self.direct_with_text(DEFAULT_TEXT) }
+
+    pub(super) fn direct_with_text(&self, text: &str) -> Command {
         let mut command = self.machine.command(SEND);
         command
+            .arg(text)
             .env("CODEX_THREAD_ID", "00000000-0000-4000-8000-00000000000a")
             .stdin(Stdio::null());
         command
@@ -255,6 +252,7 @@ impl Account {
     pub(super) fn stored(&self) -> io::Result<Output> {
         self.machine
             .command(SEND)
+            .arg(DEFAULT_TEXT)
             .args(["--from", "tester"])
             .output()
     }

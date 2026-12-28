@@ -59,11 +59,10 @@ fn require_launch(pipe: &File) -> io::Result<()> {
     Ok(())
 }
 
-fn launch(account: &Account) -> io::Result<Child> {
+fn launch(account: &Account, command: &mut Command) -> io::Result<Child> {
     let path = account.machine.root().join("launch");
     let pipe = named_pipe(&path)?;
-    let mut sender = account
-        .direct()
+    let mut sender = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -87,10 +86,10 @@ fn named_pipe(pipe: &Path) -> io::Result<File> {
 }
 
 /// Stop the sender during the launch command, before the socket exists.
-pub(super) fn interrupt(account: &Account) -> io::Result<()> {
+pub(super) fn interrupt(account: &Account, command: &mut Command) -> io::Result<()> {
     let path = account.machine.root().join(RELEASE);
     let release = named_pipe(&path)?;
-    let mut sender = launch(account)?;
+    let mut sender = launch(account, command)?;
     sender.kill()?;
     sender.wait()?;
     // Keep the fixture in its read until the sender can no longer start a check.
@@ -103,7 +102,7 @@ pub(super) fn together(account: &Account, second: &mut Command) -> io::Result<(O
     let mut release = named_pipe(&account.machine.root().join(RELEASE))?;
     let lock = account.machine.runtime().join("cargo-courier-codex.lock");
     let probe = File::create(&lock)?;
-    let first = launch(account)?;
+    let first = launch(account, &mut account.direct())?;
     let other = start_second(&probe, &lock, second);
     drop(probe);
     writeln!(release, "continue")?;
