@@ -428,14 +428,16 @@ impl RepositorySnapshot {
         self.extent_comparisons = std::mem::take(&mut previous.extent_comparisons);
     }
 
-    /// Use the same comparison for the complete observation and any retry of selected files.
+    /// Use the same [`TargetObservation`] in `observe_merge_extent` and in the retry of selected
+    /// files by `unread_holder::judge_holder`.
     pub(crate) fn holder_extent_target(&self, id: ReservationId) -> &TargetObservation {
         self.extent_comparisons
             .get(&id)
             .unwrap_or_else(|| self.extent_target(self.recorded_target(id)))
     }
 
-    /// Only an absent local branch transfers the comparison to the repository trunk.
+    /// If the target is [`TargetObservation::Missing`] or has no entry, use the observation of
+    /// `repository_trunk`.
     pub(crate) fn extent_target(&self, target: &IntegrationTarget) -> &TargetObservation {
         match self.targets.get(target) {
             Some(TargetObservation::Missing) | None => self
