@@ -3,6 +3,7 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -75,6 +76,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
+use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
@@ -1728,6 +1730,13 @@ fn claim_post_write_paths(
         // `FirstTouchClaimExecution::Blocked` protects nothing. Without a proved write there is
         // nothing to report.
         Enrollment::Enrolled(FirstTouchClaimExecution::Blocked { scopes, conflicts }) => {
+            // A blocked widening can return every requested file, including free files.
+            let overlaps = conflicts
+                .iter()
+                .map(|conflict| &conflict.overlapping_scopes);
+            let Ok(scopes) = blocked_files(&scopes, overlaps) else {
+                return Ok(PostWritePathAttribution::not_needed());
+            };
             let outcome = report_conflicts(
                 observation,
                 scopes,
@@ -1750,6 +1759,24 @@ fn claim_post_write_paths(
             PostWriteClaimRejection::EnrollmentDisappeared(expected_configuration_path),
         )),
     }
+}
+
+/// A first claim requests exact files. Keep the request order even if several holders overlap.
+fn blocked_files<'a>(
+    requested: &ReservationScopeSet,
+    overlaps: impl Iterator<Item = &'a ReservationScopeSet>,
+) -> Result<ReservationScopeSet, EmptyReservationScopeSet> {
+    let held = overlaps
+        .flat_map(ReservationScopeSet::as_slice)
+        .map(|scope| &scope.path)
+        .collect::<HashSet<_>>();
+    requested
+        .as_slice()
+        .iter()
+        .filter(|scope| held.contains(&scope.path))
+        .cloned()
+        .collect::<Vec<_>>()
+        .try_into()
 }
 
 /// When only some writes have proof, omit the other holders and their scopes from the report.
@@ -2159,6 +2186,7 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerError;
+    use crate::ledger::ReservationScopeSet;
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
@@ -2169,6 +2197,20 @@ mod tests {
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::unread_holder::DriftFileJudgment;
     use crate::verb::claim::ClaimCapacityRecovery;
+
+    #[test]
+    fn a_blocked_claim_omits_free_files_from_the_stop() -> Result<(), Box<dyn Error>> {
+        let requested: ReservationScopeSet = serde_json::from_value(serde_json::json!([
+            {"kind":"file","path":"free.rs"},
+            {"kind":"file","path":"held.rs"}
+        ]))?;
+        let held = ReservationScopeSet::from(requested.as_slice()[1].clone());
+        assert_eq!(
+            super::blocked_files(&requested, [&held].into_iter()).ok(),
+            Some(held)
+        );
+        Ok(())
+    }
 
     struct WorktreeComparisonFixture {
         repository:       TempDir,
