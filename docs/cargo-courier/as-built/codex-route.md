@@ -16,7 +16,7 @@ The [send path](claude-route.md) describes the choice of route and the `Transpor
 
 Each connection uses the same protocol in `src/transport/codex/`.
 
-1. `WebSocket::open` in `websocket.rs` sends the upgrade request and checks for HTTP status 101.
+1. `WebSocket::open` in `websocket.rs` sends the upgrade request and checks for HTTP status 101. After a broken pipe, only a complete reply head without the `HTTP/1.1 101 ` prefix changes the error to `ServerRefused`.
 2. `Client::connect` in `client.rs` calls `initialize` with `experimentalApi` and sends `initialized` after success.
 3. `Client::reply` skips server requests, notifications and other reply IDs. The matching JSON-RPC reply must have a result object or report an error.
 

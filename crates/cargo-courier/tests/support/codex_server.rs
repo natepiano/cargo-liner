@@ -5,7 +5,9 @@ use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Write;
+use std::mem;
 use std::net::Shutdown;
+use std::ops::ControlFlow;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -43,6 +45,16 @@ pub(crate) enum Behavior {
     Complete(PathBuf),
 }
 
+#[derive(Default)]
+enum ShutdownHandle {
+    #[default]
+    Idle,
+    Connected(UnixStream),
+}
+
+#[derive(Clone, Default)]
+struct CurrentConnection(Arc<Mutex<ShutdownHandle>>);
+
 /// A server with the loaded threads `threads`. The drop ends it.
 ///
 /// Other programs of the machine can also connect to the socket. The server counts and records only
@@ -52,8 +64,20 @@ pub(crate) struct CodexServer {
     requests: Arc<Mutex<Vec<Value>>>,
     stopped:  Arc<AtomicBool>,
     /// The connection that the server reads now.
-    current:  Arc<Mutex<Option<UnixStream>>>,
+    current:  CurrentConnection,
     thread:   Option<JoinHandle<()>>,
+}
+
+impl CurrentConnection {
+    fn track(&self, stream: &UnixStream) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = stream
+            .try_clone()
+            .map_or(ShutdownHandle::Idle, ShutdownHandle::Connected);
+    }
+
+    fn release(&self) -> ShutdownHandle {
+        mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
 }
 
 impl CodexServer {
@@ -70,11 +94,38 @@ impl CodexServer {
         threads: &[&str],
         reply: impl Fn(&mut UnixStream, usize, &Value, Value) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_handler(
+            socket,
+            behavior,
+            threads,
+            move |mut stream, earlier, request, answer, _| {
+                reply(&mut stream, earlier, request, answer)?;
+                Ok(ControlFlow::Continue(stream))
+            },
+        )
+    }
+
+    /// The handler can close both handles before it lets the client continue.
+    pub(crate) fn start_with_handler(
+        socket: &Path,
+        behavior: Behavior,
+        threads: &[&str],
+        reply: impl Fn(
+            UnixStream,
+            usize,
+            &Value,
+            Value,
+            &dyn Fn(),
+        ) -> io::Result<ControlFlow<(), UnixStream>>
+        + Send
+        + 'static,
+    ) -> io::Result<Self> {
         let listener = UnixListener::bind(socket)?;
         let requests = Arc::new(Mutex::new(Vec::new()));
         let stopped = Arc::new(AtomicBool::new(false));
-        let current = Arc::new(Mutex::new(None));
+        let current = CurrentConnection::default();
         let connection = Connection {
+            current: current.clone(),
             reply,
             behavior,
             threads: threads.iter().copied().map(str::to_owned).collect(),
@@ -82,12 +133,10 @@ impl CodexServer {
         };
         let thread = thread::spawn({
             let stopped = Arc::clone(&stopped);
-            let current = Arc::clone(&current);
             move || {
                 let mut connections = 0;
                 for stream in listener.incoming().flatten() {
-                    *current.lock().unwrap_or_else(PoisonError::into_inner) =
-                        stream.try_clone().ok();
+                    connection.current.track(&stream);
                     // The drop sets this before it closes the current connection.
                     if stopped.load(Ordering::SeqCst) {
                         break;
@@ -95,7 +144,7 @@ impl CodexServer {
                     // The program can close the connection at each step.
                     let _ = connection.serve(stream, &mut connections);
                     // The copy keeps the connection open for the client.
-                    *current.lock().unwrap_or_else(PoisonError::into_inner) = None;
+                    connection.current.release();
                 }
             }
         });
@@ -123,12 +172,7 @@ impl CodexServer {
 impl Drop for CodexServer {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
-        let current = self
-            .current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(stream) = current {
+        if let ShutdownHandle::Connected(stream) = self.current.release() {
             // The other end can be closed already.
             let _ = stream.shutdown(Shutdown::Both);
         }
@@ -146,6 +190,7 @@ impl Drop for CodexServer {
 }
 
 struct Connection<Reply> {
+    current:  CurrentConnection,
     reply:    Reply,
     behavior: Behavior,
     threads:  Vec<String>,
@@ -154,7 +199,8 @@ struct Connection<Reply> {
 
 impl<Reply> Connection<Reply>
 where
-    Reply: Fn(&mut UnixStream, usize, &Value, Value) -> io::Result<()>,
+    Reply:
+        Fn(UnixStream, usize, &Value, Value, &dyn Fn()) -> io::Result<ControlFlow<(), UnixStream>>,
 {
     /// Answers the requests of one connection. It adds the connection to `connections` at the first
     /// request, because the client can close it after each reply.
@@ -198,7 +244,13 @@ where
                 "initialize" | QUEUE_ADD => json!({ "result": {} }),
                 _ => json!({ "error": { "code": -32_601, "message": "unknown" } }),
             };
-            (self.reply)(&mut stream, earlier, &request, answer)?;
+            let close_copy = || {
+                self.current.release();
+            };
+            match (self.reply)(stream, earlier, &request, answer, &close_copy)? {
+                ControlFlow::Continue(next) => stream = next,
+                ControlFlow::Break(()) => return Ok(()),
+            }
         }
     }
 }
