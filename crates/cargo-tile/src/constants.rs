@@ -816,8 +816,6 @@ pub(crate) const CAPTURE_SHIM_EXECUTABLE: &str = "@CARGO_TILE_EXECUTABLE@";
 pub(crate) const CAPTURE_SHIM_ARGUMENT: &str = "--capture-shim";
 /// Entry argument that runs cargo without opening another capture.
 pub(crate) const CAPTURE_SHIM_PASSTHROUGH_ARGUMENT: &str = "--capture-shim-passthrough";
-/// A short base keeps startup sockets within the Unix path limit, regardless of TMPDIR.
-pub(crate) const CAPTURE_STARTUP_SOCKET_BASE: &str = "/tmp";
 /// The private startup directory receives a random suffix.
 pub(crate) const CAPTURE_STARTUP_SOCKET_DIRECTORY_PREFIX: &str = "tile-start-";
 /// Only the owner can access the startup directory.

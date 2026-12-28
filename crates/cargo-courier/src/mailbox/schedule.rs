@@ -456,6 +456,9 @@ pub(crate) struct Schedule {
     /// The number of receipt pages of each group. The page of a message comes from it, so it stays
     /// the same for the life of the mailbox.
     pub(super) receipt_pages:     NonZeroU64,
+    /// The server refused a message. All stored mail waits until this time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) refused_until:     Option<Timestamp>,
     /// The start of the interval that collects routine mail. It is absent with no routine mail.
     pub(super) batch_start:       Option<Timestamp>,
     pub(super) last_user_prompt:  Option<Timestamp>,
@@ -479,6 +482,7 @@ impl Schedule {
             .writer_generation
             .checked_add(1)
             .ok_or(ScheduleError::LastGeneration)?;
+        self.refused_until = None;
         Ok(())
     }
 
@@ -491,6 +495,7 @@ impl Schedule {
             index_version,
             writer_generation: FIRST_GENERATION,
             receipt_pages,
+            refused_until: None,
             batch_start: None,
             last_user_prompt: None,
             prompt_holds: Vec::new(),
@@ -1091,6 +1096,7 @@ mod tests {
             index_version: u64::MAX,
             writer_generation: u64::MAX,
             receipt_pages: NonZeroU64::MAX,
+            refused_until: Some(now),
             batch_start: Some(now),
             last_user_prompt: Some(now),
             deadlines: Deadlines {

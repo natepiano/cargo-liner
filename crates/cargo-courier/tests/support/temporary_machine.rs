@@ -4,12 +4,12 @@ use std::io;
 use std::ops::Deref;
 use std::path::Path;
 
-use tempfile::Builder;
 use tempfile::TempDir;
 
 use super::folder;
 use super::machine::Folders;
 use super::machine::Machine;
+use crate::short_folder;
 
 /// A `Machine` with its two folders. The drop removes them.
 pub(crate) struct TemporaryMachine {
@@ -26,7 +26,7 @@ impl TemporaryMachine {
 
     pub(crate) fn with_root(alias: &str, program: &str, root: TempDir) -> io::Result<Self> {
         // The path of a socket must be short.
-        let runtime = Builder::new().tempdir_in("/tmp")?;
+        let runtime = short_folder::create()?;
         let folders = Folders {
             root:    root.path().to_owned(),
             runtime: runtime.path().to_owned(),

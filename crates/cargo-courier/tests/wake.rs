@@ -12,6 +12,8 @@ mod recorders;
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 mod support;
