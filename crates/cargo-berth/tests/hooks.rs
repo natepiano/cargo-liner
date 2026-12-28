@@ -13558,17 +13558,20 @@ fn parallel_bash_writes(order: FinishOrder, results: HookResults) -> TestResult 
     };
     let holder = claim_path(&fixture.other, "w.rs", HOLDER_SESSION)?;
     dirty_source(&fixture.other, "w.rs")?;
+    // The recorded holder extent makes the reconciliation of a paused hook wait for its comparison.
+    // Without it, the reconciliation can open `MUTATION_LOCK_PATH` while `fail_paused_mutation`
+    // blocks that path.
+    require_success(
+        &run_berth(root, &["board", "--json"])?,
+        "record the holder extent",
+    )?;
     let claims = journal_events(root, "claim").len();
     let ready = status_signal()?;
     let pause = |path: &str| -> TestResult<PausedHookCall> {
         let observation =
             if matches!(results, HookResults::BothFailWithoutBaseline) && path == first {
-                // With a recorded extent, the holder waits for the comparison before it reads
-                // status. A missing baseline skips the second local status read.
-                require_success(
-                    &run_berth(root, &["board", "--json"])?,
-                    "record the holder extent",
-                )?;
+                // A missing baseline skips the second local status read. Pause the holder status
+                // read, which follows the comparison because the extent is recorded.
                 "first-baseline"
             } else {
                 "parallel-status"
