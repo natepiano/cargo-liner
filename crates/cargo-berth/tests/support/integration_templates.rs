@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Output;
 
 use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::LedgerFixture;
@@ -1046,14 +1047,19 @@ fn commit_work(checkout: &Path, file: &str, contents: &str) {
     GIT.run(checkout, ["commit", "--quiet", "-m", file]);
 }
 
-/// Run `cargo-berth` in `checkout` as `run`, without a session.
-pub(super) fn berth(checkout: &Path, arguments: &[&str], run: &str) -> Output {
-    berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
+/// Prepare `cargo-berth` in `checkout` as `run`, without a session.
+pub(super) fn berth_for_run(checkout: &Path, arguments: &[&str], run: &str) -> FixtureCommand {
+    let mut command = berth_command(env!("CARGO_BIN_EXE_cargo-berth"));
+    command
         .args(arguments)
         .current_dir(checkout)
-        .env("CARGO_BERTH_RUN", run)
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .env_remove("CARGO_BERTH_BYPASS")
+        .env("CARGO_BERTH_RUN", run);
+    command
+}
+
+/// Run `cargo-berth` in `checkout` as `run`, without a session.
+pub(super) fn berth(checkout: &Path, arguments: &[&str], run: &str) -> Output {
+    berth_for_run(checkout, arguments, run)
         .output()
         .expect("fixture command should run")
 }

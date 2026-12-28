@@ -386,7 +386,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .ends_with(&format!("; pending paths: {path}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`.")),
+                .contains(&format!("; pending paths: {path}. The checkpoint is saved.\nReservation {id} remains outstanding")),
             "{checkpoint}"
         );
     }
@@ -964,7 +964,7 @@ fn releasing_one_phase_retires_only_its_session_mapping() {
     );
 
     let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
-    assert_reservation_open(&released);
+    assert_success(&released);
     let after = session_mappings(root);
     assert!(
         after["identities"].get("dir-sid.phase-15").is_none(),
@@ -1224,13 +1224,12 @@ fn named_claim_inactive_selection_is_mutation_free() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
     let ended = open_phase(root, "file:ended.rs", "ended-phase");
-    assert_reservation_open(&run_berth_with_session(
+    assert_success(&run_berth_with_session(
         root,
         &["release", &ended, "--json"],
         "ended-phase",
     ));
-    // Settle the ended phase first. The assertion helper's board read then refreshes
-    // the remaining sibling group before measuring the refused claim.
+    // Check the ended phase before the helper measures the refused claim.
     let board = phase_board(root);
     assert_eq!(
         reservation_row(&board, &ended)["lifecycle"]["stage"],

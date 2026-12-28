@@ -74,7 +74,21 @@ Callers:
 
 ### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/verb/release/removed_holder.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
 
-`execute` reconciles first. A bare `release` calls `reconcile_for_release`, which can read the upstream. A `--keep-work` or `--abandon` release calls `reconcile::reconcile`, which reads no remote. If the upstream read for the requested reservation fails, a bare `release` returns `release_target_unread` (exit 8, `reservation_state` `open`), and the reservation stays open. Git can refuse the ref of a commit of a reservation that this reconcile did not settle. The command then stops with an error after step 1. Otherwise `release_reconciled_request` checks in this order:
+`execute` calls `release` once. If the pass saves a checkpoint or replaces one, `execute` calls `release` once more.
+This also applies when Git cannot list the pending paths.
+The first pass finishes its writes and releases the ledger lock before the second pass starts.
+If the command stops here, a later `release` can use the saved checkpoint.
+The second pass reads the ledger again, reconciles, reads the remote if necessary and checks the work.
+It tries each mutation lock once without a wait.
+
+See [Open release](diagnostics.md#open-release-list-6298) for the answers and exit codes.
+An explicit disposition or a pass that saves no checkpoint takes one pass.
+
+Each bare `release` pass calls `reconcile_for_release`, which can read the upstream.
+A failed read gives `release_target_unread` for that pass.
+A release with `--keep-work` or `--abandon` calls `reconcile::reconcile`, which reads no remote.
+If Git refuses a commit ref for an open reservation, the pass stops after step 1.
+Otherwise `release_reconciled_request` checks in this order.
 
 1. If this reconcile settled the id, it answers `Released` with that disposition.
 2. A `--keep-work` or `--abandon` request goes straight to `execute_release` with `AnyRetainedLifecycle` and judges no integration ([rebase-settlement.md](rebase-settlement.md)).
@@ -119,11 +133,11 @@ The last two commands can still apply after the user follows a notice.
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|
-| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>, judged at <ref> (<commit>)." It has "; pending paths: a, b" before the period when files of the reservation differ. Then it gives the number of other files that differ. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
-| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
+| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>, judged at <ref> (<commit>)." It has "; pending paths: a, b" before the period when files of the reservation differ. Then it gives the number of other files that differ. "The checkpoint is saved." precedes the comparison or the cause of failure. |
+| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. The checkpoint is saved. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
 | `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding: its recorded target is <branch>, judged at <ref> (<commit>). Pending paths: <paths>." Then it gives the number of other files, the reason and the next step. [Open release](diagnostics.md#open-release-list-6298) has all texts. |
-| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>, judged at <ref> (<commit>)." The paths and the number of other files follow as for `Checkpointed`. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
-| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
+| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>, judged at <ref> (<commit>)." The paths and the number of other files follow as for `Checkpointed`. "The checkpoint is saved." precedes the comparison or the cause of failure. |
+| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. The checkpoint is saved. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
 | `EvidenceRevalidated` | `evidence_revalidated` | from the evidence | for `not_integrated` only; member absent when Git cannot compare the files | the text for the evidence, plus the files that the target does not have or can lack |
 
 On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `crates/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
@@ -187,7 +201,7 @@ Key end-to-end tests:
 - **Missing holder worktree.** While Git lists the worktree or its recorded folder exists, Git ancestry alone cannot settle a checkpoint. Berth asks the user to restore access to the holder worktree. When both are gone, `release` judges the protected tip. If the extent has `kept` scopes, `release` keeps the reservation open even when the target contains the tip. The `object_unknown` status alone does not prove that Git lacks an object.
 
 - **Only a fresh `MergeExtent::Protected` names pending paths.** A `NotDerived` or `Unavailable` extent, even one that retains `Empty` evidence, judges as `ObjectUnknown`, or `TrunkRewritten` when the evidence says so. It never reports a clean phase and never reaches `Outstanding` (`unobserved_and_unavailable_extents_do_not_report_pending_paths`).
-- **Release judges against the stored extent.** It is correct only because the reconcile at the top of `execute` has just written a fresh share to the journal. A release path that skips that reconcile would judge against a stale share.
+- **Release judges against the stored extent.** It is correct only because the reconciliation at the start of each `release` pass has just written a fresh share to the journal. A release path that skips that reconcile would judge against a stale share.
 - **An unclaimed dirty or committed file keeps every sibling's extent non-empty**, so every sibling stays outstanding until someone claims, commits or reverts it.
 - **Share membership uses `PathCase::Sensitive`.**
 - **A cache hit still runs `git status` every pass.** The cache skips only the unmerged-branch path query. Any change in group membership forces the full query.

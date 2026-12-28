@@ -1334,8 +1334,9 @@ call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
 
 If `release <id>` cannot fetch the upstream that must confirm the merge of that
-reservation, it returns `outstanding` with exit code `8` and the status
-`target_unread`. The reservation stays open, and `payload.reservation_state` is
+reservation, it returns `outstanding` with exit code `8`. The status is
+`target_unread` if the command saved no checkpoint. Otherwise, the status stays
+`checkpointed` or `resnapshotted`. The reservation stays open, and `payload.reservation_state` is
 `open`. For `remote_failed`, the `message` is:
 
 ```text

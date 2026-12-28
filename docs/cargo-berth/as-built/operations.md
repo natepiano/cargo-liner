@@ -143,18 +143,20 @@ only when the fetched upstream contains the work.
 - That `release` does not fetch when the holder has an uncommitted change of a
   file of the reservation. It also does not fetch when the `HEAD` of the holder
   is not the saved commit, because a new checkpoint must not need a network.
-- Each command reads each such branch once. It reads different branches at the
-  same time. It tries once more if another
-  command holds the lock of the same tracking ref.
+- Each command reads each such branch once. A `release` that saves a checkpoint
+  makes two passes, and each pass reads the branch once.
+  Reads of different branches run at the same time. The command tries once more
+  if another command holds the lock of the same tracking ref.
 - The fetch does not hold the journal lock. Other agents do not wait for it.
-- All remote reads of one command share one limit of 5 seconds. The second try
+- All remote reads of one pass share one limit of 5 seconds. The second try
   is in this limit.
 - A read never waits for a password or a passphrase. It fails.
 - The fetch changes only the remote-tracking ref of the target branch.
 - At the limit, cargo-berth first asks Git to stop, so that Git removes its lock
   files. If Git does not stop in 250 ms, cargo-berth kills it.
 - A cold gpg-agent can make the fetch wait for the full limit. Each typed command
-  with a waiting merge then takes 5 seconds longer, until the agent is warm.
+  with a waiting merge then takes 5 seconds longer for each pass, until the agent
+  is warm.
 
 A merge that someone makes on the remote, for example with a pull request, is not
 in the local data. If the local target branch also does not have the work,

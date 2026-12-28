@@ -86,6 +86,7 @@ mod edges_templates;
 mod lifecycle_templates;
 use std::ffi::OsString;
 use std::fs;
+use std::fs::File;
 use std::io::Error as IoError;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -809,6 +810,13 @@ fn rebase_resnapshot_updates_protected_tip_and_retention_ref() {
     let replacement_tip = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
 
     let resnapshot = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
+    assert_reservation_open(&resnapshot);
+    assert!(
+        json_output(&resnapshot)["message"]
+            .as_str()
+            .expect("resnapshot message")
+            .contains("Merge the work into main.")
+    );
 
     assert_eq!(
         json_output(&resnapshot)["payload"]["data"]["status"],
@@ -1592,7 +1600,7 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
     let sole_repository = initialized_repository();
     let sole_claim = claim(sole_repository.path(), "file:a", FIRST_RUN);
     let sole_reservation_id = reservation_id(&sole_claim);
-    assert_reservation_open(&run_berth(
+    assert_success(&run_berth(
         sole_repository.path(),
         &["release", &sole_reservation_id],
     ));
@@ -1606,7 +1614,7 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
         format!("{SECOND_RUN}\n"),
     )
     .expect("newer run marker should write");
-    assert_reservation_open(&run_berth(
+    assert_success(&run_berth(
         newer_run_repository.path(),
         &["release", &newer_run_reservation_id],
     ));
@@ -1631,7 +1639,7 @@ fn release_removes_only_the_marker_for_a_run_without_other_active_reservations()
             .status
             .success()
     );
-    assert_reservation_open(&run_berth(
+    assert_success(&run_berth(
         shared_run_repository.path(),
         &["release", &first_reservation_id],
     ));
@@ -1704,6 +1712,17 @@ enum HeldLockCheck {
     Wait(Duration),
 }
 
+fn hold_ledger(root: &Path) -> File {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(LOCK_PATH))
+        .expect("mutation lock should open");
+    lock.try_lock()
+        .expect("fixture should own the mutation lock");
+    lock
+}
+
 /// Run a check while the test holds the lock and verify the lock attempts.
 fn check_at_held_mutation_lock(
     root: &Path,
@@ -1711,13 +1730,7 @@ fn check_at_held_mutation_lock(
     session: &str,
     expected_lock_use: HeldLockCheck,
 ) -> Output {
-    let lock = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(root.join(LOCK_PATH))
-        .expect("mutation lock should open");
-    lock.try_lock()
-        .expect("fixture should own the mutation lock");
+    let _lock = hold_ledger(root);
     let mut command = berth_command(BERTH_EXECUTABLE);
     command
         .args(arguments)
@@ -1982,7 +1995,7 @@ fn fast_path_declines_a_released_session_mapping() {
     );
     assert_success(&claimed);
     let mappings = fs::read(root.join(SESSION_MAPPING_PATH)).expect("mappings");
-    assert_reservation_open(&run_berth(
+    assert_success(&run_berth(
         root,
         &["release", &reservation_id(&claimed), "--json"],
     ));
@@ -2172,11 +2185,7 @@ fn the_occupancy_refusals_recovery_action_admits_the_run_it_refused() {
 
     for action in &actions {
         let performed = run_recovery_action(action);
-        if action["argv"][1] == "release" {
-            assert_reservation_open(&performed);
-        } else {
-            assert_success(&performed);
-        }
+        assert_success(&performed);
     }
 
     let retried = claim(repository.path(), "file:separate.rs", SECOND_RUN);
@@ -3860,6 +3869,8 @@ mod merge_extent {
         assert_eq!(reservation["lifecycle"]["stage"], "released");
         let settled_id = id;
         let id = claim(&fixture.holder, "file:later.rs", SECOND_RUN);
+        // The clean tip is already on main. Start the later edit before the checkpoint.
+        write(&fixture.holder, "later.rs", "pending edit\n");
         assert_reservation_open(&berth(
             &fixture.holder,
             &["release", &id, "--json"],
@@ -4049,7 +4060,7 @@ mod merge_extent {
                 .expect("session mappings should be JSON");
         assert_eq!(mappings["identities"][session]["reservation_id"], id);
 
-        assert_reservation_open(&berth(
+        assert_success(&berth(
             &fixture.holder,
             &["release", &id, "--json"],
             FIRST_RUN,
@@ -5702,18 +5713,16 @@ mod merge_extent {
         commit(&fixture.holder, "merged.rs", "work without a merge\n");
         let tip = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
 
-        assert_eq!(
-            open_release(&fixture.holder, &id)["message"],
-            format!(
-                "Reservation {id} is outstanding at protected tip {tip}, judged at main ({judged}); pending paths: merged.rs. The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
-            )
+        let comparison = format!(
+            "Reservation {id} remains outstanding: its recorded target is main, judged at main ({judged}). Pending paths: merged.rs. Merge the work into main. Then run `cargo-berth release {id}`."
         );
         assert_eq!(
             open_release(&fixture.holder, &id)["message"],
             format!(
-                "Reservation {id} remains outstanding: its recorded target is main, judged at main ({judged}). Pending paths: merged.rs. Merge the work into main. Then run `cargo-berth release {id}`."
+                "Reservation {id} is outstanding at protected tip {tip}, judged at main ({judged}); pending paths: merged.rs. The checkpoint is saved.\n{comparison}"
             )
         );
+        assert_eq!(open_release(&fixture.holder, &id)["message"], comparison);
     }
 
     /// A saved checkpoint that the local `main` contains and `origin/main` does not.
@@ -7019,18 +7028,33 @@ mod merge_extent {
         assert!(!message.contains("cannot repeat merge commit"), "{message}");
     }
 
-    #[test]
-    fn release_names_the_missing_commits_after_a_merge_of_main() {
+    /// Commit the first part before the holder merges an earlier change from main.
+    fn first_part_and_merge_of_main() -> (Repository, String) {
         let fixture = Repository::with_trunk_requester();
         let holder = &fixture.holder;
         let trunk = fixture.trunk();
         let id = claim_shared_files(trunk, holder, &[FIRST_FILE]);
         change_line(holder, FIRST_FILE, "first", "first part");
         merge_older_main(trunk, holder, &[FIRST_FILE]);
-        let start = GIT.stdout(holder, ["rev-parse", "HEAD"]);
+        (fixture, id)
+    }
+
+    #[test]
+    fn release_names_the_missing_commits_after_a_merge_of_main() {
+        let (fixture, id) = first_part_and_merge_of_main();
+        let holder = &fixture.holder;
+        let start = commit_of(holder, "HEAD");
         change_line(holder, FIRST_FILE, "last", "last part");
-        let last = GIT.stdout(holder, ["rev-parse", "HEAD"]);
-        open_release(holder, &id);
+        let last = commit_of(holder, "HEAD");
+        let saved = open_release(holder, &id);
+        assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
+        assert_message_names(
+            &saved,
+            &[
+                "The checkpoint is saved.",
+                &format!("commits {start}..{last}"),
+            ],
+        );
         let answer = open_release(holder, &id);
         assert_message_names(
             &answer,
@@ -8316,6 +8340,374 @@ mod merge_extent {
             "{response}"
         );
         response
+    }
+
+    #[test]
+    fn one_release_proves_a_squash_after_a_merge_of_main() {
+        let (fixture, id) = first_part_and_merge_of_main();
+        let holder = &fixture.holder;
+        let trunk = fixture.trunk();
+        change_line(holder, FIRST_FILE, "last", "last part");
+        commit(holder, "additional.rs", "accepted work\n");
+        GIT.run(trunk, ["merge", "--squash", "holder"]);
+        GIT.run(trunk, ["commit", "-m", "squash the phase"]);
+
+        let release = berth(holder, &["release", &id, "--json"], FIRST_RUN);
+        let answer = assert_release_answer(&release, 0, "ended_now");
+        assert_eq!(answer["payload"]["data"]["status"], "released");
+        assert_message_names(&answer, &["released.", "additional.rs"]);
+    }
+
+    fn merge_work(fixture: &Repository, branch: &str) {
+        GIT.run_without_hooks(fixture.trunk(), ["merge", "--no-ff", "-m", "merge", branch]);
+    }
+
+    fn assert_one_notice(answer: &Value, notice: &str) {
+        assert_message_line(answer, notice);
+        let message = answer["message"].as_str().expect("message");
+        assert_eq!(message.matches(notice).count(), 1, "{answer}");
+    }
+
+    #[test]
+    fn a_release_that_ends_keeps_the_message_for_another_reservation() {
+        let fixture = Repository::new();
+        let (earlier, later) = land_checkpoint_before_later_work(&fixture);
+        assert_board_stage(&fixture, &earlier, "released");
+        let id = claim(&fixture.outsider, "file:new.rs", FIRST_RUN);
+        commit(&fixture.outsider, "new.rs", "new work\n");
+        merge_work(&fixture, "outsider");
+        delete_claim_branch(&fixture.holder);
+
+        let release = berth(&fixture.outsider, &["release", &id, "--json"], FIRST_RUN);
+        let answer = assert_release_answer(&release, 0, "ended_now");
+        let notice = format!("no proof of commit {later}");
+        assert_one_notice(&answer, &notice);
+        assert!(
+            !board(fixture.trunk())["message"]
+                .as_str()
+                .expect("message")
+                .contains(&notice)
+        );
+    }
+
+    #[test]
+    fn two_passes_give_one_notice_for_another_unread_target() {
+        let (fixture, origin, earlier) = unpushed_merge();
+        open_release(&fixture.holder, &earlier);
+        let id = claim(&fixture.outsider, "file:new.rs", SECOND_RUN);
+        commit(&fixture.outsider, "new.rs", "new work\n");
+        GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
+        drop(origin);
+
+        let release = berth(&fixture.outsider, &["release", &id, "--json"], SECOND_RUN);
+        let answer = assert_release_answer(&release, RESERVATION_OPEN_EXIT_CODE, "open");
+        assert_eq!(answer["payload"]["data"]["status"], "checkpointed");
+        assert_one_notice(&answer, UNREAD_MAIN);
+    }
+
+    #[test]
+    fn a_failed_remote_read_keeps_the_saved_checkpoint() {
+        let (fixture, origin, id) = unpushed_merge();
+        drop(origin);
+        let saved = open_release(&fixture.holder, &id);
+        assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
+        assert_message_names(
+            &saved,
+            &[
+                "The checkpoint is saved.",
+                "could not compare",
+                UNREAD_MAIN,
+                &format!("cargo-berth release {id}"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_missing_target_keeps_the_saved_checkpoint() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["branch", "integration"]);
+        GIT.run(
+            trunk,
+            ["config", "branch.holder.cargoBerthTarget", "integration"],
+        );
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "work\n");
+        GIT.run(trunk, ["branch", "-D", "integration"]);
+
+        let saved = open_release(&fixture.holder, &id);
+        assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
+        assert_message_names(
+            &saved,
+            &[
+                "The checkpoint is saved.",
+                "could not compare",
+                "integration",
+                &format!("cargo-berth retarget {id}"),
+            ],
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    mod release_passes {
+        use std::fs;
+        use std::io::Read as _;
+        use std::path::Path;
+        use std::process::Output;
+        use std::process::Stdio;
+
+        use cargo_berth_test_support::FIRST_RUN;
+        use cargo_berth_test_support::FixtureCommand;
+        use cargo_berth_test_support::RESERVATION_OPEN_EXIT_CODE;
+        use cargo_berth_test_support::TestProcessGroup;
+        use cargo_berth_test_support::berth_command;
+        use cargo_berth_test_support::read_journal;
+        use serde_json::json;
+        use tempfile::tempdir;
+
+        use super::BERTH;
+        use super::Repository;
+        use super::assert_message_names;
+        use super::assert_release_answer;
+        use super::berth;
+        use super::claim;
+        use super::commit;
+        use super::commit_of;
+        use super::hook;
+        use super::merge_work;
+        use super::recorded_checkpoint_tip;
+        use super::succeed;
+        use crate::JOURNAL_PATH;
+        use crate::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
+        use crate::MUTATION_LOCK_READY_ENVIRONMENT;
+        use crate::hold_ledger;
+        use crate::integration_templates::berth_for_run;
+
+        const RELEASE_PASSES_ENVIRONMENT: &str = "CARGO_BERTH_TEST_RELEASE_PASSES";
+
+        fn traced_release(holder: &Path, id: &str) -> FixtureCommand {
+            let mut command = berth_for_run(holder, &["release", id, "--json"], FIRST_RUN);
+            command.env(RELEASE_PASSES_ENVIRONMENT, "1");
+            command
+        }
+
+        fn pending_work() -> (Repository, String) {
+            let fixture = Repository::new();
+            let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+            commit(&fixture.holder, "merged.rs", "first commit\n");
+            (fixture, id)
+        }
+
+        /// Start a release. Wait for the first byte from `signal_completed_pass`.
+        /// The test controls the next pass through stdin.
+        fn start_release_until_first_pass(
+            fixture: &Repository,
+            id: &str,
+            command: &mut FixtureCommand,
+        ) -> TestProcessGroup {
+            let mut release = TestProcessGroup::spawn(
+                command
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .expect("start release");
+            let mut signal = [0];
+            release
+                .child_mut()
+                .stderr
+                .as_mut()
+                .expect("release trace")
+                .read_exact(&mut signal)
+                .expect("first pass");
+            assert_eq!(&signal, b"P");
+            assert_eq!(
+                recorded_checkpoint_tip(fixture.trunk(), id),
+                commit_of(&fixture.holder, "HEAD")
+            );
+            release
+        }
+
+        fn paused_release() -> (Repository, String, TestProcessGroup) {
+            let (fixture, id) = pending_work();
+            let release = start_release_until_first_pass(
+                &fixture,
+                &id,
+                &mut traced_release(&fixture.holder, &id),
+            );
+            (fixture, id, release)
+        }
+
+        fn finish(release: TestProcessGroup) -> Output {
+            let output = release.wait_with_output().expect("finish release");
+            assert_eq!(output.stderr.as_slice(), b"P", "{output:?}");
+            output
+        }
+
+        #[test]
+        fn a_commit_between_passes_moves_the_tip_once_without_a_third_pass() {
+            let (fixture, id, release) = paused_release();
+            commit(&fixture.holder, "merged.rs", "second commit\n");
+            let answer =
+                assert_release_answer(&finish(release), RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_eq!(answer["payload"]["data"]["status"], "resnapshotted");
+            assert_eq!(
+                answer["payload"]["data"]["protected_tip"],
+                commit_of(&fixture.holder, "HEAD")
+            );
+            assert_message_names(
+                &answer,
+                &[
+                    "New commits",
+                    "did not compare",
+                    &format!("cargo-berth release {id}"),
+                ],
+            );
+        }
+
+        #[test]
+        fn a_later_release_uses_the_checkpoint_after_a_stop() {
+            let (fixture, id, mut release) = paused_release();
+            release.child_mut().kill().expect("stop release");
+            assert!(
+                !release
+                    .wait_with_output()
+                    .expect("collect release")
+                    .status
+                    .success()
+            );
+            merge_work(&fixture, "holder");
+            let later = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+            assert_release_answer(&later, 0, "ended_now");
+        }
+
+        fn end_with_hook(fixture: &Repository, id: &str) {
+            merge_work(fixture, "holder");
+            let trunk = fixture.trunk();
+            succeed(&hook(
+                trunk,
+                "session-start",
+                &json!({"cwd": trunk, "source": "startup", "session_id": "reader"}),
+            ));
+            assert!(
+                read_journal(trunk)
+                    .iter()
+                    .any(|event| event["op"] == "release" && event["reservation_id"] == id)
+            );
+        }
+
+        #[test]
+        fn a_hook_can_end_the_reservation_between_passes() {
+            let (fixture, id, release) = paused_release();
+            end_with_hook(&fixture, &id);
+            assert_release_answer(&finish(release), 0, "already_ended");
+        }
+
+        #[test]
+        fn a_failed_journal_read_after_the_checkpoint_leaves_the_state_unknown() {
+            let (fixture, _, release) = paused_release();
+            fs::write(fixture.trunk().join(JOURNAL_PATH), b"not-json\n")
+                .expect("break the fixture journal");
+            let answer = assert_release_answer(&finish(release), 4, "unknown");
+            assert_message_names(&answer, &["The checkpoint is saved.", "state is unknown"]);
+        }
+
+        #[test]
+        fn a_busy_second_pass_reads_the_release_that_a_hook_recorded() {
+            let (fixture, id, release) = paused_release();
+            end_with_hook(&fixture, &id);
+            let _lock = hold_ledger(fixture.trunk());
+            let answer = assert_release_answer(&finish(release), 0, "already_ended");
+            assert_message_names(&answer, &["was already released"]);
+        }
+
+        #[test]
+        fn two_releases_report_the_busy_ledger() {
+            let (fixture, id) = pending_work();
+            let mut command = traced_release(&fixture.holder, &id);
+            command.env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "25");
+            let release = start_release_until_first_pass(&fixture, &id, &mut command);
+            let _lock = hold_ledger(fixture.trunk());
+            let other = TestProcessGroup::spawn(
+                berth_command(BERTH)
+                    .current_dir(&fixture.holder)
+                    .args(["release", &id, "--json"])
+                    .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "0")
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped()),
+            )
+            .expect("second release");
+            let saved = assert_release_answer(&finish(release), RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_message_names(&saved, &["ledger lock"]);
+            let failed = other.wait_with_output().expect("other release");
+            assert_eq!(failed.status.code(), Some(6), "{failed:?}");
+        }
+
+        #[test]
+        fn a_busy_second_pass_tries_once_and_gives_one_command() {
+            let (fixture, id) = pending_work();
+            let log = tempdir().expect("lock log");
+            let waits = log.path().join("waits");
+            let attempts = waits.with_extension("acquisitions");
+            let mut command = traced_release(&fixture.holder, &id);
+            command
+                .env(MUTATION_LOCK_READY_ENVIRONMENT, &waits)
+                .env(LOCK_CONTENTION_TOLERANCE_ENVIRONMENT, "25");
+            let release = start_release_until_first_pass(&fixture, &id, &mut command);
+            fs::write(&attempts, "").expect("clear first pass attempts");
+            let _lock = hold_ledger(fixture.trunk());
+            let saved = assert_release_answer(&finish(release), RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_eq!(saved["payload"]["data"]["status"], "checkpointed");
+            assert_message_names(
+                &saved,
+                &[
+                    "could not compare",
+                    "ledger lock",
+                    &format!("cargo-berth release {id}"),
+                ],
+            );
+            let message = saved["message"].as_str().expect("message");
+            assert!(!message.contains("Timed out waiting"), "{message}");
+            assert_eq!(message.matches("`cargo-berth ").count(), 1, "{message}");
+            assert!(!waits.exists());
+            assert_eq!(
+                fs::read_to_string(attempts).expect("lock attempts"),
+                "acquire\n"
+            );
+        }
+
+        #[test]
+        fn an_unchanged_open_checkpoint_needs_only_one_pass() {
+            let (fixture, id) = pending_work();
+            let mut command = traced_release(&fixture.holder, &id);
+            let saved = command.output().expect("save checkpoint");
+            assert_release_answer(&saved, RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_eq!(saved.stderr.as_slice(), b"PP");
+            let again = command.output().expect("compare checkpoint");
+            let answer = assert_release_answer(&again, RESERVATION_OPEN_EXIT_CODE, "open");
+            assert_eq!(answer["payload"]["data"]["status"], "outstanding");
+            assert_eq!(again.stderr.as_slice(), b"P");
+        }
+
+        #[test]
+        fn keeping_work_and_repeating_an_ended_release_each_take_one_pass() {
+            let (fixture, id) = pending_work();
+            let keep = traced_release(&fixture.holder, &id)
+                .args(["--keep-work", "--why", "later"])
+                .output()
+                .expect("keep work");
+            let kept = assert_release_answer(&keep, 0, "ended_now");
+            assert_eq!(
+                kept["payload"]["data"]["disposition"]["kind"],
+                "kept_on_branch"
+            );
+            assert_eq!(keep.stderr.as_slice(), b"P");
+            let again = traced_release(&fixture.holder, &id)
+                .output()
+                .expect("repeat release");
+            assert_release_answer(&again, 0, "already_ended");
+            assert_eq!(again.stderr.as_slice(), b"P");
+        }
     }
 
     #[test]
@@ -13297,17 +13689,22 @@ mod merge_extent {
         assert_message_names(&ended, &[&first, &second]);
     }
 
-    /// A branch has the kept commit at the end, so the owner gets no message. The message comes
-    /// one time after the branch goes.
-    #[test]
-    fn a_kept_commit_gives_one_message_after_its_last_branch_goes() {
-        let fixture = Repository::with_trunk_requester();
-        let id = save_checkpoint(&fixture);
+    fn land_checkpoint_before_later_work(fixture: &Repository) -> (String, String) {
+        let id = save_checkpoint(fixture);
         let saved = head_of(&fixture.holder);
         commit(&fixture.holder, "later.rs", "later work\n");
         let later = head_of(&fixture.holder);
         board(fixture.trunk());
         GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &saved]);
+        (id, later)
+    }
+
+    /// A branch has the kept commit at the end, so the owner gets no message. The message comes
+    /// one time after the branch goes.
+    #[test]
+    fn a_kept_commit_gives_one_message_after_its_last_branch_goes() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, later) = land_checkpoint_before_later_work(&fixture);
         let names_later_commit = |response: &Value| {
             response["message"]
                 .as_str()

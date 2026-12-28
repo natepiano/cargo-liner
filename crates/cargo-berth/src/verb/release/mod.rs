@@ -7,10 +7,18 @@ mod open_reason;
 mod removed_holder;
 
 use std::borrow::Cow;
+#[cfg(debug_assertions)]
+use std::env;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write as _;
+#[cfg(debug_assertions)]
+use std::io;
+#[cfg(debug_assertions)]
+use std::io::Read as _;
+#[cfg(debug_assertions)]
+use std::io::Write as _;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
@@ -26,6 +34,8 @@ use crate::config::ConfigError;
 use crate::config::Enrollment;
 use crate::constants::KEEP_HEAD_STEP;
 use crate::constants::KEEP_WORK_REASON;
+#[cfg(debug_assertions)]
+use crate::constants::RELEASE_PASSES_ENVIRONMENT;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge;
@@ -78,6 +88,7 @@ use crate::ledger::ReservationJudgingBranch;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ReservationSnapshot;
 use crate::ledger::WorktreeContext;
+use crate::output::CheckpointDetail;
 use crate::output::CheckpointForeignWorkFinding;
 use crate::output::CheckpointOwnershipFinding;
 use crate::output::CheckpointOwnershipPath;
@@ -92,6 +103,7 @@ use crate::output::PendingPathsUnavailableCause;
 use crate::output::ProtectedPathAdvice;
 use crate::output::ReleaseDiagnostic;
 use crate::output::ReleaseNextStep;
+use crate::output::ReleasePassNotices;
 use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
@@ -202,14 +214,72 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
-    release(release_request).with_release_reservation_state_or_unknown()
+    let (first, first_notices) = release(release_request);
+    #[cfg(debug_assertions)]
+    signal_completed_pass();
+    let (answer, second_notices) = if matches!(
+        release_request.selection,
+        ReleaseSelection::IntegrationCheckpoint
+    ) && first.saved_checkpoint()
+    {
+        let id = release_request.reservation_id;
+        let (second, notices) = ledger::without_mutation_lock_wait(|| release(release_request));
+        let second = if second.needs_release_state() {
+            recover_release_state(second, id)
+        } else {
+            second
+        };
+        #[cfg(debug_assertions)]
+        signal_completed_pass();
+        (first.after_checkpoint(second, id, &notices), notices)
+    } else {
+        (
+            first.with_release_reservation_state_or_unknown(),
+            ReleasePassNotices::Incomplete,
+        )
+    };
+    first_notices.publish(second_notices, answer)
 }
 
-fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
+/// A hook or an earlier transaction can end the reservation before a later transaction fails.
+fn recover_release_state(output: OutputEnvelope, id: ReservationId) -> OutputEnvelope {
+    let read = || {
+        let directory = ledger::current_directory().ok()?;
+        let worktree = WorktreeContext::discover(&directory).ok()?;
+        let ledger = Ledger::open_from_discovered_worktree(&worktree).ok()?;
+        let journal = ledger.read_validated_journal().ok()?;
+        let reservations = journal.into_reservations().ok()?;
+        Some(reservations.reservation(id).ok()?.lifecycle().clone())
+    };
+    match read() {
+        Some(ReservationLifecycle::Released { disposition }) => {
+            output.with_stored_release(id, disposition.presentation())
+        },
+        Some(ReservationLifecycle::Active | ReservationLifecycle::Outstanding { .. }) => {
+            output.with_release_reservation_state(ReleaseReservationState::OPEN)
+        },
+        None => output.with_release_reservation_state(ReleaseReservationState::Unknown),
+    }
+}
+
+/// Let the fixture change the repository after the pass drops its locks.
+#[cfg(debug_assertions)]
+fn signal_completed_pass() {
+    if env::var_os(RELEASE_PASSES_ENVIRONMENT).is_some() {
+        let _ = io::stderr().write_all(b"P");
+        let _ = io::stdin().read_exact(&mut [0]);
+    }
+}
+
+fn release(release_request: &ReleaseRequest) -> (OutputEnvelope, ReleasePassNotices) {
+    let incomplete = |output| (output, ReleasePassNotices::Incomplete);
     let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error);
+            return incomplete(OutputEnvelope::ledger_unreadable(
+                CommandVerb::Release,
+                &error,
+            ));
         },
     };
     let reconciliation = if matches!(
@@ -226,12 +296,12 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => {
-            return OutputEnvelope::unconfigured(
+            return incomplete(OutputEnvelope::unconfigured(
                 CommandVerb::Release,
                 &expected_configuration_path,
-            );
+            ));
         },
-        Err(error) => return error.into_output(CommandVerb::Release),
+        Err(error) => return incomplete(error.into_output(CommandVerb::Release)),
     };
     let maintenance = reconciliation_report.retention_maintenance.clone();
     let mut target_upstreams = reconciliation_report.target_upstreams.clone();
@@ -240,7 +310,7 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
         .ended()
         .chain([release_request.reservation_id])
         .collect::<Vec<_>>();
-    let output = match (
+    let (output, targets) = match (
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
     ) {
@@ -259,19 +329,23 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
             } else {
                 output
             };
-            output.with_alerts(reconciliation_report.alerts)
+            (output.with_alerts(reconciliation_report.alerts), Vec::new())
         },
-        _ => release_reconciled_request(
-            &invocation_directory,
-            release_request,
-            reconciliation_report,
-            &mut target_upstreams,
-        )
-        .with_target_upstreams(&target_upstreams),
+        _ => {
+            let output = release_reconciled_request(
+                &invocation_directory,
+                release_request,
+                reconciliation_report,
+                &mut target_upstreams,
+            );
+            (output, target_upstreams.notices())
+        },
     };
-    output
-        .with_retention_maintenance(&maintenance)
-        .with_kept_work(kept_work::review(&invocation_directory, &ended, &observed))
+    let notices = ReleasePassNotices::Complete {
+        targets,
+        kept_work: kept_work::review(&invocation_directory, &ended, &observed),
+    };
+    (output.with_retention_maintenance(&maintenance), notices)
 }
 
 /// Complete a release request using the settlements and evidence just revalidated.
@@ -2410,6 +2484,14 @@ fn judged_evidence_operation(
     judged_branch: JudgedBranch,
     next_step: NextStep<'_>,
 ) -> ReleaseAppend {
+    let checkpoint_detail =
+        if matches!(judgment, ReservationIntegrationJudgment::Outstanding { .. })
+            && !matches!(diagnostic, ReleaseDiagnostic::Conclusive)
+        {
+            CheckpointDetail::Unjudged(diagnostic.message(reservation.id(), "remains outstanding"))
+        } else {
+            CheckpointDetail::None
+        };
     let mut append = evidence_operation(
         release_repository_context.judging_branch.target(),
         reservation,
@@ -2437,6 +2519,7 @@ fn judged_evidence_operation(
         append.payload_seed = ReleasePayloadSeed::Outstanding {
             reservation_id: reservation.id(),
             committed_evidence: committed_evidence.clone(),
+            checkpoint_detail,
             pending_files,
             judged_branch,
             reason,
@@ -2824,6 +2907,7 @@ enum ReleasePayloadSeed {
         reservation_id:     ReservationId,
         /// The evidence for the protected tip excludes pending files.
         committed_evidence: IntegrationEvidenceStatus,
+        checkpoint_detail:  CheckpointDetail,
         pending_files:      PendingFiles,
         judged_branch:      JudgedBranch,
         reason:             OpenReservationReason,
@@ -2946,6 +3030,7 @@ impl ReleasePayloadSeed {
                 pending_files,
                 judged_branch,
                 reason,
+                checkpoint_detail,
                 ..
             } => OutputEnvelope::release_outstanding(
                 reservation_id,
@@ -2953,7 +3038,8 @@ impl ReleasePayloadSeed {
                 marker,
                 &judged_branch,
                 reason,
-            ),
+            )
+            .with_checkpoint_detail(checkpoint_detail),
             Self::LaterWork {
                 reservation_id,
                 source,
@@ -4125,6 +4211,7 @@ mod tests {
                 CoordinationRunMarkerRetirement::AlreadyAbsent,
                 SessionIdentityMappingPublication::Published,
             );
+            assert!(output.saved_checkpoint());
             output::assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
             let envelope = serde_json::to_value(output)?;
             let data = &envelope["payload"]["data"];
@@ -4136,7 +4223,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. The checkpoint is saved. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                     )
                 );
             } else {
@@ -4149,7 +4236,7 @@ mod tests {
                 assert_eq!(
                     envelope["message"],
                     format!(
-                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, judged at main (aaaaaaaa){suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, judged at main (aaaaaaaa){suffix} The checkpoint is saved."
                     )
                 );
             }
@@ -4192,6 +4279,7 @@ mod tests {
                 CoordinationRunMarkerRetirement::AlreadyAbsent,
                 SessionIdentityMappingPublication::Published,
             );
+            assert!(output.saved_checkpoint());
             output::assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
             let envelope = serde_json::to_value(output)?;
             assert_eq!(envelope["status"], "outstanding");
@@ -4201,7 +4289,7 @@ mod tests {
             assert_eq!(
                 envelope["message"],
                 format!(
-                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. The checkpoint is saved. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
                 )
             );
         }
