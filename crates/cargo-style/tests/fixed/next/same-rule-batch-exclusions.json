@@ -13,9 +13,6 @@
         [
           "start",
           "@FIXTURE@/same-rule-batch-with-exclusions/proposals/ready.md"
-        ],
-        [
-          "renumber"
         ]
       ],
       "decision_files": {
@@ -424,9 +421,6 @@
       {
         "issue": "@FIXTURE@/same-rule-batch-with-exclusions/proposals/ready.md",
         "kind": "start"
-      },
-      {
-        "kind": "renumber"
       },
       {
         "kind": "clear_sync_wait",
