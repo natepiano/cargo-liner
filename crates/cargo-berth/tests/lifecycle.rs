@@ -7399,23 +7399,41 @@ mod merge_extent {
 
     #[test]
     fn shared_history_parent_read_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation("*' rev-list --parents '*'^'*' ^'*");
+        let (fixture, id) =
+            assert_history_read_failure_keeps_reservation("*' rev-list --parents '*'^'*' ^'*");
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]
     fn shared_history_commit_list_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation("*' rev-list --full-history '*");
+        let (fixture, id) =
+            assert_history_read_failure_keeps_reservation("*' rev-list --full-history '*");
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]
     fn shared_history_real_merge_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation(
-            "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*",
+        let pattern = "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*";
+        let (fixture, id) = assert_history_read_failure_keeps_reservation(pattern);
+        let trunk = fixture.trunk();
+        let release =
+            berth_with_git_fixture(trunk, &["release", &id, "--json"], pattern, "exit 128");
+        let answer = assert_release_answer(&release, RESERVATION_UNJUDGED_EXIT_CODE, "open");
+        let tip = GIT.stdout(trunk, ["rev-parse", "holder"]);
+        let current = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        assert_eq!(
+            answer["message"],
+            format!(
+                "Reservation {id} remains outstanding. Git could not compare the scoped patches for {} and {}. `git merge-tree` failed. If it fails again after a retry, run `cargo-berth release {id} --keep-work --why 'Keep the saved work'`. This ends the reservation and keeps the work on its branch. No Git object is known to be missing. Run `cargo-berth release {id}` again.",
+                tip.trim(),
+                current.trim()
+            )
         );
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[track_caller]
-    fn assert_history_read_failure_keeps_reservation(pattern: &str) {
+    fn assert_history_read_failure_keeps_reservation(pattern: &str) -> (Repository, String) {
         let (fixture, id) = shared_checkpoint(SharedHistory::MainAndSide);
         let trunk = fixture.trunk();
         let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
@@ -7432,7 +7450,7 @@ mod merge_extent {
             snapshot(&json(&observed), &id)["lifecycle"]["stage"],
             "outstanding"
         );
-        assert_board_stage(&fixture, &id, "released");
+        (fixture, id)
     }
 
     #[test]

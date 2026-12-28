@@ -1072,6 +1072,21 @@ That later change prevents replay of the whole phase.
 The squash contains the final text of the line that both parts changed, so the first part also fails replay.
 The reservation stays open although main has the work.
 
+Main can also cause a false refusal when the holder never edits the restored file.
+
+1. File `f` starts at `a`. The holder commits outside the reservation.
+2. Main changes `f` to `b`. The holder merges main.
+3. Main restores `a`. The holder merges main again.
+4. The holder edits reserved file `g` in commit H and then commits outside the reservation.
+5. Main edits another line of `g` and merges H in commit K.
+6. Main repeats `b`. Replay from the first main edit would restore `a`.
+
+The holder merges list `f`, but their first parents do not lead to the latest shared main commit.
+The check skips the second replay. That replay could show that main alone repeated `b`.
+Verify that K contains the work.
+Use `resolve <id> --integrated-as <commit>` with the full commit ID of K.
+To keep the work on its branch for later, use `release <id> --keep-work --why <reason>`.
+
 Seven limits remain.
 
 - Main can delete a line that the holder keeps in a merge or restores in a later commit.
@@ -1089,12 +1104,14 @@ Seven limits remain.
   The holder restores the original line and edits another line.
   Main can keep its own text by hand in the merge and accept the other edit.
   A later merge misses the lost line only if main's history includes the holder commit that kept the line.
-  Before the check counts an unmatched phase merge, it checks for a restored file.
-  A phase commit outside the first-parent line of main must change that file.
+  The restoration check runs only when counting unmatched phase merges changes `Unproven` to `Contiguous`.
+  A shared main commit and a phase commit outside the first-parent line of main must change the same reserved file.
+  A phase merge changes the file if its result differs from any parent.
+  A restoration that main took by fast-forward alone does not qualify.
   The file must match at the phase start and the protected tip.
   Replay from a shared main commit can then detect a restoration that the merge discarded.
   This check misses a lost line if the same file has a net change.
-  If the holder later merges main, the phase parts can still prove the work after the restoration check returns `Separated`.
+  If main does not reach a holder merge of main, the parts can still prove the work after `Separated`.
   The parts accept the holder commit because main reaches it, even if main lost the restored line.
 - A holder rename can make replay follow another file that main moved outside the reservation.
   Without an intervening main change, both checks can miss the holder's edit to that file.
@@ -1112,11 +1129,10 @@ Seven limits remain.
   Both checks accept the text, because main made the last decision.
   For example, main takes an edit by fast-forward and merges a holder commit that restores the original line and edits another line.
   Main then repeats the first edit in a direct commit.
-  The check in limit 2 can also detect a lost restoration after the merge.
-  A direct edit or a manual merge can undo a restoration with or without a later unrelated merge.
-  The extra replays keep the lines of main in a text conflict.
-  They can miss a third text on the restored line or another line in the same conflict.
-  If the holder merges main during the phase, a repeated main edit can still cause a false refusal.
+  The check in limit 2 can detect this loss until another proof succeeds.
+  For example, a later unrelated merge can edit the other file and supply an apparent copy.
+  The extra replays keep the complete text conflict from main.
+  A third text or an adjacent edit can hide every lost line in that conflict.
   A remove/change conflict also blocks release.
   For example, the holder removes a file that main added.
   Main later adds a new file at the same path.
