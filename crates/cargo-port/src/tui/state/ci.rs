@@ -306,7 +306,10 @@ impl Ci {
     /// - `Ci::package_display` accepts `is_worktree_group` to match `Lint::package_display` and
     ///   support future text for groups. It ignores the flag because `latest_conclusion` already
     ///   includes the group result.
-    #[allow(clippy::too_many_arguments, reason = "wide CI dependency surface")]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "wide CI dependency surface (Q6 in docs/app-api.md)"
+    )]
     pub(in crate::tui) fn package_display(
         &self,
         abs: &AbsolutePath,
