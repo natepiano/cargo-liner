@@ -2,9 +2,8 @@
 //!
 //! `App` and the subsystems it owns follow a few patterns that recur
 //! across the codebase. New code that fits one of these patterns MUST
-//! follow the named pattern, not invent a variant. The
-//! `docs/app-api.md` plan is the design source of truth; this index
-//! is the in-code map a maintainer hits when reading the code.
+//! follow the named pattern, not invent a variant.
+//! This index helps maintainers find each pattern in the code.
 //!
 //! ## Mutation guard (RAII)
 //! Gate mutating methods through a temporary handle whose `Drop` runs

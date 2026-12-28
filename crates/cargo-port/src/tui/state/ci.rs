@@ -6,14 +6,9 @@
 //! (per-project `BranchOnly` vs `All`).
 //!
 //! `package_display` returns a typed [`CiDisplay`] enum for the
-//! Ci row in the Package detail pane. The renderer at
-//! `panes/package.rs` matches on enum variants directly, so
-//! `PackageData.ci_display` carries `CiDisplay` rather than a
-//! pre-rendered string.
-//!
-//! Pattern: typed display values, not pre-rendered strings (see
-//! "Recurring patterns" in `docs/app-api.md`). Mirrors
-//! `LintDisplay`.
+//! Ci row in the Package detail pane. `PackageData.ci_display` keeps this typed value.
+//! The renderer in `tui/panes/package/pane.rs` matches the variants
+//! of `CiDisplay` and `LintDisplay` to produce the display text.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -311,10 +306,7 @@ impl Ci {
     /// - `Ci::package_display` accepts `is_worktree_group` to match `Lint::package_display` and
     ///   support future text for groups. It ignores the flag because `latest_conclusion` already
     ///   includes the group result.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "wide CI dependency surface (Q6 in docs/app-api.md)"
-    )]
+    #[allow(clippy::too_many_arguments, reason = "wide CI dependency surface")]
     pub(in crate::tui) fn package_display(
         &self,
         abs: &AbsolutePath,

@@ -47,7 +47,7 @@ Tests restore temporary themes through the `ThemeOverride` Drop fixture.
 
 ## Finder
 
-`tui/finder/dispatch.rs` cuts the widest finder column first.
+`tui/finder/pane.rs` cuts the widest finder column first.
 Dir values use `render::cut_path_from_left` and a leading `…`.
 Selected Type cells use the selection foreground.
 Every shortened value has a visible cut mark.
