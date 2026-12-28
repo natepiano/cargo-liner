@@ -49,6 +49,8 @@ use constants::REPEAT_KEYS;
 use constants::REPEAT_WINDOW_SECONDS;
 use constants::RETRY_DELAYS;
 use constants::ROUTINE_SLOTS;
+use constants::SEARCH_INTERVAL;
+use constants::SEARCH_TIME;
 pub(crate) use constants::SEND_FILE;
 use constants::SERVER_MEMORY_MIB;
 use constants::SERVER_MINUTES;
@@ -96,6 +98,7 @@ pub(crate) struct Settings {
     pub(crate) mailbox:          MailboxSettings,
     pub(crate) quiet:            QuietSettings,
     pub(crate) receipts:         ReceiptSettings,
+    pub(crate) recipient_search: RecipientSearchSettings,
     pub(crate) repair_interval:  Duration,
     pub(crate) repeats:          RepeatSettings,
     pub(crate) routes:           RouteSettings,
@@ -136,6 +139,12 @@ pub(crate) struct DeliverySettings {
     pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
     pub(crate) urgent_total:   Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RecipientSearchSettings {
+    pub(crate) time:     Duration,
+    pub(crate) interval: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -334,6 +343,7 @@ impl Settings {
                 session_minutes:  reader.read(&SESSION_QUIET),
             },
             receipts: ReceiptSettings::from(&mut reader),
+            recipient_search: RecipientSearchSettings::from(&mut reader),
             repair_interval: Duration::from_secs(reader.read(&REPAIR_INTERVAL_SECONDS)),
             repeats,
             routes: RouteSettings {
@@ -442,6 +452,15 @@ impl From<&mut SettingReader<'_>> for CodexDaemonSettings {
     }
 }
 
+impl From<&mut SettingReader<'_>> for RecipientSearchSettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            time:     reader.read(&SEARCH_TIME),
+            interval: Duration::from_millis(reader.read(&SEARCH_INTERVAL)),
+        }
+    }
+}
+
 impl From<&mut SettingReader<'_>> for DeliverySettings {
     fn from(reader: &mut SettingReader<'_>) -> Self {
         Self {
@@ -524,6 +543,8 @@ mod tests {
     use super::REPEAT_FILE;
     use super::REPEAT_KEYS;
     use super::Rule;
+    use super::SEARCH_INTERVAL;
+    use super::SEARCH_TIME;
     use super::SEND_FILE;
     use super::SERVER_MEMORY_MIB;
     use super::SERVER_MINUTES;
@@ -550,6 +571,8 @@ delivery_timeout=40
 remote_transport_seconds=30
 courier.route.claude=off
 courier.route.codex=off
+{}={}
+{}={}
 {}={}
 {}={}
 {}={}
@@ -593,6 +616,10 @@ courier.alert.duty=message-owner-notices
             SERVER_MINUTES.default,
             SERVER_PAUSE_HOURS.key,
             SERVER_PAUSE_HOURS.default,
+            SEARCH_TIME.key,
+            SEARCH_TIME.default.as_secs_f64(),
+            SEARCH_INTERVAL.key,
+            SEARCH_INTERVAL.default,
         )
     });
     const MACHINES: &str = "\

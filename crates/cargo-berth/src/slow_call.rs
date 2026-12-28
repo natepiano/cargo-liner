@@ -1,0 +1,181 @@
+//! Temporary measurements for calls that take more than two seconds.
+
+#[cfg(debug_assertions)]
+use std::env::var_os;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use libc::O_NOFOLLOW;
+use libc::O_NONBLOCK;
+use serde::Serialize;
+use serde_json::to_vec;
+
+use crate::constants::MAXIMUM_SLOW_CALL_BYTES;
+use crate::constants::SLOW_CALL_FILE_NAME;
+use crate::constants::SLOW_CALL_LIMIT;
+use crate::constants::SLOW_CALL_LIMIT_ENVIRONMENT;
+use crate::gate_timing;
+use crate::gate_timing::CallTime;
+use crate::git::GIT_MICROSECONDS;
+use crate::git::GIT_PROCESSES;
+use crate::git::STATUS_MICROSECONDS;
+use crate::git::STATUS_PROCESSOR_MICROSECONDS;
+use crate::git::STATUS_READS;
+use crate::ids::RecordedAt;
+use crate::ledger;
+
+static DIRECTORY: OnceLock<PathBuf> = OnceLock::new();
+static RESERVATIONS: OnceLock<ReservationCounts> = OnceLock::new();
+
+struct ReservationCounts {
+    holders:        usize,
+    reserved_files: usize,
+}
+
+#[derive(Serialize)]
+struct SlowCall {
+    ended_at:            RecordedAt,
+    call:                &'static str,
+    #[serde(flatten)]
+    time:                CallTime,
+    holders:             Option<usize>,
+    reserved_files:      Option<usize>,
+    git_processes:       u64,
+    git_ms:              u128,
+    status_reads:        u64,
+    status_ms:           u128,
+    status_processor_ms: u128,
+}
+
+pub(crate) fn remember_directory(directory: &Path) {
+    DIRECTORY.get_or_init(|| directory.to_owned());
+}
+
+pub(crate) fn remember_reservations(holders: usize, reserved_files: usize) {
+    let _ = RESERVATIONS.set(ReservationCounts {
+        holders,
+        reserved_files,
+    });
+}
+
+pub(crate) fn record(call: &'static str, elapsed: Duration) {
+    #[cfg(debug_assertions)]
+    if var_os(SLOW_CALL_LIMIT_ENVIRONMENT).is_none() {
+        return;
+    }
+    let Some(directory) = DIRECTORY.get() else {
+        return;
+    };
+    record_if_slow(
+        directory,
+        call,
+        elapsed,
+        ledger::shortened_by_environment(SLOW_CALL_LIMIT_ENVIRONMENT, SLOW_CALL_LIMIT),
+        gate_timing::call_time,
+    );
+}
+
+fn record_if_slow(
+    directory: &Path,
+    call: &'static str,
+    elapsed: Duration,
+    limit: Duration,
+    measure: impl FnOnce() -> Option<CallTime>,
+) {
+    if elapsed <= limit {
+        return;
+    }
+    let ended_at = RecordedAt::now();
+    let Some(time) = measure() else { return };
+    let milliseconds = |microseconds| Duration::from_micros(microseconds).as_millis();
+    let counts = RESERVATIONS.get();
+    let record = SlowCall {
+        ended_at,
+        call,
+        time,
+        holders: counts.map(|counts| counts.holders),
+        reserved_files: counts.map(|counts| counts.reserved_files),
+        git_processes: GIT_PROCESSES.load(Ordering::Relaxed),
+        git_ms: milliseconds(GIT_MICROSECONDS.load(Ordering::Relaxed)),
+        status_reads: STATUS_READS.load(Ordering::Relaxed),
+        status_ms: milliseconds(STATUS_MICROSECONDS.load(Ordering::Relaxed)),
+        status_processor_ms: milliseconds(STATUS_PROCESSOR_MICROSECONDS.load(Ordering::Relaxed)),
+    };
+    let Ok(mut line) = to_vec(&record) else {
+        return;
+    };
+    line.push(b'\n');
+    append(directory, &line);
+}
+
+fn append(directory: &Path, line: &[u8]) {
+    let Ok(mut file) = OpenOptions::new()
+        .append(true)
+        .create(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(directory.join(SLOW_CALL_FILE_NAME))
+    else {
+        return;
+    };
+    let Ok(metadata) = file.metadata() else {
+        return;
+    };
+    if metadata.is_file()
+        && metadata.len().saturating_add(line.len() as u64) <= MAXIMUM_SLOW_CALL_BYTES
+    {
+        let _ = file.write(line);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+    use std::fs;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn only_a_call_above_the_limit_creates_a_line() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join(SLOW_CALL_FILE_NAME);
+        let record = |elapsed: Duration| {
+            record_if_slow(directory.path(), "board", elapsed, SLOW_CALL_LIMIT, || {
+                Some(CallTime {
+                    ms:           elapsed.as_millis(),
+                    processor_ms: Some(1),
+                    steps:        Vec::new(),
+                })
+            });
+        };
+        record(SLOW_CALL_LIMIT);
+        assert!(!path.exists());
+        record(SLOW_CALL_LIMIT + Duration::from_nanos(1));
+        let line = fs::read_to_string(path)?;
+        assert_eq!(line.lines().count(), 1);
+        assert!(line.ends_with('\n'));
+        Ok(())
+    }
+
+    #[test]
+    fn an_exact_fit_fills_the_file_and_further_writes_preserve_it() -> Result<(), Box<dyn Error>> {
+        let directory = tempdir()?;
+        let path = directory.path().join(SLOW_CALL_FILE_NAME);
+        let line = b"{}\n";
+        let mut expected = vec![b'x'; usize::try_from(MAXIMUM_SLOW_CALL_BYTES)? - line.len()];
+        fs::write(&path, &expected)?;
+        append(directory.path(), line);
+        expected.extend_from_slice(line);
+        assert_eq!(fs::read(&path)?, expected);
+        append(directory.path(), line);
+        assert_eq!(fs::read(path)?, expected);
+        Ok(())
+    }
+}

@@ -760,3 +760,65 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - Incursion membership uses an id set. Finding each incident's reservation by a linear search over all reservations costs reservations × incidents.
 - Test fixtures come from templates and snapshots. Most of each slow test's time was repeated git and `cargo-berth init` setup that writes no ledger records. Hooked steps still run per test, so every hook a test pins still runs.
 - The test gate deadline is short because the tests that wait on it only need it to expire. The production deadline is unchanged.
+
+## Temporary record of slow calls
+
+Use `cargo-berth/slow-calls.jsonl` in the common Git directory to find which steps take the most time.
+Remove the recorder when the cause is clear.
+The recorder never deletes the file. The change that removes the recorder must also remove `slow-calls.jsonl`.
+Versions without the recorder ignore the file.
+
+A release build tries to append one JSON line after the answer for calls above two seconds.
+This includes a Bash hook that uses a saved quiet answer.
+A debug build writes only when you set `CARGO_BERTH_SLOW_CALL_MS`.
+The value can shorten the limit in milliseconds. Release builds ignore the variable.
+
+- `ended_at` gives the UTC end time. `call` names the command and any hook.
+- `ms` and `processor_ms` give elapsed time and process CPU time in milliseconds.
+  Timing starts at `Cli::run`. It excludes program startup and argument parsing.
+- Each entry in `steps` gives a name and the same two times.
+  Process CPU time includes parallel work during the step.
+  `Other` includes work without a step, including hook output.
+  The hooks read input and make decisions inside `write_response`, so only command output has an `AnswerWrite` step.
+  The gate report keeps its 11 steps. The record also includes `EnginePreparation`.
+  Outside the gate, `BashStateRead` includes the digest and Git status.
+  `EditPathObservation` covers the first edit check across worktrees.
+  `RemoteRead` covers the reads of target branches from their remotes.
+  `JournalLockWait` and `EngineLockWait` measure waits for the journal and engine locks.
+  An automatic compaction and its wait for the journal lock count as `Validation`.
+  `LockWait` covers only the mutation lock.
+  During drift, `HolderWorktrees` can include time that holder checks spend waiting for the status of the caller's worktree.
+- `holders` counts unreleased reservations in the first reconciliation pass.
+  `reserved_files` counts their file scopes. The count excludes tree scopes.
+  Both counts are `null` without reconciliation, as on the usual edit hook path for a file the caller already holds.
+- `git_processes` counts Git processes that started.
+  `git_ms` sums the lifetimes of finished processes, including idle time between requests.
+- `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
+  `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
+  The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
+  A build with `cargo-style` can enable that feature.
+  The Git and status totals can include overlapping intervals. Do not add them to the step times.
+
+### Cost at or below two seconds
+
+The recorder starts no Git process, reads no file and writes nothing.
+It reads two clocks at the start and one at the end.
+Each step adds four clock reads and two updates to the timing map under a mutex.
+With a current engine and a held file, the usual edit hook enters three steps without a retry or lock wait.
+`EnginePreparation`, `Decision` and `JournalReplay` add 12 clock reads, for 15 in total.
+A full replay adds a nested `JournalReplay`, `CheckpointLoad`, `JournalRead` and `RecordDecode`, for 28 step reads and 31 in total.
+Each Git process adds two clock reads. Each successful status read inside the program adds four.
+
+### Missing or incomplete records
+
+The interactive board, argument errors and calls that end before the program finds the ledger directory produce no line.
+The recorder creates no directory. A missing or unwritable directory prevents a record.
+A signal or a panic on the main thread can prevent a record.
+Unknown values are `null`. The record excludes arguments, paths and file contents.
+
+The recorder ignores write errors and never trims the file.
+It skips a line that would exceed 1 MiB.
+
+- The write has no time limit and can start while the worker still holds the mutation lock after a gate timeout.
+- A partial write on a full disk leaves a broken line that can also contain the next record.
+- N simultaneous calls can exceed 1 MiB by N − 1 lines.

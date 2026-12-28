@@ -53,6 +53,8 @@ pub(crate) use accepted_files::path_differences;
 pub(crate) use accepted_files::replayed_change;
 pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
+pub(crate) use child::GIT_MICROSECONDS;
+pub(crate) use child::GIT_PROCESSES;
 pub(crate) use command::GitReply;
 #[cfg(test)]
 pub(crate) use command::command_fixture;
@@ -202,6 +204,9 @@ pub(crate) use snapshot::FailedGitRead;
 pub(crate) use snapshot::HolderFilesRead;
 pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;
+pub(crate) use snapshot::STATUS_MICROSECONDS;
+pub(crate) use snapshot::STATUS_PROCESSOR_MICROSECONDS;
+pub(crate) use snapshot::STATUS_READS;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
 pub(crate) use worktree::ObservedWorktreeHead;
 pub(crate) use worktree::WorktreeHeadComparison;

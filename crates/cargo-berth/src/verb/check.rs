@@ -26,6 +26,7 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::gate_timing::GateStep;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
@@ -461,6 +462,7 @@ impl CheckInputs {
         worktree_context: &WorktreeContext,
         declared_scopes: DeclaredReservationScopeSet,
     ) -> Result<Self, CheckDecisionError> {
+        let _step = GateStep::Decision.enter();
         let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())
             .map_err(LedgerError::from)
             .map_err(CheckDecisionError::Ledger)?
@@ -533,6 +535,7 @@ impl CheckInputs {
         reservation_selection: CheckReservationSelection,
         recovery_command_line: &RecoveryCommandLine,
     ) -> Result<CheckDecision, CheckDecisionError> {
+        let _step = GateStep::Decision.enter();
         let Self {
             configuration,
             reservations,

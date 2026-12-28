@@ -273,6 +273,41 @@ pub(crate) fn stored_result(
     result::lookup(&mailbox, query, budget)
 }
 
+/// Any sender can have used the ID. Only admission decides whether the message matches.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum IdTrace {
+    Present,
+    Absent,
+}
+
+/// Follow the order in which a message moves through the mailbox. Take no lock and create nothing.
+pub(crate) fn id_trace(
+    mailbox: &Mailbox,
+    id: MessageId,
+    budget: &mut Budget,
+) -> Result<IdTrace, MailboxError> {
+    let StoredSchedule::Present(schedule) = StoredSchedule::read(mailbox, budget)? else {
+        return Ok(IdTrace::Absent);
+    };
+    if schedule.reservations.iter().any(|held| held.id == id) {
+        return Ok(IdTrace::Present);
+    }
+    let index = Index::read(&mailbox.folder, budget).map_err(MailboxError::Index)?;
+    if index.find(id).is_some() {
+        return Ok(IdTrace::Present);
+    }
+    // A delivery can replace an index entry with a receipt between reads.
+    let StoredSchedule::Present(current) = StoredSchedule::read(mailbox, budget)? else {
+        return Ok(IdTrace::Absent);
+    };
+    Ok(
+        match receipts::find(&mailbox.folder, id, current.receipt_pages, budget)? {
+            Some(_) => IdTrace::Present,
+            None => IdTrace::Absent,
+        },
+    )
+}
+
 /// Removes the file `name` of the locked folder. A file that is already gone is no error.
 pub(crate) fn remove_record(lock: &MailboxLock, name: &str) -> Result<(), DurableError> {
     durable::remove(lock, &[name.to_owned()])?;
