@@ -15,6 +15,7 @@ use crate::board::tui::BoardTerminalViewRunFailure;
 use crate::board::tui::TerminalAttachment;
 use crate::cli::CliOutputFormat;
 use crate::config::Enrollment;
+use crate::gate_timing::GateStep;
 use crate::git::RetentionMaintenance;
 use crate::ids::ReservationId;
 use crate::kept_work;
@@ -84,6 +85,7 @@ impl BoardModelSource for ReconciledBoardSource {
         self.automatic_releases
             .extend(report.settlements.iter().cloned());
         self.stale_unlanded.clone_from(&report.stale_unlanded);
+        let _step = GateStep::Decision.enter();
         BoardModel::build(&self.invocation_directory, &report).map_err(BoardRefreshFailure::Model)
     }
 }
@@ -202,6 +204,7 @@ fn execute_complete_board(
     report: &ReconciliationReport,
     output_format: CliOutputFormat,
 ) -> BoardDisplayOutcome {
+    let decision = GateStep::Decision.enter();
     let board = match BoardModel::build(invocation_directory, report) {
         Ok(board) => board,
         Err(error) => {
@@ -211,6 +214,7 @@ fn execute_complete_board(
             ));
         },
     };
+    drop(decision);
     let occasion = EngineAnswerOccasion::current();
     let alert_routing = report.alert_routing(occasion);
     let rendering = BoardReportRendering::for_occasion(occasion);

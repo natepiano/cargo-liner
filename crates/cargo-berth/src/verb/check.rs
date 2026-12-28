@@ -24,6 +24,7 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::gate_timing::GateStep;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
@@ -432,6 +433,7 @@ fn decide(
     reservation_selection: CheckReservationSelection,
     recovery_command_line: &RecoveryCommandLine,
 ) -> Result<Enrollment<CheckDecision>, CheckDecisionError> {
+    let _step = GateStep::Decision.enter();
     let worktree_context = repository.context();
     let configuration = match BerthConfig::read(&worktree_context.configuration_lookup())
         .map_err(LedgerError::from)

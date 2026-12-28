@@ -726,3 +726,39 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - Incursion membership uses an id set. Finding each incident's reservation by a linear search over all reservations costs reservations × incidents.
 - Test fixtures come from templates and snapshots. Most of each slow test's time was repeated git and `cargo-berth init` setup that writes no ledger records. Hooked steps still run per test, so every hook a test pins still runs.
 - The test gate deadline is short because the tests that wait on it only need it to expire. The production deadline is unchanged.
+
+## Temporary record of slow calls
+
+Use `cargo-berth/slow-calls.jsonl` in the common Git directory to find which steps take the most time.
+Remove the recorder when the cause is clear.
+Versions without the recorder ignore the file.
+
+A release build appends one JSON line after the answer if the call took more than two seconds.
+A debug build writes only when you set `CARGO_BERTH_SLOW_CALL_MS`.
+The value can shorten the limit in milliseconds. Release builds ignore the variable.
+
+- `ended_at` gives the UTC end time. `call` names the command and any hook.
+- `ms` and `processor_ms` give elapsed time and process CPU time in milliseconds.
+  Timing starts at `Cli::run`. It excludes program startup and argument parsing.
+- Each entry in `steps` gives a name and the same two times.
+  Process CPU time includes parallel work during the step.
+  `Other` includes work without a step, including hook output.
+  The hooks read input and make decisions inside `write_response`, so only command output has an `AnswerWrite` step.
+  The gate report excludes `EnginePreparation`. The record includes it.
+- `holders` counts unreleased reservations in the first reconciliation pass.
+  `reserved_files` counts their file scopes. The count excludes tree scopes.
+- `git_processes` counts Git processes that started.
+  `git_ms` sums the lifetimes of finished processes, including idle time between requests.
+- `status_reads` counts successful status reads inside the process. A cached result or a Git fallback adds no read.
+  `status_ms` sums their elapsed milliseconds. `status_processor_ms` sums CPU milliseconds on the calling threads.
+  The `parallel` feature of `gix` can move work to other threads that this CPU count excludes.
+  A build with `cargo-style` can enable that feature.
+  The Git and status totals can include overlapping intervals. Do not add them to the step times.
+
+The interactive board, argument errors and calls without a repository or ledger directory produce no line.
+A signal that stops the program before it returns can prevent a record, including at a hook timeout.
+A panic on the main thread also prevents a record.
+
+Unknown values are `null`. The record excludes arguments, paths and file contents.
+The recorder ignores write errors. It never trims or deletes the file.
+It skips a line that would exceed 1 MiB. Two simultaneous calls can exceed this limit by one line.

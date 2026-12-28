@@ -112,6 +112,7 @@ use crate::session::PreparedSessionMappingPublication;
 use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionMappingVersion;
+use crate::slow_call;
 
 /// Journal truth and file identity used for one preparation pass.
 struct JournalPreparation {
@@ -1996,6 +1997,7 @@ impl Ledger {
 
     fn at_common_git_directory(common_git_directory: &Path, repository_root: &Path) -> Self {
         let directory = common_git_directory.join(LEDGER_DIRECTORY_NAME);
+        slow_call::remember_directory(&directory);
         let compaction_threshold_bytes = JOURNAL_COMPACTION_THRESHOLD_BYTES;
         #[cfg(test)]
         let compaction_threshold_bytes = TEST_COMPACTION_THRESHOLD_BYTES

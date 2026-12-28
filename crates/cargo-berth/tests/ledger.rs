@@ -2769,3 +2769,151 @@ fn gate_reports_a_deferred_reconciliation_repair_once() {
     );
     assert!(lock.exists());
 }
+
+#[cfg(debug_assertions)]
+mod slow_calls {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Output;
+    use std::process::Stdio;
+
+    use cargo_berth_test_support::TestProcessGroup;
+    use serde_json::Value;
+    use serde_json::from_str;
+
+    use super::BERTH_EXECUTABLE;
+    use super::PROJECTION_HISTORY;
+    use super::assert_success;
+    use super::berth_command;
+    use super::git_stdout;
+    use super::run_berth;
+
+    const RECORD: &str = ".git/cargo-berth/slow-calls.jsonl";
+
+    fn measured(root: &Path, arguments: &[&str], input: &[u8]) -> Output {
+        TestProcessGroup::spawn(
+            berth_command(BERTH_EXECUTABLE)
+                .current_dir(root)
+                .args(arguments)
+                .env("CARGO_BERTH_SLOW_CALL_MS", "0")
+                .env("CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY", root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .expect("start the command")
+        .output_with_input(input)
+        .expect("read the answer")
+    }
+
+    fn records(root: &Path) -> Vec<Value> {
+        let text = fs::read_to_string(root.join(RECORD)).expect("read the measurements");
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains(['/', '\\']));
+        assert!(!text.contains("projection-size.rs"));
+        assert!(!text.contains("--json"));
+        text.lines()
+            .map(|line| from_str(line).expect("one JSON object"))
+            .collect()
+    }
+
+    #[test]
+    fn each_board_call_appends_one_measurement_without_paths_or_arguments() {
+        let repository = PROJECTION_HISTORY.instantiate();
+        let root = repository.path();
+        for count in 1..=2 {
+            assert_success(&measured(root, &["board", "--json"], b""));
+            let lines = records(root);
+            assert_eq!(lines.len(), count);
+            let line = lines.last().expect("a measurement");
+            assert_eq!(line.as_object().expect("object").len(), 12);
+            assert_eq!(line["call"], "board");
+            assert!(
+                line["ended_at"]
+                    .as_str()
+                    .is_some_and(|time| time.ends_with('Z'))
+            );
+            assert_eq!(line["holders"], 1);
+            assert_eq!(line["reserved_files"], 1);
+            for field in [
+                "ms",
+                "processor_ms",
+                "git_processes",
+                "git_ms",
+                "status_reads",
+                "status_ms",
+                "status_processor_ms",
+            ] {
+                assert!(line[field].is_u64(), "{line}");
+            }
+            let steps = line["steps"].as_array().expect("steps");
+            for name in ["Other", "Decision", "AnswerWrite"] {
+                assert!(steps.iter().any(|step| step["name"] == name), "{line}");
+            }
+            assert!(!steps.iter().any(|step| step["name"] == "Discovery"));
+            for step in steps {
+                assert_eq!(step.as_object().expect("step").len(), 3);
+                assert!(step["name"].is_string());
+                assert!(step["ms"].is_u64());
+                assert!(step["processor_ms"].is_u64());
+            }
+        }
+    }
+
+    #[test]
+    fn full_drift_counts_in_process_status_reads() {
+        let repository = PROJECTION_HISTORY.instantiate();
+        let root = repository.path();
+        assert_success(&measured(root, &["drift", "--full", "--json"], b""));
+        let lines = records(root);
+        let line = lines.first().expect("drift measurement");
+        assert_eq!(line["call"], "drift");
+        assert!(
+            line["status_reads"].as_u64().is_some_and(|count| count > 0),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_hook_and_a_reference_transaction_record_their_names() {
+        let repository = PROJECTION_HISTORY.instantiate();
+        let root = repository.path();
+        assert_success(&measured(root, &["hook", "session-start"], b"{}"));
+        let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+        let update = format!("{:040} {tip} refs/heads/measurement\n", 0);
+        assert_success(&measured(
+            root,
+            &["__reference-transaction", "prepared", "refs/heads/main"],
+            update.as_bytes(),
+        ));
+        let lines = records(root);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["call"], "hook session-start");
+        assert_eq!(lines[1]["call"], "__reference-transaction");
+        let steps = lines[1]["steps"].as_array().expect("gate steps");
+        assert!(steps.iter().any(|step| step["name"] == "EnginePreparation"));
+        assert!(steps.iter().any(|step| step["name"] == "InputRead"));
+        assert_eq!(lines[1]["holders"], Value::Null);
+        assert_eq!(lines[1]["reserved_files"], Value::Null);
+    }
+
+    #[test]
+    fn an_unwritable_record_preserves_both_streams_and_the_exit_code() {
+        let repository = PROJECTION_HISTORY.instantiate();
+        let root = repository.path();
+        let arguments = ["identity", "clear-session", "--json"];
+        let expected = run_berth(root, arguments);
+        assert!(!root.join(RECORD).exists());
+        let recorded = measured(root, &arguments, b"");
+        assert_eq!(recorded, expected);
+        let lines = records(root);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["call"], "identity clear-session");
+        fs::remove_file(root.join(RECORD)).expect("remove the test record");
+        fs::create_dir(root.join(RECORD)).expect("occupy the record path");
+        let actual = measured(root, &arguments, b"");
+        assert_eq!(actual.stdout, expected.stdout);
+        assert_eq!(actual.stderr, expected.stderr);
+        assert_eq!(actual.status, expected.status);
+    }
+}

@@ -1,6 +1,8 @@
-//! One reference transaction runs in each hook process. Only the gate worker changes
-//! steps after input. The deadline thread can read the active step during a blocked call.
+//! `ClockRole` selects the thread that can change the active `GateStep`.
+//! Only one thread has that role at a time.
+//! The deadline thread can read the clock during a blocked call.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::OnceLock;
@@ -8,9 +10,26 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use rustix::time::ClockId;
+use rustix::time::Timespec;
+use rustix::time::clock_gettime;
+use serde::Serialize;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ClockRole {
+    Observer,
+    Command,
+    GatePreparation,
+    Gate,
+}
+
+thread_local! {
+    static ROLE: Cell<ClockRole> = const { Cell::new(ClockRole::Observer) };
+}
+
 static TIMING: OnceLock<Mutex<GateTiming>> = OnceLock::new();
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub(crate) enum GateStep {
     InputRead,
     Discovery,
@@ -23,49 +42,94 @@ pub(crate) enum GateStep {
     CheckpointLoad,
     JournalRead,
     RecordDecode,
+    Other,
+    Decision,
+    EnginePreparation,
+    HolderWorktrees,
+    MergeEvidence,
+    DriftComparison,
+    AnswerWrite,
+}
+
+#[derive(Clone, Copy)]
+struct Reading {
+    wall:      Instant,
+    processor: Timespec,
+}
+
+impl Reading {
+    fn now() -> Self {
+        Self {
+            wall:      Instant::now(),
+            processor: clock_gettime(ClockId::ProcessCPUTime),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Elapsed {
+    wall:      Duration,
+    processor: Timespec,
+}
+
+impl Elapsed {
+    fn add(&mut self, since: Reading, now: Reading) {
+        self.wall += now.wall.duration_since(since.wall);
+        self.processor += now.processor - since.processor;
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct StepTime {
+    name:         GateStep,
+    ms:           u128,
+    processor_ms: Option<u128>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CallTime {
+    pub(crate) ms:           u128,
+    pub(crate) processor_ms: Option<u128>,
+    pub(crate) steps:        Vec<StepTime>,
 }
 
 struct GateTiming {
     active:  GateStep,
-    since:   Instant,
-    elapsed: BTreeMap<GateStep, Duration>,
+    started: Reading,
+    since:   Reading,
+    elapsed: BTreeMap<GateStep, Elapsed>,
 }
 
 impl GateTiming {
-    fn switch(&mut self, next: GateStep, now: Instant) -> GateStep {
-        *self.elapsed.entry(self.active).or_default() += now.duration_since(self.since);
+    fn switch(&mut self, next: GateStep, now: Reading) -> GateStep {
+        self.elapsed
+            .entry(self.active)
+            .or_default()
+            .add(self.since, now);
         self.since = now;
         std::mem::replace(&mut self.active, next)
     }
 
-    fn report(&self, now: Instant) -> String {
+    fn snapshot(&self, now: Reading) -> BTreeMap<GateStep, Elapsed> {
         let mut elapsed = self.elapsed.clone();
-        *elapsed.entry(self.active).or_default() += now.duration_since(self.since);
-        let steps = [
-            GateStep::InputRead,
-            GateStep::Discovery,
-            GateStep::LockWait,
-            GateStep::JournalReplay,
-            GateStep::Validation,
-            GateStep::Reconciliation,
-            GateStep::JournalWrite,
-            GateStep::ProjectionPublication,
-            GateStep::CheckpointLoad,
-            GateStep::JournalRead,
-            GateStep::RecordDecode,
-        ];
+        elapsed.entry(self.active).or_default().add(self.since, now);
+        elapsed
+    }
+
+    fn report(&self, now: Reading) -> String {
+        let mut elapsed = self.snapshot(now);
         let replay = [
             GateStep::CheckpointLoad,
             GateStep::JournalRead,
             GateStep::RecordDecode,
         ]
         .iter()
-        .filter_map(|step| elapsed.get(step))
+        .filter_map(|step| elapsed.get(step).map(|time| time.wall))
         .sum::<Duration>();
-        *elapsed.entry(GateStep::JournalReplay).or_default() += replay;
-        let times = steps.map(|step| {
+        elapsed.entry(GateStep::JournalReplay).or_default().wall += replay;
+        let times = GateStep::GATE.map(|step| {
             let duration = elapsed.get(&step).copied().unwrap_or_default();
-            format!("{step:?}={}", duration.as_micros())
+            format!("{step:?}={}", duration.wall.as_micros())
         });
         format!(
             "Gate times (us) {} active={:?}",
@@ -75,57 +139,153 @@ impl GateTiming {
     }
 }
 
-pub(crate) fn start(started_at: Instant) {
+pub(crate) fn set_role(role: ClockRole) { ROLE.set(role); }
+
+pub(crate) fn start(role: ClockRole) -> Instant {
+    let started = Reading::now();
+    set_role(role);
     TIMING.get_or_init(|| {
         Mutex::new(GateTiming {
-            active:  GateStep::InputRead,
-            since:   started_at,
+            active: match role {
+                ClockRole::Gate => GateStep::InputRead,
+                ClockRole::GatePreparation => GateStep::EnginePreparation,
+                ClockRole::Command | ClockRole::Observer => GateStep::Other,
+            },
+            started,
+            since: started,
             elapsed: BTreeMap::new(),
         })
     });
+    started.wall
+}
+
+/// Start the gate report. All earlier work stays in `GateStep::EnginePreparation`, which the report
+/// does not show.
+pub(crate) fn start_gate() {
+    set_role(ClockRole::Gate);
+    let _ = GateStep::InputRead.switch();
+}
+
+fn processor_milliseconds(time: Timespec) -> Option<u128> {
+    Duration::try_from(time)
+        .ok()
+        .map(|duration| duration.as_millis())
+}
+
+pub(crate) fn call_time() -> Option<CallTime> {
+    let timing = TIMING.get()?.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Reading::now();
+    let steps = timing
+        .snapshot(now)
+        .into_iter()
+        .map(|(name, elapsed)| StepTime {
+            name,
+            ms: elapsed.wall.as_millis(),
+            processor_ms: processor_milliseconds(elapsed.processor),
+        })
+        .collect();
+    Some(CallTime {
+        ms: now.wall.duration_since(timing.started.wall).as_millis(),
+        processor_ms: processor_milliseconds(now.processor - timing.started.processor),
+        steps,
+    })
 }
 
 pub(crate) fn report() -> String {
     TIMING.get().map_or_else(String::new, |timing| {
         let timing = timing.lock().unwrap_or_else(PoisonError::into_inner);
-        timing.report(Instant::now())
+        timing.report(Reading::now())
     })
 }
 
 pub(crate) struct ResumeStep(GateStep);
 
 impl GateStep {
-    pub(crate) fn enter(self) -> Option<ResumeStep> {
+    const GATE: [Self; 11] = [
+        Self::InputRead,
+        Self::Discovery,
+        Self::LockWait,
+        Self::JournalReplay,
+        Self::Validation,
+        Self::Reconciliation,
+        Self::JournalWrite,
+        Self::ProjectionPublication,
+        Self::CheckpointLoad,
+        Self::JournalRead,
+        Self::RecordDecode,
+    ];
+
+    pub(crate) fn enter(self) -> Option<ResumeStep> { self.switch().map(ResumeStep) }
+
+    fn switch(self) -> Option<Self> {
+        match ROLE.get() {
+            ClockRole::Observer | ClockRole::GatePreparation => return None,
+            ClockRole::Gate if !Self::GATE.contains(&self) => return None,
+            ClockRole::Gate | ClockRole::Command => {},
+        }
         let mut timing = TIMING.get()?.lock().unwrap_or_else(PoisonError::into_inner);
-        Some(ResumeStep(timing.switch(self, Instant::now())))
+        Some(timing.switch(self, Reading::now()))
     }
 }
 
 impl Drop for ResumeStep {
-    fn drop(&mut self) {
-        if let Some(timing) = TIMING.get() {
-            let mut timing = timing.lock().unwrap_or_else(PoisonError::into_inner);
-            timing.switch(self.0, Instant::now());
-        }
-    }
+    fn drop(&mut self) { let _ = self.0.switch(); }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
 
     #[test]
+    fn a_parallel_step_cannot_change_the_owner_clock() {
+        let _ = start(ClockRole::Command);
+        let step = GateStep::Validation.enter();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _parallel = GateStep::JournalReplay.enter();
+                assert!(report().ends_with("active=Validation"));
+            });
+        });
+        assert!(report().ends_with("active=Validation"));
+        drop(step);
+        set_role(ClockRole::Observer);
+    }
+
+    #[test]
     fn deadline_counts_the_active_step_and_resumes_the_parent() {
-        let start = Instant::now();
+        let start = Reading::now();
+        let after = |micros, nanoseconds| Reading {
+            wall:      start.wall + Duration::from_micros(micros),
+            processor: start.processor
+                + Timespec {
+                    tv_sec:  0,
+                    tv_nsec: nanoseconds,
+                },
+        };
         let mut timing = GateTiming {
             active:  GateStep::Validation,
+            started: start,
             since:   start,
             elapsed: BTreeMap::new(),
         };
-        let parent = timing.switch(GateStep::JournalReplay, start + Duration::from_micros(3));
-        timing.switch(parent, start + Duration::from_micros(8));
-        let report = timing.report(start + Duration::from_micros(10));
+        timing
+            .elapsed
+            .entry(GateStep::EnginePreparation)
+            .or_default()
+            .wall = Duration::from_secs(1);
+        let parent = timing.switch(GateStep::JournalReplay, after(3, 1000));
+        timing.switch(parent, after(8, 4000));
+        let report = timing.report(after(10, 5000));
+        assert!(!report.contains("EnginePreparation"));
         assert!(report.contains("JournalReplay=5 Validation=5 Reconciliation=0"));
         assert!(report.ends_with("active=Validation"));
+        assert_eq!(
+            timing.snapshot(after(10, 5000))[&GateStep::Validation]
+                .processor
+                .tv_nsec,
+            2000
+        );
     }
 }

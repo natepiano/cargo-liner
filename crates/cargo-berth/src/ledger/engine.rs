@@ -1,4 +1,4 @@
-//! Prepare the shared ledger before a command starts its gate timer.
+//! Prepare the shared ledger before a command starts its gate deadline.
 
 use std::fs;
 use std::fs::TryLockError;
@@ -14,6 +14,8 @@ use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::gate::install;
 use crate::gate::install::ManagedHookInstallation;
+use crate::gate_timing::GateStep;
+use crate::slow_call;
 
 const VERSION_FILE: &str = "engine-version";
 
@@ -57,7 +59,9 @@ fn prepare_once(
     context: &WorktreeContext,
     refresh_engine: impl FnOnce(&WorktreeContext) -> Option<()>,
 ) {
+    let _step = GateStep::EnginePreparation.enter();
     let directory = context.ledger_directory();
+    slow_call::remember_directory(&directory);
     let expected = version();
     let current =
         || fs::read(directory.join(VERSION_FILE)).is_ok_and(|bytes| bytes == expected.as_bytes());
