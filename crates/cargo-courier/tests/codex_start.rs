@@ -150,7 +150,7 @@ fn assert_delivery(server: &CodexServer) {
 
 #[test]
 fn a_start_checks_the_slice_and_uses_the_client_program() -> io::Result<()> {
-    let defaults = (DEFAULT_SECONDS, DEFAULT_SERVER, DEFAULT_SLICE, 1_024);
+    let defaults = (DEFAULT_SECONDS, DEFAULT_SERVER, DEFAULT_SLICE, 512);
     for (settings, (seconds, mib, slice, tasks)) in [
         ("", defaults),
         (
@@ -158,8 +158,8 @@ fn a_start_checks_the_slice_and_uses_the_client_program() -> io::Result<()> {
             defaults,
         ),
         (
-            "courier.codex.server_minutes=7\ncourier.codex.server_memory_mib=160\ncourier.codex.all_servers_memory_mib=480\n",
-            (7 * 60, 160, 480, 512),
+            "courier.codex.server_minutes=7\ncourier.codex.server_memory_mib=160\ncourier.codex.all_servers_memory_mib=640\n",
+            (7 * 60, 160, 640, 768),
         ),
     ] {
         let total = slice * MIB;
@@ -414,20 +414,20 @@ fn fill(account: &Account, count: usize) -> io::Result<()> {
 
 #[test]
 fn a_full_slice_refuses_a_start_and_uses_no_try() -> io::Result<()> {
-    let slice = DEFAULT_SERVER * 2 + 32;
+    let slice = DEFAULT_SERVER * 3 + 32;
     let account = Account::new(&format!(
         "{ON}courier.codex.all_servers_memory_mib={slice}\n"
     ))?;
     account.limits(&(slice * MIB).to_string(), "0")?;
     let client = account.client()?;
-    fill(&account, 2)?;
+    fill(&account, 3)?;
     outcome(&account.direct().output()?, 3, FULL);
     assert_kept(&account, &account.stored()?)?;
     let pair = format!("{}\n{LIST}\n", show(&account));
     assert_eq!(account.calls()?.replace('\t', " "), pair.repeat(2));
     assert_eq!(account.machine.pending(READER)?.len(), 1);
 
-    fill(&account, 1)?;
+    fill(&account, 2)?;
     let server = account.server(Behavior::Complete(account.history.clone()))?;
     outcome(&account.direct().output()?, 0, "SENT: ");
     assert_delivery(&server);
@@ -480,7 +480,7 @@ fn only_early_ends_count_before_reset() -> io::Result<()> {
         let client = account.client()?;
         previous_failure(&account, 1, 2, &open_start(DEFAULT_SECONDS))?;
         account.failed(result, status, exit, "54321")?;
-        fill(&account, 4)?;
+        fill(&account, 2)?;
         assert_kept(&account, &account.stored()?)?;
         let calls = account.calls()?.replace('\t', " ");
         assert_eq!(
@@ -755,6 +755,35 @@ fn a_late_socket_disables_remote_control_before_the_thread_requests() -> io::Res
     );
     assert_eq!(read(&account.record())?, before);
     drop(client);
+    Ok(())
+}
+
+#[test]
+fn two_accounts_compete_for_the_last_place() -> io::Result<()> {
+    let first = Account::new(ON)?;
+    let second = Account::new(ON)?;
+    let clients = (first.client()?, second.client()?);
+    let server = first.server(Behavior::Complete(first.history.clone()))?;
+    fill(&first, 1)?;
+    first.set("deactivating", "")?;
+
+    // Share the service manager and the runtime lock. Each account keeps its own staff file.
+    let mut command = second.direct();
+    command
+        .env("HOME", first.machine.root())
+        .env("XDG_RUNTIME_DIR", first.machine.runtime())
+        .env("CODEX_THREAD_ID", "00000000-0000-4000-8000-00000000000b")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (sent, refused) = codex_launch::together(&first, &mut command)?;
+    outcome(&sent, 0, "SENT: ");
+    outcome(&refused, 3, FULL);
+    assert_delivery(&server);
+    let calls = first.calls()?.replace('\t', " ");
+    assert!(calls.contains(&show(&second)), "{calls}");
+    assert_eq!(calls.matches(LIST).count(), 2, "{calls}");
+    assert_eq!(calls.matches("systemd-run").count(), 1, "{calls}");
+    drop(clients);
     Ok(())
 }
 

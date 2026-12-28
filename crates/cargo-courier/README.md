@@ -791,7 +791,7 @@ Otherwise, the command treats a limit it cannot read as a wrong limit.
 With a wrong limit, the command sends nothing and tries to stop the unit.
 If the stop fails, the command repeats the check before the next use of the unit socket.
 The slice has room for its servers and 32 MiB more. This reserve is for file pages of ended servers.
-By default, four servers can run at the same time.
+By default, two servers can run at the same time.
 
 The command records the start time and the lifetime before it starts a unit.
 A start error or an early end counts once, even if the server reports success.
@@ -957,7 +957,7 @@ These settings in `send.conf` control the servers that the command starts on Lin
 | --- | ---: | --- |
 | `courier.codex.server_minutes` | 15 | Time until the server stops, even if mail still arrives |
 | `courier.codex.server_memory_mib` | 128 | Memory limit of one server in MiB |
-| `courier.codex.all_servers_memory_mib` | 544 | Memory limit of the slice in MiB |
+| `courier.codex.all_servers_memory_mib` | 288 | Memory limit of the slice in MiB |
 | `courier.codex.server_pause_hours` | 6 | Hours before the next start after three failures |
 
 Use positive whole numbers.
