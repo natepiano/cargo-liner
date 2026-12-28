@@ -1669,6 +1669,8 @@ These operation fields use the following tagged values:
   once for the same subject and target.
   Proof in parts has no separate rules value.
   Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+  For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
+  It reuses the refusal until that `HEAD` moves, even if main moves.
   A definitive replacement takes precedence in either journal order.
   Candidate discovery, certification and current-tip
   replay share one budget slot per target tip. If historical proof fails to run

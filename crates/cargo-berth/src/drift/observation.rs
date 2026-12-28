@@ -38,6 +38,7 @@ use crate::hook::PriorBaseline;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::ReservationScopeSet;
 use crate::reservation::RetainedReservationSet;
 use crate::verb::claim::PostWriteProtection;
 
@@ -124,23 +125,26 @@ pub(super) struct CheapDeltaChanges {
 }
 
 impl CheapDeltaChanges {
+    fn remove_known_changes(&self, paths: &mut HashSet<ReservationScopePath>) {
+        if !paths.is_empty() {
+            for path in self.tracked.0.iter().chain(&self.untracked.0) {
+                paths.remove(path);
+            }
+        }
+    }
+
     fn add_bash_rewrites(
         &mut self,
         mut rewritten: HashSet<ReservationScopePath>,
         current: &WorkingTreeFingerprint,
         cache_path: &Path,
     ) {
+        self.remove_known_changes(&mut rewritten);
         if rewritten.is_empty() {
             return;
         }
-        for path in self.tracked.0.iter().chain(&self.untracked.0) {
-            rewritten.remove(path);
-        }
-        if rewritten.is_empty() {
-            return;
-        }
-        // A failed check discards the Bash baseline. Remove the paths from the stored
-        // `WorkingTreeFingerprint` until drift succeeds, so the next call reports them as changes.
+        // Remove these paths so the next cheap comparison includes them if the restore fails
+        // and the hook discards the Bash baseline.
         fingerprint::remove_rewrites(cache_path, &rewritten);
         for (changes, paths) in [
             (&mut self.tracked.0, &current.tracked_paths),
@@ -158,6 +162,7 @@ impl CheapDeltaChanges {
 }
 
 pub(super) struct FullPhaseStartChanges {
+    bash_writes: HashSet<ReservationScopePath>,
     committed:   HashMap<ReservationId, FullReservationPhaseHistory>,
     authorship:  CommittedHistoryAuthorship,
     head_commit: HeadCommitOwnAttribution,
@@ -555,12 +560,26 @@ impl FingerprintObservation {
         let Some(BashWriteComparison {
             mut excluded,
             mut rewritten,
+            mut newly_dirty,
         }) = hook::compare_bash_writes(repository, current, prior_baseline, |path, run| {
             reservations.checked_and_held(path, run)
         })
         else {
             return Ok(());
         };
+        match &mut self.changes {
+            ObservedDriftChanges::Cheap(delta) => {
+                // Only a stale fingerprint can hide a new write. Ordinary new files need no extra
+                // status read.
+                delta.remove_known_changes(&mut newly_dirty);
+                rewritten.extend(newly_dirty);
+            },
+            ObservedDriftChanges::Full(full) => {
+                // A local reservation does not change the evidence of authorship.
+                full.bash_writes = newly_dirty;
+                full.bash_writes.extend(rewritten.iter().cloned());
+            },
+        }
         rewritten.retain(|path| !reservations.worktree_holds(path));
         // Keep restored held files in the changes so drift can remove them from the claim.
         let paths_to_check = if reservations.first_touch() {
@@ -632,30 +651,41 @@ impl FingerprintObservation {
         )
     }
 
-    /// Whether drift can identify this call as the writer.
-    ///
-    /// A cheap request uses [`DriftComparisonMode::FullPhaseStartFallback`] when no usable
-    /// fingerprint exists or a reporting reservation needs a check of marked history.
-    /// This comparison includes earlier writes. A first claim can protect a free file,
-    /// but it cannot attribute an incursion to this call without a baseline.
-    /// Without a reporting reservation, a marked fingerprint still supplies that baseline.
-    ///
-    /// The post-commit hook requests [`DriftComparisonMode::FullPhaseStart`] for its own commits.
-    pub(super) const fn post_write_authorship(&self) -> PostWriteAuthorship {
-        match self.comparison {
-            DriftComparisonMode::FullPhaseStartFallback => PostWriteAuthorship::Indeterminate,
-            DriftComparisonMode::CheapDelta | DriftComparisonMode::FullPhaseStart => {
-                PostWriteAuthorship::ThisCall
-            },
+    /// [`DriftComparisonMode::CheapDelta`] and the post-commit
+    /// [`DriftComparisonMode::FullPhaseStart`] identify this call as the writer of all changes.
+    /// [`DriftComparisonMode::FullPhaseStartFallback`] can also include earlier writes and commits.
+    pub(super) const fn attributes_all_changes(&self) -> bool {
+        !matches!(self.comparison, DriftComparisonMode::FullPhaseStartFallback)
+    }
+
+    /// Select the conflicting working tree files that this call wrote.
+    /// On fallback, only a saved Bash baseline can prove a new write or a rewrite.
+    /// The claim already protects free files regardless of this evidence.
+    pub(super) fn post_write_authorship(&self, scopes: ReservationScopeSet) -> PostWriteAuthorship {
+        if self.attributes_all_changes() {
+            return PostWriteAuthorship::ThisCall(scopes);
         }
+        let ObservedDriftChanges::Full(full) = &self.changes else {
+            return PostWriteAuthorship::Indeterminate;
+        };
+        let proved = scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| full.bash_writes.contains(&scope.path))
+            .cloned()
+            .collect::<Vec<_>>();
+        ReservationScopeSet::try_from(proved).map_or(
+            PostWriteAuthorship::Indeterminate,
+            PostWriteAuthorship::ThisCall,
+        )
     }
 }
 
-/// Whether a comparison's observed paths can be attributed to the call it ran for.
+/// Which conflicting files the report can attribute to this call.
 pub(super) enum PostWriteAuthorship {
-    /// The comparison carries a baseline taken for this call, so its paths are this call's writes.
-    ThisCall,
-    /// With a missing or marked baseline, the full comparison can include earlier writes.
+    /// The comparison proves a write to each of these files.
+    ThisCall(ReservationScopeSet),
+    /// The comparison proves no write to a conflicting file.
     Indeterminate,
 }
 
@@ -850,6 +880,7 @@ fn observe_full(
         repository,
         comparison,
         ObservedDriftChanges::Full(FullPhaseStartChanges {
+            bash_writes: HashSet::new(),
             committed,
             authorship: CommittedHistoryAuthorship::Unclassified,
             head_commit,
@@ -1083,6 +1114,7 @@ mod tests {
     use super::FullPhaseStartChanges;
     use super::FullReservationPhaseHistory;
     use super::HashMap;
+    use super::HashSet;
     use super::HeadCommitOwnAttribution;
     use super::HeadCommitOwnChanges;
     use super::ObservedDriftChanges;
@@ -1152,6 +1184,7 @@ mod tests {
                 untracked_paths: vec![alias.clone(), committed.clone()],
             };
             let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+                bash_writes: HashSet::new(),
                 committed:   HashMap::from([(
                     ReservationId::new(),
                     FullReservationPhaseHistory::Compared(CommittedPhaseChanges(vec![
@@ -1188,6 +1221,7 @@ mod tests {
         };
         let missing = "1111111111111111111111111111111111111111".parse()?;
         let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            bash_writes: HashSet::new(),
             committed:   HashMap::from([
                 (
                     ReservationId::new(),

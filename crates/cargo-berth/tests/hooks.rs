@@ -2034,6 +2034,12 @@ impl PausedHookCall {
         permissions.set_mode(0o755);
         fs::set_permissions(&wrapper_path, permissions)?;
         let ready_path = wrapper_directory.path().join("ready");
+        if observation == "parallel-status" {
+            fs::copy(
+                repository_root.join(".git/cargo-berth-bash.json"),
+                ready_path.with_extension("before"),
+            )?;
+        }
         let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))?;
         let mut command = berth_command(BERTH_EXECUTABLE);
         command.env(
@@ -2157,6 +2163,9 @@ const fn paused_git_wrapper() -> &'static str {
 should_pause() {
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
         protection) return 1 ;;
+        parallel-status)
+            [ "$2" = status ] && [ -d .git ] &&
+                ! cmp -s "$CARGO_BERTH_TEST_GIT_READY.before" .git/cargo-berth-bash.json ;;
         before-second-status|first-write-status)
             [ "$2" = status ] && [ -d .git ] && grep -q short.tmp .git/cargo-berth-bash.json ;;
         unborn) [ "$2" = status ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
@@ -2166,7 +2175,7 @@ should_pause() {
                 [ "$(grep -c acquire "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" 2>/dev/null)" = 2 ] ;;
         rev-parse) [ "$2" = rev-parse ] && [ "$3" = HEAD ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
         diff-tree) [ "$2" = diff-tree ] ;;
-        linked-status) [ "$2" = status ] && [ -f .git ] ;;
+        linked-status|first-baseline) [ "$2" = status ] && [ -f .git ] ;;
         recorded-incursion)
             grep -q '"op":"incursion"' \
                 "$("$CARGO_BERTH_TEST_REAL_GIT" rev-parse --git-common-dir)/cargo-berth/journal.ndjson" ;;
@@ -2176,7 +2185,7 @@ should_pause() {
 if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@" &&
     mkdir "$CARGO_BERTH_TEST_GIT_READY.claim" 2>/dev/null; then
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
-        first-write-status)
+        first-write-status|parallel-status|first-baseline)
             "$CARGO_BERTH_TEST_REAL_GIT" "$@" || exit $?
             bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
             IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
@@ -7883,8 +7892,7 @@ fn remove_and_change_after_status(
     change: impl FnOnce() -> TestResult,
 ) -> TestResult<Output> {
     fs::write(root.join("short.tmp"), "temporary")?;
-    let ready = UdpSocket::bind("127.0.0.1:0")?;
-    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    let ready = status_signal()?;
     let remove = || -> TestResult {
         assert!(bash_fingerprint(root)?["files"]["short.tmp"].is_object());
         fs::remove_file(root.join("short.tmp"))?;
@@ -7897,20 +7905,36 @@ fn remove_and_change_after_status(
             return remove_while_protection_waits(root, payload, run, &ready, remove);
         },
     };
-    let mut call = PausedHookCall::spawn_for_run(
+    let call = pause_after_status(root, payload, observation, run, &ready)?;
+    remove()?;
+    call.continue_and_wait()
+}
+
+fn status_signal() -> TestResult<UdpSocket> {
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    Ok(ready)
+}
+
+fn pause_after_status(
+    root: &Path,
+    payload: &Value,
+    observation: &str,
+    run: HookRun,
+    ready: &UdpSocket,
+) -> TestResult<PausedHookCall> {
+    let call = PausedHookCall::spawn_for_run(
         root,
         payload,
         "post-tool-use",
         observation,
-        Some(&ready),
+        Some(ready),
         run,
     )?;
     let mut message = [0; 6];
     ready.recv(&mut message)?;
     assert_eq!(&message, b"pause\n");
-    remove()?;
-    call.pause_pipe.resume()?;
-    Ok(call.child.wait_with_output()?)
+    Ok(call)
 }
 
 /// Only this test and one hook use the fixture ledger. Each request opens the lock path again.
@@ -10857,9 +10881,7 @@ fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
     Ok(())
 }
 
-/// Start with a valid drift path set. The first Bash read can then record content
-/// without acquiring files that were dirty before this call.
-fn existing_dirty_paths(root: &Path, tracked: &[&str], untracked: &[&str]) -> TestResult<PathBuf> {
+fn drift_fingerprint_path(root: &Path) -> TestResult<PathBuf> {
     let events = read_journal(root);
     let claim = events
         .iter()
@@ -10867,9 +10889,15 @@ fn existing_dirty_paths(root: &Path, tracked: &[&str], untracked: &[&str]) -> Te
         .find(|event| event["op"] == "claim")
         .ok_or_else(|| failure("the fixture needs a local claim"))?;
     let worktree = required_string(claim, "/actor/worktree", "local claim")?;
-    let path = root.join(format!(
+    Ok(root.join(format!(
         ".git/cargo-berth/drift-fingerprint-{worktree}.json"
-    ));
+    )))
+}
+
+/// Start with a valid drift path set. The first Bash read can then record content
+/// without acquiring files that were dirty before this call.
+fn existing_dirty_paths(root: &Path, tracked: &[&str], untracked: &[&str]) -> TestResult<PathBuf> {
+    let path = drift_fingerprint_path(root)?;
     fs::write(
         &path,
         serde_json::to_vec(&serde_json::json!({
@@ -11339,8 +11367,7 @@ fn post_tool_use_omits_foreign_files_when_containment_fails() -> TestResult {
     let payload = begin_bash(&acting, "reader")?;
     dirty_source(&acting, "foreign.rs")?;
     let output = run_post_tool_use(&acting, &payload)?;
-    require_success(&output, "unrelated histories")?;
-    assert_quiet_post_tool_use(&output)?;
+    assert_held_bash_write(&output, "foreign.rs", &claimed_reservation_id(&claim)?)?;
     assert_foreign_files_unavailable(&output)
 }
 
@@ -11419,12 +11446,15 @@ fn post_tool_use_reports_foreign_files_without_a_local_reservation() -> TestResu
     assert_quiet_post_tool_use(&unseen)?;
     assert_foreign_files(&unseen, &["held.rs"])?;
     let payload = begin_bash(root, "reader")?;
+    let claims = journal_events(root, "claim").len();
     fs::write(root.join("held.rs"), "foreign")?;
     fs::write(root.join("free.rs"), "free")?;
     let first = run_post_tool_use(root, &payload)?;
     require_success(&first, "first Bash write")?;
     let feedback = hook_feedback(&first, HookResponseEvent::PostToolUse, "first Bash write")?;
     assert!(feedback.additional_context.contains("free.rs"), "{first:?}");
+    assert_held_bash_write(&first, "held.rs", &claimed_reservation_id(&claim)?)?;
+    assert_only_new_claim(root, claims, "free.rs");
     assert_foreign_files(&first, &["held.rs"])?;
     fs::write(root.join("free.rs"), "another write")?;
     let repeated = run_post_tool_use(root, &payload)?;
@@ -13019,6 +13049,8 @@ fn xrev3_1() -> TestResult {
     let original = fs::read(&config)?;
     fs::write(&config, "maximum_reservations = 0\n")?;
     let payload = begin_bash(root, HOLDER_SESSION)?;
+    let before = bash_fingerprint(root)?;
+    assert_eq!(before["files"][CONFIGURATION_PATH], "Unknown");
     fs::write(root.join("new.rs"), "pending write")?;
     let refused = run_post_tool_use(root, &payload)?;
     require_success(&refused, "hook at capacity")?;
@@ -13027,7 +13059,7 @@ fn xrev3_1() -> TestResult {
             .iter()
             .any(|event| event["op"] == "claim")
     );
-    assert_discarded_baseline(root)?;
+    assert_eq!(bash_fingerprint(root)?, before);
     fs::write(config, original)?;
     let retry = run_post_tool_use(root, &payload)?;
     require_success(&retry, "retry after capacity returns")?;
@@ -13402,41 +13434,273 @@ fn bash_retries_a_rewrite_after_a_journal_failure_before_comparison() -> TestRes
 }
 
 #[test]
+fn bash_claims_a_new_write_when_only_the_old_fingerprint_lists_the_file() -> TestResult {
+    let (fixture, payload) = failed_bash_cleanup()?;
+    let root = fixture.repository.path();
+    fs::write(root.join("a.rs"), "new shell write")?;
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_reports_a_held_write_when_only_the_old_fingerprint_lists_the_file() -> TestResult {
+    let (fixture, payload) = failed_bash_cleanup()?;
+    let root = fixture.repository.path();
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    fs::write(root.join("a.rs"), "new shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_held_bash_write(&output, "a.rs", &holder)?;
+    assert_foreign_files(&output, &["a.rs"])?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn failed_bash_cleanup() -> TestResult<(CommitFixture, Value)> {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    let drift = drift_fingerprint_path(root)?;
+    let before: Value = serde_json::from_slice(&fs::read(&drift)?)?;
+    assert_eq!(before["untracked_paths"], serde_json::json!(["a.rs"]));
+    let mut expected = bash_fingerprint(root)?;
+    assert!(expected["files"]["a.rs"].is_object());
+    fs::remove_file(root.join("a.rs"))?;
+    expected["files"] = serde_json::json!({});
+    fail_mutation_after_comparison(root, &payload, |observed| {
+        assert!(observed["files"].get("a.rs").is_none());
+    })?;
+    assert_eq!(bash_fingerprint(root)?, expected);
+    assert_eq!(serde_json::from_slice::<Value>(&fs::read(drift)?)?, before);
+    Ok((fixture, payload))
+}
+
+fn assert_only_new_claim(root: &Path, previous: usize, path: &str) {
+    let claims = journal_events(root, "claim");
+    assert_eq!(claims.len(), previous + 1, "{claims:?}");
+    assert_eq!(
+        claims[previous]["scopes"],
+        serde_json::json!([{"kind":"file","path":path}])
+    );
+}
+
+#[derive(Clone, Copy)]
+enum FinishOrder {
+    FirstWriterFirst,
+    SecondWriterFirst,
+}
+
+#[derive(Clone, Copy)]
+enum HookResults {
+    BothFail,
+    BothFailWithoutBaseline,
+    HeldWritePasses,
+    FreeWritePasses,
+}
+
+#[test]
+fn bash_recovers_both_writes_when_the_first_writer_fails_first() -> TestResult {
+    parallel_bash_writes(FinishOrder::FirstWriterFirst, HookResults::BothFail)
+}
+
+#[test]
+fn bash_recovers_both_writes_when_the_second_writer_fails_first() -> TestResult {
+    parallel_bash_writes(FinishOrder::SecondWriterFirst, HookResults::BothFail)
+}
+
+#[test]
+fn bash_recovers_both_writes_when_the_writer_without_a_baseline_fails_first() -> TestResult {
+    parallel_bash_writes(
+        FinishOrder::FirstWriterFirst,
+        HookResults::BothFailWithoutBaseline,
+    )
+}
+
+#[test]
+fn bash_recovers_both_writes_when_the_writer_without_a_baseline_fails_last() -> TestResult {
+    parallel_bash_writes(
+        FinishOrder::SecondWriterFirst,
+        HookResults::BothFailWithoutBaseline,
+    )
+}
+
+#[test]
+fn bash_retries_only_the_free_write_after_the_held_write_passes_first() -> TestResult {
+    parallel_bash_writes(FinishOrder::FirstWriterFirst, HookResults::HeldWritePasses)
+}
+
+#[test]
+fn bash_retries_only_the_free_write_after_the_held_write_passes_last() -> TestResult {
+    parallel_bash_writes(FinishOrder::SecondWriterFirst, HookResults::HeldWritePasses)
+}
+
+#[test]
+fn bash_retries_only_the_held_write_after_the_free_write_passes_first() -> TestResult {
+    parallel_bash_writes(FinishOrder::SecondWriterFirst, HookResults::FreeWritePasses)
+}
+
+#[test]
+fn bash_retries_only_the_held_write_after_the_free_write_passes_last() -> TestResult {
+    parallel_bash_writes(FinishOrder::FirstWriterFirst, HookResults::FreeWritePasses)
+}
+
+fn parallel_bash_writes(order: FinishOrder, results: HookResults) -> TestResult {
+    let (fixture, payload) = failed_bash_cleanup()?;
+    let root = fixture.repository.path();
+    fs::remove_file(root.join(".git/cargo-berth-bash.json"))?;
+    let (first, second, mut expected) = if matches!(results, HookResults::BothFailWithoutBaseline) {
+        fs::remove_file(drift_fingerprint_path(root)?)?;
+        ("v.rs", "w.rs", serde_json::json!({"v.rs":"Unknown"}))
+    } else {
+        fs::write(root.join("w.rs"), "X")?;
+        existing_dirty_paths(root, &[], &["w.rs"])?;
+        require_success(&run_post_tool_use(root, &payload)?, "save X")?;
+        let mut before = bash_fingerprint(root)?;
+        assert!(before["files"]["w.rs"].is_object());
+        ("w.rs", "v.rs", before["files"].take())
+    };
+    let holder = claim_path(&fixture.other, "w.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "w.rs")?;
+    let claims = journal_events(root, "claim").len();
+    let ready = status_signal()?;
+    let pause = |path: &str| -> TestResult<PausedHookCall> {
+        let observation =
+            if matches!(results, HookResults::BothFailWithoutBaseline) && path == first {
+                // With a recorded extent, the holder waits for the comparison before it reads
+                // status. A missing baseline skips the second local status read.
+                require_success(
+                    &run_berth(root, &["board", "--json"])?,
+                    "record the holder extent",
+                )?;
+                "first-baseline"
+            } else {
+                "parallel-status"
+            };
+        fs::write(root.join(path), "Y")?;
+        let call = pause_after_status(root, &payload, observation, HookRun::Unspecified, &ready)?;
+        assert!(bash_fingerprint(root)?["files"][path].is_object());
+        Ok(call)
+    };
+    let first_call = pause(first)?;
+    let second_call = pause(second)?;
+    let mut both = bash_fingerprint(root)?;
+    let pair = match order {
+        FinishOrder::FirstWriterFirst => [(first, first_call), (second, second_call)],
+        FinishOrder::SecondWriterFirst => [(second, second_call), (first, first_call)],
+    };
+    for (path, call) in pair {
+        match (results, path) {
+            (HookResults::HeldWritePasses, "w.rs") => {
+                assert_held_bash_write(&call.continue_and_wait()?, path, &holder)?;
+            },
+            (HookResults::FreeWritePasses, "v.rs") => {
+                let output = call.continue_and_wait()?;
+                require_success(&output, "claim v.rs")?;
+                assert_stop_causes(&output, &[])?;
+                assert_only_new_claim(root, claims, path);
+            },
+            _ => {
+                fail_paused_mutation(root, call)?;
+                continue;
+            },
+        }
+        expected[path] = both["files"][path].take();
+    }
+    assert_eq!(bash_fingerprint(root)?["files"], expected);
+    if !matches!(results, HookResults::FreeWritePasses) {
+        assert_eq!(journal_events(root, "claim").len(), claims);
+    }
+    let retry = run_post_tool_use(root, &payload)?;
+    match results {
+        HookResults::BothFail | HookResults::BothFailWithoutBaseline => {
+            assert_held_bash_write(&retry, "w.rs", &holder)?;
+        },
+        HookResults::HeldWritePasses => assert_stop_causes(&retry, &[])?,
+        HookResults::FreeWritePasses => {
+            assert_stop_causes(&retry, &["incursion"])?;
+            let feedback = hook_feedback(&retry, HookResponseEvent::PostToolUse, "held rewrite")?;
+            assert!(
+                feedback
+                    .additional_context
+                    .contains(&format!("entered w.rs, held by {holder};")),
+                "{feedback:?}"
+            );
+        },
+    }
+    assert_only_new_claim(root, claims, "v.rs");
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
 fn bash_retries_a_rewrite_when_the_hook_cannot_open_the_mutation_lock() -> TestResult {
     let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
     let root = fixture.repository.path();
+    fail_bash_mutation_lock(root, &payload)?;
+    assert_eq!(operation_count(root, "claim"), 1);
+    assert_second_shell_claim(root, &payload)
+}
+
+#[test]
+fn bash_retries_a_held_write_without_a_fingerprint_after_a_mutation_lock_failure() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::FirstWrite)?;
+    let root = fixture.repository.path();
+    let drift = existing_dirty_paths(root, &[], &[])?;
+    fs::remove_file(&drift)?;
+    let holder = claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    fail_bash_mutation_lock(root, &payload)?;
+    assert!(!drift.try_exists()?);
+    let retry = run_post_tool_use(root, &payload)?;
+    assert_held_bash_write(&retry, "a.rs", &holder)?;
+    assert_foreign_files(&retry, &["a.rs"])?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn fail_bash_mutation_lock(root: &Path, payload: &Value) -> TestResult {
+    let before = bash_fingerprint(root)?;
     let contents = b"second shell write";
     fs::write(root.join("a.rs"), contents)?;
     let expected = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, contents)?;
+    fail_mutation_after_comparison(root, payload, |observed| {
+        assert_eq!(
+            observed["files"]["a.rs"]["Present"]["blob"],
+            expected.to_string()
+        );
+    })?;
+    assert_eq!(bash_fingerprint(root)?, before);
+    Ok(())
+}
+
+fn fail_mutation_after_comparison(
+    root: &Path,
+    payload: &Value,
+    check: impl FnOnce(&Value),
+) -> TestResult {
+    let notes = quiet_note_contents(root)?;
+    fs::write(root.join("short.tmp"), "temporary")?;
+    let call = pause_after_status(
+        root,
+        payload,
+        "first-write-status",
+        HookRun::Unspecified,
+        &status_signal()?,
+    )?;
+    fs::remove_file(root.join("short.tmp"))?;
+    let observed = bash_fingerprint(root)?;
+    assert!(observed["files"]["short.tmp"].is_object());
+    check(&observed);
+    fail_paused_mutation(root, call)?;
+    assert_eq!(quiet_note_contents(root)?, notes);
+    Ok(())
+}
+
+fn fail_paused_mutation(root: &Path, call: PausedHookCall) -> TestResult {
     let lock = root.join(MUTATION_LOCK_PATH);
     let saved = lock.with_extension("saved");
-    let result = remove_and_change_after_status(
-        root,
-        &payload,
-        RemovalTime::AfterSecondStatus,
-        HookRun::Unspecified,
-        || {
-            let observed = bash_fingerprint(root)?;
-            assert_eq!(
-                observed["files"]["a.rs"]["Present"]["blob"],
-                expected.to_string()
-            );
-            fs::rename(&lock, &saved)?;
-            fs::create_dir(&lock)?;
-            Ok(())
-        },
-    );
-    if saved.try_exists()? {
-        if lock.is_dir() {
-            fs::remove_dir(&lock)?;
-        }
-        fs::rename(saved, lock)?;
-    }
+    fs::rename(&lock, &saved)?;
+    fs::create_dir(&lock)?;
+    let result = call.continue_and_wait();
+    fs::remove_dir(&lock)?;
+    fs::rename(saved, lock)?;
     require_success(&result?, "mutation lock open failure")?;
-    assert_discarded_baseline(root)?;
-    assert_eq!(operation_count(root, "claim"), 1);
-
-    assert_second_shell_claim(root, &payload)
+    Ok(())
 }
 
 fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
@@ -13444,13 +13708,102 @@ fn assert_second_shell_claim(root: &Path, payload: &Value) -> TestResult {
         &run_post_tool_use(root, payload)?,
         "claim second shell write",
     )?;
-    let claims = journal_events(root, "claim");
-    assert_eq!(claims.len(), 2, "{claims:?}");
-    assert_eq!(
-        claims[1]["scopes"],
-        serde_json::json!([{"kind":"file","path":"a.rs"}])
-    );
+    assert_only_new_claim(root, 1, "a.rs");
     assert_unchanged_bash_ledger(root, payload)
+}
+
+#[test]
+fn bash_reports_each_of_two_held_files_on_separate_writes() -> TestResult {
+    assert_separate_held_writes(BashWriteHistory::FirstWrite)
+}
+
+#[test]
+fn bash_reports_a_held_rewrite_after_a_collision_removes_the_fingerprint() -> TestResult {
+    assert_separate_held_writes(BashWriteHistory::KeepWork)
+}
+
+fn assert_separate_held_writes(history: BashWriteHistory) -> TestResult {
+    let (fixture, payload) = prepare_bash_write(history)?;
+    let root = fixture.repository.path();
+    let holder = hold_both_bash_files(&fixture.other)?;
+    // The front end lists every dirty held file, including earlier writes.
+    let both = &["a.rs", "c.rs"][..];
+    let first = if matches!(history, BashWriteHistory::KeepWork) {
+        both
+    } else {
+        &["c.rs"]
+    };
+    for (path, dirty) in [("c.rs", first), ("a.rs", both)] {
+        fs::write(root.join(path), "shell write")?;
+        let output = run_post_tool_use(root, &payload)?;
+        assert_held_bash_write(&output, path, &holder)?;
+        assert_foreign_files(&output, dirty)?;
+    }
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn hold_both_bash_files(other: &Path) -> TestResult<String> {
+    let claim = run_berth_with_session(
+        other,
+        &["claim", "file:a.rs", "file:c.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "claim both files")?;
+    for path in ["a.rs", "c.rs"] {
+        dirty_source(other, path)?;
+    }
+    claimed_reservation_id(&claim)
+}
+
+#[test]
+fn bash_without_a_fingerprint_skips_an_unchanged_held_file() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::KeepWork)?;
+    let root = fixture.repository.path();
+    assert!(bash_fingerprint(root)?["files"]["a.rs"].is_object());
+    fs::remove_file(drift_fingerprint_path(root)?)?;
+    claim_path(&fixture.other, "a.rs", HOLDER_SESSION)?;
+    dirty_source(&fixture.other, "a.rs")?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn bash_without_a_fingerprint_reports_only_the_write_beside_an_edit() -> TestResult {
+    let (fixture, payload) = prepare_bash_write(BashWriteHistory::EditBeforeRelease)?;
+    let root = fixture.repository.path();
+    fs::remove_file(existing_dirty_paths(root, &[], &["a.rs"])?)?;
+    let (_directory, third) = add_worktree(&fixture.repository, "third")?;
+    let earlier = claim_path(&third, "a.rs", "earlier-holder")?;
+    let holder = claim_path(&fixture.other, "c.rs", HOLDER_SESSION)?;
+    dirty_source(&third, "a.rs")?;
+    dirty_source(&fixture.other, "c.rs")?;
+    fs::write(root.join("c.rs"), "shell write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_held_bash_write(&output, "c.rs", &holder)?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "write beside Edit")?;
+    assert!(
+        !feedback.additional_context.contains(&earlier),
+        "{feedback:?}"
+    );
+    assert_foreign_files(&output, &["a.rs", "c.rs"])?;
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+fn assert_held_bash_write(output: &Output, path: &str, holder: &str) -> TestResult {
+    assert_stop_causes(output, &["incursion"])?;
+    let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "held file")?;
+    assert!(
+        feedback.additional_context.contains(&format!(
+            "found changed paths {path} inside foreign reservations {holder}."
+        )),
+        "{feedback:?}"
+    );
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth board --json"),
+        "{feedback:?}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -13462,21 +13815,8 @@ fn bash_reports_a_held_file_once_on_a_first_write_or_a_rewrite_after_release() -
         dirty_source(&fixture.other, "a.rs")?;
         fs::write(root.join("a.rs"), "shell write inside another reservation")?;
         let output = run_post_tool_use(root, &payload)?;
-        assert_stop_causes(&output, &["incursion"])?;
+        assert_held_bash_write(&output, "a.rs", &holder)?;
         assert_foreign_files(&output, &["a.rs"])?;
-        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "held file")?;
-        assert!(
-            feedback.additional_context.contains(&format!(
-                "found changed paths a.rs inside foreign reservations {holder}."
-            )),
-            "{feedback:?}"
-        );
-        assert!(
-            feedback
-                .additional_context
-                .contains("cargo-berth board --json"),
-            "{feedback:?}"
-        );
         assert_unchanged_bash_ledger(root, &payload)?;
     }
     Ok(())
@@ -14767,7 +15107,7 @@ fn a_bash_call_ends_when_a_rebuild_starts_after_the_first_check() -> TestResult 
     let hook = PausedHook::spawn(root, "post-tool-use", &state.payload)?;
     fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
     let rebuild = state.hold_rebuild_lock()?;
-    // The stopped call discards its baseline in `.git`, so that the next call checks each file.
+    // The stopped call prepares the Bash baseline for a retry outside the ledger directory.
     let ledger_files = || -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let mut files = state.recorded_state()?;
         files.retain(|path, _| path.starts_with(root.join(".git/cargo-berth")));
