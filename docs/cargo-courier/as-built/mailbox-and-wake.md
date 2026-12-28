@@ -21,7 +21,7 @@ The [send path](claude-route.md) describes how mail reaches a mailbox. The [Code
 | `pending/<message>.json` | The complete immutable message, also while a claim holds it |
 | `delivery/<delivery>.json` | One `StoredClaim` or direct delivery record, without the body |
 | `receipts/<priority>/<page>.json` | Results by message ID |
-| `repeat.json` | Counts of copies by sender and text |
+| `repeat.json` | Counts of direct, stored and held copies by sender and text |
 | `damaged/` | Items that need the owner |
 | `moved/<message>.json` | Waiting messages that `move start` took out of this service |
 
@@ -44,7 +44,7 @@ The [send path](claude-route.md) describes how mail reaches a mailbox. The [Code
 
 If cleanup removes the schedule before the first lock, admission can reopen the mailbox once. A repeat can finish publication for a stopped writer.
 
-On failure, `withdraw` tries to release the reservation and repeat count. If publication can have succeeded, `Unsettled` leaves the wake for recovery. The remote answer is `Unknown`. Never infer failure from this result.
+On failure, `withdraw` tries to release the reservation. It removes the repeat count only if this admission added it or replaced the reservation that owned it. The count of an uncertain direct copy stays. If publication can have succeeded, `Unsettled` leaves the wake for recovery. The remote answer is `Unknown`. Never infer failure from this result.
 
 ### Receipts and copies
 
@@ -54,7 +54,24 @@ On failure, `withdraw` tries to release the reservation and repeat count. If pub
 
 `SenderKey` uses the staff ID across conversations, the native ID for a session or a name checksum without either ID. The index, receipts and repeat record use the same key.
 
-`repeat.rs` hashes the sender key and body together. The last copy sets the window unless its time exceeds the allowed clock skew. The record keeps the last four IDs per text, including held copies. A known ID keeps its copy number. The threshold copy and later copies give `Hold`. Protected mail bypasses the count. A full record drops the text with the oldest last copy. `take_back` has its own read allowance after a failed store. For lost messages, `take_back_all` uses the budget of the delivery. A failed removal can leave an extra copy until expiry.
+`repeat.rs` hashes the sender key and body together. Direct and stored mail share one count. The last copy sets the window unless its time exceeds the allowed clock skew. The record keeps the last four IDs per text, including held copies.
+A known ID adds no copy. It keeps its decision unless the guard removes an earlier copy of the same text. Then the guard can let a held copy pass.
+The threshold copy and later copies give `Hold`. Protected mail skips the count. A full record drops the text with the oldest last copy.
+
+`take_back` has its own read allowance and keeps the deadline of its caller. For lost messages, `take_back_all` uses the budget of the delivery. A failed removal can leave an extra copy until expiry. Stored mail ignores the error. A direct send prints it on stderr.
+
+`RepeatRecord::save` renames a temporary file to `repeat.json` for stored and direct mail. It flushes neither the file nor the folder.
+A machine stop can remove or damage the record. The guard treats a missing, empty or damaged record as empty. It stops no mail and sends no alert to the owner for this damage.
+
+`direct::count` runs after the ID and time checks. It has a separate read allowance.
+The count starts no new step after 100 ms or the message deadline, whichever comes first. A disk write can end later.
+The count checks the writer state under the mailbox lock. It releases the lock before delivery.
+A held copy gets an admission log entry. After a delivery error, the sender tries to remove its new count. It prints any removal error on stderr. An uncertain result keeps it.
+A stopped mailbox or a count error gives a cause on stderr. Direct delivery continues without a count.
+
+If the mailbox has no schedule, the count first checks for timer support. With support, `Mailbox::open_with_cleanup` creates the mailbox with the window end in its first schedule.
+The count keeps the earlier of the cleanup deadline and the window end. It starts no timer.
+`restore` can arm this wake. Cleanup keeps the mailbox until the last window ends and then removes the empty mailbox files.
 
 ### Deadlines, slots and batches
 

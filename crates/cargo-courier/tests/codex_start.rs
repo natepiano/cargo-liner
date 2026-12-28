@@ -696,7 +696,9 @@ fn three_clean_exits_before_the_socket_appears_start_the_pause() -> io::Result<(
     let account = Account::new(ON)?;
     let client = account.client()?;
     for starts in 1..=3 {
-        codex_launch::interrupt(&account)?;
+        // Each interrupted sender leaves its count in the mailbox.
+        let text = format!("check map {starts:03}");
+        codex_launch::interrupt(&account, &mut account.direct_with_text(&text))?;
         let rows = assert_open(&account)?;
         if starts == 1 {
             assert_eq!(rows[0]["ends"], "none");
@@ -726,7 +728,7 @@ fn three_clean_exits_before_the_socket_appears_start_the_pause() -> io::Result<(
 fn a_late_socket_disables_remote_control_before_the_thread_requests() -> io::Result<()> {
     let account = Account::new(ON)?;
     let client = account.client()?;
-    codex_launch::interrupt(&account)?;
+    codex_launch::interrupt(&account, &mut account.direct())?;
     let before = assert_open(&account)?;
     account.set("calls", "")?;
     let disabled = AtomicBool::new(false);

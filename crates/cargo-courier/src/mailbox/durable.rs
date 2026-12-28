@@ -44,6 +44,12 @@ pub(crate) enum DurableError {
     Io { path: PathBuf, source: Error },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Flush {
+    Required,
+    Skip,
+}
+
 impl DurableError {
     pub(super) fn at(path: &Path) -> impl FnOnce(Error) -> Self {
         move |source| Self::Io {
@@ -79,12 +85,21 @@ fn require_parent(base: &Path, path: &Path) -> Result<(), DurableError> {
 /// Puts `bytes` in the place of the file `target` of the locked folder. A reader sees the old file
 /// or the new one.
 pub(crate) fn replace(lock: &MailboxLock, target: &str, bytes: &[u8]) -> Result<(), DurableError> {
+    replace_with(lock, target, bytes, Flush::Required)
+}
+
+pub(super) fn replace_with(
+    lock: &MailboxLock,
+    target: &str,
+    bytes: &[u8],
+    mode: Flush,
+) -> Result<(), DurableError> {
     let folder = lock.folder();
     let target = folder.join(target);
     require_parent(folder, &target)?;
     let temporary = temporary_path(folder, target.file_name().unwrap_or_default());
-    write_flushed(folder, &temporary, bytes)
-        .and_then(|()| rename(&temporary, &target))
+    write_temporary(folder, &temporary, bytes, mode)
+        .and_then(|()| rename(&temporary, &target, mode))
         .inspect_err(|_| remove_temporary(folder, &temporary))
 }
 
@@ -100,7 +115,7 @@ pub(super) fn publish(
     if target.try_exists().map_err(DurableError::at(&target))? {
         return Err(DurableError::Exists(target));
     }
-    rename(temporary, &target)
+    rename(temporary, &target, Flush::Required)
 }
 
 /// Gives each file `(from, to)` of the locked folder the second name `to`, with one flush. The
@@ -239,6 +254,15 @@ pub(super) fn temporary_path(folder: &Path, name: &OsStr) -> PathBuf {
 /// Writes the private temporary file `path` of `folder` and flushes it. It replaces a file that an
 /// earlier process left there, and a link there is an error.
 pub(super) fn write_flushed(folder: &Path, path: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+    write_temporary(folder, path, bytes, Flush::Required)
+}
+
+fn write_temporary(
+    folder: &Path,
+    path: &Path,
+    bytes: &[u8],
+    mode: Flush,
+) -> Result<(), DurableError> {
     require_parent(folder, path)?;
     OpenOptions::new()
         .write(true)
@@ -249,7 +273,10 @@ pub(super) fn write_flushed(folder: &Path, path: &Path, bytes: &[u8]) -> Result<
         .open(path)
         .and_then(|mut file| {
             file.write_all(bytes)?;
-            flush(&file)
+            match mode {
+                Flush::Required => flush(&file),
+                Flush::Skip => Ok(()),
+            }
         })
         .map_err(DurableError::at(path))
 }
@@ -263,9 +290,12 @@ pub(super) fn remove_temporary(folder: &Path, path: &Path) {
     }
 }
 
-fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {
+fn rename(from: &Path, to: &Path, mode: Flush) -> Result<(), DurableError> {
     fs::rename(from, to).map_err(DurableError::at(to))?;
-    flush_parent(to)
+    match mode {
+        Flush::Required => flush_parent(to),
+        Flush::Skip => Ok(()),
+    }
 }
 
 #[cfg(not(test))]
