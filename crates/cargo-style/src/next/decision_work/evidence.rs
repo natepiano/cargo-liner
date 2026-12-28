@@ -169,10 +169,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let text = row.text.trim();
         if text.is_empty()
             || source_lines::split_lines(text).count() != 1
-            || self
-                .lines(source, tip, &row.path)?
-                .iter()
-                .any(|line| line.contains(text))
+            || self.lines(source, tip, &row.path)?.contains(text)
         {
             return Ok(Vec::new());
         }

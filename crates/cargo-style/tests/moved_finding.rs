@@ -86,14 +86,31 @@ fn check_change(change: &Change) -> TestResult<()> {
 
 #[test]
 fn a_clean_judgment_of_the_old_file_cannot_waive_a_move_to_two_files() -> TestResult<()> {
+    check_two_destinations("stays_here!(2);\n")
+}
+
+#[test]
+fn a_comment_in_the_old_file_cannot_hide_a_move_to_two_files() -> TestResult<()> {
+    check_two_destinations("// moved_away!(1);\nstays_here!(2);\n")
+}
+
+fn check_two_destinations(old_file: &str) -> TestResult<()> {
     let fixture = fixture_tempdir("cargo-style-two-destinations-");
     let root = fixture.path();
     restore(root, "next/waiver-releases-rank")?;
     let directory = root.join("waiver-releases-rank");
-    let src = directory.join("repo/crates/alpha/src");
-    // Judgment 4 covers lib.rs. The first copy of the line is already in other.rs.
+    let repo = directory.join("repo");
+    let src = repo.join("crates/alpha/src");
+    fs::write(repo.join(PATH), old_file)?;
     fs::copy(src.join("other.rs"), src.join("third.rs"))?;
     let ledger = sync_change(&directory, "Copy the moved line to a second file")?;
+    let fingerprint = git(&repo, &["rev-parse", &format!("HEAD:{PATH}")])?;
+    let judgment = ledger.execute(
+        r#"UPDATE judgments SET "commit" = (SELECT tip FROM sync), input_fingerprint = ?1
+           WHERE id = 4 AND verdict = 'clean' AND path = ?2"#,
+        [fingerprint.as_str(), PATH],
+    )?;
+    assert_eq!(judgment, 1);
     ledger.execute("UPDATE held_findings SET text = 'moved_away!(1);'", [])?;
     assert_wait_on_unchanged_ledger(
         root,
