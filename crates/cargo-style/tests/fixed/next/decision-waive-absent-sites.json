@@ -1,17 +1,7 @@
 [
   {
     "after": {
-      "decision_commands": [
-        [
-          "close",
-          "@FIXTURE@/file-removed/proposals/decision.md",
-          "--reason",
-          "nothing left to build: crates/alpha/src/lib.rs not in synced commit b8826d12ae8729bcc3e7d0a9278398ac523b5e27"
-        ],
-        [
-          "renumber"
-        ]
-      ],
+      "decision_commands": [],
       "decision_files": {
         "@FIXTURE@/file-removed/proposals/decision.md": {
           "shared": "decision-1"
@@ -30,10 +20,10 @@
           "line": 1,
           "path": "crates/alpha/src/lib.rs",
           "person_read_by": "",
-          "state": "waived",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
-          "waive_provenance": "ledger",
-          "waived_by": "ledger"
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:24.476648+00:00",
+          "waive_provenance": "unrecorded",
+          "waived_by": ""
         }
       },
       "judgments": {},
@@ -102,21 +92,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "6502ad0ccf65f656"
-        ],
-        "kind": "waive",
-        "reason": "crates/alpha/src/lib.rs is not in synced commit b8826d12ae8729bcc3e7d0a9278398ac523b5e27"
-      },
-      {
-        "issue": "@FIXTURE@/file-removed/proposals/decision.md",
-        "kind": "close",
-        "reason": "nothing left to build: crates/alpha/src/lib.rs not in synced commit b8826d12ae8729bcc3e7d0a9278398ac523b5e27"
-      },
-      {
-        "kind": "renumber"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 1
       },
@@ -158,13 +133,9 @@
       {
         "count": 1,
         "issue": "@FIXTURE@/file-removed/proposals/decision.md",
-        "kind": "decision_waive",
-        "reason": "crates/alpha/src/lib.rs is not in synced commit b8826d12ae8729bcc3e7d0a9278398ac523b5e27"
-      },
-      {
-        "issue": "@FIXTURE@/file-removed/proposals/decision.md",
-        "kind": "decision_close",
-        "reason": "nothing left to build: crates/alpha/src/lib.rs not in synced commit b8826d12ae8729bcc3e7d0a9278398ac523b5e27"
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/lib.rs",
+        "reason": "crates/alpha/src/lib.rs is gone. Its code may have moved and needs a new reading."
       }
     ],
     "observed": {

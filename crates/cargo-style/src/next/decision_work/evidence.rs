@@ -15,7 +15,13 @@ use crate::coverage::SupersedingJudgments;
 use crate::declaration_reading::FilingEligibility;
 use crate::finding::RuleFindingReader;
 use crate::finding_anchor::FindingAnchor;
+use crate::finding_source::CommitResolution;
+use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
+use crate::finding_source::TreeBlobs;
+use crate::ledger_read::AnchorEvidence;
+use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
@@ -31,11 +37,12 @@ use crate::sites::Rule;
 use crate::source_lines;
 
 pub(super) struct DecisionEvidence<'a, 'reader> {
-    tip:       &'a str,
-    pins:      &'a RuleSnapshot,
-    judgments: SupersedingJudgments<'a>,
-    sites:     &'reader mut RuleFindingReader,
-    lines:     HashMap<(String, String), Rc<HashSet<String>>>,
+    tip:            &'a str,
+    pins:           &'a RuleSnapshot,
+    judgments:      SupersedingJudgments<'a>,
+    sites:          &'reader mut RuleFindingReader,
+    lines:          HashMap<(String, String), Rc<HashSet<String>>>,
+    deletions_only: HashMap<String, bool>,
 }
 
 pub(super) enum FindingDisposition {
@@ -79,6 +86,7 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
             judgments: SupersedingJudgments::read(connection, tip)?,
             sites,
             lines: HashMap::new(),
+            deletions_only: HashMap::new(),
         })
     }
 
@@ -92,8 +100,16 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let tip = self.tip;
         let path = &row.path;
         if source.blob(tip, path)?.is_none() {
-            return Ok(FindingDisposition::Waive(format!(
-                "{path} is not in synced commit {tip}"
+            if let SiteReading::UnreadDeclaration(held) | SiteReading::ReadDeclaration(held) =
+                admission.site
+                && self.removed(source, &held.finding.anchor)?
+            {
+                return Ok(FindingDisposition::Waive(format!(
+                    "{path} is not in synced commit {tip}"
+                )));
+            }
+            return Ok(FindingDisposition::Wait(format!(
+                "{path} is gone. Its code may have moved and needs a new reading."
             )));
         }
         let held = match admission.site {
@@ -146,6 +162,56 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
                 FindingDisposition::Wait("changed since it was judged".to_owned())
             },
         })
+    }
+
+    // If only files disappeared, no surviving file could have gained the code.
+    fn removed(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        anchor: &HeldAnchor,
+    ) -> Result<bool, FindingSourceFailure> {
+        let revisions = match &anchor.evidence {
+            AnchorEvidence::Followed(commit) | AnchorEvidence::Recorded(commit) => {
+                std::slice::from_ref(commit)
+            },
+            AnchorEvidence::Judging(judging) => judging.candidates(),
+            AnchorEvidence::NoJudgingTicket => return Ok(false),
+        };
+        for revision in revisions {
+            let CommitResolution::Resolved(commit) = source.resolve_commit(revision)?.clone() else {
+                return Ok(false);
+            };
+            if !source.is_ancestor(&commit, self.tip)?
+                || source.blob(&commit, &anchor.path)?.is_none()
+                || !self.only_deletions(source, &commit)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(!revisions.is_empty())
+    }
+
+    // Git diff can hide submodule changes. Compare every surviving entry against the old tree.
+    fn only_deletions(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        commit: &str,
+    ) -> Result<bool, FindingSourceFailure> {
+        if let Some(&answer) = self.deletions_only.get(commit) {
+            return Ok(answer);
+        }
+        let TreeBlobs::Listed(old) = source.tree(commit)? else {
+            return Ok(false);
+        };
+        let old = Rc::clone(old);
+        let TreeBlobs::Listed(current) = source.tree(self.tip)? else {
+            return Ok(false);
+        };
+        let answer = current.iter().all(|(path, entry)| {
+            entry.kind == EntryKind::Directory || old.get(path) == Some(entry)
+        });
+        let _ = self.deletions_only.insert(commit.to_owned(), answer);
+        Ok(answer)
     }
 
     fn site_eligibility(
