@@ -6,14 +6,9 @@
 //! (per-project `BranchOnly` vs `All`).
 //!
 //! `package_display` returns a typed [`CiDisplay`] enum for the
-//! Ci row in the Package detail pane. The renderer at
-//! `panes/package.rs` matches on enum variants directly, so
-//! `PackageData.ci_display` carries `CiDisplay` rather than a
-//! pre-rendered string.
-//!
-//! Pattern: typed display values, not pre-rendered strings (see
-//! "Recurring patterns" in `docs/app-api.md`). Mirrors
-//! `LintDisplay`.
+//! Ci row in the Package detail pane. `PackageData.ci_display` keeps this typed value.
+//! The renderer in `tui/panes/package/pane.rs` matches the variants
+//! of `CiDisplay` and `LintDisplay` to produce the display text.
 
 use std::collections::HashMap;
 use std::collections::HashSet;

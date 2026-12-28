@@ -116,6 +116,36 @@ fn a_repeated_request_stores_one_message_with_its_sender() -> io::Result<()> {
 }
 
 #[test]
+fn the_other_machine_holds_the_third_urgent_copy() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    fs::write(
+        machines.there.settings().join("send_repeat_guard.conf"),
+        format!("window_seconds={}\n", u64::MAX),
+    )?;
+    let words = [
+        "send", "--to", "builder", "--from", "tester", "--urgent", "--text", "text",
+    ];
+    for _ in 0..2 {
+        assert_status(&machines.here.run(&words, b"")?, 0, "KEPT", "saved");
+    }
+    let third = machines.here.run(&words, b"")?;
+    assert_eq!(third.status.code(), Some(4), "{third:?}");
+    assert!(
+        third
+            .stdout
+            .starts_with(b"HELD: repeat guard: copy 3 held\n")
+    );
+    assert_eq!(machines.there.pending(BUILDER)?.len(), 2);
+    let record: Value = serde_json::from_slice(&fs::read(
+        machines.there.mailbox(BUILDER).join("repeat.json"),
+    )?)?;
+    assert_eq!(record["entries"][0]["count"], 3);
+    assert_eq!(machines.ssh_calls()?, SSH_CALL.repeat(3));
+    assert_eq!(machines.here.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
 fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text");

@@ -64,13 +64,13 @@
 - Look in the transcript of a Claude conversation for the proof that it recorded a message.
 - Raise the smallest value of `courier.receipt.check_bytes` from 1 to 147,466.
 - Deliver or store one message with `send`, and print what is proved about it.
-- Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
+- Deliver urgent mail directly between two conversations of one agent family on the same machine. The mailbox can count copies without storing the message body.
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
 - Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
 - Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
 - Print `SENT` with the state `submitted` when a direct message is in the input queue of the recipient and no proof came in time that the conversation read it.
 - Print `PENDING` with the state `unknown` when a direct message can be at the recipient and no proof came in time.
-- Print no cause on stderr when a direct message is `submitted` or `confirmed`.
+- Print the cause of a repeat count error on stderr even when a direct message is `submitted` or `confirmed`.
 - Limit the messages from one sender address to one Claude conversation: 24 at once, and then one each 3 seconds. Stored mail waits in the mailbox. A direct message gives `FAILED` with the time from which the next message can go.
 - Limit one search of the Claude session records to 131,072 bytes. Above this limit, nothing goes out, stored mail stays in the mailbox, and the cause names the limit.
 - Say that nothing was sent and nothing is stored when `send` cannot give the request to the other machine.
@@ -156,3 +156,7 @@
 - Add `review`, which shows the mail of one mailbox that needs its owner. With `--evidence` it ends a delivery that a record of the recipient proves. With `--action retry` it gives the messages of a failed delivery to a new one.
 - Permit messages of a `rejected` claim with no `retry_at` to go again after `review --action retry`. Before, they never went again.
 - Add `move stop` and `move start` to transfer one mailbox and keep its waiting messages.
+
+### Fixed
+
+- Count direct urgent messages with stored mail. By default, the repeat guard holds the third copy of the same text from one sender.

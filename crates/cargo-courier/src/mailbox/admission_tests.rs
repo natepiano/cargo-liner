@@ -388,13 +388,6 @@ enum SettlementEnds {
     DuringReservation,
 }
 
-fn at_reservation_flush(work: impl FnOnce() + 'static) {
-    // The repeat record and its folder each flush before the reservation.
-    fixture::at_next_flush(move || {
-        fixture::at_next_flush(move || fixture::at_next_flush(work));
-    });
-}
-
 fn slow_reservation(deadline: Deadline, end: SettlementEnds) -> (Scene, AdmitRequest) {
     let scene = Scene::new();
     let request = batched(fixture::message("body"));
@@ -409,7 +402,7 @@ fn slow_reservation(deadline: Deadline, end: SettlementEnds) -> (Scene, AdmitReq
             SettlementEnds::DuringReservation => pass_end(),
         }
     };
-    at_reservation_flush(slow_write);
+    fixture::at_next_flush(slow_write);
     let refusal = scene.admit_within(deadline, &request, start()).unwrap_err();
     assert!(
         matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
@@ -626,7 +619,7 @@ fn an_earlier_wake_does_not_let_a_late_message_start_its_write() {
     let second = batched(fixture::message("second"));
     let limit = scene.fixture.settings.delivery.timeout;
     let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
-    at_reservation_flush(move || {
+    fixture::at_next_flush(move || {
         // The folder flush ends the reservation.
         fixture::at_next_flush(move || deadline.clock.advance(limit + SETTLEMENT_TIME * 2));
     });
@@ -638,8 +631,8 @@ fn an_earlier_wake_does_not_let_a_late_message_start_its_write() {
         matches!(refusal, AdmitRefusal::Storage(MailboxError::Deadline(_))),
         "{refusal}"
     );
-    // Only the repeat record and the reservation flushed their files and folders.
-    assert_eq!(flushes, 4);
+    // Only the reservation flushes its file and folder.
+    assert_eq!(flushes, 2);
     assert_eq!(scene.calls(), calls);
     assert_eq!(
         scene.files(PENDING_FOLDER),
@@ -990,6 +983,18 @@ fn a_repeat_record_that_cannot_be_stored_refuses_no_message() {
     assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
 }
 
+/// The retry replaces the reservation before the wake fails.
+fn assert_failed_retry_leaves_no_copy(leave: impl Fn(&Path)) {
+    let scene = Scene::with_systemd_run(FAILS);
+    let request = stop_a_counted_writer(&scene);
+    leave(&pending::path(&scene.mailbox.folder, request.message.id));
+    let refusal = scene.admit(&request, start()).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::WakeFailed(_)), "{refusal}");
+    assert_eq!(scene.state().0.reservations, []);
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
 #[test]
 fn a_message_with_no_wake_is_no_copy() {
     let scene = Scene::with_systemd_run(FAILS);
@@ -1000,6 +1005,9 @@ fn a_message_with_no_wake_is_no_copy() {
     );
     fixture::write_programs(scene.programs.path(), STARTS);
     assert_next_is_first_copy(&scene);
+
+    assert_failed_retry_leaves_no_copy(|_| ());
+    assert_failed_retry_leaves_no_copy(|published| fs::write(published, "{}").unwrap());
 }
 
 #[test]
@@ -1467,7 +1475,7 @@ fn an_admission_with_real_flushes() {
         fixture::with_flushes(FlushMode::Real, || scene.admit(&request, start()));
     println!("one admission: {:?}", before.elapsed());
     result.unwrap();
-    assert_eq!(flushes, 10);
+    assert_eq!(flushes, 8);
     let (schedule, _) = scene.state();
     assert!(schedule.counts.allocated_bytes > 0);
 }
@@ -1545,9 +1553,6 @@ fn a_stop_at_each_flush_leaves_a_known_state() {
     assert!(writer.success());
 
     let states = [
-        // The repeat record.
-        Left::Nothing,
-        Left::Nothing,
         // The schedule with the reservation.
         Left::Nothing,
         Left::Reservation,

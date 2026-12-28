@@ -393,8 +393,8 @@ impl Sweep<'_> {
                     ..
                 } = &mut self.books;
                 schedule.release_reservation(id, index, quiet);
-                // The message did not enter, so it is no copy of its text.
-                repeat::take_back(lock, id, settings, budget.deadline);
+                // A stopped writer leaves no record of who added the count.
+                let _ = repeat::take_back(lock, id, settings, budget.deadline);
             } else {
                 self.keep_until(self.books.repair_time());
             }

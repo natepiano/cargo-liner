@@ -39,7 +39,7 @@ An option name has no short form: `--tex` is not `--text`.
 | `--file <path>` | The file that holds the message. `-` is the standard input. |
 | `--urgent` | Deliver the message without the wait for a group. A text that starts with `URGENT:` has the same effect. For a producer, a showrunner or a unit, so does `URGENT:`, `FAULT:`, `OUTAGE:` or `BLOCKED:` in upper or lower case. |
 | `--summary <text>` | Accepted from old command lines and not used |
-| `--human` | A person wrote the message |
+| `--human` | A person wrote the message. The repeat guard skips it. |
 | `--machine <alias>` | Find the recipient on this machine |
 | `--here` | Find the recipient only on the machine that runs the command |
 | `--timeout <seconds>` | The time limit of a routine delivery |
@@ -54,8 +54,10 @@ A value that is the name of an option of the command needs the form `--summary=-
 
 ## Results of `send`
 
-`send` submits a message one time at most. Urgent mail between two conversations of one agent family on this machine goes direct, and no mailbox stores its text. Without a proof that the conversation read it, a [later check](#later-checks-of-direct-mail) can send a notice.
-Each other message goes to the mailbox on the machine of the recipient. Stored urgent mail on this machine then goes at once.
+`send` submits a message at most once. Urgent mail between conversations of the same agent family on this machine goes direct.
+The mailbox counts direct and stored copies together. It stores no text for direct mail.
+Without proof that the conversation read direct mail, a [later check](#later-checks-of-direct-mail) can send a notice.
+The mailbox on the recipient’s machine stores all other mail. This machine tries to deliver stored urgent mail immediately.
 
 | Case | Header | `SEND_STATE` |
 | --- | --- | --- |
@@ -72,7 +74,7 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 | The limit of messages to the recipient is reached for a direct message without `--id`. Nothing was sent, and the first line gives the time from which the next message can go | `FAILED` | `failed` |
 | The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
-| The repeat rule held the copy | `HELD` | none |
+| The repeat guard held a direct or stored copy. The command sent no message | `HELD` | none |
 
 `SENT` means that the session of the recipient has the message. With `confirmed`, the conversation recorded it. With `submitted`, only the input queue of the session is proved to have it.
 `submitted` does not prove that the conversation read the message. A complete write alone proves nothing, and its result is `PENDING`.
@@ -87,6 +89,10 @@ After the last attempt or a stop during the attempt, the mailbox does not try ag
 The owner decides with `review`.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
+The direct count starts no new step after 100 ms or the urgent deadline, whichever comes first.
+This time includes the time to open the mailbox and wait for the lock.
+A step that already started, such as a slow disk write, can end later.
+The count has its own read allowance. If the count fails, `send` prints the cause on stderr and continues delivery.
 `courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
 Routine mail has the time limit `--timeout`, or `delivery_timeout` without this option. When this limit is larger than `courier.urgent.total_seconds`, routine mail can run longer: the command then ends at most 5 seconds after the larger limit.
 A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
@@ -94,7 +100,10 @@ A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or 
 ### Repeat a `send`
 
 `--id` gives the message its ID, so a program can repeat a `send` whose result it lost, or whose result is `PENDING`. The mailbox stores one message for one ID, and the repeat prints the stored result.
-This is safe only for mail that a mailbox stores. No mailbox stores the text of direct mail, so a repeat of a direct message delivers it again. Do not repeat an urgent message to a conversation of the same agent program on the same machine. Ask the recipient.
+Only stored mail has this guarantee. The repeat guard remembers the last four IDs for each sender and text in the window.
+A known ID adds no copy. It keeps its decision unless the guard removes an earlier copy of the same text.
+Then the guard can let a held copy pass. A direct message that passed can reach the recipient again.
+Do not repeat a direct send. Ask the recipient.
 
 1. Make a new lower-case UUID of version 7 for each message. Another value gives `REFUSED`. The message has the time of its ID as its time.
 2. Repeat the same command with the same recipient, sender, options and text. Another message with the same ID gives `REFUSED`. Use a `staff:<id>` address, because the owner of a name can change.
@@ -241,11 +250,12 @@ A timer gives `--version` to name itself. A person can omit it. The due work alw
 The command does the work in this order:
 
 1. Deliver each urgent message alone.
-2. Look for the receipt of each earlier delivery.
+2. Look for the receipt of each earlier delivery of stored mail.
 3. Try the rejected urgent deliveries again, and then the rejected routine deliveries.
 4. Deliver one group of routine messages.
-5. Remove what expired.
-6. Send the notices to the senders and the alerts to the owner.
+5. Look for the receipt of each earlier direct message. Send a notice or an alert only when the last check finds no proof.
+6. Remove what expired.
+7. Send the other notices to the senders and the other alerts to the owner.
 
 `courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
 A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
@@ -373,7 +383,7 @@ These causes are no fault and give no alert:
 - the limit of messages to the recipient is reached
 - the message is a notice or an alert of the delivery service
 
-A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A confirmed delivery of stored mail ends it too. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
+A recipient gets one alert, and a later failure of a direct message to it gives no other one. The condition ends when a direct message to this recipient gives `SENT`, also with the state `submitted`. A delivery of stored mail that `send` or `wake` confirms ends it too. A confirmation through `review` or a recovery does not end it. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
 Direct mail and stored mail both give the alert about files that are too large, and they share the one alert of the recipient. The alert has the cause with its numbers.
 The delivery that finds the third failure of a Codex server opens an alert for direct or stored mail.
 The alert names the account, the cause and the peak memory use.
@@ -382,7 +392,7 @@ An open alert for the recipient covers this failure.
 A start that the pause refuses gives no alert.
 An alert about a delivery to the owner is stored too. It waits in `pending/` of the owner until a delivery there works, and a failure of its own delivery gives no second alert.
 
-One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
+One search of the session records of Claude accepts at most 131,072 bytes. It can read one more byte to find a larger size. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
 An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
 These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. An alert that has no file when the time of the command ends is not stored. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
@@ -706,6 +716,7 @@ The server proves ownership when it has the thread loaded.
 On Linux, the command also checks histories that clients open for writing under the account’s `sessions/` folder.
 A client of this account that writes only this thread’s history proves ownership.
 A client that also writes another history is a possible owner.
+The command reads the command line of each `codex` process that writes this thread’s history. It reads the environment only of a client that writes no other history. When the system gives an empty text for one of them, the proof stops. Stored mail waits. Direct mail gives `FAILED`, or `PENDING` with `--id`.
 
 After it connects to a server, the command reports several owners and writes nothing in these cases.
 If neither socket answers, the command reports no server in these cases.
@@ -772,6 +783,7 @@ Direct mail can give either result below.
 - `FAILED: all places for Codex servers are in use`
 - `FAILED: the Codex server of this account ended 3 times; the next start is possible at <time>`
 
+With `--id`, an earlier command can have sent the message, so the result is `PENDING` with the same cause.
 In both cases, stored mail waits without a try.
 All commands of the user share the lock `$XDG_RUNTIME_DIR/cargo-courier-codex.lock`, even with different state folders.
 A start holds this lock until the server accepts the connection, so other starts wait.
@@ -806,7 +818,7 @@ A damaged delivery record in the mailbox also gives these messages, at any time.
 
 ### Later checks of direct mail
 
-When `send` ends with no proof that the conversation read a direct message, it prints `submitted` or `unknown`. It then stores a delivery record in the mailbox of the recipient, and the timer of this mailbox does the later checks.
+When `send` ends with no proof that the conversation read a direct message, it tries to store a delivery record in the mailbox of the recipient. It then prints `submitted` or `unknown`. With a stored record, the timer of this mailbox does the later checks.
 The record has the message ID, the sender, the recipient, a checksum and the position in the transcript. It never has the text of the message. A proof removes the record and gives no notice.
 After the last check with no proof, the sender gets one urgent notice, and the record is removed. The notice says one of these results:
 
@@ -858,7 +870,8 @@ Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `statu
 
 ## Log
 
-The commands write one JSON line for each result to `log/courier.jsonl` in the state folder. Direct urgent mail writes no line.
+The commands write one JSON line for each result to `log/courier.jsonl` in the state folder.
+For direct urgent mail, only a held copy gets an admission line with the outcome `repeat_held`.
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
 When a folder or another entry that is no file has the name of a log file, for example `courier.5.jsonl`, the rotation moves and removes nothing. The commands still write their lines to `courier.jsonl` and name the entry on stderr. While the entry stays, `courier.jsonl` can pass its size limit.
@@ -874,6 +887,16 @@ A setting that is absent or not valid takes its default, and the command names i
 `courier.route.claude` and `courier.route.codex` are `off` by default.
 On macOS, only the account server can prove that it has the Codex thread.
 A changed `courier.receipt.pages` applies to new mailboxes only.
+The repeat guard uses `send_repeat_guard.conf`. Each mailbox counts copies from the same sender with the same text.
+
+- `repeat_count` sets the first copy to hold. The default is 3. The guard holds that copy and all later copies.
+- `window_seconds` sets the time from the last copy, including a held copy. The default is 1800 seconds.
+- `max_keys` limits the number of sender and text pairs. The default is 256. The oldest pair leaves first.
+
+The guard skips `--human` and service notices. It removes a new direct count after proof that delivery failed. An uncertain delivery keeps its count.
+The first direct count can create a mailbox. It sets a cleanup time and starts no timer. Run `restore` to arm the timer.
+Without timer support, a direct send creates no mailbox. A stopped mailbox accepts no new counts.
+
 These counts have a largest value. A value outside its range is not valid.
 
 | Setting | Range |

@@ -232,7 +232,10 @@ mod tests {
         let mut budget = tests::ample();
         let socket = WebSocket::open(client, &mut budget).unwrap();
         let error = socket.receive(&mut budget).unwrap_err();
-        assert!(matches!(error, WebSocketError::Read(ReadError::TooLarge)));
+        assert!(
+            matches!(error, WebSocketError::Read(ReadError::TooLarge)),
+            "{error:?}"
+        );
         assert_eq!(budget.reads.used(), (ACCEPTED.len() + header.len()) as u64);
     }
 
@@ -259,18 +262,23 @@ mod tests {
     fn a_server_that_does_not_accept_is_refused() {
         let (client, _server) = fixture::connection(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         let error = WebSocket::open(client, &mut tests::ample()).unwrap_err();
-        assert!(matches!(error, WebSocketError::Refused));
+        assert!(matches!(error, WebSocketError::Refused), "{error:?}");
 
         let (client, mut server) = fixture::connection(b"");
         thread::scope(|scope| {
-            scope.spawn(move || {
+            // The server stays open until the client writes `UPGRADE_REQUEST` and reads
+            // `HANDSHAKE_BYTES`.
+            scope.spawn(|| {
                 let input = &mut io::repeat(b'a').take(2 * HANDSHAKE_BYTES as u64);
                 // The client closes the connection at its limit.
                 drop(io::copy(input, &mut server));
             });
             let mut budget = tests::ample();
             let error = WebSocket::open(client, &mut budget).unwrap_err();
-            assert!(matches!(error, WebSocketError::Read(ReadError::TooLarge)));
+            assert!(
+                matches!(error, WebSocketError::Read(ReadError::TooLarge)),
+                "{error:?}"
+            );
             assert_eq!(budget.reads.used(), HANDSHAKE_BYTES as u64);
         });
     }

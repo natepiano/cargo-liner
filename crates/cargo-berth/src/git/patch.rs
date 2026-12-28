@@ -448,7 +448,7 @@ impl ScopedSymmetricDifference {
         }
     }
 
-    fn needs_merge_roles(
+    const fn needs_merge_roles(
         &self,
         position: &TargetScopedChangePosition,
         rename_detection: ScopedReplayRenameDetection,
@@ -1017,7 +1017,7 @@ enum ScopedRange<'a> {
 }
 
 impl<'a> ScopedRange<'a> {
-    fn tip(self) -> &'a GitObjectId {
+    const fn tip(self) -> &'a GitObjectId {
         match self {
             Self::Phase(tip) | Self::Part(tip) => tip,
         }
@@ -2070,6 +2070,7 @@ mod tests {
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
     use super::ScopedRange;
+    use super::ScopedRangeComparison;
     use super::ScopedReplayBase;
     use super::ScopedReplayConflicts;
     use super::ScopedReplayRenameDetection;
@@ -2081,6 +2082,7 @@ mod tests {
     use super::UnmatchedCommits;
     use super::UnprovenPhasePart;
     use super::compare_merged_tree;
+    use super::compare_scoped_range;
     use super::concurrent_scoped_patch_reads;
     use super::discover_historical_integration_candidate;
     use super::first_unproven_part;
@@ -3400,7 +3402,7 @@ mod tests {
 
         let second = match changes {
             TargetMerges::CopyAfterRevert => SecondChange::Copy,
-            _ => SecondChange::Line40,
+            _ => SecondChange::Line(40),
         };
         merge_second_change(fixture, second)
     }
@@ -3409,7 +3411,7 @@ mod tests {
     enum SecondChange {
         Copy,
         RestorePhaseWork,
-        Line40,
+        Line(usize),
     }
 
     fn merge_second_change(
@@ -3420,8 +3422,8 @@ mod tests {
         match change {
             SecondChange::Copy => fixture.git(&["cherry-pick", "-x", "phase"])?,
             SecondChange::RestorePhaseWork => fixture.git(&["revert", "--no-edit", "HEAD"])?,
-            SecondChange::Line40 => {
-                fixture.edit_primary_line(40, "second change")?;
+            SecondChange::Line(line) => {
+                fixture.edit_primary_line(line, "second change")?;
                 fixture.commit("second change")?;
             },
         }
@@ -3630,7 +3632,7 @@ mod tests {
 
         fixture.git(&["switch", "main"])?;
         fixture.git(&["merge", "--no-ff", "-m", "M1", "first"])?;
-        let target = merge_second_change(&fixture, SecondChange::Line40)?;
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
         check(
             target.clone(),
             &[
@@ -3722,6 +3724,124 @@ mod tests {
         Ok(())
     }
 
+    #[derive(Clone, Copy)]
+    enum UnrelatedBranchStart {
+        BeforeSecondParent,
+        AfterFirstParentMerge,
+    }
+
+    fn check_merge_with_both_parents_on_target(
+        case: PhaseHistory,
+        branch_start: UnrelatedBranchStart,
+        expected: ScopedPatchComparison,
+    ) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.first_phase_edit()?;
+        fixture.merge_main_twice(case)?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+
+        let merge_outside_reservation = |branch: &str| -> FixtureResult {
+            fixture.git(&["switch", "-c", branch])?;
+            fixture.write(SECONDARY_PATH, branch)?;
+            fixture.commit(branch)?;
+            fixture.git(&["switch", "main"])?;
+            fixture.git(&["merge", "--no-ff", "-m", branch, branch])?;
+            Ok(())
+        };
+        // Main is the second parent. Its parent is the merge base of the two parents.
+        fixture.git(&["switch", "main"])?;
+        match branch_start {
+            UnrelatedBranchStart::BeforeSecondParent => {
+                fixture.git(&["switch", "-c", "earlier", "main^"])?;
+                fixture.edit_primary_line(60, "unrelated change")?;
+                fixture.commit("unrelated change")?;
+                fixture.git(&["switch", "main"])?;
+                fixture.git(&["merge", "--no-ff", "-m", "merge earlier", "earlier"])?;
+            },
+            UnrelatedBranchStart::AfterFirstParentMerge => merge_outside_reservation("before-one")?,
+        }
+        merge_outside_reservation("before-two")?;
+        fixture.git(&["merge", "--no-ff", "-m", "merge first parent", "phase^1"])?;
+        let target = match branch_start {
+            UnrelatedBranchStart::BeforeSecondParent => {
+                merge_outside_reservation("after")?;
+                refs::head_object_id(fixture.root())?
+            },
+            UnrelatedBranchStart::AfterFirstParentMerge => {
+                merge_second_change(&fixture, SecondChange::Line(60))?
+            },
+        };
+
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+        if matches!(branch_start, UnrelatedBranchStart::BeforeSecondParent) {
+            // The two unmatched merges leave the whole phase without a proof.
+            let whole = compare_scoped_range(
+                fixture.root(),
+                &fixture.phase_start_head,
+                &scopes,
+                ScopedRange::Phase(&protected_tip),
+                &target,
+                ScopedPatchTargetHistory::NeedsGitQueries,
+            );
+            assert!(matches!(
+                whole,
+                Ok(ScopedRangeComparison::Compared(
+                    ScopedPatchComparison::Different
+                ))
+            ));
+        }
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            expected
+        );
+        if case == Case::ManualMergeEdit {
+            let part = first_unproven_part(
+                fixture.root(),
+                &fixture.phase_start_head,
+                &scopes,
+                &protected_tip,
+                &target,
+            );
+            assert!(
+                matches!(part, Some(UnprovenPhasePart::Merge(commit)) if commit == protected_tip)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_parents_on_the_target_prove_a_clean_merge_after_unrelated_merges() -> FixtureResult {
+        check_merge_with_both_parents_on_target(
+            Case::Complete,
+            UnrelatedBranchStart::AfterFirstParentMerge,
+            ScopedPatchComparison::Equivalent,
+        )
+    }
+
+    #[test]
+    fn both_parents_on_the_target_leave_a_manual_merge_edit_unproven() -> FixtureResult {
+        check_merge_with_both_parents_on_target(
+            Case::ManualMergeEdit,
+            UnrelatedBranchStart::AfterFirstParentMerge,
+            ScopedPatchComparison::Different,
+        )
+    }
+
+    #[test]
+    fn the_cut_proves_only_the_clean_merge_when_two_target_merges_are_unmatched() -> FixtureResult {
+        for (case, expected) in [
+            (Case::Complete, ScopedPatchComparison::Equivalent),
+            (Case::ManualMergeEdit, ScopedPatchComparison::Different),
+        ] {
+            check_merge_with_both_parents_on_target(
+                case,
+                UnrelatedBranchStart::BeforeSecondParent,
+                expected,
+            )?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_later_unrelated_merge_cannot_prove_a_reverted_copy() -> FixtureResult {
         assert_eq!(
@@ -3804,8 +3924,8 @@ mod tests {
                 SecondChange::RestorePhaseWork,
                 ScopedPatchComparison::Equivalent,
             ),
-            MergedPhase::FastForward => (SecondChange::Line40, ScopedPatchComparison::Different),
-            _ => (SecondChange::Line40, before),
+            MergedPhase::FastForward => (SecondChange::Line(40), ScopedPatchComparison::Different),
+            _ => (SecondChange::Line(40), before),
         };
         let target = merge_second_change(&fixture, change)?;
         assert_eq!(fixture.compare_primary(&protected_tip, &target)?, after);
@@ -3852,7 +3972,7 @@ mod tests {
         fixture.direct_edit()?;
         fixture.git(&["merge", "--no-ff", "-m", "K", &second.to_string()])?;
         let merged = refs::head_object_id(fixture.root())?;
-        let target = merge_second_change(&fixture, SecondChange::Line40)?;
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
         for commit in [merged, target] {
             assert_eq!(
                 fixture.compare_primary(&protected_tip, &commit)?,
@@ -3969,7 +4089,7 @@ mod tests {
         }
         let direct = fixture.commit("D")?;
         assert_eq!(fixture.compare_primary(&protected_tip, &direct)?, expected);
-        let target = merge_second_change(&fixture, SecondChange::Line40)?;
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
         assert_eq!(fixture.compare_primary(&protected_tip, &target)?, expected);
         Ok(())
     }
@@ -4091,7 +4211,7 @@ mod tests {
 
         fixture.git(&["switch", "main"])?;
         fixture.git(&["cherry-pick", "-x", &earlier.to_string()])?;
-        merge_second_change(&fixture, SecondChange::Line40)?;
+        merge_second_change(&fixture, SecondChange::Line(40))?;
         fixture.git(&["cherry-pick", "-x", "phase"])?;
         let target = refs::head_object_id(fixture.root())?;
         let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;

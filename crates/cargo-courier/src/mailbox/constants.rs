@@ -164,11 +164,11 @@ pub(super) const STATE_BYTES: u64 =
 pub(crate) const TURN_BYTES: usize = 64;
 
 // lock
+/// The limit for a direct repeat count or a wait for the log lock.
+/// Only the count uses the time of the message.
+pub(super) const BEST_EFFORT_WAIT: Duration = Duration::from_millis(100);
 /// The wait between two tries to take the lock.
 pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
-/// The wait for the lock of the log. A result waits no longer for its line. It is not in the times
-/// of `send`, and the margin of their sum in the README covers it.
-pub(super) const LOG_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 // move command
 pub(super) const MOVED_MESSAGE: &str =
