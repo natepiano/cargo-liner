@@ -512,9 +512,16 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
             ),
             DeliveryState::Saved,
         ),
+        Ok(Delivered::Paused(at)) => kept(
+            format!(
+                "saved; the recipient refused an earlier message, and the mailbox tries again at {}",
+                at.to_second(zone)
+            ),
+            DeliveryState::Saved,
+        ),
         // The delivery printed the cause.
-        Ok(Delivered::Rejected(Retry::Automatic)) => kept_for_retry(),
-        Ok(Delivered::Rejected(Retry::OwnerReview)) => kept(
+        Ok(Delivered::Rejected(Retry::Automatic | Retry::AfterRefusal(_))) => kept_for_retry(),
+        Ok(Delivered::Rejected(Retry::OwnerReview | Retry::ReviewAfterRefusal(_))) => kept(
             "saved; the mailbox will not try again. The owner decides with review".to_owned(),
             DeliveryState::Saved,
         ),

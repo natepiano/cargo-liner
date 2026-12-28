@@ -61,8 +61,12 @@ pub(crate) enum DeliveryEvidence {
 impl DeliveryEvidence {
     /// Adds the result of one delivery.
     pub(crate) fn add(&mut self, delivered: &Result<Delivered, DeliveryError>) {
+        const REFUSED: &str = "the recipient refused a message";
         let cause = match delivered {
             Ok(Delivered::RouteRefused(refusal)) => support::text_with_causes(refusal),
+            Ok(Delivered::Rejected(retry)) if retry.pause_end().is_some() => REFUSED.to_owned(),
+            Err(DeliveryError::AfterRefusal(_)) => REFUSED.to_owned(),
+            Ok(Delivered::Paused(_)) => "the recipient refused an earlier message".to_owned(),
             Ok(Delivered::SlotBusy) => SlotError::Busy.to_string(),
             Ok(Delivered::Later(_)) => SEND_LIMIT_CAUSE.to_owned(),
             Err(error) if !error.is_done_elsewhere() => support::text_with_causes(error),
@@ -99,7 +103,7 @@ pub(crate) struct PassMail<'a> {
     pub(crate) evidence:           &'a DeliveryEvidence,
     /// The times of the claims at the start of the pass.
     pub(crate) claims_before:      &'a [ClaimTime],
-    /// The priorities of the due mail that the pass left with no processor time.
+    /// The priorities of the due mail that the pass did not try.
     pub(crate) untried_priorities: &'a [Priority],
 }
 
@@ -119,6 +123,13 @@ impl Books<'_> {
         }
         let cause = match (mail.evidence, seen) {
             (DeliveryEvidence::Kept(cause), _) => Cause::new(cause),
+            _ if self.terms.refusal_pause(&self.schedule).is_some()
+                && self
+                    .waiting(claim_times)
+                    .any(|entry| self.due_time(entry) <= self.terms.now) =>
+            {
+                Cause::new("the recipient refused an earlier message")
+            },
             (_, SeenRecipient::Missing) => Cause::new(RouteError::NotLive),
             (DeliveryEvidence::Reached, _) => {
                 if !self.has_untried_mail(mail, claim_times) {
@@ -224,12 +235,66 @@ impl Books<'_> {
 mod tests {
     use super::Books;
     use super::Cause;
+    use super::DeliveryEvidence;
+    use super::MailDelay;
+    use super::PassMail;
+    use super::Priority;
+    use super::SeenRecipient;
     use crate::mailbox::delivery_tests;
     use crate::mailbox::delivery_tests::QUIET;
     use crate::mailbox::delivery_tests::Scene;
     use crate::mailbox::fixture;
     use crate::mailbox::fixture::Fixture;
     use crate::mailbox::settlement::Terms;
+
+    #[test]
+    fn a_pause_from_another_sender_keeps_only_due_mail_delayed() {
+        let now = delivery_tests::due();
+        for (evidence, priority) in [
+            (DeliveryEvidence::Nothing, Priority::Urgent),
+            (DeliveryEvidence::Reached, Priority::Urgent),
+            (DeliveryEvidence::Reached, Priority::Routine),
+        ] {
+            let fixture = Fixture::new();
+            let scene = Scene::open(fixture.root());
+            match priority {
+                Priority::Urgent => {
+                    scene.add_urgent("waiting", delivery_tests::arrival());
+                },
+                Priority::Routine => {
+                    scene.add_new("waiting", now);
+                },
+            }
+            let budget = &mut fixture::budget();
+            let lock = scene.mailbox.lock(budget).unwrap();
+            let terms = Terms {
+                settings: &scene.settings,
+                now,
+                quiet: QUIET,
+            };
+            let mut books = Books::open(&scene.mailbox, &lock, terms, budget).unwrap();
+            books.schedule.refused_until = Some(now.plus(scene.settings.delivery.retry_delays[0]));
+            let expected = if matches!(evidence, DeliveryEvidence::Reached) {
+                let earlier = delivery_tests::arrival();
+                books.schedule.note_delay(Cause::new("cause"), earlier);
+                earlier
+            } else {
+                now
+            };
+            let mail = PassMail {
+                evidence:           &evidence,
+                claims_before:      &[],
+                untried_priorities: &[],
+            };
+            books.record_delay(SeenRecipient::Listed, mail, &[]);
+            match priority {
+                Priority::Urgent => assert!(
+                    matches!(books.schedule.delay, MailDelay::Delayed { since, .. } if since == expected)
+                ),
+                Priority::Routine => assert!(matches!(books.schedule.delay, MailDelay::NotDelayed)),
+            }
+        }
+    }
 
     #[test]
     fn a_late_mark_does_not_count_for_a_later_delay() {
