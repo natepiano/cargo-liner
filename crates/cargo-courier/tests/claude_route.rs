@@ -238,7 +238,7 @@ fn the_check_accepts_a_live_listen_and_sends_no_wake() -> io::Result<()> {
 
 #[test]
 fn the_check_prints_its_reason_after_a_settings_fault() -> io::Result<()> {
-    // The home folder has no settings file, and each absent file is a fault.
+    // The home folder has no settings files. This command needs no wait time.
     let runtime = Runtime::new()?;
     let check = runtime.check(&FIRST_SESSION)?;
     command_output::assert_failure(
@@ -247,6 +247,7 @@ fn the_check_prints_its_reason_after_a_settings_fault() -> io::Result<()> {
         "the conversation of the Courier has no endpoint",
     );
     let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(!stderr.contains("waits.conf"), "{stderr}");
     let lines: Vec<_> = stderr.lines().collect();
     let fault = lines
         .iter()

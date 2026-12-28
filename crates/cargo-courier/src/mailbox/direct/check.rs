@@ -1,5 +1,7 @@
 //! One later check of a direct message, and the end of its record.
 
+use std::time::Duration;
+
 use super::DirectClaim;
 use super::DirectMail;
 use super::DirectResult;
@@ -38,6 +40,7 @@ pub(crate) struct DirectContext<'a> {
 /// What one check of a direct message did.
 #[derive(Debug)]
 pub(crate) enum DirectCheck {
+    Blocked,
     /// The time of the record did not come, or another process has the record.
     Waits,
     /// The record has its next position, or the proof ended it.
@@ -84,6 +87,7 @@ impl DirectNotice {
 
 /// What the record says about its next check.
 enum Start {
+    Blocked,
     Waits,
     Notice(Box<DirectNotice>),
     Look(Box<Look>),
@@ -91,6 +95,7 @@ enum Start {
 
 /// A check whose bytes the stored record counts already.
 struct Look {
+    check_time:     Duration,
     claim:          DirectClaim,
     /// The bytes that this check can read.
     bytes:          u64,
@@ -134,6 +139,7 @@ impl DirectContext<'_> {
     /// it starts, so a stop gives none of them back.
     pub(crate) fn check(&self, delivery: DeliveryId) -> Result<DirectCheck, MailboxError> {
         match self.start(delivery)? {
+            Start::Blocked => Ok(DirectCheck::Blocked),
             Start::Waits => Ok(DirectCheck::Waits),
             Start::Notice(notice) => Ok(DirectCheck::Ended(notice)),
             Start::Look(look) => {
@@ -169,6 +175,9 @@ impl DirectContext<'_> {
         if claim.sent.next_check(settings) > now {
             return Ok(Start::Waits);
         }
+        let Ok(check_time) = settings.waits.fast else {
+            return Ok(Start::Blocked);
+        };
         let left = claim
             .sent
             .read_bytes_left
@@ -188,6 +197,7 @@ impl DirectContext<'_> {
         claim.sent.read_bytes_left = left - bytes;
         StoredClaim::from(claim.clone()).save(&lock)?;
         Ok(Start::Look(Box::new(Look {
+            check_time,
             claim,
             bytes,
             checks_done,
@@ -208,7 +218,7 @@ impl DirectContext<'_> {
         let mut route = claim.sent.route.clone();
         let budget = &mut Budget {
             reads:    ReadAllowance::new(*bytes),
-            deadline: Deadline::after(settings.receipts.check_timeout),
+            deadline: Deadline::after(look.check_time),
         };
         let process = match check_position {
             CheckPosition::Earlier => RecipientProcess::NotRead,
@@ -222,6 +232,7 @@ impl DirectContext<'_> {
                     transport.as_ref(),
                     &mut route,
                     &claim.direct.expected_text,
+                    look.check_time,
                     settings,
                     budget,
                 )),

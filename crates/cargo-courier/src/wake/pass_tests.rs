@@ -1672,3 +1672,65 @@ fn a_repair_above_the_limit_continues_in_a_pass_at_once() {
     // The next work is the cleanup at the end of the reservation.
     assert_eq!(wake(&scene), Some(delivery_tests::due()));
 }
+
+#[test]
+fn a_fast_time_fault_delays_only_the_proof_of_stored_urgent_mail() {
+    check_after_repair(Priority::Urgent);
+}
+
+#[test]
+fn a_fast_time_fault_delays_only_the_proof_of_routine_mail() {
+    check_after_repair(Priority::Routine);
+}
+
+fn check_after_repair(priority: Priority) {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    let now = delivery_tests::due();
+    let message = match priority {
+        Priority::Urgent => scene.add_urgent("body", now),
+        Priority::Routine => scene.add_new("body", delivery_tests::arrival()),
+    };
+    let fast = scene.settings.waits.fast.clone();
+    scene.settings.waits.fast = Settings::load(fixture::folder().path()).waits.fast;
+    let transport = confirms(1);
+    let ages = &scene.settings.receipts.check_ages;
+    let late = now.plus(*ages.last().unwrap() + Duration::from_secs(1));
+    let interval = scene.settings.repair_interval;
+    for at in [now.plus(ages[0]), late, late.plus(interval)] {
+        machine.pass(&scene, &transport, at);
+        assert_eq!(transport.count(), 1);
+        assert_eq!(transport.checks.lock().unwrap().len(), 1);
+        assert_eq!(
+            scene.next_checks(),
+            [(vec![message.id], now.plus(scene.settings.delivery.timeout))]
+        );
+        assert_eq!(wake(&scene), Some(at.plus(scene.settings.repair_interval)));
+        assert_eq!(alerts(&machine).len(), 1);
+        assert_eq!(scene.schedule()["notices"], serde_json::json!([]));
+    }
+    scene.settings.waits.fast = fast;
+    machine.pass(&scene, &transport, late.plus(2 * interval));
+    assert_eq!(transport.checks.lock().unwrap().len(), 0);
+    assert_eq!(scene.next_checks(), []);
+    assert_eq!(transport.count(), 1);
+    assert_eq!(alerts(&machine).len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_third_server_end_reaches_the_owner_during_a_short_time_fault() {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    scene.settings.waits.short = Settings::load(fixture::folder().path()).waits.short;
+    scene.add_new("body", delivery_tests::arrival());
+    let stops = ScriptedTransport {
+        proof: Proof::ThirdEnd,
+        ..ScriptedTransport::new()
+    };
+    machine.pass(&scene, &stops, delivery_tests::due());
+    let notices = alerts(&machine);
+    assert_eq!(notices.len(), 2);
+    assert!(notices.iter().any(|text| text.contains("example-account")));
+    assert_eq!(marks(&machine), [1, 1]);
+}

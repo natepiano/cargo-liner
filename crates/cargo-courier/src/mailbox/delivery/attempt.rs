@@ -194,7 +194,10 @@ impl DeliveryContext<'_> {
                 Ok(delivered)
             },
             Outcome::Rejected(facts, reason) => self.reject(facts, &reason, generation, budget),
-            Outcome::Begun(awaited) => self.look_for_proof(awaited, budget),
+            Outcome::Begun(awaited) => self.settings.waits.fast.as_ref().map_or_else(
+                |_| Ok(Delivered::Submitted),
+                |&time| self.look_for_proof(awaited, time, budget),
+            ),
             Outcome::Unasked(ready) => self.store_write(ready, budget),
         }
     }
@@ -538,11 +541,14 @@ impl DeliveryContext<'_> {
             return Ok(Stage::Refused(Unsent::refused(refusal, quiet)));
         }
         let after_write = left - WRITE_BYTES;
-        let first_check = self
-            .settings
-            .receipts
-            .check_bytes
-            .min(after_write - reserve.hard());
+        let first_check = if self.settings.waits.fast.is_ok() {
+            self.settings
+                .receipts
+                .check_bytes
+                .min(after_write - reserve.hard())
+        } else {
+            0
+        };
         let sent = self.sent(submission.checksum, route, after_write - first_check);
         let claim = settlement::begin(schedule, claim, sent, &lock, self.terms(quiet), budget)?;
         let spare = budget.reads.remaining().saturating_sub(WRITE_BYTES);

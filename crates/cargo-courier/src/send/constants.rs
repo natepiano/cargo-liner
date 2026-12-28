@@ -36,6 +36,7 @@ pub(super) const OPEN_SUFFIX: &str = ".open";
 pub(super) const SENT_SUFFIX: &str = ".sent";
 /// The name of the mark of the session records.
 pub(super) const SESSION_RECORDS_MARK: &str = "session-records";
+pub(super) const WAIT_TIMES_MARK: &str = "wait-times";
 
 // handled options
 pub(super) const FILE: &str = "--file";

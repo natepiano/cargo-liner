@@ -217,7 +217,8 @@ pub(super) const LONG_QUIET: &str = "producer_batch_minutes=20000\nsession_batch
 /// The Claude route with a quiet period of 60 milliseconds.
 pub(super) const SHORT_QUIET: &str = "courier.route.claude=on\nsession_batch_minutes=0.001\n";
 /// The Claude route with a deadline of 1 second for urgent mail.
-pub(super) const SHORT_URGENT: &str = "courier.route.claude=on\ncourier.urgent.total_seconds=1\n";
+pub(super) const SHORT_URGENT: &str =
+    "courier.route.claude=on\nsize.short.seconds=1\nsize.fast.seconds=8\n";
 
 // steps
 pub(super) const COLD_START: &str = "cold start";

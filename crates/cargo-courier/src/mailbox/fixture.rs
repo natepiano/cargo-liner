@@ -199,8 +199,9 @@ pub(crate) fn damaged_folder(folder: &Path) -> PathBuf { folder.join(DAMAGED_FOL
 
 /// The approved defaults on the machine that has the timers.
 pub(super) fn settings(root: &Path) -> Settings {
-    // The folder has no settings file.
     let mut settings = Settings::load(root);
+    settings.waits.short = Ok(Duration::from_secs(30));
+    settings.waits.fast = Ok(Duration::from_secs(8));
     let timer_machine = MachineName::try_from(settings.machines.timer.as_str()).unwrap();
     settings.machines.this = Some(timer_machine);
     settings

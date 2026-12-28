@@ -39,6 +39,7 @@ use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::constants::SCHEDULE_HEAD_BYTES;
+use super::constants::SETTLEMENT_TIME;
 use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
@@ -50,6 +51,7 @@ use super::delivery::Selection;
 use super::fixture;
 use super::fixture::Fixture;
 use super::fixture::MAILBOX;
+use super::fixture::WAIT;
 use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
@@ -77,6 +79,7 @@ use super::settlement::Terms;
 use crate::bounded::file_tail;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
+use crate::budget::tests;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -134,6 +137,8 @@ pub(crate) enum Proof {
     NotLive,
     /// The files of the route are too large.
     ReadLimit,
+    #[cfg(target_os = "linux")]
+    ThirdEnd,
     /// A file of the route cannot be read.
     Unreadable,
 }
@@ -211,6 +216,13 @@ impl Transport for ScriptedTransport<'_> {
             Proof::ReadLimit => Err(RouteError::ReadLimit {
                 allowance: 10,
                 read:      9,
+            }),
+            #[cfg(target_os = "linux")]
+            Proof::ThirdEnd => Err(RouteError::ThirdEnd {
+                until:   "12:00".to_owned(),
+                account: "example-account".to_owned(),
+                cause:   "stopped".to_owned(),
+                peak:    "unknown".to_owned(),
             }),
             Proof::Unreadable => Err(RouteError::Read(io::Error::other("a cause"))),
         }
@@ -567,7 +579,13 @@ impl Scene {
         delivery: DeliveryId,
         now: Timestamp,
     ) -> Result<Delivered, DeliveryError> {
-        self.with_context(transport, now, |context| delivery::check(context, delivery))
+        self.with_context(transport, now, |context| {
+            delivery::check(
+                context,
+                delivery,
+                context.settings.waits.fast.clone().unwrap(),
+            )
+        })
     }
 
     /// The times of the checks after the first one, for a submission at `due`.
@@ -1224,7 +1242,12 @@ fn a_transfer_after_the_read_of_a_claim_refuses_its_check() {
     let old = before[0].clone();
     scene.change(|schedule| schedule.writer_generation += 1);
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(old, generation, &mut fixture::budget())
+        context.check_claim(
+            old,
+            generation,
+            context.settings.waits.fast.clone().unwrap(),
+            &mut fixture::budget(),
+        )
     });
     assert_superseded(&result);
     assert_eq!(scene.claims(), before);
@@ -1264,7 +1287,12 @@ fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
 
     // This check read the claim before the two others and ends after them.
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(old, generation, budget)
+        context.check_claim(
+            old,
+            generation,
+            context.settings.waits.fast.clone().unwrap(),
+            budget,
+        )
     });
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     assert_eq!(stored(), (checks_done, bytes_left - state_bytes));
@@ -1449,7 +1477,7 @@ fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
     let mut scene = Scene::open(fixture.root());
     scene.settings.routes.claude = RouteState::On;
     // The bytes end a check here, and not the time.
-    scene.settings.receipts.check_timeout = fixture::WAIT;
+    scene.settings.waits.fast = Ok(WAIT);
     let message = scene.add_new("body", arrival());
 
     let transcript = fixture.root().join("transcript.jsonl");
@@ -1505,7 +1533,11 @@ fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
                 transport: claude.as_ref(),
                 ..*context
             };
-            delivery::check(&context, delivery)
+            delivery::check(
+                &context,
+                delivery,
+                context.settings.waits.fast.clone().unwrap(),
+            )
         })
     };
     let first = check(checks[0]);
@@ -1611,7 +1643,12 @@ fn a_check_of_an_older_claim_changes_nothing() {
     let generation = scene.generation();
     let check_old = || {
         scene.with_context(&ScriptedTransport::new(), scene.last_check(), |context| {
-            context.check_claim(old.clone(), generation, &mut fixture::budget())
+            context.check_claim(
+                old.clone(),
+                generation,
+                context.settings.waits.fast.clone().unwrap(),
+                &mut fixture::budget(),
+            )
         })
     };
 
@@ -2143,7 +2180,12 @@ fn a_check_of_a_claim_that_ended_elsewhere_is_done() {
 
     // This pass read the claim before the other one completed it.
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(old, generation, &mut fixture::budget())
+        context.check_claim(
+            old,
+            generation,
+            context.settings.waits.fast.clone().unwrap(),
+            &mut fixture::budget(),
+        )
     });
     assert!(
         matches!(&result, Err(error) if error.is_done_elsewhere()),
@@ -2537,4 +2579,72 @@ fn a_delivery_that_gives_room_back_ends_the_full_notice() {
     let (schedule, _) = scene.state();
     assert_eq!(schedule.notices.len(), 0);
     assert_eq!(schedule.deadlines.notice, None);
+}
+
+#[test]
+fn a_skipped_first_check_reserves_no_bytes_for_the_check() {
+    enum FirstCheck {
+        Skipped,
+        NoBytes,
+    }
+
+    let message = fixture::message("body");
+    let left = |check| {
+        let fixture = Fixture::new();
+        let mut scene = Scene::open(fixture.root());
+        scene.add(&message, arrival());
+        match check {
+            FirstCheck::Skipped => {
+                scene.settings.waits.fast = Settings::load(fixture::folder().path()).waits.fast;
+            },
+            FirstCheck::NoBytes => scene.settings.receipts.check_bytes = 0,
+        }
+        let at_write = Mutex::new(0);
+        let transport = ScriptedTransport {
+            on_permission: &|| {
+                *at_write.lock().unwrap() = scene.sent().read_bytes_left;
+            },
+            ..ScriptedTransport::new()
+        };
+        let result = scene.deliver_in_attempt(&transport, &select(&[&message]), due());
+        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+        let sent = scene.sent();
+        match check {
+            FirstCheck::Skipped => {
+                assert_eq!(sent.checks_done, 0);
+                assert_eq!(sent.read_bytes_left, *at_write.lock().unwrap());
+            },
+            FirstCheck::NoBytes => assert_eq!(sent.checks_done, 1),
+        }
+        at_write.into_inner().unwrap()
+    };
+    assert_eq!(left(FirstCheck::Skipped), left(FirstCheck::NoBytes));
+}
+
+#[test]
+fn a_receipt_read_ends_at_the_earlier_limit_before_settlement() {
+    let time = Duration::from_millis(750);
+    for total in [Duration::from_millis(500), Duration::from_secs(2)] {
+        let fixture = Fixture::new();
+        let mut scene = Scene::open(fixture.root());
+        scene.settings.waits.fast = Ok(time);
+        let message = scene.add_new("body", arrival());
+        let mut budget = scene.attempt_budget();
+        budget.deadline = tests::controlled(total);
+        let start = budget.deadline.clock.now();
+        let end = start + time.min(total);
+        let transport = ScriptedTransport {
+            on_check: &|_, check| {
+                assert_eq!(tests::end(check.deadline), end);
+                check.deadline.clock.advance(end.duration_since(start));
+            },
+            ..ScriptedTransport::new()
+        };
+        let result = scene.with_context(&transport, due(), |context| {
+            delivery::deliver(context, select(&[&message]), &mut budget)
+        });
+        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+        assert_eq!(budget.deadline.clock.now(), end);
+        assert_eq!(tests::end(budget.deadline), end + SETTLEMENT_TIME);
+    }
 }

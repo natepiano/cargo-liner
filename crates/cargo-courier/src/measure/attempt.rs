@@ -37,6 +37,8 @@ use super::workspace::RunFolders;
 use super::workspace::Workspace;
 use crate::config::SEND_FILE;
 use crate::config::Settings;
+use crate::config::WAIT_KEY_PREFIX;
+use crate::config::WAITS_FILE;
 
 /// A machine with its folders. A command of it gets no variable and no path of the caller, and it
 /// runs through its own helper process.
@@ -58,10 +60,16 @@ impl Attempt {
         let machine = Machine::new(THERE, &workspace.helper, folders.paths())?;
         peers::add_timer_programs(&machine, "")?;
         fs::create_dir(folders.root().join(RECORDS_FOLDER))?;
+        let (waits, send): (Vec<_>, Vec<_>) = settings
+            .split_inclusive('\n')
+            .partition(|line| line.starts_with(WAIT_KEY_PREFIX));
+        if !waits.is_empty() {
+            fs::write(machine.settings().join(WAITS_FILE), waits.concat())?;
+        }
         OpenOptions::new()
             .append(true)
             .open(machine.settings().join(SEND_FILE))?
-            .write_all(settings.as_bytes())?;
+            .write_all(send.concat().as_bytes())?;
         // The index is a part of the machine, so nothing measures this command.
         let output = machine.run(&STAFF_INDEX_BUILD, b"")?;
         step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)?;

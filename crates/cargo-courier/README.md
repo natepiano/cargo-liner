@@ -81,7 +81,7 @@ The mailbox on the recipient’s machine stores all other mail. This machine tri
 
 `SENT` means that the session of the recipient has the message. With `confirmed`, the conversation recorded it. With `submitted`, only the input queue of the session is proved to have it.
 `submitted` does not prove that the conversation read the message. A complete write alone proves nothing, and its result is `PENDING`.
-The receipt checks use the time that is left of `courier.urgent.total_seconds` after the write, and it can be zero.
+After the write, receipt checks use the remaining time from `size.short.seconds`. No time may remain.
 After `SENT` with `submitted`, the message waits in the input queue of the session. A Claude session can end before it reads the message. The Codex queue keeps the message after the process ends. Do not send the message again. `status` has no record of direct mail. The line `SEND_ACTION` says if a later check follows.
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again. Only a [repeat](#repeat-a-send) of stored mail is safe.
 `status` knows only stored mail. For direct mail, ask the recipient.
@@ -96,10 +96,13 @@ The direct count starts no new step after 100 ms or the urgent deadline, whichev
 This time includes the time to open the mailbox and wait for the lock.
 A step that already started, such as a slow disk write, can end later.
 The count has its own read allowance. If the count fails, `send` prints the cause on stderr and continues delivery.
-`courier.urgent.total_seconds` is the time limit of urgent mail. `send` ends at most 5 seconds after `courier.urgent.total_seconds`. In this time it stores the result of the delivery and the alerts. The alerts take at most 4.5 seconds after the result line, also when the message fails at once. Only a write that waits for the disk can make these times longer.
-Routine mail has the time limit `--timeout`, or `delivery_timeout` without this option. When this limit is larger than `courier.urgent.total_seconds`, routine mail can run longer: the command then ends at most 5 seconds after the larger limit.
+`size.short.seconds` sets the urgent mail limit. Routine mail uses `--timeout` or, without that option, `delivery_timeout`.
+`send` ends at most 5 seconds after the applicable limit unless it stores a notice about a `waits.conf` fault.
+That notice has its own `delivery_timeout`. A disk write can also take longer.
+The command uses the extra time to store the delivery result and delivery alerts.
+The alerts take at most 4.5 seconds after the result line, even when the message fails at once.
 The local Claude search uses at most half the remaining time for urgent or routine mail.
-After the first check and any `--id` lookup, `send` compares the remaining search time with `courier.recipient.search_seconds`.
+After the first check and any `--id` lookup, `send` compares the remaining search time with `size.fast.seconds`.
 If too little time remains, `send` continues without waiting.
 If the search deadline passes during a wait or check, `send` continues with the remaining message time.
 A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or `PENDING` with `--id`, and this command sends and stores nothing.
@@ -108,7 +111,9 @@ A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, or 
 
 Each look for a local Claude conversation has a separate allowance of 131,072 bytes for session records.
 The search checks transcript paths without reading transcript contents.
-The defaults permit at most 21 looks, or 2,752,512 bytes of records.
+With `size.fast.seconds=8` and a 100 ms interval, the search permits at most 81 looks, or 10,616,832 bytes of records.
+A complete search takes 8 seconds before `send` refuses a new unknown ID.
+With a total time below about 16.1 seconds, `send` skips the remaining search and accepts the message.
 With `--id`, one mailbox lookup can also read up to the remaining attempt allowance.
 These reads leave the delivery allowance unchanged.
 
@@ -409,7 +414,8 @@ An alert about a delivery to the owner is stored too. It waits in `pending/` of 
 
 One delivery search of the session records of Claude accepts at most 131,072 bytes. It can read one more byte to find a larger size. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
 
-An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
+An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. The next failure can reuse an `.open` mark when the alert time expires.
+These alerts use `size.short.seconds`. If that setting has a fault, they use `delivery_timeout`.
 These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert. An alert that has no file when the time of the command ends is not stored. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
 
 ### Files that another program can read
@@ -833,7 +839,7 @@ A conversation with no transcript, or with two different ones, gets no delivery.
 
 `courier.receipt.check_age_seconds` lists the check ages in seconds. Each age measures the time from submission to the check. The first check comes directly after the submission and uses the first age, also when this age is not 0. Direct mail uses only the ages that fall after `send` ends. More numbers give more checks.
 The default for both Claude and Codex is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a message up to 15 minutes later, and the last check can still find it.
-During `send`, direct mail has one check each second until its time limit `courier.urgent.total_seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
+During `send`, direct mail has one check each second until its time limit `size.short.seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
 
 Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most. The default is 1,048,576.
 This limit is also valid for the last check. It can miss an input that comes after more bytes of other records, and the delivery is then `uncertain`.
@@ -911,9 +917,9 @@ An error of the log gives one line on stderr. It changes no result and no exit c
 
 ## Settings
 
-The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_repeat_guard.conf` and `user_zone.conf`.
+The settings are in `waits.conf`, `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_repeat_guard.conf` and `user_zone.conf`.
 The folder is `$CONF_DIR`, or `~/.claude/config`.
-A setting that is absent or not valid takes its default, and the command names it on stderr. The missing settings of one file are in one line.
+Outside `waits.conf`, a missing or invalid setting takes its default. The command names it on stderr. The missing settings of one file are in one line.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
 On macOS, only the account server can prove that it has the Codex thread.
 A changed `courier.receipt.pages` applies to new mailboxes only.
@@ -944,12 +950,38 @@ A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
 A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
 
-These settings in `send.conf` control the local Claude conversation search.
+### Wait times
 
-| Setting | Default | Range |
-| --- | ---: | --- |
-| `courier.recipient.search_seconds` | 2 | 0.001 to 30 seconds |
-| `courier.recipient.search_interval_milliseconds` | 100 | 1 to 1,000 whole milliseconds between checks |
+Set both times in `waits.conf`. Both accept fractions of a second. Neither has a default.
+The first line for each name wins. A line for `<key>.<host>` replaces the common value on that host.
+
+| Setting | Range in seconds | Use |
+| --- | --- | --- |
+| `size.short.seconds` | 1 to 120 inclusive | All work on one urgent message |
+| `size.fast.seconds` | At least 0.1 | One receipt read or the full search for a new local Claude conversation |
+
+In `send.conf`, `courier.recipient.search_interval_milliseconds` sets the interval between looks. It accepts 1 to 1,000 whole milliseconds and defaults to 100.
+
+A fault in one time leaves the other usable. Commands that need neither time report no wait fault.
+
+- The recipient lookup uses the routine limit if the short time has a fault. The recipient role helps determine the priority.
+- Urgent mail needs the short time. Local urgent mail also needs the fast time.
+- Routine mail to staff needs neither time. A local Claude conversation needs the fast time only after a complete miss.
+  A record, transcript or mailbox trace for `--id` lets delivery proceed.
+- If a required time has a fault, `send` stops before it counts, stores or sends the message.
+  It reports the fault and `FAILED` for a new ID. With `--id`, it reports `PENDING` and directs the caller to `status`.
+- `wake` still sends stored mail. Without a valid fast time, stored and direct receipt checks wait for the repair interval.
+  The claim keeps its bytes and check count. A fault alone never makes delivery uncertain, even after the last check age.
+  A direct record with completed checks still gives its notice. The next pass after repair resumes due checks.
+
+After it prints a result for a wait fault, `send` stores an urgent notice for the holder of `courier.alert.duty`.
+Each `wake` pass with a fault also tries to store the notice, even without a due check.
+The mark `machine-failures/wait-times.open` prevents a second notice. It changes to `.sent` after storage.
+The notice and its open mark use `delivery_timeout`.
+Correct both values in `waits.conf`. The next command that loads both valid times removes the mark.
+A removal error goes to stderr and stops no command.
+
+### Server settings
 
 These settings in `send.conf` control the servers that the command starts on Linux.
 

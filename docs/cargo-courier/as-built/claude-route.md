@@ -12,7 +12,7 @@
 
 When the caller permits a build, routing can rebuild the index and repeat the lookup. The builder checks the staff record size and modification time again under the installation lock. A change restarts the build within `BUILD_TRIES`. The [mailbox lock](mailbox-and-wake.md#invariants) excludes a build.
 
-`routing::resolve_ends` finds both parties before the recipient role helps determine priority. Both priority deadlines start before lookup. `MessageRoute::new` in `src/send/decision.rs` selects the route.
+`routing::resolve_ends` finds both parties before the recipient role helps determine priority. Both priority deadlines start before lookup. `SendTimes::route` in `src/send/decision.rs` selects the route.
 
 | Route | Mail |
 | --- | --- |
@@ -44,9 +44,12 @@ The limits are 256 records, 131,072 bytes per look and 4,096 project entries.
 Claude can remove a record after the directory read. The search skips that record.
 The recipient search checks its deadline before each open because a failed open can bypass the file reader.
 
+The search uses the folders of the sender by HOME. A sender that sees both folders but not all their files, for example in a sandbox or a container, would refuse in error.
+
 The sender can know the ID before Claude writes the record.
 The search has half the remaining message time. Each look has its own read allowance.
-After the first complete miss and any mailbox lookup, the search needs at least `courier.recipient.search_seconds` left in its half.
+After the first complete miss and any mailbox lookup, the search needs at least `size.fast.seconds` left in its half.
+The search reads this time from `waits.conf`. A fault at this step stops the send before counting or delivery.
 With less time, the search returns `Incomplete` without waiting.
 The command waits up to `courier.recipient.search_interval_milliseconds` before each new look.
 The maximum number of waits equals the search time divided by the interval, rounded up.

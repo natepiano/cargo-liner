@@ -6,11 +6,13 @@
 use std::error::Error;
 use std::fs;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::path::PathBuf;
 
 use super::constants::DIRECT_FAILURES_FOLDER;
 use super::constants::MACHINE_FAILURES_FOLDER;
 use super::constants::SESSION_RECORDS_MARK;
+use super::constants::WAIT_TIMES_MARK;
 use super::direct::DirectError;
 use super::failure_mark;
 use super::failure_mark::Claim;
@@ -61,12 +63,13 @@ enum AlertSubject<'a> {
     Recipient(&'a MailboxId),
     /// The session records of this machine.
     SessionRecords,
+    WaitTimes,
 }
 
 /// How long the alerts can take.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum AlertTime {
-    /// Each alert has the time `DeliverySettings::urgent_total`.
+    /// Each alert has its own time limit.
     Each,
     /// All alerts of the command end at this time, because its caller waits.
     Until(Deadline),
@@ -140,6 +143,7 @@ impl<'a> FailureAlerts<'a> {
     ) -> Result<(), AlertError> {
         match condition_change {
             ConditionChange::None => Ok(()),
+            ConditionChange::WaitTimes => self.open_wait_fault(),
             ConditionChange::End(recipient) => Ok(self.recipient_mark(&recipient).remove()?),
             ConditionChange::Open { recipient, text } => {
                 self.open(AlertSubject::Recipient(&recipient), text)
@@ -190,9 +194,42 @@ impl<'a> FailureAlerts<'a> {
         Ok(result?)
     }
 
+    pub(crate) fn wait_times(&self, command: &str) {
+        if let Err(error) = self.open_wait_fault() {
+            cli::print_command_error(command, error);
+        }
+    }
+
+    fn open_wait_fault(&self) -> Result<(), AlertError> {
+        let mut faults = self.settings.waits.faults();
+        let Some(first) = faults.next() else {
+            return Ok(());
+        };
+        let mut text = first.to_string();
+        if let Some(second) = faults.next()
+            && first != second
+        {
+            text.push_str(". ");
+            text.push_str(&second.to_string());
+        }
+        text.push_str(". A missing or invalid short time stops new urgent mail. \
+            A missing or invalid fast time stops new local urgent mail and new mail to an unknown local Claude conversation. \
+            Stored mail goes out, but its proof checks wait for a valid fast time. Correct waits.conf.");
+        self.open(AlertSubject::WaitTimes, text)
+    }
+
     /// Stores the alert `text` if the condition of `subject` has none yet.
     fn open(&self, subject: AlertSubject<'_>, text: String) -> Result<(), AlertError> {
-        let time_limit = self.settings.delivery.urgent_total;
+        let time_limit = match subject {
+            AlertSubject::WaitTimes => self.settings.delivery.timeout,
+            AlertSubject::Recipient(_) | AlertSubject::SessionRecords => self
+                .settings
+                .waits
+                .short
+                .as_ref()
+                .copied()
+                .unwrap_or(self.settings.delivery.timeout),
+        };
         // The time starts before the mark, so the store normally ends before the mark is abandoned.
         // The last writes of an admission can end later, and then a second alert is possible.
         let budget = &mut Budget::for_attempt(self.settings, self.settings.new_attempt(time_limit));
@@ -215,27 +252,38 @@ impl<'a> FailureAlerts<'a> {
     }
 
     fn mark(&self, subject: AlertSubject<'_>) -> Mark<'_> {
-        let (folder, name) = match subject {
-            AlertSubject::Recipient(mailbox) => (DIRECT_FAILURES_FOLDER, mailbox.to_string()),
-            AlertSubject::SessionRecords => {
-                (MACHINE_FAILURES_FOLDER, SESSION_RECORDS_MARK.to_owned())
-            },
-        };
-        Mark {
-            state_root: &self.state_root,
-            folder: self.state_root.join(folder),
-            name,
+        match subject {
+            AlertSubject::Recipient(mailbox) => self.recipient_mark(mailbox),
+            AlertSubject::SessionRecords => machine_mark(&self.state_root, SESSION_RECORDS_MARK),
+            AlertSubject::WaitTimes => machine_mark(&self.state_root, WAIT_TIMES_MARK),
         }
     }
 
     fn recipient_mark(&self, mailbox: &MailboxId) -> Mark<'_> {
-        self.mark(AlertSubject::Recipient(mailbox))
+        Mark {
+            state_root: &self.state_root,
+            folder:     self.state_root.join(DIRECT_FAILURES_FOLDER),
+            name:       mailbox.to_string(),
+        }
     }
+}
+
+fn machine_mark<'a>(root: &'a Path, name: &str) -> Mark<'a> {
+    Mark {
+        state_root: root,
+        folder:     root.join(MACHINE_FAILURES_FOLDER),
+        name:       name.to_owned(),
+    }
+}
+
+pub(crate) fn clear_wait_mark(root: &Path) -> Result<(), MarkError> {
+    machine_mark(root, WAIT_TIMES_MARK).remove()
 }
 
 /// What the end of a delivery means for the condition of its recipient.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ConditionChange {
+    WaitTimes,
     /// The delivery says nothing about the condition.
     None,
     End(MailboxId),

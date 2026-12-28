@@ -303,6 +303,7 @@ pub(crate) fn check_receipt(
     transport: &dyn Transport,
     route: &mut ProvenRoute,
     expected: &ExpectedText,
+    check_time: Duration,
     settings: &Settings,
     budget: &mut Budget,
 ) -> ReceiptCheck {
@@ -316,7 +317,7 @@ pub(crate) fn check_receipt(
     };
     let mut limits = Budget {
         reads:    ReadAllowance::new(bytes),
-        deadline: budget.deadline.within(receipts.check_timeout),
+        deadline: budget.deadline.within(check_time),
     };
     let found = transport.check(route, expected, &mut limits);
     budget.reads.settle(reservation, limits.reads.used());
@@ -526,9 +527,10 @@ pub(crate) fn submitted_family(
 pub(crate) fn check(
     context: &DeliveryContext<'_>,
     delivery: DeliveryId,
+    check_time: Duration,
 ) -> Result<Delivered, DeliveryError> {
     let mut subject = LogSubject::Claim { delivery };
-    let delivered = context.check_stored(delivery, &mut subject);
+    let delivered = context.check_stored(delivery, check_time, &mut subject);
     log::append_delivery(context, LogCommand::Check, subject, &delivered);
     delivered
 }

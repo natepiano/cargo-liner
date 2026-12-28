@@ -184,10 +184,12 @@ impl Rule for Seconds {
 
     fn default(&self) -> Duration { self.default }
 
-    fn parse(&self, text: &str) -> Result<Duration, SettingError> {
-        Duration::try_from_secs_f64(decimal(text, self.limits)?)
-            .map_err(|_| SettingError::DecimalOutOfRange(self.limits))
-    }
+    fn parse(&self, text: &str) -> Result<Duration, SettingError> { seconds(text, self.limits) }
+}
+
+pub(super) fn seconds(text: &str, limits: Limits<f64>) -> Result<Duration, SettingError> {
+    Duration::try_from_secs_f64(decimal(text, limits)?)
+        .map_err(|_| SettingError::DecimalOutOfRange(limits))
 }
 
 /// The order that the numbers of a list must have.

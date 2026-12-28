@@ -25,8 +25,12 @@ use tempfile::TempDir;
 use tree::Tree;
 
 /// The files of a caller that has its own mail, each with its content.
-const CALLER_FILES: [(&str, &str); 6] = [
+const CALLER_FILES: [(&str, &str); 7] = [
     ("config/send.conf", "courier.timer.machine=caller\n"),
+    (
+        "config/waits.conf",
+        "size.short.seconds=30\nsize.fast.seconds=8\n",
+    ),
     ("home/.claude/projects/project/known.jsonl", "{}\n"),
     ("home/.claude/sessions/known.json", "{}"),
     ("run/cargo-courier/known", "known"),

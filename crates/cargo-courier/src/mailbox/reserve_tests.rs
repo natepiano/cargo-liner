@@ -1080,7 +1080,12 @@ fn the_end_of_a_claim_needs_exactly_the_bytes_of_its_records() {
             let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
             let now = scene.later_checks()[0];
             let result = scene.with_context(&transport, now, |context| {
-                context.check_claim(claim, scene.generation(), budget)
+                context.check_claim(
+                    claim,
+                    scene.generation(),
+                    context.settings.waits.fast.clone().unwrap(),
+                    budget,
+                )
             });
             if missing == 0 {
                 assert!(

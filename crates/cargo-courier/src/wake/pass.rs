@@ -78,6 +78,7 @@ use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::schedule::WriterState;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
+use crate::mailbox::settlement::ClaimWork;
 use crate::mailbox::settlement::Terms;
 use crate::message::Hold;
 use crate::message::Timestamp;
@@ -236,7 +237,7 @@ impl Pass<'_> {
     /// that another pass emptied during this one has no work, so the errors from that are no
     /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
-        self.do_due_work(recipient).or_else(|error| {
+        let result = self.do_due_work(recipient).or_else(|error| {
             match self
                 .mailbox
                 .stored_schedule(&mut attempt_budget(self.settings))
@@ -244,7 +245,9 @@ impl Pass<'_> {
                 Ok(StoredSchedule::Absent) => Ok(()),
                 _ => Err(error),
             }
-        })
+        });
+        self.failure_alerts.wait_times(WAKE_COMMAND);
+        result
     }
 
     /// After an error the other work continues, and the first error is the result.
@@ -450,6 +453,9 @@ impl Pass<'_> {
 
     /// Looks for the proof of a submission. With no known recipient, the claim names the route.
     fn check(&self, delivery: DeliveryId) -> Result<Progress, PassError> {
+        let Ok(check_time) = self.settings.waits.fast else {
+            return Ok(Progress::Blocked);
+        };
         let claim_route;
         let transport = match self.route {
             PassRoute::Off => return Ok(Progress::Blocked),
@@ -468,7 +474,7 @@ impl Pass<'_> {
             },
         };
         let slot_use = Cell::default();
-        let checked = delivery::check(&self.context(transport, &slot_use), delivery);
+        let checked = delivery::check(&self.context(transport, &slot_use), delivery, check_time);
         self.tell_owner(transport, &checked);
         progress(checked)
     }
@@ -488,6 +494,7 @@ impl Pass<'_> {
             terms:      self.terms(recipient),
         };
         let notice = match context.check(delivery)? {
+            DirectCheck::Blocked => return Ok(Progress::Blocked),
             DirectCheck::Waits => return Ok(Progress::Waits),
             DirectCheck::Moved => return Ok(Progress::Moved),
             DirectCheck::Ended(notice) => notice,
@@ -624,6 +631,16 @@ impl Pass<'_> {
         books.schedule.wake.take_if(|wake| {
             wake.armed_for <= self.now || self.used_unit == Some(wake.unit.as_str())
         });
+        // Without a valid fast time, delay ClaimWork::Check until Books::repair_time.
+        // This changes only the next wake and prevents an immediate restart after submission.
+        let mut claim_times = claim_times;
+        if self.settings.waits.fast.is_err() {
+            for claim in &mut claim_times {
+                if claim.work == ClaimWork::Check {
+                    claim.at = claim.at.max(books.repair_time());
+                }
+            }
+        }
         let next = Agenda {
             books:       &books,
             claim_times: &claim_times,

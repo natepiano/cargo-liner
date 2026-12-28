@@ -81,11 +81,6 @@ pub(super) const RETRY_DELAYS: SecondsList = SecondsList {
     order:   ListOrder::Any,
     default: &[30, 60, 120],
 };
-pub(super) const URGENT_TOTAL: Seconds = Seconds {
-    key:     "courier.urgent.total_seconds",
-    limits:  Limits::between(1.0, 120.0),
-    default: Duration::from_secs(30),
-};
 
 // files
 /// The characters around a name and a value that are no part of them.
@@ -99,6 +94,15 @@ pub(super) const MACHINES_FILE: &str = "machines.conf";
 pub(super) const REPEAT_FILE: &str = "send_repeat_guard.conf";
 pub(crate) const SEND_FILE: &str = "send.conf";
 pub(super) const ZONE_FILE: &str = "user_zone.conf";
+
+// waits
+pub(crate) const WAITS_FILE: &str = "waits.conf";
+pub(crate) const WAIT_KEY_PREFIX: &str = "size.";
+pub(super) const SHORT_KEY: &str = "size.short.seconds";
+pub(super) const FAST_KEY: &str = "size.fast.seconds";
+pub(super) const SHORT_LIMITS: Limits<f64> = Limits::between(1.0, 120.0);
+/// Leave time for the read after the shutdown reserve.
+pub(super) const FAST_LIMITS: Limits<f64> = Limits::from(0.1);
 
 // limits
 /// The limits of a time that has no upper limit.
@@ -195,11 +199,6 @@ pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     limits:  Limits::from(SMALLEST_RECEIPT_CHECK),
     default: 1_048_576,
 };
-pub(super) const RECEIPT_CHECK_SECONDS: Whole = Whole {
-    key:     "courier.receipt.check_seconds",
-    limits:  Limits::from(1),
-    default: 2,
-};
 pub(super) const RECEIPT_KEEP_HOURS: Whole = Whole {
     key:     "courier.receipt.keep_hours",
     limits:  Limits::from(1),
@@ -229,11 +228,6 @@ pub(super) const SEARCH_INTERVAL: Whole = Whole {
     key:     "courier.recipient.search_interval_milliseconds",
     limits:  Limits::between(1, 1_000),
     default: 100,
-};
-pub(super) const SEARCH_TIME: Seconds = Seconds {
-    key:     "courier.recipient.search_seconds",
-    limits:  Limits::between(SHORTEST_SECONDS, 30.0),
-    default: Duration::from_secs(2),
 };
 
 // repeats

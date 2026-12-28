@@ -13,6 +13,7 @@ use crate::constants::FAILURE_STATUS;
 use crate::constants::HomeError;
 use crate::constants::PROGRAM;
 use crate::outcome::Report;
+use crate::send::failure_alert;
 
 /// Prints the report to stdout and gives its exit code.
 pub(crate) fn print(report: &Report) -> ExitCode { print_to(report, &mut io::stdout().lock()) }
@@ -32,6 +33,13 @@ pub(crate) fn load_settings() -> Result<Settings, HomeError> {
     let settings = Settings::load(&constants::settings_directory()?);
     for fault in settings.faults() {
         print_error(format_args!("{PROGRAM}: {fault}"));
+    }
+    if settings.waits.faults().next().is_none()
+        && let Err(error) = constants::state_root()
+            .map_err(Error::from)
+            .and_then(|root| failure_alert::clear_wait_mark(&root).map_err(Error::from))
+    {
+        print_error(format_args!("{PROGRAM}: {error:#}"));
     }
     Ok(settings)
 }

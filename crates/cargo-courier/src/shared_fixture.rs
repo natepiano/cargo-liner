@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
@@ -31,6 +32,8 @@ pub(crate) fn settings(folder: &Path) -> Settings {
     )
     .unwrap();
     let mut settings = Settings::load(folder);
+    settings.waits.short = Ok(Duration::from_secs(30));
+    settings.waits.fast = Ok(Duration::from_secs(8));
     settings.machines.this = Some(MachineName::try_from(SERVER).unwrap());
     settings
 }
