@@ -3244,6 +3244,7 @@ mod tests {
         ));
     }
 
+    #[derive(Clone, Copy)]
     enum ReplayTarget {
         WithoutPhaseWork,
         WithSeparateParts,
