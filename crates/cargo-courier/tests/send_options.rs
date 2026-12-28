@@ -1,5 +1,7 @@
 //! What `send` does with each option.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::io;

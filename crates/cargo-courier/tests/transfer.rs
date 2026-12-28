@@ -8,6 +8,8 @@ mod machine;
 mod recorded_machine;
 #[path = "support/recorders.rs"]
 mod recorders;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 #[path = "support/tree.rs"]

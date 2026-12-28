@@ -224,6 +224,7 @@ mod tests {
     use crate::process::RECORD_BYTES;
     use crate::shared_fixture;
     use crate::shared_fixture::SERVER;
+    use crate::short_folder;
     #[cfg(target_os = "linux")]
     use crate::transport::codex::client_process;
     use crate::transport::codex::constants::CONTROL_SOCKET;
@@ -257,7 +258,7 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             // The path must leave room for the path of the socket.
-            let folder = TempDir::new_in("/tmp").unwrap();
+            let folder = short_folder::create().unwrap();
             let socket = folder.path().join(ACCOUNT_FOLDER).join(CONTROL_SOCKET);
             fs::create_dir_all(socket.parent().unwrap()).unwrap();
             let fixture = Self {

@@ -61,6 +61,8 @@ fn the_slice_reserves_memory_before_it_counts_servers() {
     for (server, slice, expected) in [
         (128, 544, Ok(4)),
         (128, 543, Ok(3)),
+        (128, 288, Ok(2)),
+        (128, 287, Ok(1)),
         (128, 160, Ok(1)),
         (64, 288, Ok(4)),
         (160, 480, Ok(2)),
@@ -81,7 +83,7 @@ fn the_slice_reserves_memory_before_it_counts_servers() {
     #[cfg(target_os = "linux")]
     {
         let defaults = ServerMemory::default();
-        assert_eq!(defaults.places(), 4);
-        assert_eq!(defaults.slice_tasks(), 1_024);
+        assert_eq!(defaults.places(), 2);
+        assert_eq!(defaults.slice_tasks(), 512);
     }
 }

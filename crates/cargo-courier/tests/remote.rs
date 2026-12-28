@@ -10,6 +10,8 @@ mod recorders;
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;

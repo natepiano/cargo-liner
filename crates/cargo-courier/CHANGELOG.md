@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Pause stored mail for up to 15 minutes when a Codex server refuses a stored message. Direct refusals start no pause.
+- `measure` now keeps its sockets in `TMPDIR` and returns 2 if the path is too long.
 - Refuse new local mail to an unlisted Claude conversation when a complete search finds no session record or transcript.
 - Report the refusal of a Codex server that closes the connection before the upgrade request.
 - Refuse delivery while a possible Codex owner shows no command line.

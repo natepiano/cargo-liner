@@ -159,6 +159,7 @@ pub(super) enum LogOutcome {
     More,
     /// No file of the claim gave a message.
     NoMessage,
+    Paused,
     Postponed,
     ReceiptPageFull,
     Rejected,
@@ -212,6 +213,7 @@ impl From<&Result<Delivered, DeliveryError>> for LogOutcome {
             Ok(Delivered::Confirmed | Delivered::ConfirmedOpen) => Self::Confirmed,
             Ok(Delivered::Submitted) => Self::Submitted,
             Ok(Delivered::Later(_)) => Self::Later,
+            Ok(Delivered::Paused(_)) => Self::Paused,
             Ok(Delivered::Postponed) => Self::Postponed,
             Ok(Delivered::Rejected(_)) => Self::Rejected,
             Ok(Delivered::Lost) => Self::NoMessage,
