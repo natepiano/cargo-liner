@@ -5,9 +5,9 @@ use std::path::Path;
 use std::process::Output;
 use std::process::Stdio;
 
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::berth_command;
 use crate::fixtures::constants::SESSION_ENVIRONMENT;
+use crate::git::TestProcessGroup;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

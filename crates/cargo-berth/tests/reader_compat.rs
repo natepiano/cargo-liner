@@ -6,6 +6,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/reader_compat_hooks.rs"]
 #[expect(

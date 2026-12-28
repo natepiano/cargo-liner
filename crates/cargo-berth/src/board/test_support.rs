@@ -22,10 +22,10 @@ use crate::config::BerthConfig;
 use crate::config::ConfigurationLookup;
 use crate::config::Enrollment;
 use crate::coordination_identity::CoordinationIdentityProvenance;
-#[cfg(test)]
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::copy_git_repository_seed;
 use crate::fixtures::fixture_git_command;
+#[cfg(test)]
+use crate::git::CommandDeadlineExt as _;
 use crate::ids::CoordinationRunId;
 use crate::ids::EdgeId;
 use crate::ids::GitObjectId;

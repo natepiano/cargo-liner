@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/drift_fixtures.rs"]
 mod drift_fixtures;

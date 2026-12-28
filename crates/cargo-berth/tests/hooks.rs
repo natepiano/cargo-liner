@@ -6,6 +6,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
@@ -105,7 +106,6 @@ use crate::fixtures::ObservedIncursion;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
 use crate::fixtures::ReleasedWorkEvidence;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::UNKNOWN_RESERVATION_ID;
 use crate::fixtures::berth_command;
 use crate::fixtures::capture_git_trace;
@@ -116,6 +116,7 @@ use crate::fixtures::lock_reference;
 use crate::fixtures::read_journal;
 use crate::fixtures::spawn_hook_verb;
 use crate::fixtures::spawn_hook_verb_with_ceiling;
+use crate::git::TestProcessGroup;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");

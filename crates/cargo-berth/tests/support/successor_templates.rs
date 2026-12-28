@@ -8,7 +8,6 @@ use std::process::Output;
 use super::edges_templates;
 use super::edges_templates::RECORDED_PROJECTION;
 use super::linked_checkout;
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::IntegrationRepository;
@@ -20,6 +19,7 @@ use crate::fixtures::berth_command;
 use crate::fixtures::claim_id;
 use crate::fixtures::last_journal_event;
 use crate::fixtures::write_file;
+use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";

@@ -4,7 +4,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerFixture;
 use crate::fixtures::LedgerTemplate;
@@ -16,6 +15,7 @@ use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
 use crate::fixtures::json;
 use crate::fixtures::reservation_row;
+use crate::git::CommandDeadlineExt as _;
 use crate::recorded_history;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const DIRECTOR_SESSION: &str = "dir-sid";

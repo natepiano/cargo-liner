@@ -13,11 +13,11 @@ use std::process::Output;
 
 pub use history::remove_loose_object;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::fixtures::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
 use crate::fixtures::constants::SESSION_ENVIRONMENT;
+use crate::git::CommandDeadlineExt as _;
 
 /// Names a specific `cargo-berth` for a managed hook, ahead of the installed one.
 pub const EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";

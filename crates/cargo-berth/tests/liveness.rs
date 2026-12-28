@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/absent_holder_templates.rs"]
 mod absent_holder_templates;
@@ -130,7 +131,6 @@ use crate::fixtures::BLOCKED_BY_ORDERING_EXIT_CODE;
 pub use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::journal_events;
@@ -140,6 +140,7 @@ use crate::fixtures::remove_loose_object;
 pub use crate::fixtures::reservation_row;
 use crate::fixtures::use_git_read_subprocess;
 use crate::fixtures::worktree_identity_and_marker_run;
+use crate::git::TestProcessGroup;
 
 const ABSENT_TARGET_LANE: &str = "absent-target-lane";
 

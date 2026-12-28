@@ -1707,11 +1707,10 @@ mod tests {
     use super::filter_driver_read;
     use super::status;
     use crate::coordination_identity;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FixtureCommand;
-    use crate::fixtures::SpawnContention;
     use crate::fixtures::fixture_git_command;
-    use crate::fixtures::observe_spawn_contention;
+    use crate::git::CommandDeadlineExt as _;
+    use crate::git::SpawnContention;
     use crate::git::child::ChildProcess;
     use crate::git::command;
     use crate::git::constants::ATTRIBUTES_FILE;
@@ -1724,6 +1723,7 @@ mod tests {
     use crate::git::object::BranchUpstream;
     use crate::git::object::CommitObjectResolution;
     use crate::git::object::OperationObjectReader;
+    use crate::git::observe_spawn_contention;
     use crate::git::refs::IntegrationProofRef;
     use crate::git::refs::ReferenceLookup;
     use crate::git::snapshot::RepositorySnapshot;

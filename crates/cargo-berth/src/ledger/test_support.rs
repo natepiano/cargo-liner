@@ -8,9 +8,9 @@ use tempfile::tempdir;
 
 use super::journal::JournalEvent;
 use super::journal::JournalOperation;
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::fixture_git_command;
 use crate::git;
+use crate::git::CommandDeadlineExt as _;
 use crate::ids::EventId;
 use crate::ids::GitObjectId;
 

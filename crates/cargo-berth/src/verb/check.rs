@@ -601,16 +601,16 @@ mod cost_tests {
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
-    use crate::fixtures::CommandDeadlineExt as _;
-    use crate::fixtures::TestProcessGroup;
     use crate::fixtures::berth_command;
     use crate::fixtures::copy_git_repository_seed;
     use crate::fixtures::fixture_git_command;
     use crate::gate;
     use crate::gate::IssuingCheckout;
     use crate::gate::ReferenceTransactionPhase;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::FailedGitRead;
     use crate::git::RepositorySnapshot;
+    use crate::git::TestProcessGroup;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationId;

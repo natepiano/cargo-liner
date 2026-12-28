@@ -3391,12 +3391,12 @@ mod tests {
     use super::integrated_release_operation;
     use super::revalidate_integrated_evidence;
     use crate::edge::CrossTargetPredecessorEvidence;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::assert_success;
     use crate::fixtures::fixture_git_command;
     use crate::git::BlockingCheckpointClaim;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::Reachability;
     use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
     use crate::git::UnprovedEndedWork;

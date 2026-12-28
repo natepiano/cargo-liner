@@ -900,8 +900,8 @@ mod tests {
     use super::PreparedRetentionRefTransaction;
     use super::ReservationRetentionRefRepair;
     use super::reservation_retention_ref_name;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FixtureCommand;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::OperationObjectReader;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;

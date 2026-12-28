@@ -152,8 +152,8 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::journal;
     use crate::ledger::journal::Journal;

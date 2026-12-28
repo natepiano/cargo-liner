@@ -801,9 +801,9 @@ mod tests {
     use super::PendingEnvironmentBypass;
     use super::PendingEnvironmentBypassOccurrenceTime;
     use super::write_pending_marker;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::gate::install;
     use crate::gate::install::EXECUTABLE_ENVIRONMENT;
+    use crate::git::CommandDeadlineExt as _;
     use crate::ledger::BypassCause;
     use crate::ledger::BypassOccurrenceTime;
     use crate::ledger::BypassedAction;

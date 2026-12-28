@@ -4,7 +4,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::OptionalLocks;
@@ -14,6 +13,7 @@ use crate::fixtures::assert_reservation_open;
 use crate::fixtures::claim_id;
 use crate::fixtures::deferring_run_scope;
 use crate::fixtures::write_file;
+use crate::git::CommandDeadlineExt as _;
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
     optional_locks:      OptionalLocks::Refused,

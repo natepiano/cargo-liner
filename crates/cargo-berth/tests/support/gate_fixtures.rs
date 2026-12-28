@@ -63,7 +63,7 @@ pub(super) use std::process::Stdio;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
-pub(super) use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::FixtureCommand as Command;
 use crate::gate_templates;
 use crate::recorded_history;
 use crate::split_rebase;

@@ -13,6 +13,7 @@ use std::process::Output;
 
 use serde_json::Value;
 use support::fixtures;
+use support::git;
 use tempfile::TempDir;
 
 use crate::fixtures::AmbientHarnessSession;

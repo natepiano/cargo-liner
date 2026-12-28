@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/reader_compat_hooks.rs"]
 #[expect(dead_code, reason = "This test uses only the Bash helpers.")]

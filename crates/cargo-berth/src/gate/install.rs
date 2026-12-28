@@ -951,9 +951,9 @@ mod tests {
     use super::REFERENCE_TRANSACTION_HOOK;
     use super::install_managed_hook;
     use super::reference_transaction_script;
-    use crate::fixtures::ChildDeadlineExt as _;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FixtureCommand as Command;
+    use crate::git::ChildDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
 
     #[test]
     fn reference_warnings_name_the_executable_and_status() -> std::io::Result<()> {

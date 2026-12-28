@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/board_templates.rs"]
 mod board_templates;
@@ -76,7 +77,6 @@ use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::SECOND_RUN;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
@@ -91,6 +91,7 @@ use crate::fixtures::observes_merge_extent_of;
 use crate::fixtures::read_journal;
 use crate::fixtures::reservation_row;
 use crate::fixtures::use_git_read_subprocess;
+use crate::git::TestProcessGroup;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");

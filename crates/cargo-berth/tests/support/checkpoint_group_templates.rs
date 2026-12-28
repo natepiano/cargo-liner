@@ -10,7 +10,6 @@ use std::process::Output;
 
 use serde_json::Value;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::FixtureCommand;
 use crate::fixtures::GitDriver;
@@ -27,6 +26,7 @@ use crate::fixtures::claim_id;
 use crate::fixtures::journal_events;
 use crate::fixtures::json;
 use crate::fixtures::pending_markers;
+use crate::git::CommandDeadlineExt as _;
 use crate::loose_refs;
 
 const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");

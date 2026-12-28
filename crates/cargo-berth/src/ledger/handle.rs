@@ -3052,12 +3052,12 @@ mod tests {
     use crate::drift::WorkingTreeFingerprint;
     use crate::edge::EdgeReplayError;
     use crate::edge::OrderingDeclarationError;
-    use crate::fixtures::ChildDeadlineExt as _;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FixtureCommand;
     use crate::fixtures::fixture_git_command;
     use crate::git;
     use crate::git::AppendedRecords;
+    use crate::git::ChildDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;

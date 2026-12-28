@@ -19,9 +19,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::fixture_cache_root;
+use crate::git::CommandDeadlineExt as _;
 
 /// The files and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]

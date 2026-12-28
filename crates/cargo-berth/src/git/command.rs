@@ -30,7 +30,7 @@ use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
 #[cfg(test)]
-use crate::fixtures::with_spawn_lock as with_observed_spawn_lock;
+use super::with_observed_spawn_lock;
 
 impl ChildProcess {
     pub(super) fn git_error(&self, source: Error) -> GitError {
@@ -322,7 +322,7 @@ mod tests {
     use super::GitHookExecutionPolicy;
     use super::command_output_with_input;
     use super::git_command_with_hook_execution_policy;
-    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::constants::BERTH_EXECUTABLE_ENVIRONMENT;
 
     const CHILD_PROCESS_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GIT_COMMAND_ENVIRONMENT_CHILD";

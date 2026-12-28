@@ -2374,7 +2374,6 @@ mod tests {
     use super::scoped_patch_equivalence;
     use super::scoped_patch_equivalence_with_target_history;
     use super::target_first_parent_log;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::DirectorySnapshot;
     use crate::fixtures::FixtureCommand as Command;
     use crate::gate;
@@ -2383,6 +2382,7 @@ mod tests {
     use crate::gate::rewrite_map::MappedPhaseInterval;
     use crate::gate::rewrite_map::PhaseRewriteMapping;
     use crate::gate::rewrite_map::RewriteMapPair;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::command;
     use crate::git::command::GitCommandOutputAvailability;
     use crate::git::error::GitError;

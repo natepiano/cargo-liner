@@ -698,9 +698,9 @@ mod tests {
     use super::automatically_selected_target;
     use super::committed_path_remains;
     use crate::answer::ConflictAuthorization;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::copy_git_repository_seed;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;

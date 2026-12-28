@@ -315,8 +315,8 @@ fn execute_reservation_lifecycle(
 #[cfg(test)]
 mod tests {
     use super::TerminalMaintenance;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::GitError;
     use crate::git::RetentionMaintenance;
     use crate::ids::ReservationId;

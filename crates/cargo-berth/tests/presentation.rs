@@ -3,6 +3,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::SECOND_RUN;

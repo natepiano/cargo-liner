@@ -3,6 +3,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/engine_instruction_templates.rs"]
 mod engine_instruction_templates;

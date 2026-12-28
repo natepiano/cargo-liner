@@ -26,12 +26,12 @@ use super::paths;
 use super::paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use super::paths::PathLogHistory;
 use super::refs;
-#[cfg(test)]
-use crate::fixtures::CommandDeadlineExt as _;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::assert_success;
 use crate::fixtures::copy_git_repository_seed;
 use crate::fixtures::fixture_git_command;
+#[cfg(test)]
+use crate::git::CommandDeadlineExt as _;
+use crate::git::TestProcessGroup;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;

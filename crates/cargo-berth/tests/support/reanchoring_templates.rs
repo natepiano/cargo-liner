@@ -14,7 +14,6 @@ use split_rebase::write_first_rebase_action;
 use tempfile::tempdir;
 
 use super::split_rebase;
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
@@ -32,6 +31,7 @@ use crate::fixtures::json as json_output;
 use crate::fixtures::pending_markers;
 use crate::fixtures::read_journal;
 use crate::fixtures::reservation_row;
+use crate::git::CommandDeadlineExt as _;
 use crate::git_configuration;
 use crate::linked_checkout;
 use crate::loose_refs;

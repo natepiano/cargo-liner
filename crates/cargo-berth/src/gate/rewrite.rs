@@ -700,10 +700,10 @@ mod tests {
     use super::ReferenceUpdate;
     use super::RewriteBase;
     use super::read_rewrite_map;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::copy_git_repository_seed;
     use crate::fixtures::fixture_git_command;
     use crate::gate::rewrite_map::RewriteMapPair;
+    use crate::git::CommandDeadlineExt as _;
     use crate::ids::GitObjectId;
 
     #[test]

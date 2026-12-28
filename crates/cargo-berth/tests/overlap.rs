@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;

@@ -288,8 +288,8 @@ mod tests {
 
     use super::MutationLock;
     use super::MutationLockError;
-    use crate::fixtures::ChildDeadlineExt as _;
     use crate::fixtures::FixtureCommand as Command;
+    use crate::git::ChildDeadlineExt as _;
 
     const HOLDER_LOCK_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_LOCK_PATH";
     const HOLDER_READY_PATH_ENVIRONMENT: &str = "CARGO_BERTH_TEST_READY_PATH";

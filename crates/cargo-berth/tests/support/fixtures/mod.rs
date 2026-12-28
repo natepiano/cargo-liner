@@ -88,12 +88,3 @@ pub use repository_template::LedgerTemplate;
 pub use repository_template::RepositoryTemplate;
 pub use repository_template::TemplateBuildTiming;
 pub use scratch_repository::build_scratch_repository;
-
-pub use super::git::fixture_commands::ChildDeadlineExt;
-pub use super::git::fixture_commands::CommandDeadlineExt;
-pub use super::git::fixture_commands::command_output;
-pub use super::git::fixture_commands::fixture_output_with_deadline;
-pub use super::git::fixture_commands::spawn_observation::SpawnContention;
-pub use super::git::fixture_commands::spawn_observation::observe_spawn_contention;
-pub use super::git::fixture_commands::test_process_group::TestProcessGroup;
-pub use super::git::fixture_commands::with_spawn_lock;

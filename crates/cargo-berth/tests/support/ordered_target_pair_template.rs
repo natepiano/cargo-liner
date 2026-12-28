@@ -3,7 +3,6 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::GitDriver;
 use crate::fixtures::IntegrationRepository;
@@ -15,6 +14,7 @@ use crate::fixtures::SECOND_RUN;
 use crate::fixtures::TemplateBuildTiming;
 use crate::fixtures::berth_command;
 use crate::fixtures::deferring_run_scope;
+use crate::git::CommandDeadlineExt as _;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {

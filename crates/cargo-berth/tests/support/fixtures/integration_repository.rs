@@ -20,7 +20,6 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::RepositoryTemplate;
@@ -37,6 +36,7 @@ use crate::fixtures::fixture_tempdir;
 use crate::fixtures::git_driver::GitDriver;
 use crate::fixtures::git_driver::OptionalLocks;
 use crate::fixtures::repository_template::IdentityRenewal;
+use crate::git::CommandDeadlineExt as _;
 
 /// The lock that gives one process ownership of a fixture build.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";

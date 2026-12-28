@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/checkpoint_group_templates.rs"]
 mod checkpoint_group_templates;

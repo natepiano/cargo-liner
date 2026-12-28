@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
@@ -119,8 +120,8 @@ use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::fixture_cache_root;
-use crate::fixtures::fixture_output_with_deadline;
 use crate::fixtures::fixture_tempdir;
+use crate::git::fixture_output_with_deadline;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;

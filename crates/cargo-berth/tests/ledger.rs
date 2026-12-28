@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
@@ -46,13 +47,13 @@ use crate::fixtures::MAIN_COORDINATION_RUN_ID;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::PENDING_PREFIX;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
 use crate::fixtures::berth_command;
 use crate::fixtures::json;
 use crate::fixtures::read_journal;
 use crate::fixtures::read_journal_file;
+use crate::git::TestProcessGroup;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -2797,8 +2798,8 @@ mod slow_calls {
     use super::run_berth;
     use super::run_berth_with_session;
     use crate::fixtures::AmbientHarnessSession;
-    use crate::fixtures::TestProcessGroup;
     use crate::fixtures::spawn_hook_verb;
+    use crate::git::TestProcessGroup;
 
     const SESSION: &str = "projection-size";
     const LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";

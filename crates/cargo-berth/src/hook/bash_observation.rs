@@ -401,8 +401,8 @@ mod tests {
     use super::Observation;
     use super::PriorBaseline;
     use super::Storage;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::ReservationScopePath;

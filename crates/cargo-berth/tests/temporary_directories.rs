@@ -26,18 +26,19 @@ use std::time::Duration;
 use std::time::Instant;
 
 use support::fixtures;
+use support::git;
 
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FIXTURE_CACHE_ROOT_ENV;
 use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::IntegrationRepository;
 use crate::fixtures::RepositoryTemplate;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::copy_git_repository_seed;
 use crate::fixtures::fixture_cache_root;
 use crate::fixtures::fixture_git_command;
 use crate::fixtures::fixture_tempdir;
+use crate::git::CommandDeadlineExt as _;
+use crate::git::TestProcessGroup;
 
 const CACHE_WAIT_LIMIT: Duration = Duration::from_millis(500);
 const CACHE_CHECK_INTERVAL: Duration = Duration::from_millis(5);
@@ -712,7 +713,7 @@ mod berth_command {
     use std::time::Duration;
 
     use crate::fixtures::berth_command;
-    use crate::fixtures::with_spawn_lock;
+    use crate::git::with_spawn_lock;
 
     #[test]
     fn fixture_commands_cannot_spawn_during_another_commands_pipe_setup()
@@ -752,10 +753,10 @@ mod directory_snapshot {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::DirectorySnapshot;
     use crate::fixtures::FixtureCommand as Command;
     use crate::fixtures::fixture_cache_root;
+    use crate::git::CommandDeadlineExt as _;
 
     #[test]
     fn shared_script_replacement_keeps_its_other_copy_and_mutable_files_private() {
@@ -811,11 +812,11 @@ mod git_driver {
 
     use tempfile::tempdir;
 
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FixtureCommand as Command;
     use crate::fixtures::GitDriver;
     use crate::fixtures::OptionalLocks;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
 
     #[test]
     fn fixture_reference_reads_need_no_git_for_loose_packed_and_linked_heads() {
@@ -960,7 +961,6 @@ mod repository_template {
 
     use tempfile::tempdir;
 
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::FIXTURE_CACHE_ROOT_ENV;
     use crate::fixtures::FixtureCommand as Command;
     use crate::fixtures::LedgerFixture;
@@ -971,6 +971,7 @@ mod repository_template {
     use crate::fixtures::fixture_git_command;
     use crate::fixtures::fixture_git_command_with_program;
     use crate::fixtures::fixture_tempdir;
+    use crate::git::CommandDeadlineExt as _;
 
     const RESTORE_PROBE_GIT: &str = "CARGO_BERTH_RESTORE_PROBE_GIT";
     const UNCHANGED_TEMPLATE_FILES: [(&str, &str); 2] = [

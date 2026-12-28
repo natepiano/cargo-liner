@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/edges_fixtures.rs"]
 mod edges_fixtures;

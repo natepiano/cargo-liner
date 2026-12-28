@@ -12,6 +12,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::fixtures::FIRST_RUN;

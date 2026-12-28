@@ -13,7 +13,6 @@ use std::process::Output;
 pub use gate_mode::set_gate_mode;
 
 use crate::fixtures::CONFIGURATION_PATH;
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::CrossTargetOrdering;
 use crate::fixtures::CrossTargetPair;
 use crate::fixtures::DirectorySnapshot;
@@ -34,6 +33,7 @@ use crate::fixtures::deferring_run_scope;
 use crate::fixtures::json;
 use crate::fixtures::reservation_row;
 use crate::fixtures::write_file;
+use crate::git::CommandDeadlineExt as _;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,

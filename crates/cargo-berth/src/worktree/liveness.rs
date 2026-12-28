@@ -935,11 +935,11 @@ mod tests {
     use super::WorktreeRelocation;
     use super::observation;
     use super::registered_worktree_location;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::berth_command;
     use crate::fixtures::capture_git_trace;
     use crate::fixtures::fixture_git_command;
     use crate::git;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::RepositorySnapshot;
     use crate::ids::GitObjectId;
     use crate::ids::WorktreeKind;

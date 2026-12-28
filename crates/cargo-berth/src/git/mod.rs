@@ -49,7 +49,7 @@ mod fixture;
     dead_code,
     reason = "Unit tests do not call `fixture_output_with_deadline` and some `TestProcessGroup` methods."
 )]
-pub(crate) mod fixture_commands;
+mod fixture_commands;
 
 pub(crate) use accepted_files::PathDifferences;
 pub(crate) use accepted_files::ReplayedChange;
@@ -86,6 +86,20 @@ pub(crate) use fixture::import_commits;
 pub(crate) use fixture::import_line;
 #[cfg(test)]
 pub(crate) use fixture::path_log;
+#[cfg(test)]
+pub(crate) use fixture_commands::ChildDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::CommandDeadlineExt;
+#[cfg(test)]
+pub(crate) use fixture_commands::SpawnContention;
+#[cfg(test)]
+pub(crate) use fixture_commands::TestProcessGroup;
+#[cfg(test)]
+pub(crate) use fixture_commands::command_output;
+#[cfg(test)]
+pub(crate) use fixture_commands::observe_spawn_contention;
+#[cfg(test)]
+use fixture_commands::with_spawn_lock as with_observed_spawn_lock;
 pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;

@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/answers_fixtures.rs"]
 mod answers_fixtures;
@@ -42,11 +43,11 @@ use answers_fixtures::two_holders_of_the_library;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::assert_success;
 use crate::fixtures::use_git_read_subprocess;
+use crate::git::TestProcessGroup;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;

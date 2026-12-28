@@ -2464,8 +2464,8 @@ mod tests {
     use super::head_commit_record;
     use super::incursion_range_commits;
     use super::reachability;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
     use crate::git::fixture;

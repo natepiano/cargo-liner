@@ -1,9 +1,9 @@
 //! Bounded standard-library command and child waits for fixtures.
 
 #[path = "spawn_observation.rs"]
-pub(crate) mod spawn_observation;
+mod spawn_observation;
 #[path = "test_process_group.rs"]
-pub(crate) mod test_process_group;
+mod test_process_group;
 
 use std::io;
 use std::process::Child;
@@ -12,7 +12,10 @@ use std::process::ExitStatus;
 use std::process::Output;
 use std::time::Duration;
 
-pub use spawn_observation::with_spawn_lock;
+pub(crate) use spawn_observation::SpawnContention;
+pub(crate) use spawn_observation::observe_spawn_contention;
+pub(crate) use spawn_observation::with_spawn_lock;
+pub(crate) use test_process_group::TestProcessGroup;
 
 use super::child as child_process;
 use super::child::ChildProcess;

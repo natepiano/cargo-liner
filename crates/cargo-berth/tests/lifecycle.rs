@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
@@ -39,10 +40,10 @@ use target_rebase_templates::STATE as TARGET_REBASE_STATE;
 use crate::fixtures::FIRST_RUN;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::TestProcessGroup;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;
 use crate::fixtures::assert_reservation_open;
 use crate::fixtures::use_git_read_subprocess;
+use crate::git::TestProcessGroup;
 
 #[path = "support/loose_refs.rs"]
 mod loose_refs;

@@ -257,8 +257,8 @@ mod tests {
     use super::REFERENCE_TABLE_LIST;
     use super::StateDigest;
     use super::StateHasher;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::fixture_git_command;
+    use crate::git::CommandDeadlineExt as _;
     use crate::hook::told_record::HookReader;
     use crate::ledger::Ledger;
     use crate::ledger::WorktreeContext;

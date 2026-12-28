@@ -67,7 +67,6 @@ use super::reanchoring_templates::UPPER_FIRST_SPLIT;
 use super::run_berth;
 use super::split_rebase;
 use crate::fixtures::AmbientHarnessSession;
-use crate::fixtures::CommandDeadlineExt as _;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::LedgerTemplate;
@@ -80,6 +79,7 @@ use crate::fixtures::lock_reference;
 use crate::fixtures::pending_markers;
 use crate::fixtures::read_journal;
 use crate::fixtures::spawn_hook_verb;
+use crate::git::CommandDeadlineExt as _;
 
 /// A linked holder whose managed hooks consult a different policy checkout.
 struct RewriteFixture {

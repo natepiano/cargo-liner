@@ -225,7 +225,7 @@ mod tests {
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
     use super::shortened_by_environment;
-    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::git::CommandDeadlineExt as _;
 
     const EXPECTED_MILLISECONDS: &str = "CARGO_BERTH_TEST_EXPECTED_DEADLINE_MS";
     const SHORTENED: Duration = Duration::from_millis(25);

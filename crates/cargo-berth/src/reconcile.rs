@@ -9316,12 +9316,12 @@ mod tests {
     use crate::edge::RepositorySnapshot;
     use crate::edge::SuccessorLanding;
     use crate::edge::TargetObservation;
-    use crate::fixtures::CommandDeadlineExt as _;
     use crate::fixtures::copy_git_repository_seed;
     use crate::fixtures::fixture_git_command;
     use crate::fixtures::fixture_tempdir;
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
+    use crate::git::CommandDeadlineExt as _;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;

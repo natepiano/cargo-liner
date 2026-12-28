@@ -8,6 +8,7 @@
 mod support;
 
 use support::fixtures;
+use support::git;
 
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
@@ -31,7 +32,6 @@ use gate_fixtures::BEFORE_UNINTERRUPTED_APPLY_REBASE_REANCHORS_ACTIVE_RESERVATIO
 use gate_fixtures::BERTH_EXECUTABLE;
 use gate_fixtures::BYPASS_ENVIRONMENT;
 use gate_fixtures::CONFIGURATION_PATH;
-use gate_fixtures::Command;
 use gate_fixtures::CommittedFeatureRebaseHookPhasesHistory;
 use gate_fixtures::DEFAULT_ANSWERED_SUCCESSOR_RETRY;
 use gate_fixtures::DeferredEndpointsHistory;
@@ -168,6 +168,7 @@ use gate_fixtures::write_private_hook;
 
 use crate::fixtures::CrossTargetPair;
 use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FixtureCommand as Command;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::PENDING_PREFIX;
 use crate::fixtures::SESSION_ENVIRONMENT;
