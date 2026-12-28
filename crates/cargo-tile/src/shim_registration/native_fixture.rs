@@ -40,24 +40,49 @@ impl Drop for RetainedNativeExecutable {
     }
 }
 
+/// Share the build folder across all cargo-tile integration tests.
+pub(super) fn test_cache() -> io::Result<PathBuf> {
+    cache_in(Path::new(env!("CARGO_TARGET_TMPDIR")))
+}
+
+/// Reject a test that runs away from its build folder.
+fn cache_in(temporary: &Path) -> io::Result<PathBuf> {
+    if !temporary.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "The test runs away from its build folder. Expected folder {}",
+                temporary.display()
+            ),
+        ));
+    }
+    Ok(temporary.join("cargo-tile-test-cache"))
+}
+
+/// Keep receipts beside fixtures. Cleanup ignores names with hyphens.
+fn receipt_path(source: &Path) -> io::Result<PathBuf> {
+    let cache = test_cache()?.join("native-fixtures");
+    let metadata = source.metadata()?;
+    Ok(cache.join(format!(
+        "{}-{}-{}-{}-{}-{}-{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )))
+}
+
 /// Prepare and retain one real fixture executable for this test process.
 pub(crate) fn executable() -> io::Result<&'static Path> {
     static EXECUTABLE: LazyLock<io::Result<RetainedNativeExecutable>> = LazyLock::new(|| {
         let source = Path::new(env!("CARGO_BIN_EXE_cargo-tile"));
-        let metadata = source.metadata()?;
-        let cache = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("cargo-tile/test-native-fixtures");
-        let receipt = cache.join(format!(
-            "{}-{}-{}-{}-{}-{}-{}",
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec(),
-        ));
+        let receipt = receipt_path(source)?;
+        let cache = receipt
+            .parent()
+            .ok_or_else(|| io::Error::other("missing receipt folder"))?;
         if let Ok(bytes) = std::fs::read(&receipt) {
             let prepared = PathBuf::from(OsStr::from_bytes(&bytes));
             if prepared == source {
@@ -80,7 +105,8 @@ pub(crate) fn executable() -> io::Result<&'static Path> {
                     ),
                     "native-fixture",
                 ])
-                .arg(env!("CARGO_BIN_EXE_cargo-tile"))
+                .arg(source)
+                .arg(cache)
                 .output()?;
             if !output.status.success() {
                 return Err(io::Error::other(format!(
@@ -102,8 +128,8 @@ pub(crate) fn executable() -> io::Result<&'static Path> {
             } else {
                 continue;
             };
-            std::fs::create_dir_all(&cache)?;
-            let mut staged = tempfile::NamedTempFile::new_in(&cache)?;
+            std::fs::create_dir_all(cache)?;
+            let mut staged = tempfile::NamedTempFile::new_in(cache)?;
             staged.write_all(retained.path().as_os_str().as_bytes())?;
             staged.persist(&receipt)?;
             return Ok(retained);
@@ -140,11 +166,40 @@ fn lock_fixture(prepared: &Path) -> io::Result<Option<File>> {
 mod tests {
     use std::fs;
     use std::io;
+    use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::process::Command;
 
     use super::NATIVE_FIXTURE_LOCK_EXTENSION;
     use super::lock_fixture;
+
+    /// Check the native copy and its receipt in each integration test target.
+    #[test]
+    fn native_fixture_and_receipt_stay_in_the_build_folder() -> io::Result<()> {
+        let source = Path::new(env!("CARGO_BIN_EXE_cargo-tile"));
+        let prepared = super::executable()?;
+        assert!(prepared.starts_with(env!("CARGO_TARGET_TMPDIR")));
+        assert_ne!(prepared.metadata()?.ino(), source.metadata()?.ino());
+        let receipt = super::receipt_path(source)?;
+        assert!(receipt.starts_with(env!("CARGO_TARGET_TMPDIR")));
+        assert!(receipt.is_file());
+        Ok(())
+    }
+
+    /// A test that loses its build folder must fail without creating a replacement.
+    #[test]
+    fn missing_build_folder_stays_absent() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let missing = directory.path().join("missing");
+        let Err(error) = super::cache_in(&missing) else {
+            return Err(io::Error::other("accepted a missing build folder"));
+        };
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains(&missing.display().to_string()));
+        assert!(!missing.try_exists()?);
+        Ok(())
+    }
 
     /// Run the real cleanup against the private cache while Rust owns its reader lock.
     #[test]
@@ -184,7 +239,7 @@ mod tests {
         Ok(())
     }
 
-    /// Use the retained Python case entry without the user cache or native preparation tools.
+    /// Use the retained Python case entry without native preparation tools.
     fn retire_native_cache(cache: &Path) -> io::Result<()> {
         let output = Command::new("python3")
             .args([
