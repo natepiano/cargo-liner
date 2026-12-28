@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::Output;
 use std::thread;
@@ -25,6 +26,7 @@ use super::constants::GIT_EQUIVALENT_COMMIT_MARK;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ANCESTOR_INFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
+use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
 use super::constants::GIT_FULL_HISTORY_ARG;
 use super::constants::GIT_IGNORE_NO_SUBMODULES_ARG;
 use super::constants::GIT_LEFT_COMMIT_MARK;
@@ -45,10 +47,13 @@ use super::constants::GIT_NO_MERGE_BASE_EXIT_CODE;
 use super::constants::GIT_NO_MERGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NO_SHOW_SIGNATURE_ARG;
+use super::constants::GIT_NO_WALK_UNSORTED_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_RIGHT_COMMIT_MARK;
+use super::constants::GIT_ROOT_ARG;
+use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_STRATEGY_OPTION_NO_RENAMES_ARG;
 use super::constants::GIT_STRATEGY_OPTION_OURS_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
@@ -253,8 +258,8 @@ enum TargetPhaseIntegrationCommits {
     Unresolved,
 }
 
-/// A first-parent target commit with the paths that it changed.
-struct FirstParentCommit<'log> {
+/// A commit and the paths that it changed.
+struct LoggedCommit<'log> {
     id:      GitObjectId,
     parents: Vec<GitObjectId>,
     paths:   Vec<&'log [u8]>,
@@ -269,13 +274,13 @@ struct TargetFirstParentHistory {
 
 impl TargetFirstParentHistory {
     /// Select the commits of `first_parent_commits` that changed one of `affected_paths`.
-    fn of_paths(first_parent_commits: &[FirstParentCommit<'_>], affected_paths: &[String]) -> Self {
+    fn of_paths(first_parent_commits: &[LoggedCommit<'_>], affected_paths: &[String]) -> Self {
         let mut history = Self {
             commits:        Vec::new(),
             scoped_commits: Vec::new(),
             scoped_merges:  Vec::new(),
         };
-        for FirstParentCommit { id, parents, paths } in first_parent_commits {
+        for LoggedCommit { id, parents, paths } in first_parent_commits {
             history.commits.push(id.clone());
             let is_scoped = paths.iter().any(|path| {
                 affected_paths
@@ -380,9 +385,38 @@ struct ScopedSymmetricDifference {
 struct ScopedMergeRoles {
     omitted_without_copy: HashSet<GitObjectId>,
     phase_merges:         HashSet<GitObjectId>,
+    /// This set holds commits only if `phase_merges` is not empty.
+    phase_commits:        HashSet<GitObjectId>,
 }
 
 impl ScopedSymmetricDifference {
+    fn introductions(
+        &self,
+        repository_root: &Path,
+        phase_start_head: &GitObjectId,
+        protected_tip: &GitObjectId,
+        target: &GitObjectId,
+        history: &TargetFirstParentHistory,
+    ) -> Result<TargetIntroductions, GitError> {
+        // A linear target lists each change as `>` or `=` unless the protected tip contains it.
+        // Git can omit commits at merges. A single commit cannot separate two changes.
+        if history.scoped_merges.is_empty() || history.scoped_commits.len() <= 1 {
+            return Ok(TargetIntroductions::linear(
+                history.scoped_commits.iter().filter(|commit| {
+                    self.equivalent_commits.contains(*commit)
+                        || self.unmatched.target_unmatched_commits.contains(*commit)
+                }),
+            ));
+        }
+        TargetIntroductions::read(
+            repository_root,
+            phase_start_head,
+            protected_tip,
+            target,
+            &history.commits,
+        )
+    }
+
     /// A shared commit or a merge of shared work cannot separate two copies.
     /// Update `unmatched` and `protected_merges` for the comparison.
     /// Exclude shared commits only if every replay leaves all reserved files unchanged.
@@ -534,6 +568,8 @@ impl ScopedSymmetricDifference {
         // An omitted merge could contain the only copy.
         if roles.phase_merges.is_empty() {
             roles.omitted_without_copy.clear();
+        } else {
+            roles.phase_commits = phase_commits;
         }
         Ok(roles)
     }
@@ -547,6 +583,10 @@ impl ScopedSymmetricDifference {
         mut coverage: impl FnMut(
             &TargetFirstParentHistory,
         ) -> Result<ReplayCoverage, ScopedPatchComparisonError>,
+        restorations_contained: impl FnOnce(
+            &HashSet<GitObjectId>,
+        )
+            -> Result<RestoredFiles, ScopedPatchComparisonError>,
     ) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
         if matches!(position, TargetScopedChangePosition::Separated)
             && !roles.omitted_without_copy.is_empty()
@@ -564,13 +604,16 @@ impl ScopedSymmetricDifference {
             for merge in roles.phase_merges {
                 self.unmatched.target_unmatched_commits.remove(&merge);
             }
-            // Return `Unproven` for any other result, so that `separate_paths_position`
-            // can still prove the change.
             if matches!(
                 self.position(repository_root, history)?,
                 TargetScopedChangePosition::Contiguous
             ) {
-                return Ok(TargetScopedChangePosition::Contiguous);
+                // Return `Separated` after a lost restoration, so that `separate_paths_position`
+                // does not run.
+                return Ok(match restorations_contained(&roles.phase_commits)? {
+                    RestoredFiles::Kept => TargetScopedChangePosition::Contiguous,
+                    RestoredFiles::Lost => TargetScopedChangePosition::Separated,
+                });
             }
         }
         Ok(position)
@@ -1276,20 +1319,25 @@ fn shared_history_coverage(
     ) {
         return Ok(ReplayCoverage::NeedsFullHistory);
     }
-    let contained = |base: ScopedReplayBase<'_>| match replay_protected_change(
-        repository_root,
-        base,
-        protected_tip,
-        target,
-        scopes,
-        rename_detection,
-        ScopedReplayConflicts::Reported,
-    )? {
-        ProtectedChangeReplay::Contained => Ok(true),
-        ProtectedChangeReplay::Conflict | ProtectedChangeReplay::Missing => Ok(false),
-        ProtectedChangeReplay::Unavailable => Err(ScopedPatchComparisonError::CoverageUnavailable),
+    let coverage = |base: ScopedReplayBase<'_>| {
+        replay_protected_change(
+            repository_root,
+            base,
+            protected_tip,
+            target,
+            scopes,
+            rename_detection,
+            ScopedReplayConflicts::Reported,
+        )?
+        .coverage_result(
+            ReplayCoverage::CanFilterSharedHistory,
+            ReplayCoverage::NeedsFullHistory,
+        )
     };
-    if !contained(ScopedReplayBase::RealMergeBase)? {
+    if matches!(
+        coverage(ScopedReplayBase::RealMergeBase)?,
+        ReplayCoverage::NeedsFullHistory
+    ) {
         return Ok(ReplayCoverage::NeedsFullHistory);
     }
     let commits = scoped_commits_off_target_first_parent(
@@ -1301,7 +1349,10 @@ fn shared_history_coverage(
     )
     .map_err(|_| ScopedPatchComparisonError::CoverageUnavailable)?;
     for commit in &commits {
-        if !contained(ScopedReplayBase::Commit(commit))? {
+        if matches!(
+            coverage(ScopedReplayBase::Commit(commit))?,
+            ReplayCoverage::NeedsFullHistory
+        ) {
             return Ok(ReplayCoverage::NeedsFullHistory);
         }
     }
@@ -1330,6 +1381,194 @@ fn scoped_commits_off_target_first_parent(
     let first_parent_commits = target_history.commits.iter().collect::<HashSet<_>>();
     commits.retain(|commit| !first_parent_commits.contains(commit));
     Ok(commits)
+}
+
+/// Read the paths of all phase commits outside the first-parent line in one process.
+fn phase_path_log(
+    repository_root: &Path,
+    commits: &[&GitObjectId],
+) -> Result<GitReply, ScopedPatchComparisonError> {
+    let mut input = String::new();
+    for commit in commits {
+        let _ = writeln!(input, "{commit}");
+    }
+    let mut arguments = path_log_arguments();
+    arguments.extend([
+        GIT_STDIN_ARG.to_owned(),
+        GIT_NO_WALK_UNSORTED_ARG.to_owned(),
+        GIT_FIRST_PARENT_MERGE_DIFF_ARG.to_owned(),
+        GIT_ROOT_ARG.to_owned(),
+        GIT_IGNORE_NO_SUBMODULES_ARG.to_owned(),
+    ]);
+    Ok(command::query_with_input(repository_root, &arguments, input.as_bytes())?.success()?)
+}
+
+enum RestoredFiles {
+    Kept,
+    Lost,
+}
+
+#[derive(Clone, Copy)]
+enum RestorationHistory<'commit> {
+    FollowsLatestMain(&'commit GitObjectId),
+    DifferentFirstParentBase,
+}
+
+/// Whether `target` keeps each file that main changed and the phase restored.
+/// `phase_commits` gives the shared commits in `first_parent_commits`.
+fn restored_files_contained(
+    repository_root: &Path,
+    protected_tip: &GitObjectId,
+    target: &GitObjectId,
+    scopes: &ReservationScopeSet,
+    affected_paths: &[String],
+    first_parent_commits: &[LoggedCommit<'_>],
+    phase_commits: &HashSet<GitObjectId>,
+) -> Result<RestoredFiles, ScopedPatchComparisonError> {
+    let shared = first_parent_commits
+        .iter()
+        .filter(|commit| phase_commits.contains(&commit.id));
+    let Some(latest) = shared.clone().next() else {
+        return Ok(RestoredFiles::Kept);
+    };
+    let candidates = |path: &&[u8]| {
+        scopes.covers_path(path)
+            && !affected_paths
+                .iter()
+                .any(|affected| affected.as_bytes() == *path)
+    };
+    let shared_paths = shared
+        .clone()
+        .flat_map(|commit| commit.paths.iter().copied())
+        .filter(candidates)
+        .collect::<HashSet<_>>();
+    if shared_paths.is_empty() {
+        return Ok(RestoredFiles::Kept);
+    }
+    let main_commits = first_parent_commits
+        .iter()
+        .map(|commit| &commit.id)
+        .collect::<HashSet<_>>();
+    let commits_off_main = phase_commits
+        .iter()
+        .filter(|commit| !main_commits.contains(*commit))
+        .collect::<Vec<_>>();
+    if commits_off_main.is_empty() {
+        return Ok(RestoredFiles::Kept);
+    }
+    let log = phase_path_log(repository_root, &commits_off_main)?;
+    let changes = parse_logged_commits(GitOutputSource::Child(&log.source), &log.output.stdout)?;
+    if changes.len() != commits_off_main.len() {
+        return Err(ScopedPatchComparisonError::CoverageUnavailable);
+    }
+    let restored = changes
+        .iter()
+        .flat_map(|commit| commit.paths.iter().copied())
+        .filter(|path| shared_paths.contains(path))
+        .collect::<HashSet<_>>();
+    if restored.is_empty() {
+        return Ok(RestoredFiles::Kept);
+    }
+    let changes_restored_file =
+        |commit: &LoggedCommit<'_>| commit.paths.iter().any(|path| restored.contains(path));
+    let history = restorations_follow_main(&changes, &latest.id, changes_restored_file);
+    for commit in shared.filter(|commit| changes_restored_file(commit)) {
+        if matches!(
+            restoration_contained(
+                repository_root,
+                &commit.id,
+                history,
+                protected_tip,
+                target,
+                scopes,
+            )?,
+            RestoredFiles::Lost
+        ) {
+            return Ok(RestoredFiles::Lost);
+        }
+    }
+    Ok(RestoredFiles::Kept)
+}
+
+/// Whether each commit in `changes` that changed a restored file descends from `latest` through
+/// first parents.
+fn restorations_follow_main<'commit>(
+    changes: &[LoggedCommit<'_>],
+    latest: &'commit GitObjectId,
+    changes_restored_file: impl Fn(&LoggedCommit<'_>) -> bool,
+) -> RestorationHistory<'commit> {
+    let by_id = changes
+        .iter()
+        .map(|change| (&change.id, change))
+        .collect::<HashMap<_, _>>();
+    let mut visited = HashSet::new();
+    for change in changes
+        .iter()
+        .filter(|change| changes_restored_file(change))
+    {
+        let mut current = change;
+        // Earlier walks already reached the latest shared main commit.
+        while visited.insert(&current.id) {
+            let Some(parent) = current.parents.first() else {
+                return RestorationHistory::DifferentFirstParentBase;
+            };
+            if parent == latest {
+                break;
+            }
+            let Some(previous) = by_id.get(parent) else {
+                return RestorationHistory::DifferentFirstParentBase;
+            };
+            current = previous;
+        }
+    }
+    RestorationHistory::FollowsLatestMain(latest)
+}
+
+fn restoration_contained(
+    repository_root: &Path,
+    base: &GitObjectId,
+    history: RestorationHistory<'_>,
+    protected_tip: &GitObjectId,
+    target: &GitObjectId,
+    scopes: &ReservationScopeSet,
+) -> Result<RestoredFiles, ScopedPatchComparisonError> {
+    let base_commit = ScopedReplayBase::Commit(base);
+    let renames = ScopedReplayRenameDetection::DisabledWithoutProtectedRename;
+    let conflicts = ScopedReplayConflicts::KeepTargetLines;
+    let tree = match scoped_merge_tree(
+        repository_root,
+        base_commit,
+        (target, protected_tip),
+        scopes,
+        renames,
+        conflicts,
+    )? {
+        ScopedMergeTree::Merged(tree) => tree,
+        ScopedMergeTree::Conflict => return Ok(RestoredFiles::Lost),
+        ScopedMergeTree::Unavailable => {
+            return Err(ScopedPatchComparisonError::CoverageUnavailable);
+        },
+    };
+    let comparison = compare_scoped_trees(repository_root, &tree, target, scopes)?;
+    // Main can undo an edit before the holder starts and repeat it later.
+    // If replay of main alone gives the same tree, the holder adds no missing change.
+    let comparison = match (comparison, history) {
+        (ProtectedChangeReplay::Missing, RestorationHistory::FollowsLatestMain(latest))
+            if base != latest =>
+        {
+            compare_merged_tree(
+                repository_root,
+                base_commit,
+                (target, latest),
+                &tree,
+                scopes,
+                renames,
+                conflicts,
+            )?
+        },
+        (result, _) => result,
+    };
+    comparison.coverage_result(RestoredFiles::Kept, RestoredFiles::Lost)
 }
 
 fn target_contains_protected_scoped_change(
@@ -1370,6 +1609,16 @@ pub(super) enum ProtectedChangeReplay {
     Unavailable,
 }
 
+impl ProtectedChangeReplay {
+    fn coverage_result<T>(self, contained: T, missing: T) -> Result<T, ScopedPatchComparisonError> {
+        match self {
+            Self::Contained => Ok(contained),
+            Self::Conflict | Self::Missing => Ok(missing),
+            Self::Unavailable => Err(ScopedPatchComparisonError::CoverageUnavailable),
+        }
+    }
+}
+
 /// What a replay does with lines that the protected change and the target both changed.
 #[derive(Clone, Copy)]
 pub(super) enum ScopedReplayConflicts {
@@ -1406,6 +1655,12 @@ pub(super) fn replay_protected_change(
     )
 }
 
+enum ScopedMergeTree {
+    Merged(GitObjectId),
+    Conflict,
+    Unavailable,
+}
+
 /// Compare Git's merge of the parents with the expected tree in the reservation.
 fn compare_merged_tree(
     repository_root: &Path,
@@ -1416,6 +1671,30 @@ fn compare_merged_tree(
     scoped_replay_rename_detection: ScopedReplayRenameDetection,
     scoped_replay_conflicts: ScopedReplayConflicts,
 ) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
+    match scoped_merge_tree(
+        repository_root,
+        base,
+        (first, second),
+        scopes,
+        scoped_replay_rename_detection,
+        scoped_replay_conflicts,
+    )? {
+        ScopedMergeTree::Merged(tree) => {
+            compare_scoped_trees(repository_root, &tree, expected, scopes)
+        },
+        ScopedMergeTree::Conflict => Ok(ProtectedChangeReplay::Conflict),
+        ScopedMergeTree::Unavailable => Ok(ProtectedChangeReplay::Unavailable),
+    }
+}
+
+fn scoped_merge_tree(
+    repository_root: &Path,
+    base: ScopedReplayBase<'_>,
+    (first, second): (&GitObjectId, &GitObjectId),
+    scopes: &ReservationScopeSet,
+    scoped_replay_rename_detection: ScopedReplayRenameDetection,
+    scoped_replay_conflicts: ScopedReplayConflicts,
+) -> Result<ScopedMergeTree, ScopedPatchComparisonError> {
     let mut replay_arguments = vec![
         GIT_MERGE_TREE_COMMAND.to_owned(),
         GIT_WRITE_TREE_ARG.to_owned(),
@@ -1451,26 +1730,34 @@ fn compare_merged_tree(
                 ScopedMergeConflictCoverage::OutsideReservationScopes => {},
                 ScopedMergeConflictCoverage::CoveredByReservation
                 | ScopedMergeConflictCoverage::DisplacedReservedFile => {
-                    return Ok(ProtectedChangeReplay::Conflict);
+                    return Ok(ScopedMergeTree::Conflict);
                 },
                 ScopedMergeConflictCoverage::Unreadable => {
-                    return Ok(ProtectedChangeReplay::Unavailable);
+                    return Ok(ScopedMergeTree::Unavailable);
                 },
             }
         },
-        _ => return Ok(ProtectedChangeReplay::Unavailable),
+        _ => return Ok(ScopedMergeTree::Unavailable),
     }
     let Some(replayed_tree) = replay_output.stdout.split(|byte| *byte == b'\0').next() else {
-        return Ok(ProtectedChangeReplay::Unavailable);
+        return Ok(ScopedMergeTree::Unavailable);
     };
     let Ok(replayed_tree) = str::from_utf8(replayed_tree) else {
-        return Ok(ProtectedChangeReplay::Unavailable);
+        return Ok(ScopedMergeTree::Unavailable);
     };
     let Ok(replayed_tree) = replayed_tree.parse::<GitObjectId>() else {
-        return Ok(ProtectedChangeReplay::Unavailable);
+        return Ok(ScopedMergeTree::Unavailable);
     };
+    Ok(ScopedMergeTree::Merged(replayed_tree))
+}
 
-    let diff_output = scoped_name_diff(repository_root, &replayed_tree, expected, scopes)?;
+fn compare_scoped_trees(
+    repository_root: &Path,
+    replayed_tree: &GitObjectId,
+    expected: &GitObjectId,
+    scopes: &ReservationScopeSet,
+) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
+    let diff_output = scoped_name_diff(repository_root, replayed_tree, expected, scopes)?;
     if !diff_output.status.success() {
         return Ok(ProtectedChangeReplay::Unavailable);
     }
@@ -1528,32 +1815,18 @@ fn target_scoped_change_position(
         "compare protected and target scoped commits",
     );
     let log = log?;
-    let mut target_history = parse_target_first_parent_history(
-        GitOutputSource::Child(&log.source),
-        &log.output.stdout,
-        affected_paths,
-    )?;
+    let first_parent_commits =
+        parse_logged_commits(GitOutputSource::Child(&log.source), &log.output.stdout)?;
+    let mut target_history =
+        TargetFirstParentHistory::of_paths(&first_parent_commits, affected_paths);
     let mut symmetric_difference = symmetric_difference?;
-    // A linear target lists each change as `>` or `=` unless the protected tip contains it.
-    // Git can omit commits at merges. One scoped commit alone cannot separate two changes.
-    let introductions =
-        if target_history.scoped_merges.is_empty() || target_history.scoped_commits.len() <= 1 {
-            TargetIntroductions::linear(target_history.scoped_commits.iter().filter(|commit| {
-                symmetric_difference.equivalent_commits.contains(*commit)
-                    || symmetric_difference
-                        .unmatched
-                        .target_unmatched_commits
-                        .contains(*commit)
-            }))
-        } else {
-            TargetIntroductions::read(
-                repository_root,
-                phase_start_head,
-                protected_tip,
-                target,
-                &target_history.commits,
-            )?
-        };
+    let introductions = symmetric_difference.introductions(
+        repository_root,
+        phase_start_head,
+        protected_tip,
+        target,
+        &target_history,
+    )?;
     let mut cached_coverage = None;
     let mut coverage =
         |history: &TargetFirstParentHistory| -> Result<_, ScopedPatchComparisonError> {
@@ -1595,6 +1868,18 @@ fn target_scoped_change_position(
             position,
             roles,
             coverage,
+            |phase_commits| {
+                restored_files_contained(
+                    repository_root,
+                    protected_tip,
+                    target,
+                    scopes,
+                    affected_paths,
+                    &first_parent_commits,
+                    phase_commits,
+                )
+                .map_err(|_| ScopedPatchComparisonError::CoverageUnavailable)
+            },
         )?;
     }
     Ok(match position {
@@ -1634,7 +1919,7 @@ fn separate_paths_position(
         protected_merges,
     } = comparison;
     let first_parent_commits =
-        parse_first_parent_commits(GitOutputSource::Child(&log.source), &log.output.stdout)?;
+        parse_logged_commits(GitOutputSource::Child(&log.source), &log.output.stdout)?;
     let mut identified_commits = HashSet::new();
     let mut repeated_paths = Vec::new();
     for path in affected_paths {
@@ -1835,40 +2120,36 @@ fn scoped_symmetric_difference(
     })
 }
 
-fn target_first_parent_log(
-    repository_root: &Path,
-    excluded_ancestor: &GitObjectId,
-    tip: &GitObjectId,
-) -> Result<GitReply, ScopedPatchComparisonError> {
-    let record_format = format!("--format=%x00{TARGET_FIRST_PARENT_RECORD_MARKER}%x00%H %P");
-    let arguments = [
+fn path_log_arguments() -> Vec<String> {
+    vec![
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
         GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
+        format!("--format=%x00{TARGET_FIRST_PARENT_RECORD_MARKER}%x00%H %P"),
+    ]
+}
+
+fn target_first_parent_log(
+    repository_root: &Path,
+    excluded_ancestor: &GitObjectId,
+    tip: &GitObjectId,
+) -> Result<GitReply, ScopedPatchComparisonError> {
+    let mut arguments = path_log_arguments();
+    arguments.extend([
         GIT_FIRST_PARENT_ARG.to_owned(),
-        record_format,
         tip.to_string(),
         format!("{GIT_EXCLUDE_REVISION_PREFIX}{excluded_ancestor}"),
         GIT_PATHSPEC_SEPARATOR.to_owned(),
-    ];
+    ]);
     Ok(command::query(repository_root, arguments)?.success()?)
 }
 
-fn parse_target_first_parent_history(
-    source: GitOutputSource<'_>,
-    output: &[u8],
-    affected_paths: &[String],
-) -> Result<TargetFirstParentHistory, ScopedPatchComparisonError> {
-    parse_first_parent_commits(source, output)
-        .map(|commits| TargetFirstParentHistory::of_paths(&commits, affected_paths))
-}
-
-fn parse_first_parent_commits<'log>(
+fn parse_logged_commits<'log>(
     source: GitOutputSource<'_>,
     output: &'log [u8],
-) -> Result<Vec<FirstParentCommit<'log>>, ScopedPatchComparisonError> {
+) -> Result<Vec<LoggedCommit<'log>>, ScopedPatchComparisonError> {
     let fields = output.split(|byte| *byte == b'\0').collect::<Vec<_>>();
     let mut commits = Vec::new();
     let mut index = 0;
@@ -1917,7 +2198,7 @@ fn parse_first_parent_commits<'log>(
             paths.push(fields[index].strip_prefix(b"\n").unwrap_or(fields[index]));
             index += 1;
         }
-        commits.push(FirstParentCommit {
+        commits.push(LoggedCommit {
             id,
             parents: commit_and_parents.collect(),
             paths,
@@ -2068,6 +2349,7 @@ mod tests {
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::ProtectedChangeReplay;
     use super::ProtectedUnmatchedCommit;
+    use super::RestoredFiles;
     use super::ScopedPatchComparison;
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
@@ -2088,18 +2370,20 @@ mod tests {
     use super::concurrent_scoped_patch_reads;
     use super::discover_historical_integration_candidate;
     use super::first_unproven_part;
-    use super::parse_target_first_parent_history;
+    use super::parse_logged_commits;
+    use super::restored_files_contained;
     use super::scoped_patch_command_output;
     use super::scoped_patch_equivalence;
     use super::scoped_patch_equivalence_with_target_history;
+    use super::target_first_parent_log;
     use crate::gate;
     use crate::gate::RewriteBase;
     use crate::gate::RewriteCreatedCommits;
     use crate::gate::rewrite_map::MappedPhaseInterval;
     use crate::gate::rewrite_map::PhaseRewriteMapping;
     use crate::gate::rewrite_map::RewriteMapPair;
+    use crate::git::command;
     use crate::git::command::GitCommandOutputAvailability;
-    use crate::git::command::query;
     use crate::git::error::GitError;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
@@ -2109,6 +2393,7 @@ mod tests {
     use crate::git::fixture::SCRIPT_PATH;
     use crate::git::fixture::SECONDARY_PATH;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
+    use crate::git::reachability;
     use crate::git::refs;
     use crate::ids::GitObjectId;
     use crate::ledger::ProtectedPhaseStartHead;
@@ -2119,6 +2404,16 @@ mod tests {
     use crate::reservation::IntegrationWitness;
     use crate::reservation::PriorIntegrationStatus;
     use crate::reservation::ProtectedReservationTip;
+
+    const MERGE_COMPARISON: [&str; 7] = [
+        GIT_DIFF_COMMAND,
+        GIT_DIFF_COMMAND,
+        GIT_LOG_COMMAND,
+        GIT_MERGE_BASE_COMMAND,
+        GIT_MERGE_TREE_COMMAND,
+        GIT_REV_LIST_COMMAND,
+        GIT_REV_LIST_COMMAND,
+    ];
 
     #[test]
     fn malformed_scoped_history_names_the_log_directory_and_record() -> FixtureResult {
@@ -2135,7 +2430,7 @@ mod tests {
             ),
         ] {
             let Err(ScopedPatchComparisonError::Git(error)) =
-                parse_target_first_parent_history(source, output.as_bytes(), &[])
+                parse_logged_commits(source, output.as_bytes())
             else {
                 return Err("expected an invalid scoped history record".into());
             };
@@ -3045,11 +3340,35 @@ mod tests {
 
     impl PatchEquivalenceFixture {
         fn edit_primary_line(&self, line: usize, text: &str) -> FixtureResult {
-            let source = fs::read_to_string(self.root().join(PRIMARY_PATH))?;
+            self.edit_line(PRIMARY_PATH, line, text)
+        }
+
+        fn edit_line(&self, path: &str, line: usize, text: &str) -> FixtureResult {
+            let source = fs::read_to_string(self.root().join(path))?;
             let mut lines = source.lines().collect::<Vec<_>>();
             lines[line - 1] = text;
-            self.write(PRIMARY_PATH, &format!("{}\n", lines.join("\n")))?;
+            self.write(path, &format!("{}\n", lines.join("\n")))?;
             Ok(())
+        }
+
+        fn restore_secondary_file(&self, source: &GitObjectId) -> FixtureResult {
+            self.git(&[
+                "restore",
+                "--source",
+                &source.to_string(),
+                "--",
+                SECONDARY_PATH,
+            ])?;
+            Ok(())
+        }
+
+        fn take_main_edit(&self) -> FixtureResult<GitObjectId> {
+            self.git(&["switch", "main"])?;
+            self.write(SECONDARY_PATH, "main edit\n")?;
+            let original = self.commit("X")?;
+            self.git(&["switch", "phase"])?;
+            self.git(&["merge", "--ff-only", "main"])?;
+            Ok(original)
         }
 
         fn merge_main_twice(&self, case: PhaseHistory) -> FixtureResult {
@@ -3088,20 +3407,28 @@ mod tests {
             Ok(())
         }
 
-        fn numbered_phase() -> FixtureResult<Self> {
+        fn numbered_phase() -> FixtureResult<Self> { Self::numbered_files(&[PRIMARY_PATH]) }
+
+        fn numbered_files(paths: &[&str]) -> FixtureResult<Self> {
             let mut fixture = Self::new()?;
             let numbered = (1..=60)
                 .map(|line| format!("line {line}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            fixture.write(PRIMARY_PATH, &format!("{numbered}\n"))?;
+            for path in paths {
+                fixture.write(path, &format!("{numbered}\n"))?;
+            }
             fixture.phase_start_head = fixture.commit("phase start")?;
             fixture.git(&["switch", "-c", "phase"])?;
             Ok(fixture)
         }
 
         fn finish_phase_outside_reservation(&self) -> FixtureResult<GitObjectId> {
-            self.write(SECONDARY_PATH, "outside the reservation\n")?;
+            self.finish_phase_in(SECONDARY_PATH)
+        }
+
+        fn finish_phase_in(&self, path: &str) -> FixtureResult<GitObjectId> {
+            self.write(path, "outside the reservation\n")?;
             self.commit("E")
         }
 
@@ -3625,19 +3952,10 @@ mod tests {
         Ok(())
     }
 
-    const MERGE_COMPARISON: [&str; 7] = [
-        GIT_DIFF_COMMAND,
-        GIT_DIFF_COMMAND,
-        GIT_LOG_COMMAND,
-        GIT_MERGE_BASE_COMMAND,
-        GIT_MERGE_TREE_COMMAND,
-        GIT_REV_LIST_COMMAND,
-        GIT_REV_LIST_COMMAND,
-    ];
-
     #[test]
-    fn counting_one_phase_merge_adds_six_git_processes_for_one_phase_commit() -> FixtureResult {
-        const TEST: &str = "git::patch::tests::counting_one_phase_merge_adds_six_git_processes_for_one_phase_commit";
+    fn a_phase_merge_without_a_restored_file_starts_no_extra_replay() -> FixtureResult {
+        const TEST: &str =
+            "git::patch::tests::a_phase_merge_without_a_restored_file_starts_no_extra_replay";
         const PHASE_MERGE: [&str; 6] = [
             GIT_REV_LIST_COMMAND,   // Find the phase parent.
             GIT_MERGE_TREE_COMMAND, // Replay from the real merge base.
@@ -3649,7 +3967,6 @@ mod tests {
         trace_comparison(TEST, |fixture, protected_tip, trace| {
             let target = fixture.merge_after_main_edit(protected_tip)?;
             let expected = [MERGE_COMPARISON.as_slice(), PHASE_MERGE.as_slice()].concat();
-            assert_eq!(expected.len(), 13);
             check_comparison_processes(fixture, protected_tip, &target, trace, &expected)
         })
     }
@@ -3980,19 +4297,9 @@ mod tests {
     fn a_phase_merge_cannot_prove_a_missing_restoration_in_another_reserved_file() -> FixtureResult
     {
         let fixture = PatchEquivalenceFixture::numbered_phase()?;
-        fixture.git(&["switch", "main"])?;
-        fixture.write(SECONDARY_PATH, "main edit\n")?;
-        fixture.commit("X")?;
-        fixture.git(&["switch", "phase"])?;
-        fixture.git(&["merge", "--ff-only", "main"])?;
+        fixture.take_main_edit()?;
         let first = fixture.first_phase_edit()?;
-        fixture.git(&[
-            "restore",
-            "--source",
-            &fixture.phase_start_head.to_string(),
-            "--",
-            SECONDARY_PATH,
-        ])?;
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
         let protected_tip = fixture.commit("h2")?;
         let target = fixture.merge_after_main_edit(&first)?;
 
@@ -4017,7 +4324,7 @@ mod tests {
         fixture.git(&["merge", "--no-ff", "-m", "merge outside work", "main"])?;
         let protected_tip = refs::head_object_id(fixture.root())?;
         let target = fixture.merge_after_main_edit(&work)?;
-        let bases = query(
+        let bases = command::query(
             fixture.root(),
             [GIT_MERGE_BASE_COMMAND, "--all", "phase", "main"],
         )?
@@ -4046,6 +4353,244 @@ mod tests {
             ))
         ));
         Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum Restoration {
+        Kept,
+        ThirdText,
+        DroppedInMerge,
+        UndoneDirectly,
+        UndoneByBranch,
+        LostAfterRevert,
+    }
+
+    fn check_restoration(case: Restoration, expected: ScopedPatchComparison) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let original = fixture.take_main_edit()?;
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
+        let work = fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_in(PRIMARY_BACKUP_PATH)?;
+        fixture.earlier_main_edit()?;
+        if matches!(case, Restoration::DroppedInMerge) {
+            fixture.git(&["merge", "--no-ff", "--no-commit", &work.to_string()])?;
+            fixture.restore_secondary_file(&original)?;
+            fixture.commit("K")?;
+        } else {
+            fixture.merge_phase_work(&work)?;
+        }
+        match case {
+            Restoration::Kept | Restoration::DroppedInMerge => {},
+            Restoration::ThirdText => {
+                fixture.write(SECONDARY_PATH, "third text\n")?;
+                fixture.commit("replace the restored line")?;
+            },
+            Restoration::UndoneDirectly => {
+                fixture.restore_secondary_file(&original)?;
+                fixture.commit("repeat X")?;
+            },
+            Restoration::UndoneByBranch => {
+                fixture.git(&[
+                    "switch",
+                    "-c",
+                    "copy",
+                    &fixture.phase_start_head.to_string(),
+                ])?;
+                fixture.git(&["cherry-pick", "-x", &original.to_string()])?;
+                fixture.git(&["switch", "main"])?;
+                fixture.git(&["merge", "--no-ff", "-m", "merge copy", "copy"])?;
+            },
+            Restoration::LostAfterRevert => {
+                fixture.git(&["revert", "--no-edit", "-m", "1", "HEAD"])?;
+                fixture.first_phase_edit()?;
+            },
+        }
+        let target = refs::head_object_id(fixture.root())?;
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            expected
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_phase_merge_proves_a_restoration_that_main_keeps() -> FixtureResult {
+        check_restoration(Restoration::Kept, ScopedPatchComparison::Equivalent)
+    }
+
+    #[test]
+    fn a_later_main_merge_cannot_explain_an_earlier_holder_restoration() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let original = fixture.take_main_edit()?;
+        fixture.write(SCRIPT_PATH, "outside the reservation\n")?;
+        fixture.commit("h0")?;
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
+        let work = fixture.first_phase_edit()?;
+        fixture.git(&["switch", "main"])?;
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
+        fixture.commit("Y")?;
+        fixture.git(&["switch", "phase"])?;
+        fixture.git(&["merge", "--no-ff", "-m", "merge Y", "main"])?;
+        let protected_tip = fixture.finish_phase_in(PRIMARY_BACKUP_PATH)?;
+        fixture.merge_after_main_edit(&work)?;
+        fixture.restore_secondary_file(&original)?;
+        let target = fixture.commit("repeat X")?;
+
+        // The phase parts can accept the work by ancestry. Check the restoration directly.
+        let start = &fixture.phase_start_head;
+        let log = target_first_parent_log(fixture.root(), start, &target)
+            .map_err(|_| "cannot read the first-parent log")?;
+        let first_parent_commits =
+            parse_logged_commits(GitOutputSource::Child(&log.source), &log.output.stdout)
+                .map_err(|_| "cannot parse the first-parent log")?;
+        let phase_commits =
+            reachability::newly_reachable_commits(fixture.root(), start, &protected_tip)?
+                .into_iter()
+                .collect();
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
+        assert!(matches!(
+            restored_files_contained(
+                fixture.root(),
+                &protected_tip,
+                &target,
+                &scopes,
+                &[PRIMARY_PATH.to_owned()],
+                &first_parent_commits,
+                &phase_commits,
+            ),
+            Ok(RestoredFiles::Lost)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn separate_files_cannot_prove_a_phase_after_main_undoes_a_restoration() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_files(&[PRIMARY_PATH, SCRIPT_PATH])?;
+        let original = fixture.take_main_edit()?;
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
+        fixture.edit_line(SCRIPT_PATH, 20, "shared edit")?;
+        let work = fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_in(PRIMARY_BACKUP_PATH)?;
+
+        fixture.git(&["switch", "main"])?;
+        fixture.edit_line(SCRIPT_PATH, 20, "shared edit")?;
+        fixture.edit_line(SCRIPT_PATH, 50, "line 50\nextra line")?;
+        fixture.commit("D0")?;
+        fixture.merge_phase_work(&work)?;
+        fixture.restore_secondary_file(&original)?;
+        let target = fixture.commit("repeat X")?;
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SCRIPT_PATH, SECONDARY_PATH])?;
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum IndependentMainEdit {
+        New,
+        Repeated,
+        RepeatedAfterUnrelatedMerge,
+    }
+
+    fn check_independent_main_edit(case: IndependentMainEdit) -> FixtureResult {
+        let paths = [PRIMARY_PATH, SECONDARY_PATH];
+        let fixture = PatchEquivalenceFixture::numbered_files(&paths)?;
+        fixture.git(&["switch", "main"])?;
+        fixture.edit_line(SECONDARY_PATH, 10, "main edit")?;
+        fixture.edit_line(SECONDARY_PATH, 50, "temporary edit")?;
+        fixture.commit("X")?;
+        fixture.edit_line(SECONDARY_PATH, 50, "line 50")?;
+        fixture.commit("Y")?;
+        fixture.git(&["switch", "phase"])?;
+        fixture.git(&["merge", "--ff-only", "main"])?;
+        if matches!(case, IndependentMainEdit::RepeatedAfterUnrelatedMerge) {
+            fixture.git(&[
+                "switch",
+                "-c",
+                "outside",
+                &fixture.phase_start_head.to_string(),
+            ])?;
+            fixture.write(SCRIPT_PATH, "unrelated work\n")?;
+            fixture.commit("U")?;
+            fixture.git(&["switch", "phase"])?;
+            fixture.git(&["merge", "--no-ff", "-m", "merge U", "outside"])?;
+        }
+        fixture.restore_secondary_file(&fixture.phase_start_head)?;
+        fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_in(PRIMARY_BACKUP_PATH)?;
+        fixture.git(&["switch", "main"])?;
+        let text = match case {
+            IndependentMainEdit::New => "independent edit",
+            IndependentMainEdit::Repeated | IndependentMainEdit::RepeatedAfterUnrelatedMerge => {
+                "temporary edit"
+            },
+        };
+        fixture.edit_line(SECONDARY_PATH, 50, text)?;
+        fixture.edit_primary_line(30, "earlier main change")?;
+        fixture.commit("D0")?;
+        fixture.merge_phase_work(&protected_tip)?;
+        let target = refs::head_object_id(fixture.root())?;
+        let scopes = fixture::file_scopes(&paths)?;
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            ScopedPatchComparison::Equivalent
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_conflict_on_an_independent_main_line_preserves_the_restoration_proof() -> FixtureResult {
+        check_independent_main_edit(IndependentMainEdit::New)
+    }
+
+    #[test]
+    fn repeating_an_independent_main_edit_preserves_the_restoration_proof() -> FixtureResult {
+        check_independent_main_edit(IndependentMainEdit::Repeated)
+    }
+
+    #[test]
+    fn an_unrelated_merge_preserves_proof_when_main_repeats_an_edit() -> FixtureResult {
+        check_independent_main_edit(IndependentMainEdit::RepeatedAfterUnrelatedMerge)
+    }
+
+    #[test]
+    fn limit_main_can_replace_a_restored_line_with_a_third_text() -> FixtureResult {
+        check_restoration(Restoration::ThirdText, ScopedPatchComparison::Equivalent)
+    }
+
+    #[test]
+    fn a_manual_phase_merge_cannot_discard_a_restored_file() -> FixtureResult {
+        check_restoration(
+            Restoration::DroppedInMerge,
+            ScopedPatchComparison::Different,
+        )
+    }
+
+    #[test]
+    fn a_direct_edit_that_undoes_a_restored_file_blocks_proof() -> FixtureResult {
+        check_restoration(
+            Restoration::UndoneDirectly,
+            ScopedPatchComparison::Different,
+        )
+    }
+
+    #[test]
+    fn a_branch_that_undoes_a_restored_file_blocks_proof() -> FixtureResult {
+        check_restoration(
+            Restoration::UndoneByBranch,
+            ScopedPatchComparison::Different,
+        )
+    }
+
+    #[test]
+    fn repeating_only_the_net_edit_after_a_revert_cannot_prove_a_restoration() -> FixtureResult {
+        check_restoration(
+            Restoration::LostAfterRevert,
+            ScopedPatchComparison::Different,
+        )
     }
 
     #[test]

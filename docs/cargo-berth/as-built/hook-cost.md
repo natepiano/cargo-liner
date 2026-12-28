@@ -418,7 +418,27 @@ Some phases get their proof from their parts, or from a later comparison with th
 Such a phase can start coverage checks before it gets that proof.
 All position checks in one comparison share one coverage result.
 
-These commands and hooks can reach the check:
+### The cost of checking restored files
+
+This check runs only when counting phase merges would prove the position.
+It reuses the phase commit list and the paths from the first-parent log of main.
+If no shared main commit changed a reserved file without a net change, the check starts no process.
+Otherwise, one `git log --no-walk` reads the paths of all phase commits outside that line, if any.
+Without a restored file, the check adds zero replays and at most one Git process.
+
+Each shared first-parent commit that changed a restored file adds one replay.
+Each replay starts `git merge-tree` and at most one `git diff`.
+If replay from an older commit changes the target, a second replay can check the latest shared main commit from the same base.
+Equal results mean that main alone accounts for the change.
+The check starts at each phase commit outside the first-parent line of main that changed a restored file.
+It follows first parents in the path log, including commits that changed only other files.
+The second replay does not run if any chain fails to reach the first-parent line of main at the latest shared commit.
+For R qualifying commits and C such comparisons, the check adds at most `1 + 2R + 2C` processes.
+A failed read or replay gives `Unavailable`.
+
+### Commands and hooks that can check shared history
+
+The following commands and hooks can reach the shared history check.
 
 - A complete pass can reach it. The commands `board`, `check`, `drift`, `claim`, `sequence`, `retarget`, `renew`, `release`, `resolve` and `integrate` can make a complete pass. The edit hook, the shell hook, the session start hook, the post-commit hook, the prepared gate and the committed gate can also make one.
 - An explicit `release` compares the work of its reservation itself. It does not use the recorded answer, unless an earlier proof is still in the history of the target. It can also compare the work with the repository trunk and with local branches. It can compare later commits. It can repeat the parts to name the part without proof.
