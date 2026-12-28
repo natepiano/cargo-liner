@@ -240,7 +240,10 @@ fn an_unfiled_finding_is_withdrawn_when_its_file_is_gone() -> TestResult<()> {
     restore(root, "next/follow-withdrawals")?;
     let directory = root.join(MISSING);
     let ledger = Connection::open(directory.join("ledger.sqlite"))?;
-    ledger.execute("UPDATE held_findings SET state = 'unfiled', proposal = ''", [])?;
+    ledger.execute(
+        "UPDATE held_findings SET state = 'unfiled', proposal = ''",
+        [],
+    )?;
     let id: String =
         ledger.query_row("SELECT finding_id FROM held_findings", [], |row| row.get(0))?;
     let tip: String = ledger.query_row("SELECT tip FROM sync", [], |row| row.get(0))?;

@@ -638,7 +638,10 @@ impl RuleFindingReader {
         let same_declaration = if removed_file.is_some() {
             match &held.relocation.build {
                 LinkedBuild::NoOpenBuild => {
-                    if matches!(held.relocation.finding, RelocationFindingState::Filed { .. }) {
+                    if matches!(
+                        held.relocation.finding,
+                        RelocationFindingState::Filed { .. }
+                    ) {
                         removed_file = None;
                     }
                     Ok(SameDeclaration::NotRead {

@@ -21,7 +21,7 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::DecisionFindingState;
 use crate::next::constants::NO_MAGIC_VALUES_RULE_STEM;
-use crate::next::follow::missing_file_reason;
+use crate::next::follow;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
@@ -94,14 +94,16 @@ impl<'a, 'reader> DecisionEvidence<'a, 'reader> {
         let tip = self.tip;
         let path = &row.path;
         if source.blob(tip, path)?.is_none() {
-            return Ok(FindingDisposition::Wait(missing_file_reason(path)));
+            return Ok(FindingDisposition::Wait(follow::missing_file_reason(path)));
         }
         let held = match admission.site {
             SiteReading::Unobserved => return Ok(FindingDisposition::Available),
             SiteReading::UnreadDeclaration(held) | SiteReading::ReadDeclaration(held) => held,
         };
         if let Some(missing) = DeclarationReader::missing_rename_source(source, tip, held)? {
-            return Ok(FindingDisposition::Wait(missing_file_reason(&missing)));
+            return Ok(FindingDisposition::Wait(follow::missing_file_reason(
+                &missing,
+            )));
         }
         if matches!(admission.site, SiteReading::UnreadDeclaration(_))
             && let FindingAnchor::Anchored(anchor) =

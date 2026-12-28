@@ -115,7 +115,10 @@ fn only_an_unfiled_file_rename_withdraws_after_a_merge_into_the_parent() -> Test
         );
         ledger.execute("UPDATE held_findings SET state='unfiled', proposal=''", [])?;
         assert_eq!(file_rename_answer(root, FINDING)?["declaration"], removed);
-        ledger.execute("UPDATE held_findings SET state='filed', proposal='decision.md'", [])?;
+        ledger.execute(
+            "UPDATE held_findings SET state='filed', proposal='decision.md'",
+            [],
+        )?;
         Ok(())
     };
     check_missing_source()?;
