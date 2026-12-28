@@ -165,7 +165,8 @@ pub(super) fn deferred_pair(holder_root: &Path, requester_root: &Path) -> (Strin
     (holder_id, reservation_id(&requester))
 }
 
-/// Claim [`deferring_run_scope`] for `run`, then answer `blocker` on `scope` with `--defer`.
+/// Claim [`fixtures::deferring_run_scope`] for `run`, then answer `blocker` on `scope` with
+/// `--defer`.
 ///
 /// A deferral acquires no reservation, so the answer attaches to the one claimed first, and the
 /// ordering graph holds that reservation against `blocker`.

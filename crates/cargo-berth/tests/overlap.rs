@@ -33,12 +33,13 @@ use overlap_fixtures::make_dirty;
 use overlap_fixtures::reconcile_fixture;
 use overlap_fixtures::run_berth;
 use overlap_fixtures::tempdir;
-use support::fixtures::FIRST_RUN;
-use support::fixtures::IntegrationRepository;
-use support::fixtures::SECOND_RUN;
-use support::fixtures::assert_success;
-use support::fixtures::berth_command;
-use support::fixtures::json;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
 
 #[path = "support/recorded_history.rs"]
 mod recorded_history;

@@ -91,13 +91,13 @@ pub(crate) use fixture_commands::ChildDeadlineExt;
 #[cfg(test)]
 pub(crate) use fixture_commands::CommandDeadlineExt;
 #[cfg(test)]
-pub(crate) use fixture_commands::SpawnContention;
+use fixture_commands::SpawnContention;
 #[cfg(test)]
 pub(crate) use fixture_commands::TestProcessGroup;
 #[cfg(test)]
 pub(crate) use fixture_commands::command_output;
 #[cfg(test)]
-pub(crate) use fixture_commands::observe_spawn_contention;
+use fixture_commands::observe_spawn_contention;
 #[cfg(test)]
 use fixture_commands::with_spawn_lock as with_observed_spawn_lock;
 pub(crate) use history::HolderTipPaths;

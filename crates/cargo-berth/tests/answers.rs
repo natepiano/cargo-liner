@@ -38,9 +38,9 @@ use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use answers_fixtures::set_default_answer;
 use answers_fixtures::two_holders_of_the_library;
-use support::fixtures::FIRST_RUN;
 
 use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
 use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::USAGE_ERROR_EXIT_CODE;

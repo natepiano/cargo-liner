@@ -261,7 +261,8 @@ pub(super) fn claim(
     )
 }
 
-/// Claim [`deferring_run_scope`] for `run`, then answer `blocker` on `scope` with `--defer`.
+/// Claim [`fixtures::deferring_run_scope`] for `run`, then answer `blocker` on `scope` with
+/// `--defer`.
 ///
 /// A deferral acquires no reservation, so the answer attaches to the one claimed first, and the
 /// ordering graph holds that reservation against `blocker`.

@@ -59,13 +59,14 @@ use edges_fixtures::tempdir;
 use edges_fixtures::waiting_action_for;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use edges_templates::sequence;
-use support::fixtures::FIRST_RUN;
-use support::fixtures::IntegrationRepository;
-use support::fixtures::SECOND_RUN;
-use support::fixtures::assert_success;
-use support::fixtures::berth_command;
-use support::fixtures::claim_id;
-use support::fixtures::write_file;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::claim_id;
+use crate::fixtures::write_file;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;

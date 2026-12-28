@@ -73,12 +73,13 @@ use liveness_fixtures::replace_the_integration_evidence;
 use liveness_fixtures::reservation_id;
 use liveness_fixtures::run_berth;
 use liveness_fixtures::run_berth_with_session;
-use support::fixtures::FIRST_RUN;
-use support::fixtures::IntegrationRepository;
-use support::fixtures::SECOND_RUN;
-use support::fixtures::assert_success;
-use support::fixtures::berth_command;
-use support::fixtures::json;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
 
 #[path = "support/loose_refs.rs"]
 mod loose_refs;

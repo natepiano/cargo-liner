@@ -155,28 +155,28 @@ use gate_fixtures::shell_single_quoted;
 use gate_fixtures::tempdir;
 use gate_fixtures::update_branch;
 use gate_fixtures::write_private_hook;
-use support::fixtures::EXECUTABLE_ENVIRONMENT;
-use support::fixtures::FIRST_RUN;
-use support::fixtures::IntegrationRepository;
-use support::fixtures::RepositoryTemplate;
-use support::fixtures::SECOND_RUN;
-use support::fixtures::assert_success;
-use support::fixtures::claim_id;
-use support::fixtures::git_command;
-use support::fixtures::json;
-use support::fixtures::write_file;
 
 use crate::fixtures::CrossTargetPair;
 use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::EXECUTABLE_ENVIRONMENT;
+use crate::fixtures::FIRST_RUN;
 use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::IntegrationRepository;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
 use crate::fixtures::SESSION_ENVIRONMENT;
 use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::claim_id;
 use crate::fixtures::fixture_tempdir;
+use crate::fixtures::git_command;
 use crate::fixtures::journal_events;
+use crate::fixtures::json;
 use crate::fixtures::read_journal;
 use crate::fixtures::remove_loose_object;
+use crate::fixtures::write_file;
 
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
