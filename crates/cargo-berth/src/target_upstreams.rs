@@ -396,14 +396,14 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::GitDriver;
-    use cargo_berth_test_support::OptionalLocks;
-    use cargo_berth_test_support::build_scratch_repository;
     use tempfile::tempdir;
 
     use super::TargetUpstreams;
     use super::UnreadTargetReason;
     use super::UpstreamReadOutcome;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::OptionalLocks;
+    use crate::fixtures::build_scratch_repository;
     use crate::git::RemoteReadDeadline;
     use crate::ids::ReservationId;
     use crate::ledger::IntegrationTarget;

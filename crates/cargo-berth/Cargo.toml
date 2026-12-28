@@ -30,8 +30,7 @@ unicode-width = { workspace = true }
 uuid          = { workspace = true }
 
 [dev-dependencies]
-cargo-berth-test-support = { workspace = true }
-tempfile                 = { workspace = true }
+tempfile = { workspace = true }
 
 [[test]]
 harness = false

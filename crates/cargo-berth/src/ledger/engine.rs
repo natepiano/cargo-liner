@@ -145,9 +145,6 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::thread;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
-
     use super::Ledger;
     use super::VERSION_FILE;
     use super::WorktreeContext;
@@ -155,6 +152,8 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::fixture_git_command;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::journal;
     use crate::ledger::journal::Journal;

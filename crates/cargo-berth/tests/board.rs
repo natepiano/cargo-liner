@@ -5,6 +5,10 @@
 
 //! Built-binary tests for the headless board and its coherent replay projection.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/board_templates.rs"]
 mod board_templates;
 
@@ -12,30 +16,13 @@ mod board_templates;
 mod edges_templates;
 #[path = "support/integration_parent_reservations.rs"]
 mod integration_parent_reservations;
-#[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
+#[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
 #[path = "support/pause_pipe.rs"]
 mod pause_pipe;
 #[path = "support/proof_subject_templates.rs"]
 mod proof_subject_templates;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::is_merge_extent_observation;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::observes_merge_extent_of;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
 pub use edges_templates::CROSS_TARGET_PAIR;
@@ -77,6 +64,33 @@ use proof_subject_templates::DIFFERENT_TARGET;
 use proof_subject_templates::EQUIVALENT_TARGET;
 use proof_subject_templates::INITIALIZED_REPOSITORY;
 use proof_subject_templates::STATE;
+
+#[cfg(target_os = "macos")]
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+#[cfg(target_os = "macos")]
+use crate::fixtures::FixtureCommand;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::capture_git_trace;
+use crate::fixtures::deferring_run_scope;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::is_merge_extent_observation;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::observes_merge_extent_of;
+use crate::fixtures::read_journal;
+use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -1425,7 +1439,7 @@ fn reservation_lifecycle_query_distinguishes_all_four_states() {
 fn human_board_uses_and_restores_an_attached_terminal() {
     let repository = initialized_repository();
     let transcript = repository.path().join("terminal-transcript");
-    let mut child = cargo_berth_test_support::FixtureCommand::new("/usr/bin/script")
+    let mut child = FixtureCommand::new("/usr/bin/script")
         .args([
             "-q",
             transcript
@@ -1439,7 +1453,7 @@ fn human_board_uses_and_restores_an_attached_terminal() {
         .env("LINES", "30")
         .env_remove("CARGO_BERTH_RUN")
         .env_remove("CARGO_BERTH_SESSION_ID")
-        .env_remove(cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT)
+        .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1653,20 +1667,18 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
     )
     .expect("wrapped PATH should join");
 
-    let board = cargo_berth_test_support::TestProcessGroup::spawn(
-        cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-            "CARGO_BIN_EXE_cargo-berth"
-        )))
-        .args(["board", "--json"])
-        .current_dir(repository.path())
-        .env("PATH", wrapped_path)
-        .env(REAL_GIT_ENVIRONMENT, git_binary())
-        // Exercise preparation races through the explicit command-configuration route.
-        .env("CARGO_BERTH_TEST_BOARD_SIGNAL", &signal_path)
-        .env("CARGO_BERTH_TEST_BOARD_RELEASE", pause_pipe.path())
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped()),
+    let board = TestProcessGroup::spawn(
+        use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+            .args(["board", "--json"])
+            .current_dir(repository.path())
+            .env("PATH", wrapped_path)
+            .env(REAL_GIT_ENVIRONMENT, git_binary())
+            // Exercise preparation races through the explicit command-configuration route.
+            .env("CARGO_BERTH_TEST_BOARD_SIGNAL", &signal_path)
+            .env("CARGO_BERTH_TEST_BOARD_RELEASE", pause_pipe.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
     )
     .expect("board should spawn");
     let deadline = Instant::now() + BOARD_LOCKED_READ_TIMEOUT;
@@ -7698,7 +7710,7 @@ fn canonical_git_command_sequence(invocations: &[String]) -> Vec<&str> {
 
 fn ordered_fixture() -> OrderedFixture { ordered_fixture_from(board_templates::ORDERED_HOLDERS) }
 
-fn ordered_fixture_from(template: cargo_berth_test_support::LedgerTemplate) -> OrderedFixture {
+fn ordered_fixture_from(template: LedgerTemplate) -> OrderedFixture {
     let worktrees = tempdir().expect("worktree directory should exist");
     let repository = template.instantiate_with_external_worktrees(worktrees.path());
     let state: board_templates::OrderedHolders = serde_json::from_slice(
@@ -7807,13 +7819,13 @@ fn checkpoint_predecessor(fixture: &OrderedFixture) {
 }
 
 fn run_board_with_git_trace(repository_root: &Path) -> TracedBoard {
-    let directory = cargo_berth_test_support::fixture_tempdir("board-trace-");
+    let directory = fixture_tempdir("board-trace-");
     let trace_path = directory.path().join("trace");
     let mut command = berth_command(BERTH_EXECUTABLE);
     command
         .args(["board", "--json"])
         .current_dir(repository_root);
-    let output = cargo_berth_test_support::capture_git_trace(&mut command, &trace_path)
+    let output = capture_git_trace(&mut command, &trace_path)
         .expect("board should run with native Git tracing");
     TracedBoard {
         output,
@@ -7832,7 +7844,7 @@ fn run_berth_with_git_wrapper(
     arguments: &[&str],
     wrapper: &str,
 ) -> TracedBoard {
-    let directory = cargo_berth_test_support::fixture_tempdir("board-wrapper-");
+    let directory = fixture_tempdir("board-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("trace");
     DirectorySnapshot::write_shared_shell_script(&wrapper_path, wrapper);

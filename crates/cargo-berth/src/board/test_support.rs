@@ -7,8 +7,6 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(test)]
-use cargo_berth_test_support::CommandDeadlineExt as _;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -24,6 +22,10 @@ use crate::config::BerthConfig;
 use crate::config::ConfigurationLookup;
 use crate::config::Enrollment;
 use crate::coordination_identity::CoordinationIdentityProvenance;
+#[cfg(test)]
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::copy_git_repository_seed;
+use crate::fixtures::fixture_git_command;
 use crate::ids::CoordinationRunId;
 use crate::ids::EdgeId;
 use crate::ids::GitObjectId;
@@ -138,10 +140,7 @@ impl TestActor {
 
 impl BoardFixture {
     pub(super) fn new() -> FixtureResult<Self> {
-        let repository = cargo_berth_test_support::copy_git_repository_seed(
-            "board-model-configured-base",
-            Self::build_seed,
-        );
+        let repository = copy_git_repository_seed("board-model-configured-base", Self::build_seed);
         Ledger::initialize(repository.path())?;
         let linked_worktree_directory = tempdir()?;
         let main_actor = TestActor::discover(repository.path())?;
@@ -439,7 +438,7 @@ fn git_object_id(repository_root: &Path, revision: &str) -> FixtureResult<GitObj
 }
 
 fn git(repository_root: &Path, arguments: &[&str]) -> FixtureResult<String> {
-    let output = cargo_berth_test_support::fixture_git_command()
+    let output = fixture_git_command()
         .arg("--no-optional-locks")
         .args(arguments)
         .current_dir(repository_root)

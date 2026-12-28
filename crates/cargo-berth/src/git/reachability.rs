@@ -2439,7 +2439,6 @@ mod tests {
     use std::process::ExitStatus;
     use std::process::Stdio;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use tempfile::tempdir;
 
     use super::AheadBehind;
@@ -2465,6 +2464,8 @@ mod tests {
     use super::head_commit_record;
     use super::incursion_range_commits;
     use super::reachability;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::fixture_git_command;
     use crate::git::GitError;
     use crate::git::RepositorySnapshot;
     use crate::git::fixture;
@@ -3751,7 +3752,7 @@ mod tests {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> FixtureResult<usize> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixture_git_command()
             .args(["merge-base", "--all", &trunk.to_string(), &head.to_string()])
             .current_dir(fixture.root())
             .bounded_output()?;

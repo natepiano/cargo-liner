@@ -20,23 +20,23 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
-use crate::CommandDeadlineExt as _;
-use crate::DirectorySnapshot;
-use crate::LedgerTemplate;
-use crate::RepositoryTemplate;
-use crate::berth_command;
-use crate::constants::CONFIGURATION_PATH;
-use crate::constants::FIRST_RUN;
-use crate::constants::JOURNAL_PATH;
-use crate::constants::PENDING_PREFIX;
-use crate::constants::RESERVATION_OPEN_EXIT_CODE;
-use crate::constants::SECOND_RUN;
-use crate::constants::SESSION_ENVIRONMENT;
-use crate::fixture_cache_root;
-use crate::fixture_tempdir;
-use crate::git_driver::GitDriver;
-use crate::git_driver::OptionalLocks;
-use crate::repository_template::IdentityRenewal;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::berth_command;
+use crate::fixtures::constants::CONFIGURATION_PATH;
+use crate::fixtures::constants::FIRST_RUN;
+use crate::fixtures::constants::JOURNAL_PATH;
+use crate::fixtures::constants::PENDING_PREFIX;
+use crate::fixtures::constants::RESERVATION_OPEN_EXIT_CODE;
+use crate::fixtures::constants::SECOND_RUN;
+use crate::fixtures::constants::SESSION_ENVIRONMENT;
+use crate::fixtures::fixture_cache_root;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::git_driver::GitDriver;
+use crate::fixtures::git_driver::OptionalLocks;
+use crate::fixtures::repository_template::IdentityRenewal;
 
 /// The lock that gives one process ownership of a fixture build.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -439,8 +439,9 @@ impl IntegrationRepository {
     /// # Panics
     /// Panics when a fixture path or its snapshot cannot be copied.
     pub fn write_recorded_template(&self, root: &Path) {
-        let relocations = crate::copy_recorded_repository(self.executable, root, self.root());
-        crate::relocate_tree(root, &relocations);
+        let relocations =
+            crate::fixtures::copy_recorded_repository(self.executable, root, self.root());
+        crate::fixtures::relocate_tree(root, &relocations);
     }
 
     /// Prepare the active cover and committed lane before testing either landing mode.

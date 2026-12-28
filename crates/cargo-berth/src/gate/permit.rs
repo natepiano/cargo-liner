@@ -792,7 +792,6 @@ mod tests {
     use std::process::Command;
     use std::time::UNIX_EPOCH;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use tempfile::tempdir;
 
     use super::BYPASS_ENVIRONMENT;
@@ -802,6 +801,7 @@ mod tests {
     use super::PendingEnvironmentBypass;
     use super::PendingEnvironmentBypassOccurrenceTime;
     use super::write_pending_marker;
+    use crate::fixtures::CommandDeadlineExt as _;
     use crate::gate::install;
     use crate::gate::install::EXECUTABLE_ENVIRONMENT;
     use crate::ledger::BypassCause;

@@ -1418,6 +1418,7 @@ The copies are deleted. No source changes.
 - `rust-toolchain.toml` and `.github/workflows/ci.yml` pin Rust 1.100.1.
 - cargo-mend uses the rustc 1.100.1 compiler API. `compiler/visibility/import.rs` (new) keeps the warning spans of a grouped import and each glob in it, so a grouped `pub use child::{*};` still gives `wildcard_parent_pub_use` on the `pub use` line.
 - `fixture_cache_root` (`cargo-berth-test-support/src/repository_template.rs`) finds `target/tmp` for both Cargo 1.100 test binary layouts.
+  The current file is `crates/cargo-berth/tests/support/fixtures/fixture_cache.rs`.
 - tui_pane: the public `NoToastAction` is removed. Apps use `std::convert::Infallible` as their `ToastAction`. `NoProbe` is a unit struct. The CHANGELOG marks this as a breaking change.
 - Clippy fixes in cargo-mend, tui_pane, cargo-tile, cargo-handler, cargo-port and cargo-berth. No allow or expect line is added.
 - Test edits keep their assertions: 3 for the new compiler API and Cargo output paths, 15 for lint, and the cargo-mend fresh-cache fixture (`tests/diagnostics/rendering.rs`), which reads `.rmeta` paths from Cargo's artifact JSON.
@@ -1427,6 +1428,7 @@ The copies are deleted. No source changes.
 - `crates/cargo-mend/` — `compiler/` (visibility, facade, exposure, persistence, build), `fixes/`, `rust_syntax/module_map.rs`, `tests/cli_smoke.rs`, `tests/diagnostics/allowances.rs`, `tests/diagnostics/rendering.rs`
 - `crates/tui_pane/` — `app_context.rs`, `runner/app.rs`, `lib.rs`, `CHANGELOG.md`, callers and tests
 - `crates/cargo-berth-test-support/src/repository_template.rs`; clippy fixes in `crates/cargo-tile/`, `crates/cargo-handler/`, `crates/cargo-port/`, `crates/cargo-berth/`
+  The current file is `crates/cargo-berth/tests/support/fixtures/repository_template.rs`.
 - `rust-toolchain.toml`, `.github/workflows/ci.yml`, `Cargo.lock`, `docs/tui_pane/as-built/app-template.md`
 
 ### Phase 65 — natedev cargo-mend reports the same findings as CI mend  · status: done

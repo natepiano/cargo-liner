@@ -5,7 +5,11 @@
 
 //! End-to-end ledger durability tests against disposable git repositories.
 
-#[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
+mod support;
+
+use support::fixtures;
+
+#[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
 #[path = "support/ledger_templates.rs"]
@@ -14,19 +18,6 @@ mod ledger_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
-use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::read_journal_file;
 use ledger_templates::PROJECTION_HISTORY;
 use ledger_templates::PROJECTION_HISTORY_STATE;
 use ledger_templates::RELEASE_ENROLLMENT;
@@ -47,6 +38,21 @@ pub use prepared_lock_tests::PREPARED_LOCK_REPOSITORIES;
 pub use prepared_lock_tests::ReleasedProofHistory;
 pub use prepared_lock_tests::RetainedPredecessorHistory;
 pub use prepared_lock_tests::read_history;
+
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::MAIN_COORDINATION_RUN_ID;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
+use crate::fixtures::read_journal;
+use crate::fixtures::read_journal_file;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -70,9 +76,10 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand as Command;
 use tempfile::TempDir;
 use tempfile::tempdir;
+
+use crate::fixtures::FixtureCommand as Command;
 
 const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 const EXCLUDE_PATH: &str = ".git/info/exclude";
@@ -2506,15 +2513,14 @@ fn explicit_retention_lock_diagnostic_identifies_an_unrelated_process_holding_it
     let id = info.successor_id.as_str();
     let lock = repo.root().join(".git/packed-refs.lock");
     fs::write(&lock, "").expect("held lock writes");
-    let mut command = cargo_berth_test_support::FixtureCommand::new("/bin/sh");
+    let mut command = Command::new("/bin/sh");
     command
         .args(["-c", "exec 3<\"$1\"; printf r; read -r line", "lock-holder"])
         .arg(&lock)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    let mut holder = cargo_berth_test_support::TestProcessGroup::spawn(&mut command)
-        .expect("unrelated holder should start");
+    let mut holder = TestProcessGroup::spawn(&mut command).expect("unrelated holder should start");
     let holder_id = holder.child_mut().id();
     let mut ready = [0];
     std::io::Read::read_exact(
@@ -2777,9 +2783,6 @@ mod slow_calls {
     use std::process::Output;
     use std::process::Stdio;
 
-    use cargo_berth_test_support::AmbientHarnessSession;
-    use cargo_berth_test_support::TestProcessGroup;
-    use cargo_berth_test_support::spawn_hook_verb;
     use serde_json::Value;
     use serde_json::from_str;
     use serde_json::json;
@@ -2793,6 +2796,9 @@ mod slow_calls {
     use super::git_stdout;
     use super::run_berth;
     use super::run_berth_with_session;
+    use crate::fixtures::AmbientHarnessSession;
+    use crate::fixtures::TestProcessGroup;
+    use crate::fixtures::spawn_hook_verb;
 
     const SESSION: &str = "projection-size";
     const LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";

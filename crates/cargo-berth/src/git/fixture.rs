@@ -17,11 +17,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
 
-#[cfg(test)]
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::fixture_git_command;
 use tempfile::TempDir;
 
 use super::error::GitError;
@@ -31,6 +26,12 @@ use super::paths;
 use super::paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 use super::paths::PathLogHistory;
 use super::refs;
+#[cfg(test)]
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::assert_success;
+use crate::fixtures::copy_git_repository_seed;
+use crate::fixtures::fixture_git_command;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::ReservationScope;
@@ -60,10 +61,7 @@ pub(super) struct PatchEquivalenceFixture {
 
 impl PatchEquivalenceFixture {
     pub(super) fn new() -> FixtureResult<Self> {
-        let repository = cargo_berth_test_support::copy_git_repository_seed(
-            "scoped-patch-base",
-            Self::build_seed,
-        );
+        let repository = copy_git_repository_seed("scoped-patch-base", Self::build_seed);
         let phase_start_head = refs::head_object_id(repository.path())?;
         Ok(Self {
             repository,

@@ -1,21 +1,21 @@
 // Shared starting histories and fixture operations.
 // Shared fixture operations and recorded histories for edges.
 
-pub(super) use cargo_berth_test_support::FIRST_RUN;
-pub(super) use cargo_berth_test_support::GitDriver;
-pub(super) use cargo_berth_test_support::IntegrationRepository;
-pub(super) use cargo_berth_test_support::OptionalLocks;
-pub(super) use cargo_berth_test_support::RepositoryTemplate;
-pub(super) use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-pub(super) use cargo_berth_test_support::assert_success;
-pub(super) use cargo_berth_test_support::berth_command;
-pub(super) use cargo_berth_test_support::claim_id;
-pub(super) use cargo_berth_test_support::deferring_run_scope;
-pub(super) use cargo_berth_test_support::write_file;
-
 use crate::edges_templates::INITIAL_INTEGRATION_PAIR;
 use crate::edges_templates::sequence;
+pub(super) use crate::fixtures::FIRST_RUN;
+pub(super) use crate::fixtures::GitDriver;
+pub(super) use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+pub(super) use crate::fixtures::OptionalLocks;
+pub(super) use crate::fixtures::RepositoryTemplate;
+pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+pub(super) use crate::fixtures::assert_success;
+pub(super) use crate::fixtures::berth_command;
+pub(super) use crate::fixtures::claim_id;
+pub(super) use crate::fixtures::deferring_run_scope;
+pub(super) use crate::fixtures::write_file;
 
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -50,12 +50,12 @@ pub(super) use std::path::Path;
 pub(super) use std::path::PathBuf;
 pub(super) use std::process::Output;
 
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
 
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
 use crate::recorded_history;
 
 pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
@@ -347,7 +347,7 @@ pub(super) fn git(repository_root: &Path, arguments: &[&str]) {
 /// Starting history before
 /// `released_predecessor_ref_retires_only_after_every_successor_is_terminal`.
 pub(super) const BEFORE_RELEASED_PREDECESSOR_REF_RETIRES_ONLY_AFTER_EVERY_SUCCESSOR_IS_TERMINAL:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "edges-released-predecessor-ref-retires-only-after-every-successor-is-terminal",
     build_before_released_predecessor_ref_retires_only_after_every_successor_is_terminal,
 );
@@ -416,11 +416,11 @@ fn build_before_released_predecessor_ref_retires_only_after_every_successor_is_t
 }
 
 /// Starting history before `successor_head_and_current_trunk_both_control_readiness`.
-pub(super) const BEFORE_SUCCESSOR_HEAD_AND_CURRENT_TRUNK_BOTH_CONTROL_READINESS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "edges-successor-head-and-current-trunk-both-control-readiness",
-    build_before_successor_head_and_current_trunk_both_control_readiness,
-);
+pub(super) const BEFORE_SUCCESSOR_HEAD_AND_CURRENT_TRUNK_BOTH_CONTROL_READINESS: LedgerTemplate =
+    recorded_history::template(
+        "edges-successor-head-and-current-trunk-both-control-readiness",
+        build_before_successor_head_and_current_trunk_both_control_readiness,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SuccessorHeadAndCurrentTrunkBothControlReadinessState {
@@ -497,7 +497,7 @@ fn build_before_successor_head_and_current_trunk_both_control_readiness(destinat
 
 /// Starting history before `same_target_edge_waits_for_predecessor_to_reach_integration`.
 pub(super) const BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "edges-same-target-edge-waits-for-predecessor-to-reach-integration",
     build_before_same_target_edge_waits_for_predecessor_to_reach_integration,
 );
@@ -535,11 +535,11 @@ fn build_before_same_target_edge_waits_for_predecessor_to_reach_integration(dest
 }
 
 /// Starting history before `sequence_rejects_each_invalid_identity_and_carries_alerts`.
-pub(super) const BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "edges-sequence-rejects-each-invalid-identity-and-carries-alerts",
-    build_before_sequence_rejects_each_invalid_identity_and_carries_alerts,
-);
+pub(super) const BEFORE_SEQUENCE_REJECTS_EACH_INVALID_IDENTITY_AND_CARRIES_ALERTS: LedgerTemplate =
+    recorded_history::template(
+        "edges-sequence-rejects-each-invalid-identity-and-carries-alerts",
+        build_before_sequence_rejects_each_invalid_identity_and_carries_alerts,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SequenceRejectsEachInvalidIdentityAndCarriesAlertsState {
@@ -597,11 +597,10 @@ fn build_before_sequence_rejects_each_invalid_identity_and_carries_alerts(destin
     );
 }
 
-pub(super) const HISTORY_CHECKPOINT_PAIR: cargo_berth_test_support::LedgerTemplate =
-    recorded_history::template(
-        "edges-checkpoint-readiness-pair",
-        build_history_checkpoint_pair,
-    );
+pub(super) const HISTORY_CHECKPOINT_PAIR: LedgerTemplate = recorded_history::template(
+    "edges-checkpoint-readiness-pair",
+    build_history_checkpoint_pair,
+);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CheckpointPairHistory {
@@ -665,17 +664,17 @@ pub(super) fn recorded_checkpoint_pair() -> (EdgeReadinessFixture, CheckpointedP
     (fixture, pair)
 }
 
-pub(super) const HISTORY_READINESS_NOT_INTEGRATED: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_READINESS_NOT_INTEGRATED: LedgerTemplate =
     recorded_history::template("edges-readiness-not_integrated", |root| {
         build_history_checkpoint_readiness(root, CheckpointReadiness::NotIntegrated);
     });
 
-pub(super) const HISTORY_READINESS_INCORPORATED: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_READINESS_INCORPORATED: LedgerTemplate =
     recorded_history::template("edges-readiness-incorporated", |root| {
         build_history_checkpoint_readiness(root, CheckpointReadiness::Incorporated);
     });
 
-pub(super) const HISTORY_READINESS_MISSING_OBJECT: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_READINESS_MISSING_OBJECT: LedgerTemplate =
     recorded_history::template("edges-readiness-missing_object", |root| {
         build_history_checkpoint_readiness(root, CheckpointReadiness::MissingObject);
     });
@@ -795,7 +794,7 @@ pub(super) fn git_status(repository_root: &Path, arguments: &[&str]) -> bool {
 }
 
 pub(super) const HISTORY_SAME_TARGET_EDGE_REFUSES_INTEGRATION_BEFORE_THE_PREDECESSOR:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "edges-same-target-edge-refuses-integration-before-the-predecessor",
     |destination| {
         let repo = IntegrationRepository::from_recorded_template(
@@ -861,7 +860,7 @@ pub(super) struct SameTargetEdgeRefusesIntegrationBeforeThePredecessorHistory {
 }
 
 pub(super) const HISTORY_SAME_TARGET_EDGE_REQUIRES_INCORPORATION_AFTER_THE_PREDECESSOR_LANDS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "edges-same-target-edge-requires-incorporation-after-the-predecessor-lands",
     |destination| {
         let repo = IntegrationRepository::from_recorded_template(
@@ -940,102 +939,103 @@ pub(super) struct SameTargetEdgeRequiresIncorporationAfterThePredecessorLandsHis
     pub(super) successor_id:   String,
 }
 
-pub(super) const HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "edges-same-target-edge-settles-after-successor-incorporation",
-    |destination| {
-        let repo = IntegrationRepository::from_recorded_template(
-            BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
-        );
-        let SameTargetEdgeWaitsForPredecessorToReachIntegrationState {
-            successor,
-            predecessor_id,
-            successor_id,
-        } = recorded_history::read(repo.root());
-        let ordered = sequence(
-            repo.root(),
-            &predecessor_id,
-            &successor_id,
-            "A reaches I first",
-        );
-        assert_success(&ordered);
-        assert_eq!(
-            json_output(&ordered)["payload"]["data"]["readiness"],
-            serde_json::json!({
-                "state": "holding",
-                "hold": {"reason": "predecessor_not_on_trunk", "evidence": "not_integrated"}
-            })
-        );
-        let waiting = repo.board();
-        let row = waiting["payload"]["data"]["waiting"]["entries"]
-            .as_array()
-            .expect("waiting entries")
-            .iter()
-            .find(|row| row["successor"] == successor_id)
-            .expect("successor waiting row");
-        assert_eq!(
-            row["action"]["instruction"],
-            "wait for the predecessor to reach integration"
-        );
-        for root in [repo.root(), successor.as_path()] {
-            let configuration = root.join(CONFIGURATION_PATH);
-            let contents = fs::read_to_string(&configuration).expect("gate configuration reads");
-            assert!(contents.contains("gate_mode = \"observe\""));
-            fs::write(
-                configuration,
-                contents.replace("gate_mode = \"observe\"", "gate_mode = \"enforce\""),
-            )
-            .expect("gate configuration writes");
-        }
-        let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
-        let denied_json = json(&denied);
-        assert_eq!(
-            denied_json["status"], "blocked_by_ordering",
-            "{denied_json}"
-        );
-        assert!(
-            denied_json["message"]
-                .as_str()
-                .expect("denial message")
-                .contains(&format!(
-                    "integrate reservation {predecessor_id} into integration"
-                ))
-        );
-
-        repo.merge_by_commit("same-target-a");
-        let board = repo.board();
-        assert_eq!(
-            waiting_action_for(&board, &successor_id),
-            "successor_must_incorporate_predecessor"
-        );
-        let row = board["payload"]["data"]["waiting"]["entries"]
-            .as_array()
-            .expect("waiting entries")
-            .iter()
-            .find(|row| row["successor"] == successor_id)
-            .expect("successor waiting row");
-        assert!(
-            row["action"]["instruction"]
-                .as_str()
-                .expect("instruction")
-                .contains("current integration")
-        );
-        assert_ne!(
-            repo.git_stdout(repo.root(), &["rev-parse", "main"]),
-            repo.git_stdout(repo.root(), &["rev-parse", "integration"])
-        );
-
-        recorded_history::save(
-            destination,
-            repo.root(),
-            &SameTargetEdgeSettlesAfterSuccessorIncorporationHistory {
+pub(super) const HISTORY_SAME_TARGET_EDGE_SETTLES_AFTER_SUCCESSOR_INCORPORATION: LedgerTemplate =
+    recorded_history::template(
+        "edges-same-target-edge-settles-after-successor-incorporation",
+        |destination| {
+            let repo = IntegrationRepository::from_recorded_template(
+                BEFORE_SAME_TARGET_EDGE_WAITS_FOR_PREDECESSOR_TO_REACH_INTEGRATION,
+            );
+            let SameTargetEdgeWaitsForPredecessorToReachIntegrationState {
                 successor,
                 predecessor_id,
                 successor_id,
-            },
-        );
-    },
-);
+            } = recorded_history::read(repo.root());
+            let ordered = sequence(
+                repo.root(),
+                &predecessor_id,
+                &successor_id,
+                "A reaches I first",
+            );
+            assert_success(&ordered);
+            assert_eq!(
+                json_output(&ordered)["payload"]["data"]["readiness"],
+                serde_json::json!({
+                    "state": "holding",
+                    "hold": {"reason": "predecessor_not_on_trunk", "evidence": "not_integrated"}
+                })
+            );
+            let waiting = repo.board();
+            let row = waiting["payload"]["data"]["waiting"]["entries"]
+                .as_array()
+                .expect("waiting entries")
+                .iter()
+                .find(|row| row["successor"] == successor_id)
+                .expect("successor waiting row");
+            assert_eq!(
+                row["action"]["instruction"],
+                "wait for the predecessor to reach integration"
+            );
+            for root in [repo.root(), successor.as_path()] {
+                let configuration = root.join(CONFIGURATION_PATH);
+                let contents =
+                    fs::read_to_string(&configuration).expect("gate configuration reads");
+                assert!(contents.contains("gate_mode = \"observe\""));
+                fs::write(
+                    configuration,
+                    contents.replace("gate_mode = \"observe\"", "gate_mode = \"enforce\""),
+                )
+                .expect("gate configuration writes");
+            }
+            let denied = repo.run(&successor, &["integrate", &successor_id, "--json"]);
+            let denied_json = json(&denied);
+            assert_eq!(
+                denied_json["status"], "blocked_by_ordering",
+                "{denied_json}"
+            );
+            assert!(
+                denied_json["message"]
+                    .as_str()
+                    .expect("denial message")
+                    .contains(&format!(
+                        "integrate reservation {predecessor_id} into integration"
+                    ))
+            );
+
+            repo.merge_by_commit("same-target-a");
+            let board = repo.board();
+            assert_eq!(
+                waiting_action_for(&board, &successor_id),
+                "successor_must_incorporate_predecessor"
+            );
+            let row = board["payload"]["data"]["waiting"]["entries"]
+                .as_array()
+                .expect("waiting entries")
+                .iter()
+                .find(|row| row["successor"] == successor_id)
+                .expect("successor waiting row");
+            assert!(
+                row["action"]["instruction"]
+                    .as_str()
+                    .expect("instruction")
+                    .contains("current integration")
+            );
+            assert_ne!(
+                repo.git_stdout(repo.root(), &["rev-parse", "main"]),
+                repo.git_stdout(repo.root(), &["rev-parse", "integration"])
+            );
+
+            recorded_history::save(
+                destination,
+                repo.root(),
+                &SameTargetEdgeSettlesAfterSuccessorIncorporationHistory {
+                    successor,
+                    predecessor_id,
+                    successor_id,
+                },
+            );
+        },
+    );
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct SameTargetEdgeSettlesAfterSuccessorIncorporationHistory {
     pub(super) successor:      PathBuf,
@@ -1065,7 +1065,7 @@ const UNRELATED_CHAIN_EDGES: u32 = UNRELATED_RESERVATION_COUNT - 1;
 
 pub(super) const REDUCED_LIVE_EDGE_COUNT: u32 = HOLDER_CHAIN_EDGES + UNRELATED_CHAIN_EDGES;
 
-pub(super) const MANY_ORDERED_HOLDERS: cargo_berth_test_support::LedgerTemplate =
+pub(super) const MANY_ORDERED_HOLDERS: LedgerTemplate =
     recorded_history::template("edges-many-ordered-holders", build_many_ordered_holders);
 
 fn build_many_ordered_holders(destination: &Path) {
@@ -1149,7 +1149,7 @@ fn append_prior_edge(root: &Path, before: &str, after: &str, scopes: &serde_json
 }
 
 /// The initial edges and ordinary readiness precede deletion of the middle checkout.
-pub(super) const ORPHANED_MIDDLE_START: cargo_berth_test_support::LedgerTemplate =
+pub(super) const ORPHANED_MIDDLE_START: LedgerTemplate =
     recorded_history::template("edges-orphaned-middle-start", build_orphaned_middle_start);
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -1221,7 +1221,7 @@ fn commit_middle_work(middle_root: &Path) {
 
 /// The predecessor in the worktree `early-a` committed its work and released it. The successor
 /// worktree `early-x` has no claim. Both worktrees have the target `integration`.
-pub(super) const RELEASED_PREDECESSOR: cargo_berth_test_support::LedgerTemplate =
+pub(super) const RELEASED_PREDECESSOR: LedgerTemplate =
     recorded_history::template("edges-released-predecessor", |destination| {
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
         let predecessor = repo.lane("early-a", "integration");
@@ -1244,7 +1244,7 @@ pub(super) const RELEASED_PREDECESSOR: cargo_berth_test_support::LedgerTemplate 
     });
 
 /// The same predecessor after a later commit. `integration` has only the protected tip.
-pub(super) const PARTLY_LANDED_PREDECESSOR: cargo_berth_test_support::LedgerTemplate =
+pub(super) const PARTLY_LANDED_PREDECESSOR: LedgerTemplate =
     recorded_history::template("edges-partly-landed-predecessor", |destination| {
         let repo = IntegrationRepository::from_recorded_template(RELEASED_PREDECESSOR);
         let predecessor: ReleasedPredecessor = recorded_history::read(repo.root());

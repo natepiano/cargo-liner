@@ -3,10 +3,11 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::save_recorded_history;
 
 const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const STATE: &str = ".git/tested-operation-state.json";
@@ -26,7 +27,7 @@ pub(crate) const fn template(name: &'static str, build: fn(&Path)) -> LedgerTemp
 
 /// Save the repository, its linked checkouts, and the operation's witnesses.
 pub(crate) fn save(root: &Path, source: &Path, state: &impl serde::Serialize) {
-    cargo_berth_test_support::save_recorded_history(
+    save_recorded_history(
         EXECUTABLE,
         root,
         source,

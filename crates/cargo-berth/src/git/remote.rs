@@ -235,8 +235,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
@@ -245,6 +243,8 @@ mod tests {
     use super::SSH_BATCH_MODE_ARG;
     use super::UpstreamFetchError;
     use super::fetch_upstream;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::fixture_git_command;
 
     fn git(root: &Path, arguments: &[&str]) {
         let output = fixture_git_command()

@@ -681,7 +681,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Error;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -699,6 +698,9 @@ mod tests {
     use super::automatically_selected_target;
     use super::committed_path_remains;
     use crate::answer::ConflictAuthorization;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::copy_git_repository_seed;
+    use crate::fixtures::fixture_git_command;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;
@@ -738,7 +740,7 @@ mod tests {
     }
 
     fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixture_git_command()
             .arg("-C")
             .arg(root)
             .args(args)
@@ -759,7 +761,7 @@ mod tests {
             HolderLayout::Independent => ("requested-containment", "main"),
             HolderLayout::Siblings => ("requested-sibling-containment", "first"),
         };
-        let root = cargo_berth_test_support::copy_git_repository_seed(seed, |root| {
+        let root = copy_git_repository_seed(seed, |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;
@@ -883,7 +885,7 @@ mod tests {
 
     /// Make one branch for each kind of holder. The acting branch contains `contained`.
     fn drift_repository() -> TempDir {
-        cargo_berth_test_support::copy_git_repository_seed("drift-holder-containment", |root| {
+        copy_git_repository_seed("drift-holder-containment", |root| {
             git(root, &["init", "--quiet", "--initial-branch", "main"])?;
             git(root, &["config", "user.name", "Test"])?;
             git(root, &["config", "user.email", "test@example.com"])?;

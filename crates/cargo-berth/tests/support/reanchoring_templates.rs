@@ -6,23 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::json as json_output;
-use cargo_berth_test_support::pending_markers;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -31,6 +14,24 @@ use split_rebase::write_first_rebase_action;
 use tempfile::tempdir;
 
 use super::split_rebase;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::berth_command;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::git_command;
+use crate::fixtures::json as json_output;
+use crate::fixtures::pending_markers;
+use crate::fixtures::read_journal;
+use crate::fixtures::reservation_row;
 use crate::git_configuration;
 use crate::linked_checkout;
 use crate::loose_refs;
@@ -1595,7 +1596,7 @@ pub(super) const DRAINED_SPLIT_SWITCHED_CHECKPOINT: LedgerTemplate = LedgerTempl
 
 fn build_continued_split(root: &Path, change: SplitRefChange) {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("split-editor-");
+    let editor_directory = fixture_tempdir("split-editor-");
     let state = continue_split(
         &fixture,
         read_state(root),
@@ -1894,7 +1895,7 @@ fn prepare_first_split(
     stage: SplitReservationStage,
 ) -> CompletedSplitState {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("first-split-editor-");
+    let editor_directory = fixture_tempdir("first-split-editor-");
     let SplitPhaseState { id, old_tip } = serde_json::from_slice(
         &fs::read(fixture.root().join(STATE_PATH)).expect("split state should read"),
     )
@@ -1936,7 +1937,7 @@ fn prepare_first_stacked_split(
     order: StackedBranchWriteOrder,
 ) -> CompletedStackedSplitState {
     let fixture = RewriteRepository::at_root(root);
-    let editor_directory = cargo_berth_test_support::fixture_tempdir("stacked-split-editor-");
+    let editor_directory = fixture_tempdir("stacked-split-editor-");
     let StackedUpperCheckpointState {
         trunk,
         upper,

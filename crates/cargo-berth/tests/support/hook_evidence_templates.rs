@@ -6,20 +6,19 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::ObservedIncursion;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::ReleasedWorkEvidence;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::spawn_hook_verb;
-
 use super::hook_repository;
 use super::hook_repository::CONFIGURED_REPOSITORY;
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::ObservedIncursion;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::ReleasedWorkEvidence;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::spawn_hook_verb;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

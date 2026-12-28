@@ -223,12 +223,12 @@ mod tests {
     use std::sync::OnceLock;
     use std::thread;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
 
     use super::OperationRecords;
     use super::PlannedRecords;
     use super::PlannedRewrite;
+    use crate::fixtures::CommandDeadlineExt as _;
     use crate::ids::RecordedAt;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;

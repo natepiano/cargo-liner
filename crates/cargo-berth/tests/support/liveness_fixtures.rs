@@ -5,22 +5,22 @@ pub(super) use std::path::Path;
 pub(super) use std::path::PathBuf;
 pub(super) use std::process::Output;
 
-pub(super) use cargo_berth_test_support::FIRST_RUN;
-pub(super) use cargo_berth_test_support::GitDriver;
-pub(super) use cargo_berth_test_support::IntegrationRepository;
-pub(super) use cargo_berth_test_support::LedgerFixture;
-pub(super) use cargo_berth_test_support::LedgerTemplate;
-pub(super) use cargo_berth_test_support::OptionalLocks;
-pub(super) use cargo_berth_test_support::RepositoryTemplate;
-pub(super) use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-pub(super) use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-pub(super) use cargo_berth_test_support::assert_success;
-pub(super) use cargo_berth_test_support::berth_command;
-pub(super) use cargo_berth_test_support::json;
 pub(super) use tempfile::TempDir;
 
+pub(super) use crate::fixtures::FIRST_RUN;
+pub(super) use crate::fixtures::GitDriver;
+pub(super) use crate::fixtures::IntegrationRepository;
+pub(super) use crate::fixtures::LedgerFixture;
+pub(super) use crate::fixtures::LedgerTemplate;
+pub(super) use crate::fixtures::OptionalLocks;
+pub(super) use crate::fixtures::RepositoryTemplate;
+pub(super) use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+pub(super) use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+pub(super) use crate::fixtures::assert_success;
+pub(super) use crate::fixtures::berth_command;
+pub(super) use crate::fixtures::json;
 use crate::git_configuration;
 use crate::loose_refs;
 use crate::recorded_history;
@@ -214,7 +214,7 @@ pub(super) fn json_output(output: &Output) -> serde_json::Value {
 
 /// Starting history before `abandon_and_retire_dispositions_remain_distinct_after_replay`.
 pub(super) const BEFORE_ABANDON_AND_RETIRE_DISPOSITIONS_REMAIN_DISTINCT_AFTER_REPLAY:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "liveness-abandon-and-retire-dispositions-remain-distinct-after-replay",
     build_before_abandon_and_retire_dispositions_remain_distinct_after_replay,
 );
@@ -240,11 +240,11 @@ fn build_before_abandon_and_retire_dispositions_remain_distinct_after_replay(des
 }
 
 /// Starting history before `released_integration_target_witness_can_be_replaced`.
-pub(super) const BEFORE_RELEASED_INTEGRATION_TARGET_WITNESS_CAN_BE_REPLACED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-released-integration-target-witness-can-be-replaced",
-    build_before_released_integration_target_witness_can_be_replaced,
-);
+pub(super) const BEFORE_RELEASED_INTEGRATION_TARGET_WITNESS_CAN_BE_REPLACED: LedgerTemplate =
+    recorded_history::template(
+        "liveness-released-integration-target-witness-can-be-replaced",
+        build_before_released_integration_target_witness_can_be_replaced,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ReleasedIntegrationTargetWitnessCanBeReplacedState {
@@ -291,7 +291,7 @@ fn build_before_released_integration_target_witness_can_be_replaced(destination:
 
 /// Starting history before `orphan_alert_and_manual_recovery_use_the_reservation_target`.
 pub(super) const BEFORE_ORPHAN_ALERT_AND_MANUAL_RECOVERY_USE_THE_RESERVATION_TARGET:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "liveness-orphan-alert-and-manual-recovery-use-the-reservation-target",
     build_before_orphan_alert_and_manual_recovery_use_the_reservation_target,
 );
@@ -347,11 +347,11 @@ fn build_before_orphan_alert_and_manual_recovery_use_the_reservation_target(dest
 }
 
 /// Starting history before `rewritten_integration_replacement_validates_evidence`.
-pub(super) const BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-rewritten-integration-replacement-validates-evidence",
-    build_before_rewritten_integration_replacement_validates_evidence,
-);
+pub(super) const BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE: LedgerTemplate =
+    recorded_history::template(
+        "liveness-rewritten-integration-replacement-validates-evidence",
+        build_before_rewritten_integration_replacement_validates_evidence,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RewrittenIntegrationReplacementValidatesEvidenceState {
@@ -384,11 +384,11 @@ fn build_before_rewritten_integration_replacement_validates_evidence(destination
 }
 
 /// Starting history before `release_recognizes_a_checkpoint_on_the_reservation_target`.
-pub(super) const BEFORE_RELEASE_RECOGNIZES_A_CHECKPOINT_ON_THE_RESERVATION_TARGET:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-release-recognizes-a-checkpoint-on-the-reservation-target",
-    build_before_release_recognizes_a_checkpoint_on_the_reservation_target,
-);
+pub(super) const BEFORE_RELEASE_RECOGNIZES_A_CHECKPOINT_ON_THE_RESERVATION_TARGET: LedgerTemplate =
+    recorded_history::template(
+        "liveness-release-recognizes-a-checkpoint-on-the-reservation-target",
+        build_before_release_recognizes_a_checkpoint_on_the_reservation_target,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ReleaseRecognizesACheckpointOnTheReservationTargetState {
@@ -422,7 +422,7 @@ fn build_before_release_recognizes_a_checkpoint_on_the_reservation_target(destin
 
 /// Starting history before `unresolved_trunk_alert_survives_and_defers_integrated_as_recovery`.
 pub(super) const BEFORE_UNRESOLVED_TRUNK_ALERT_SURVIVES_AND_DEFERS_INTEGRATED_AS_RECOVERY:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "liveness-unresolved-trunk-alert-survives-and-defers-integrated-as-recovery",
     build_before_unresolved_trunk_alert_survives_and_defers_integrated_as_recovery,
 );
@@ -480,7 +480,7 @@ pub(super) struct DirectReleaseWaitsForACoverAtAPresentIntegrationTargetHistory 
     pub(super) id:   String,
 }
 
-pub(super) const HISTORY_DIRECT_RELEASE_WAITS_FOR_A_COVER_AT_A_PRESENT_INTEGRATION_TARGET_CHECKPOINT: cargo_berth_test_support::LedgerTemplate = recorded_history::template("liveness-direct-release-waits-for-a-cover-at-a-present-integration-target-checkpoint", build_history_direct_release_waits_for_a_cover_at_a_present_integration_target);
+pub(super) const HISTORY_DIRECT_RELEASE_WAITS_FOR_A_COVER_AT_A_PRESENT_INTEGRATION_TARGET_CHECKPOINT: LedgerTemplate = recorded_history::template("liveness-direct-release-waits-for-a-cover-at-a-present-integration-target-checkpoint", build_history_direct_release_waits_for_a_cover_at_a_present_integration_target);
 
 fn build_history_direct_release_waits_for_a_cover_at_a_present_integration_target(
     destination: &Path,
@@ -515,11 +515,11 @@ fn build_history_direct_release_waits_for_a_cover_at_a_present_integration_targe
     );
 }
 
-pub(super) const HISTORY_ASSERT_MARKER_CLAIM_REVALIDATION_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-assert-marker-claim-revalidation-prepared",
-    build_history_assert_marker_claim_revalidation,
-);
+pub(super) const HISTORY_ASSERT_MARKER_CLAIM_REVALIDATION_PREPARED: LedgerTemplate =
+    recorded_history::template(
+        "liveness-assert-marker-claim-revalidation-prepared",
+        build_history_assert_marker_claim_revalidation,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct AssertMarkerClaimRevalidationHistory {
@@ -544,11 +544,11 @@ fn build_history_assert_marker_claim_revalidation(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_ASSERT_STALE_MARKER_CHECK_AND_NEW_CLAIM_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-assert-stale-marker-check-and-new-claim-prepared",
-    build_history_assert_stale_marker_check_and_new_claim,
-);
+pub(super) const HISTORY_ASSERT_STALE_MARKER_CHECK_AND_NEW_CLAIM_PREPARED: LedgerTemplate =
+    recorded_history::template(
+        "liveness-assert-stale-marker-check-and-new-claim-prepared",
+        build_history_assert_stale_marker_check_and_new_claim,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct AssertStaleMarkerCheckAndNewClaimHistory {}
@@ -580,11 +580,11 @@ fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_ASSERT_CHECK_SESSION_REJECTIONS_PREPARED:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-assert-check-session-rejections-prepared",
-    build_history_assert_check_session_rejections,
-);
+pub(super) const HISTORY_ASSERT_CHECK_SESSION_REJECTIONS_PREPARED: LedgerTemplate =
+    recorded_history::template(
+        "liveness-assert-check-session-rejections-prepared",
+        build_history_assert_check_session_rejections,
+    );
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct AssertCheckSessionRejectionsHistory {}
@@ -615,56 +615,56 @@ fn build_history_assert_check_session_rejections(destination: &Path) {
     );
 }
 
-pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-manual-orphan-recovery-accepts-the-reservation-target",
-    |destination| {
-        let repo = IntegrationRepository::from_recorded_template(
-            BEFORE_ORPHAN_ALERT_AND_MANUAL_RECOVERY_USE_THE_RESERVATION_TARGET,
-        );
-        let OrphanAlertAndManualRecoveryUseTheReservationTargetState {
-            lane,
-            id,
-            protected_tip,
-        } = recorded_history::read(repo.root());
-        std::fs::remove_dir_all(&lane).expect("remove lane worktree");
-        repo.git(repo.root(), &["worktree", "prune", "--expire", "now"]);
-        repo.git(repo.root(), &["branch", "-D", "target-orphan-lane"]);
+pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET: LedgerTemplate =
+    recorded_history::template(
+        "liveness-manual-orphan-recovery-accepts-the-reservation-target",
+        |destination| {
+            let repo = IntegrationRepository::from_recorded_template(
+                BEFORE_ORPHAN_ALERT_AND_MANUAL_RECOVERY_USE_THE_RESERVATION_TARGET,
+            );
+            let OrphanAlertAndManualRecoveryUseTheReservationTargetState {
+                lane,
+                id,
+                protected_tip,
+            } = recorded_history::read(repo.root());
+            std::fs::remove_dir_all(&lane).expect("remove lane worktree");
+            repo.git(repo.root(), &["worktree", "prune", "--expire", "now"]);
+            repo.git(repo.root(), &["branch", "-D", "target-orphan-lane"]);
 
-        let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
-        let observed = repo.run(repo.root(), &["board", "--json"]);
-        let response = json(&observed);
-        let alert = response["payload"]["data"]["alerts"]["entries"]
-            .as_array()
-            .expect("alerts")
-            .iter()
-            .find(|alert| alert["kind"] == "orphaned_outstanding")
-            .expect("orphan alert");
-        assert_eq!(alert["resolution"]["recovery"]["trunk_oid"], target_before);
+            let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
+            let observed = repo.run(repo.root(), &["board", "--json"]);
+            let response = json(&observed);
+            let alert = response["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("alerts")
+                .iter()
+                .find(|alert| alert["kind"] == "orphaned_outstanding")
+                .expect("orphan alert");
+            assert_eq!(alert["resolution"]["recovery"]["trunk_oid"], target_before);
 
-        repo.commit_file(repo.root(), "main-only.txt", "main\n", "main only");
-        let main_only = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
-        let refused = repo.run(
-            repo.root(),
-            &["resolve", &id, "--integrated-as", &main_only, "--json"],
-        );
-        assert!(!refused.status.success());
-        let refusal = json(&refused);
-        assert_eq!(refusal["status"], "invalid_input");
-        assert_eq!(
-            refusal["message"],
-            format!(
-                "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
-            )
-        );
+            repo.commit_file(repo.root(), "main-only.txt", "main\n", "main only");
+            let main_only = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
+            let refused = repo.run(
+                repo.root(),
+                &["resolve", &id, "--integrated-as", &main_only, "--json"],
+            );
+            assert!(!refused.status.success());
+            let refusal = json(&refused);
+            assert_eq!(refusal["status"], "invalid_input");
+            assert_eq!(
+                refusal["message"],
+                format!(
+                    "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
+                )
+            );
 
-        recorded_history::save(
-            destination,
-            repo.root(),
-            &ManualOrphanRecoveryAcceptsTheReservationTargetHistory { id, protected_tip },
-        );
-    },
-);
+            recorded_history::save(
+                destination,
+                repo.root(),
+                &ManualOrphanRecoveryAcceptsTheReservationTargetHistory { id, protected_tip },
+            );
+        },
+    );
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct ManualOrphanRecoveryAcceptsTheReservationTargetHistory {
     pub(super) id:            String,
@@ -672,7 +672,7 @@ pub(super) struct ManualOrphanRecoveryAcceptsTheReservationTargetHistory {
 }
 
 pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_EQUIVALENT_CONTENT:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "liveness-rewritten-integration-replacement-accepts-equivalent-content",
     |destination| {
         let sources = BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE.instantiate();
@@ -737,76 +737,76 @@ pub(super) struct RewrittenIntegrationReplacementAcceptsEquivalentContentHistory
     pub(super) unrelated_commit: String,
 }
 
-pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCESTRY:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-rewritten-integration-replacement-accepts-merged-ancestry",
-    |destination| {
-        let sources = BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE.instantiate();
-        let RewrittenIntegrationReplacementValidatesEvidenceState {
-            rewritten_id,
-            unreachable_tip,
-        } = recorded_history::read(sources.path());
-        let repository = sources.path();
-        let rejected = run_berth(
-            repository,
-            &[
-                "resolve",
-                &rewritten_id,
-                "--integrated-as",
-                &unreachable_tip,
-                "--json",
-            ],
-        );
-        assert_eq!(rejected.status.code(), Some(5));
-
-        let unrelated_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-        assert_integrated_as_lacks_the_work(
-            repository,
-            &rewritten_id,
-            &unrelated_commit,
-            &unreachable_tip,
-            ExpectedRetirementAdvice::Withheld,
-        );
-
-        commit_rewritten_trunk_without_hooks(repository, "squashed integration");
-        let squashed_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-        let settlement = json_output(&run_berth(
-            repository,
-            &["release", &rewritten_id, "--json"],
-        ));
-        assert_eq!(settlement["status"], "integrated", "{settlement:#}");
-        let settled = json_output(&run_berth(
-            repository,
-            &["release", &rewritten_id, "--json"],
-        ));
-        assert_eq!(settled["status"], "integrated", "{settled:#}");
-        assert_eq!(
-            settled["payload"]["data"]["evidence"]["witness"]["commit"],
-            squashed_commit.as_str()
-        );
-
-        lose_the_integration_witness(repository, &rewritten_id, &unrelated_commit);
-        assert_integrated_as_lacks_the_work(
-            repository,
-            &rewritten_id,
-            &unrelated_commit,
-            &unreachable_tip,
-            ExpectedRetirementAdvice::Offered,
-        );
-        commit_rewritten_trunk_without_hooks(repository, "squashed again");
-        let equivalent_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
-        replace_the_integration_evidence(repository, &rewritten_id, &equivalent_commit);
-
-        recorded_history::save(
-            destination,
-            sources.path(),
-            &RewrittenIntegrationReplacementAcceptsMergedAncestryHistory {
+pub(super) const HISTORY_REWRITTEN_INTEGRATION_REPLACEMENT_ACCEPTS_MERGED_ANCESTRY: LedgerTemplate =
+    recorded_history::template(
+        "liveness-rewritten-integration-replacement-accepts-merged-ancestry",
+        |destination| {
+            let sources = BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDENCE.instantiate();
+            let RewrittenIntegrationReplacementValidatesEvidenceState {
                 rewritten_id,
-                unrelated_commit,
-            },
-        );
-    },
-);
+                unreachable_tip,
+            } = recorded_history::read(sources.path());
+            let repository = sources.path();
+            let rejected = run_berth(
+                repository,
+                &[
+                    "resolve",
+                    &rewritten_id,
+                    "--integrated-as",
+                    &unreachable_tip,
+                    "--json",
+                ],
+            );
+            assert_eq!(rejected.status.code(), Some(5));
+
+            let unrelated_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
+            assert_integrated_as_lacks_the_work(
+                repository,
+                &rewritten_id,
+                &unrelated_commit,
+                &unreachable_tip,
+                ExpectedRetirementAdvice::Withheld,
+            );
+
+            commit_rewritten_trunk_without_hooks(repository, "squashed integration");
+            let squashed_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
+            let settlement = json_output(&run_berth(
+                repository,
+                &["release", &rewritten_id, "--json"],
+            ));
+            assert_eq!(settlement["status"], "integrated", "{settlement:#}");
+            let settled = json_output(&run_berth(
+                repository,
+                &["release", &rewritten_id, "--json"],
+            ));
+            assert_eq!(settled["status"], "integrated", "{settled:#}");
+            assert_eq!(
+                settled["payload"]["data"]["evidence"]["witness"]["commit"],
+                squashed_commit.as_str()
+            );
+
+            lose_the_integration_witness(repository, &rewritten_id, &unrelated_commit);
+            assert_integrated_as_lacks_the_work(
+                repository,
+                &rewritten_id,
+                &unrelated_commit,
+                &unreachable_tip,
+                ExpectedRetirementAdvice::Offered,
+            );
+            commit_rewritten_trunk_without_hooks(repository, "squashed again");
+            let equivalent_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
+            replace_the_integration_evidence(repository, &rewritten_id, &equivalent_commit);
+
+            recorded_history::save(
+                destination,
+                sources.path(),
+                &RewrittenIntegrationReplacementAcceptsMergedAncestryHistory {
+                    rewritten_id,
+                    unrelated_commit,
+                },
+            );
+        },
+    );
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RewrittenIntegrationReplacementAcceptsMergedAncestryHistory {
     pub(super) rewritten_id:     String,
@@ -919,7 +919,7 @@ pub(super) fn assert_integrated_as_lacks_the_work(
     }
 }
 
-pub(super) const HISTORY_MISSING_TARGET_RECOVERY: cargo_berth_test_support::LedgerTemplate =
+pub(super) const HISTORY_MISSING_TARGET_RECOVERY: LedgerTemplate =
     recorded_history::template("liveness-missing-target-recovery", |destination| {
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
         let lane = repo.lane("missing-target-recovery-lane", "integration");
@@ -1006,7 +1006,7 @@ pub(super) fn lost_evidence_alert<'board>(
         })
 }
 
-pub(super) const ROUND_THREE_RETIRE_ORPHAN_REPLACES_LOST_INTEGRATION_EVIDENCE_AND_SURVIVES_REPLAY: cargo_berth_test_support::LedgerTemplate = recorded_history::template("liveness-round-three-retire-orphan-replaces-lost-integration-evidence-and-survives-replay", |destination| {
+pub(super) const ROUND_THREE_RETIRE_ORPHAN_REPLACES_LOST_INTEGRATION_EVIDENCE_AND_SURVIVES_REPLAY: LedgerTemplate = recorded_history::template("liveness-round-three-retire-orphan-replaces-lost-integration-evidence-and-survives-replay", |destination| {
 
     let repository = initialized_repository();
     let claim = run_berth(
@@ -1061,7 +1061,7 @@ pub(super) struct RetireOrphanReplacesLostIntegrationEvidenceAndSurvivesReplayHi
 }
 
 pub(super) const ROUND_THREE_RELEASE_USES_TRUNK_AFTER_THE_RESERVATION_TARGET_DISAPPEARS:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
+    LedgerTemplate = recorded_history::template(
     "liveness-round-three-release-uses-trunk-after-the-reservation-target-disappears",
     |destination| {
         let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
@@ -1094,52 +1094,53 @@ pub(super) struct ReleaseUsesTrunkAfterTheReservationTargetDisappearsHistory {
     pub(super) id:   String,
 }
 
-pub(super) const ROUND_THREE_RETARGET_REFUSES_RELEASED_RESERVATION:
-    cargo_berth_test_support::LedgerTemplate = recorded_history::template(
-    "liveness-round-three-retarget-refuses-released-reservation",
-    |destination| {
-        let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-        let lane = repo.lane("released-retarget-lane", "integration");
-        repo.commit_file(
-            &lane,
-            "released-retarget.txt",
-            "lane work\n",
-            "work to release",
-        );
-        let claim = repo.claim(&lane, "file:released-retarget.txt", FIRST_RUN, None);
-        assert_success(&claim);
-        let reservation_id = json(&claim)["payload"]["data"]["reservation_id"]
-            .as_str()
-            .expect("claim reservation ID")
-            .to_owned();
-        let release = repo.run(&lane, &["release", &reservation_id, "--json"]);
-        assert_reservation_open(&release);
-        repo.merge_fast_forward("released-retarget-lane");
-        let settled = repo.run(repo.root(), &["board", "--json"]);
-        assert_success(&settled);
-        assert!(
-            repo.journal()
-                .iter()
-                .any(|event| event["op"] == "release" && event["reservation_id"] == reservation_id)
-        );
+pub(super) const ROUND_THREE_RETARGET_REFUSES_RELEASED_RESERVATION: LedgerTemplate =
+    recorded_history::template(
+        "liveness-round-three-retarget-refuses-released-reservation",
+        |destination| {
+            let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+            let lane = repo.lane("released-retarget-lane", "integration");
+            repo.commit_file(
+                &lane,
+                "released-retarget.txt",
+                "lane work\n",
+                "work to release",
+            );
+            let claim = repo.claim(&lane, "file:released-retarget.txt", FIRST_RUN, None);
+            assert_success(&claim);
+            let reservation_id = json(&claim)["payload"]["data"]["reservation_id"]
+                .as_str()
+                .expect("claim reservation ID")
+                .to_owned();
+            let release = repo.run(&lane, &["release", &reservation_id, "--json"]);
+            assert_reservation_open(&release);
+            repo.merge_fast_forward("released-retarget-lane");
+            let settled = repo.run(repo.root(), &["board", "--json"]);
+            assert_success(&settled);
+            assert!(
+                repo.journal()
+                    .iter()
+                    .any(|event| event["op"] == "release"
+                        && event["reservation_id"] == reservation_id)
+            );
 
-        recorded_history::save(
-            destination,
-            repo.root(),
-            &RetargetRefusesReleasedReservationHistory {
-                lane,
-                reservation_id,
-            },
-        );
-    },
-);
+            recorded_history::save(
+                destination,
+                repo.root(),
+                &RetargetRefusesReleasedReservationHistory {
+                    lane,
+                    reservation_id,
+                },
+            );
+        },
+    );
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct RetargetRefusesReleasedReservationHistory {
     pub(super) lane:           PathBuf,
     pub(super) reservation_id: String,
 }
 
-pub(super) const ROUND_THREE_PRUNABLE_AND_PRUNED_WORKTREES_KEEP_BLOCKING_AND_PRUNED_WORK_REPORTS_RECOVERY: cargo_berth_test_support::LedgerTemplate = recorded_history::template("liveness-round-three-prunable-and-pruned-worktrees-keep-blocking-and-pruned-work-reports-recovery", |destination| {
+pub(super) const ROUND_THREE_PRUNABLE_AND_PRUNED_WORKTREES_KEEP_BLOCKING_AND_PRUNED_WORK_REPORTS_RECOVERY: LedgerTemplate = recorded_history::template("liveness-round-three-prunable-and-pruned-worktrees-keep-blocking-and-pruned-work-reports-recovery", |destination| {
 
     let repository = initialized_repository();
     let worktree_parent = tempfile::tempdir().expect("worktree parent should exist");

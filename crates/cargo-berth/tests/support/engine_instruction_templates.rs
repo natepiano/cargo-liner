@@ -10,17 +10,18 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::read_journal;
 use serde_json::Value;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::read_journal;
 
 pub(super) const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 pub(super) const REQUESTER_PATH: &str = ".git/fixture-worktrees/requester";

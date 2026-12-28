@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use tempfile::TempDir;
 
-use crate::fixture_cache_root;
+use crate::fixtures::fixture_cache_root;
 
 /// Only the owner can read, write or enter a private fixture directory.
 pub(crate) const PRIVATE_MODE: u32 = 0o700;

@@ -4,16 +4,16 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::write_file;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::claim_id;
+use crate::fixtures::deferring_run_scope;
+use crate::fixtures::write_file;
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
     optional_locks:      OptionalLocks::Refused,
@@ -21,17 +21,17 @@ const GIT: GitDriver = GitDriver {
 };
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
-use cargo_berth_test_support::CrossTargetOrdering;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
+use crate::fixtures::CrossTargetOrdering;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";

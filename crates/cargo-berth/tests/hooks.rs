@@ -3,15 +3,13 @@
 //! These tests exercise `cargo-berth hook <event>` with raw harness payloads.
 //! The frozen front-end corpus supplies expected response text.
 
-#[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
+mod support;
+
+use support::fixtures;
+
+#[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::reservation_row;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::INCURSION_BESIDE_STOP_TEXT_FILES;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
@@ -34,6 +32,15 @@ pub use prepared_lock_tests::ReleasedProofHistory;
 pub use prepared_lock_tests::RetainedPredecessorHistory;
 pub use prepared_lock_tests::read_history;
 
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
+
 #[path = "support/covered_branch_template.rs"]
 mod covered_branch_template;
 
@@ -55,25 +62,6 @@ mod pause_pipe;
 #[path = "support/stale_session_index.rs"]
 mod stale_session_index;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::ObservedIncursion;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::ReleasedWorkEvidence;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::capture_git_trace;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::lock_reference;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::spawn_hook_verb;
-use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
 use hook_evidence_templates::EVIDENCE_SESSION;
 use hook_evidence_templates::HOLDER_SESSION;
 use hook_evidence_templates::INCURSION_SESSION;
@@ -109,6 +97,26 @@ use hook_repository::run_git;
 use hook_repository::run_post_tool_use;
 use hook_repository::run_post_tool_use_with_ambient_session;
 
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::GitDriver;
+use crate::fixtures::ObservedIncursion;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::ReleasedWorkEvidence;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::UNKNOWN_RESERVATION_ID;
+use crate::fixtures::berth_command;
+use crate::fixtures::capture_git_trace;
+use crate::fixtures::git_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::lock_reference;
+use crate::fixtures::read_journal;
+use crate::fixtures::spawn_hook_verb;
+use crate::fixtures::spawn_hook_verb_with_ceiling;
+
 /// The `cargo-berth` a managed hook must run, in place of any installed copy.
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 
@@ -141,7 +149,6 @@ use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 
-use cargo_berth_test_support::FixtureCommand as Command;
 use pause_pipe::PausePipe;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -149,6 +156,8 @@ use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 use timing::SCHEDULING_ALLOWANCE;
 use uuid::Uuid;
+
+use crate::fixtures::FixtureCommand as Command;
 
 const MUTATION_LOCK_READY_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
 const MUTATION_LOCK_READY_SOCKET_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET";
@@ -1986,7 +1995,7 @@ enum HookRun {
 }
 
 struct PausedHookCall {
-    child:             cargo_berth_test_support::TestProcessGroup,
+    child:             TestProcessGroup,
     pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
@@ -2052,7 +2061,7 @@ impl PausedHookCall {
                 .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, address.to_string())
                 .env("CARGO_BERTH_TEST_PAUSE_PORT", address.port().to_string());
         }
-        cargo_berth_test_support::use_git_read_subprocess(&mut command);
+        use_git_read_subprocess(&mut command);
         command
             .args(["hook", event])
             .current_dir(repository_root)
@@ -2317,7 +2326,7 @@ exec "$REAL_GIT" "$@"
         // Force status through Git without disabling the in-process HEAD reflog read.
         GIT.run_without_hooks(root, ["config", "core.splitIndex", "true"]);
     } else {
-        cargo_berth_test_support::use_git_read_subprocess(&mut command);
+        use_git_read_subprocess(&mut command);
     }
     if call == FailedRead::RecordedCommit {
         command.env("FAIL_COMMIT", git_revision(root, "refs/test/recorded")?);
@@ -10462,14 +10471,14 @@ fn the_retired_post_tool_use_payload_flag_is_no_longer_a_command_line_argument()
 
 /// A cover and an unrelated target session, observed before any settling board read.
 struct CoveredBranchHook {
-    repository: cargo_berth_test_support::IntegrationRepository,
+    repository: IntegrationRepository,
     cover:      String,
     lane:       PathBuf,
 }
 
 impl CoveredBranchHook {
     fn new() -> TestResult<Self> {
-        let repository = cargo_berth_test_support::IntegrationRepository::from_recorded_template(
+        let repository = IntegrationRepository::from_recorded_template(
             covered_branch_template::COVERED_BRANCH_HOOK,
         );
         let lane = repository.recorded_lane("cover-hook-lane");

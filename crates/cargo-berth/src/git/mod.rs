@@ -10,6 +10,7 @@
 mod accepted_files;
 mod ancestor_set;
 mod checkpoint_evidence;
+#[cfg_attr(test, path = "child_tests.rs")]
 mod child;
 mod command;
 mod conflict;
@@ -33,7 +34,6 @@ mod refs;
 mod remote;
 mod saved_merge;
 mod snapshot;
-#[cfg(not(test))]
 mod spawn_lock;
 mod target_introductions;
 mod trunk_merge_index;
@@ -43,6 +43,13 @@ mod worktree_operation;
 
 #[cfg(test)]
 mod fixture;
+#[cfg(test)]
+#[path = "../../tests/support/fixtures/command_deadline.rs"]
+#[expect(
+    dead_code,
+    reason = "Unit tests do not call `fixture_output_with_deadline` and some `TestProcessGroup` methods."
+)]
+pub(crate) mod fixture_commands;
 
 pub(crate) use accepted_files::PathDifferences;
 pub(crate) use accepted_files::ReplayedChange;

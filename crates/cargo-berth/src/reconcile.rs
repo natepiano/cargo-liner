@@ -9286,7 +9286,6 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
     use serde_json::json;
     use tempfile::TempDir;
@@ -9317,6 +9316,10 @@ mod tests {
     use crate::edge::RepositorySnapshot;
     use crate::edge::SuccessorLanding;
     use crate::edge::TargetObservation;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::copy_git_repository_seed;
+    use crate::fixtures::fixture_git_command;
+    use crate::fixtures::fixture_tempdir;
     use crate::gate::permit::PendingBranchRewriteMarker;
     use crate::git;
     use crate::git::Reachability;
@@ -9418,7 +9421,7 @@ mod tests {
         root: &Path,
         arguments: &[impl AsRef<OsStr>],
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixture_git_command()
             .args(arguments)
             .current_dir(root)
             .bounded_output()?;
@@ -9531,7 +9534,7 @@ mod tests {
 
     fn shared_checkpoint_repository()
     -> Result<(TempDir, String, GitObjectId), Box<dyn std::error::Error>> {
-        let directory = cargo_berth_test_support::fixture_tempdir("shared-phase-");
+        let directory = fixture_tempdir("shared-phase-");
         let root = directory.path().canonicalize()?;
         let git = |arguments: &[&str]| fixture_git(&root, arguments);
         git(&["init", "--quiet", "--initial-branch=main"])?;
@@ -9558,7 +9561,7 @@ mod tests {
         reservation_count: usize,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../cargo-berth-test-support/fixtures/shared_phase_checkpoint.json"
+            "../tests/fixtures/shared_phase_checkpoint.json"
         ))?;
         let (directory, start, head) = shared_checkpoint_repository()?;
         let root = directory.path().canonicalize()?;
@@ -9917,7 +9920,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let git = |arguments: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
-            let output = cargo_berth_test_support::fixture_git_command()
+            let output = fixture_git_command()
                 .args(arguments)
                 .current_dir(root)
                 .bounded_output()?;
@@ -10142,10 +10145,7 @@ mod tests {
 
         /// Reconcile the change one time, then store a checkpoint of the complete journal.
         pub(crate) fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let directory = cargo_berth_test_support::copy_git_repository_seed(
-                "drift-changed-file",
-                build_changed_file_seed,
-            );
+            let directory = copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
             let root = directory.path();
             Ledger::initialize(root)?;
             BerthConfig::exclude_from_git(&root.join(".git"))?;
@@ -10307,7 +10307,7 @@ mod tests {
             let reservation = reservations.iter().next().ok_or("no holder")?;
             let folder = tempfile::tempdir()?;
             let acting = folder.path().join("acting");
-            let added = cargo_berth_test_support::fixture_git_command()
+            let added = fixture_git_command()
                 .args(["worktree", "add", "--quiet", "--detach"])
                 .arg(&acting)
                 .current_dir(worktree.path())
@@ -10470,7 +10470,7 @@ mod tests {
                 })
             },
             |observations| {
-                let committed = cargo_berth_test_support::fixture_git_command()
+                let committed = fixture_git_command()
                     .args([
                         "-c",
                         "user.name=Test",
@@ -10591,7 +10591,7 @@ mod tests {
     fn missing_rewrite_target_resolves_the_trunk_tip_once() -> Result<(), Box<dyn std::error::Error>>
     {
         let repository = tempfile::tempdir()?;
-        let initialized = cargo_berth_test_support::fixture_git_command()
+        let initialized = fixture_git_command()
             .args(["init", "--quiet"])
             .current_dir(repository.path())
             .bounded_output()?;
@@ -11425,7 +11425,7 @@ mod tests {
 
     impl ReleasedLaneHistory {
         fn new() -> Result<Self, Box<dyn std::error::Error>> {
-            let directory = cargo_berth_test_support::fixture_tempdir("released-proof-");
+            let directory = fixture_tempdir("released-proof-");
             let root = directory.path().canonicalize()?;
             let git = |arguments: &[&str]| fixture_git(&root, arguments);
             let head = || -> Result<GitObjectId, Box<dyn std::error::Error>> {

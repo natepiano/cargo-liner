@@ -19,9 +19,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use crate::CommandDeadlineExt as _;
-use crate::FixtureCommand as Command;
-use crate::fixture_cache_root;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::fixture_cache_root;
 
 /// The files and directories under one root, with each file's permissions.
 #[derive(Debug, Eq, PartialEq)]
@@ -233,60 +233,5 @@ impl DirectorySnapshot {
         );
         ImmutableShellExecutable::prepare(guarded.as_bytes(), Permissions::from_mode(0o755))
             .link(path);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::os::unix::fs::MetadataExt;
-
-    use super::*;
-
-    #[test]
-    fn shared_script_replacement_keeps_its_other_copy_and_mutable_files_private() {
-        // The inode assertion requires both installed scripts on the cache filesystem.
-        let parent = fixture_cache_root().join("private");
-        fs::create_dir_all(&parent).expect("cache fixture parent should exist");
-        let root = tempfile::Builder::new()
-            .prefix("shared-script-")
-            .tempdir_in(parent)
-            .expect("script fixture should share the cache filesystem");
-        let first = root.path().join("first");
-        let second = root.path().join("second");
-        let script = "#!/bin/sh\nprintf '%s' original\n";
-        DirectorySnapshot::write_shared_shell_script(&first, script);
-        DirectorySnapshot::write_shared_shell_script(&second, script);
-        assert_eq!(
-            fs::metadata(&first).expect("first inode").ino(),
-            fs::metadata(&second).expect("second inode").ino()
-        );
-        DirectorySnapshot::write_shared_shell_script(
-            &first,
-            "#!/bin/sh\nprintf '%s' replacement\n",
-        );
-        assert_eq!(
-            Command::new(&first)
-                .bounded_output()
-                .expect("replacement should run")
-                .stdout,
-            b"replacement"
-        );
-        assert_eq!(
-            Command::new(&second)
-                .bounded_output()
-                .expect("original should run")
-                .stdout,
-            b"original"
-        );
-        let source = tempfile::tempdir().expect("snapshot source should exist");
-        fs::write(source.path().join("mutable"), "before").expect("mutable should write");
-        let snapshot = DirectorySnapshot::capture(source.path());
-        let copy = tempfile::tempdir().expect("snapshot copy should exist");
-        snapshot.restore(copy.path());
-        fs::write(copy.path().join("mutable"), "after").expect("copy should change");
-        assert_eq!(
-            fs::read_to_string(source.path().join("mutable")).expect("source should read"),
-            "before"
-        );
     }
 }

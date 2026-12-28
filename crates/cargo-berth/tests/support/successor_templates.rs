@@ -5,22 +5,21 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::write_file;
-
 use super::edges_templates;
 use super::edges_templates::RECORDED_PROJECTION;
 use super::linked_checkout;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::berth_command;
+use crate::fixtures::claim_id;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::write_file;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";

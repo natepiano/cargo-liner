@@ -7,19 +7,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::lock_reference;
-use cargo_berth_test_support::pending_markers;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 use tempfile::TempDir;
 use tempfile::tempdir;
@@ -79,6 +66,20 @@ use super::reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use super::reanchoring_templates::UPPER_FIRST_SPLIT;
 use super::run_berth;
 use super::split_rebase;
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::berth_command;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::lock_reference;
+use crate::fixtures::pending_markers;
+use crate::fixtures::read_journal;
+use crate::fixtures::spawn_hook_verb;
 
 /// A linked holder whose managed hooks consult a different policy checkout.
 struct RewriteFixture {
@@ -98,7 +99,7 @@ impl RewriteFixture {
         let checkout = RewriteRepository::at_root(repository.path());
         Self {
             repository,
-            worktrees: cargo_berth_test_support::fixture_tempdir("rewrite-worktrees-"),
+            worktrees: fixture_tempdir("rewrite-worktrees-"),
             checkout,
         }
     }
@@ -2475,7 +2476,7 @@ pub(super) fn dropping_a_hunk_after_soft_checkpoint_split_keeps_it_outstanding()
     assert_recorded_split_survives_hunk_loss(RECONCILED_SOFT_CHECKPOINT_SPLIT);
 }
 
-fn assert_recorded_split_survives_hunk_loss(template: cargo_berth_test_support::LedgerTemplate) {
+fn assert_recorded_split_survives_hunk_loss(template: LedgerTemplate) {
     let fixture = RewriteFixture::from_repository(template.instantiate());
     let state = reanchoring_templates::read_state(fixture.root());
     assert_lost_split_hunk_stays_outstanding(&fixture, state);
@@ -2632,7 +2633,7 @@ pub(super) fn dropping_a_split_hunk_keeps_the_updated_sibling_checkpoint_outstan
     assert_drained_checkpoint_survives_drop(DRAINED_SPLIT_SIBLING_CHECKPOINT);
 }
 
-fn assert_drained_checkpoint_survives_drop(template: cargo_berth_test_support::LedgerTemplate) {
+fn assert_drained_checkpoint_survives_drop(template: LedgerTemplate) {
     let fixture = RewriteFixture::from_repository(template.instantiate());
     let state: DrainedSplitCheckpointState = reanchoring_templates::read_state(fixture.root());
     let editor = fixture.worktrees.path().join("drop-editor");

@@ -1,9 +1,9 @@
 //! An active cover immediately before the hook subject merges its contribution.
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
 
 /// The lane claim and cover observation, followed by the future-dated contribution.
 pub(crate) const COVERED_BRANCH_HOOK: LedgerTemplate = LedgerTemplate {

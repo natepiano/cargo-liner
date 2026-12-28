@@ -2335,8 +2335,6 @@ mod tests {
     use std::path::Path;
 
     use PhaseHistory as Case;
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::FixtureCommand as Command;
     use serde_json::Value;
     use tempfile::tempdir;
 
@@ -2376,6 +2374,9 @@ mod tests {
     use super::scoped_patch_equivalence;
     use super::scoped_patch_equivalence_with_target_history;
     use super::target_first_parent_log;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::DirectorySnapshot;
+    use crate::fixtures::FixtureCommand as Command;
     use crate::gate;
     use crate::gate::RewriteBase;
     use crate::gate::RewriteCreatedCommits;
@@ -2620,7 +2621,7 @@ mod tests {
         let other_base = fixture.commit("other reservation")?;
         fixture.write(PRIMARY_PATH, &MAPPED_BASE.replace("one\n", "protected\n"))?;
         let target = fixture.commit("rewritten protected edit")?;
-        let baseline = cargo_berth_test_support::DirectorySnapshot::capture(fixture.root());
+        let baseline = DirectorySnapshot::capture(fixture.root());
         for reference_kind in ["branch", "tag", "remote", "detached_worktree", "no_ref"] {
             baseline.restore(fixture.root());
             match reference_kind {

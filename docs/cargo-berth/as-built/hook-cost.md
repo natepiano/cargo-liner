@@ -665,7 +665,7 @@ Measured for List 6407 and List 6510: a release build on natedev, one `board` co
 
 ### Test fixtures
 
-`crates/cargo-berth-test-support`:
+The fixtures live in `crates/cargo-berth/tests/support/fixtures`.
 
 - `RepositoryTemplate` in `repository_template.rs` builds a repository in the fixture cache once per build of a test binary. `instantiate()` restores a private copy and renews its repository and worktree identities. [Fixture cache and scratch roots](test-git-and-discovery.md#fixture-cache-and-scratch-roots)
 - `IntegrationRepository::from_template(template: RepositoryTemplate) -> Self` (`integration_repository.rs`) prepares the integration pair once per template through `PreparedIntegrationPair`: the `integration` checkout and its first hooked commit. Each copy renews both checkout identities.

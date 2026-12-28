@@ -5,18 +5,14 @@
 
 //! Behavior tests for drift.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/drift_fixtures.rs"]
 mod drift_fixtures;
 #[path = "support/gate_mode.rs"]
 mod gate_mode;
-use cargo_berth_test_support::CONFIGURATION_PATH;
-use cargo_berth_test_support::RESERVATION_OPEN_EXIT_CODE;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::observes_merge_extent_of;
-use cargo_berth_test_support::read_journal;
 use drift_fixtures::BERTH_EXECUTABLE;
 use drift_fixtures::BYPASS_ENVIRONMENT;
 use drift_fixtures::COMMITTED_INCURSION;
@@ -63,6 +59,18 @@ use drift_fixtures::run_berth;
 use drift_fixtures::tempdir;
 use gate_mode::set_gate_mode;
 
+use crate::fixtures::CONFIGURATION_PATH;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::RESERVATION_OPEN_EXIT_CODE;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::journal_events;
+use crate::fixtures::observes_merge_extent_of;
+use crate::fixtures::read_journal;
+use crate::fixtures::use_git_read_subprocess;
+
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
@@ -89,17 +97,18 @@ pub use std::process::Stdio;
 pub use std::thread;
 pub use std::time::Instant;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-pub use cargo_berth_test_support::IntegrationRepository;
-pub use cargo_berth_test_support::assert_success;
-pub use cargo_berth_test_support::git_command;
-pub use cargo_berth_test_support::json;
-use cargo_berth_test_support::spawn_hook_verb;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 use timing::SCHEDULING_ALLOWANCE;
+
+use crate::fixtures::AmbientHarnessSession;
+pub use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+pub use crate::fixtures::IntegrationRepository;
+pub use crate::fixtures::assert_success;
+pub use crate::fixtures::git_command;
+pub use crate::fixtures::json;
+use crate::fixtures::spawn_hook_verb;
 
 /// The branch of the unit whose active reservation holds `ACTIVE_PATH`.
 const ACTIVE_BRANCH: &str = "active-holder";
@@ -240,14 +249,11 @@ fn assert_drift_revalidates_marker_after_observation(marker_repository: &TempDir
         "changed\n",
     )
     .expect("marker observation path should write");
-    let wrapper_directory = cargo_berth_test_support::fixture_tempdir("marker-release-");
+    let wrapper_directory = fixture_tempdir("marker-release-");
     let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
     let release_output_path = wrapper_directory.path().join("release.json");
     let release_trigger_path = wrapper_directory.path().join("release-triggered");
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        MARKER_RELEASE_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, MARKER_RELEASE_GIT_WRAPPER);
     let real_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(wrapper_directory.path().to_path_buf())
@@ -1423,10 +1429,10 @@ fn drift_with_git_wrapper(
     arguments: &[&str],
     wrapper: &str,
 ) -> TracedDrift {
-    let directory = cargo_berth_test_support::fixture_tempdir("drift-wrapper-");
+    let directory = fixture_tempdir("drift-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("trace");
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(&wrapper_path, wrapper);
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, wrapper);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(directory.path().to_path_buf())
@@ -3776,32 +3782,27 @@ fn resolve_rejects_an_unknown_incursion_incident() {
 }
 
 fn drift_with_new_blocker(root: &Path, subject_id: &str, foreign_root: &Path) -> Output {
-    let directory = cargo_berth_test_support::fixture_tempdir("drift-wrapper-");
+    let directory = fixture_tempdir("drift-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        COLLISION_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, COLLISION_GIT_WRAPPER);
     let real_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(directory.path().to_path_buf()).chain(std::env::split_paths(&real_path)),
     )
     .expect("wrapped PATH should join");
 
-    cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-        "CARGO_BIN_EXE_cargo-berth"
-    )))
-    .args(["drift", "--full", "--reservation", subject_id, "--json"])
-    .current_dir(root)
-    .env("PATH", wrapped_path)
-    .env(FOREIGN_ROOT_ENVIRONMENT, foreign_root)
-    .env(REAL_GIT_ENVIRONMENT, git_binary())
-    .env(REAL_PATH_ENVIRONMENT, real_path)
-    .env_remove(BYPASS_ENVIRONMENT)
-    .env_remove(RUN_ENVIRONMENT)
-    .env_remove(POST_COMMIT_ENVIRONMENT)
-    .output()
-    .expect("collision drift should run")
+    use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+        .args(["drift", "--full", "--reservation", subject_id, "--json"])
+        .current_dir(root)
+        .env("PATH", wrapped_path)
+        .env(FOREIGN_ROOT_ENVIRONMENT, foreign_root)
+        .env(REAL_GIT_ENVIRONMENT, git_binary())
+        .env(REAL_PATH_ENVIRONMENT, real_path)
+        .env_remove(BYPASS_ENVIRONMENT)
+        .env_remove(RUN_ENVIRONMENT)
+        .env_remove(POST_COMMIT_ENVIRONMENT)
+        .output()
+        .expect("collision drift should run")
 }
 
 #[test]

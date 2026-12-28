@@ -29,6 +29,11 @@ mod drift;
 mod edge;
 mod exit;
 mod feedback_effect;
+#[cfg(test)]
+#[path = "../tests/support/fixtures/mod.rs"]
+#[expect(dead_code, reason = "Unit tests use only some fixtures.")]
+#[expect(unused_imports, reason = "Unit tests use only some fixture exports.")]
+mod fixtures;
 mod gate;
 mod gate_timing;
 mod git;

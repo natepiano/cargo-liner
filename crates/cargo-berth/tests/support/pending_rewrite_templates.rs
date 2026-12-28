@@ -5,20 +5,20 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::deferring_run_scope;
-
 use super::gate_templates;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::berth_command;
+use crate::fixtures::deferring_run_scope;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
@@ -402,7 +402,7 @@ fn set_gate_mode(root: &Path, mode: &str) { gate_templates::set_gate_mode(root, 
 fn git(root: &Path, args: &[&str]) { GIT.run(root, args); }
 fn git_stdout(root: &Path, args: &[&str]) -> String { GIT.stdout(root, args) }
 fn run_berth(root: &Path, args: &[&str]) -> Output {
-    cargo_berth_test_support::berth_command(BERTH_EXECUTABLE)
+    berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
         .env_remove("CARGO_BERTH_BYPASS")

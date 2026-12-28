@@ -5,6 +5,10 @@
 
 //! A director can coordinate parallel phases without combining their reservations.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/reader_compat_hooks.rs"]
 #[expect(dead_code, reason = "This test uses only the Bash helpers.")]
 mod reader_compat_hooks;
@@ -18,20 +22,21 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::AmbientHarnessSession;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::spawn_hook_verb;
 use parallel_templates::Phase16InitialCoverage;
 use parallel_templates::SiblingPhases;
 use serde_json::Value;
 use tempfile::TempDir;
+
+use crate::fixtures::AmbientHarnessSession;
+use crate::fixtures::GitDriver;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
+use crate::fixtures::read_journal;
+use crate::fixtures::reservation_row;
+use crate::fixtures::spawn_hook_verb;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const DIRECTOR_SESSION: &str = "dir-sid";
@@ -605,7 +610,7 @@ fn assert_departed_sibling_paths_remain_protected(retarget: bool) {
 
 #[test]
 fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged() {
-    #[path = "../../cargo-berth-test-support/fixtures/active_phase_claim.rs"]
+    #[path = "fixtures/active_phase_claim.rs"]
     mod active_phase_claim;
 
     let (

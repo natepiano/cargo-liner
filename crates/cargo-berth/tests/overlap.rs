@@ -5,6 +5,10 @@
 
 //! Behavior tests for overlap.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
 
@@ -49,14 +53,16 @@ pub use std::thread;
 pub use std::time::Duration;
 pub use std::time::Instant;
 
-pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-pub use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-pub use cargo_berth_test_support::board_reservation_ids;
-pub use cargo_berth_test_support::is_merge_extent_observation;
-use cargo_berth_test_support::read_journal;
-pub use cargo_berth_test_support::reservation_row;
 use overlap_refusal::assert_one_refusal_appended;
+
+pub use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
+pub use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::SESSION_ENVIRONMENT;
+pub use crate::fixtures::board_reservation_ids;
+pub use crate::fixtures::is_merge_extent_observation;
+use crate::fixtures::read_journal;
+pub use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
 
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
@@ -250,9 +256,7 @@ fn run_check_without_git(worktree_root: &Path, path: &Path, run: Option<&str>) -
     match run {
         Some(run) => command.env(RUN_ENVIRONMENT, run),
         // Keep the foreign checkout's unavailable-Git case on the explicit config route.
-        None => {
-            cargo_berth_test_support::use_git_read_subprocess(command.env_remove(RUN_ENVIRONMENT))
-        },
+        None => use_git_read_subprocess(command.env_remove(RUN_ENVIRONMENT)),
     };
     command
         .output()

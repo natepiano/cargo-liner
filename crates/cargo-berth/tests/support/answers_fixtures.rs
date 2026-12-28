@@ -7,16 +7,16 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-pub(super) use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::berth_command;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
+pub(super) use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::berth_command;
 use crate::git_configuration;
 use crate::recorded_history;
 

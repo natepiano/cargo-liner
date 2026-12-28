@@ -4,12 +4,11 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::claim_id;
-
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::assert_success;
+use crate::fixtures::claim_id;
 use crate::recorded_history;
 
 const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");

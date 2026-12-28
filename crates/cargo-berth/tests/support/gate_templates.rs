@@ -10,28 +10,30 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 
-use cargo_berth_test_support::CONFIGURATION_PATH;
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::CrossTargetOrdering;
-use cargo_berth_test_support::CrossTargetPair;
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::claim_id;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::write_file;
 pub use gate_mode::set_gate_mode;
+
+use crate::fixtures::CONFIGURATION_PATH;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::CrossTargetOrdering;
+use crate::fixtures::CrossTargetPair;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::claim_id;
+use crate::fixtures::deferring_run_scope;
+use crate::fixtures::json;
+use crate::fixtures::reservation_row;
+use crate::fixtures::write_file;
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const GIT: GitDriver = GitDriver {
     executable:          BERTH_EXECUTABLE,
@@ -328,9 +330,9 @@ fn commit_work(repository_root: &Path, path: &str, contents: &str, message: &str
 
 fn git(root: &Path, args: &[&str]) { GIT.run(root, args); }
 fn git_stdout(root: &Path, args: &[&str]) -> String { GIT.stdout(root, args) }
-fn json_output(output: &Output) -> serde_json::Value { cargo_berth_test_support::json(output) }
+fn json_output(output: &Output) -> serde_json::Value { json(output) }
 fn run_berth(root: &Path, args: &[&str]) -> Output {
-    cargo_berth_test_support::berth_command(BERTH_EXECUTABLE)
+    berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
         .env_remove("CARGO_BERTH_BYPASS")
@@ -340,7 +342,7 @@ fn run_berth(root: &Path, args: &[&str]) -> Output {
         .expect("enrollment command should run")
 }
 fn run_berth_with_session(root: &Path, args: &[&str], session: &str) -> Output {
-    cargo_berth_test_support::berth_command(BERTH_EXECUTABLE)
+    berth_command(BERTH_EXECUTABLE)
         .args(args)
         .current_dir(root)
         .env_remove("CARGO_BERTH_BYPASS")

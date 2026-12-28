@@ -5,6 +5,10 @@
 
 //! Behavior tests for liveness.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/absent_holder_templates.rs"]
 mod absent_holder_templates;
 #[path = "support/liveness_fixtures.rs"]
@@ -115,24 +119,27 @@ pub use std::thread;
 pub use std::time::Duration;
 pub use std::time::Instant;
 
-use cargo_berth_test_support::BLOCKED_BY_ORDERING_EXIT_CODE;
-pub use cargo_berth_test_support::FixtureCommand as Command;
-use cargo_berth_test_support::RESERVATION_UNJUDGED_EXIT_CODE;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::remove_loose_object;
-pub use cargo_berth_test_support::reservation_row;
-use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use pause_pipe::PausePipe;
 use serde_json::Value;
 pub use tempfile::tempdir;
 use timing::POLL_INTERVAL;
+
+use crate::fixtures::BLOCKED_BY_ORDERING_EXIT_CODE;
+pub use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::journal_events;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
+use crate::fixtures::remove_loose_object;
+pub use crate::fixtures::reservation_row;
+use crate::fixtures::use_git_read_subprocess;
+use crate::fixtures::worktree_identity_and_marker_run;
 
 const ABSENT_TARGET_LANE: &str = "absent-target-lane";
 
@@ -171,7 +178,7 @@ const PAUSED_GIT_WRAPPER_TIMEOUT: Duration = Duration::from_secs(60);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 
 struct PausedBerthProcess {
-    child:             cargo_berth_test_support::TestProcessGroup,
+    child:             TestProcessGroup,
     pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
@@ -196,21 +203,19 @@ impl PausedBerthProcess {
                 .chain(std::env::split_paths(&original_path)),
         )
         .expect("wrapped PATH should join");
-        let child = cargo_berth_test_support::TestProcessGroup::spawn(
-            cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-                "CARGO_BIN_EXE_cargo-berth"
-            )))
-            .args(arguments)
-            .current_dir(repository_root)
-            .env("PATH", wrapped_path)
-            .env(PAUSE_MODE_ENVIRONMENT, pause_mode)
-            .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
-            .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
-            .env_remove(RUN_ENVIRONMENT)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
+        let child = TestProcessGroup::spawn(
+            use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+                .args(arguments)
+                .current_dir(repository_root)
+                .env("PATH", wrapped_path)
+                .env(PAUSE_MODE_ENVIRONMENT, pause_mode)
+                .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
+                .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
+                .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
+                .env_remove(RUN_ENVIRONMENT)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
         )
         .expect("cargo-berth should start with paused git");
         Self {

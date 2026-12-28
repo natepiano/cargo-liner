@@ -1,9 +1,9 @@
 //! Restore a recorded history into an existing test fixture.
 use std::path::Path;
 
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::relocate_tree;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::relocate_tree;
 
 /// Restore a recorded history into an existing fixture with renewed owners.
 pub(crate) fn restore(template: LedgerTemplate, root: &Path) {

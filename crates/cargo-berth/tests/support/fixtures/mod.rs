@@ -3,29 +3,9 @@
     reason = "tests should stop immediately when git or a fixture is wrong"
 )]
 
-//! Fixtures shared by the `cargo-berth` integration tests.
-//!
-//! Each integration test is its own crate, so what two test files share lives
-//! here: `berth_command` starts `cargo-berth` without the test process's Claude
-//! Code session, `GitDriver` runs git under one test file's policy,
-//! `IntegrationRepository` builds a repository whose lanes target an
-//! `integration` branch, `DirectorySnapshot` restores a fixture built once
-//! before each case that starts from it, `RepositoryTemplate` copies a
-//! repository built once per test binary into each test, and
-//! `observes_merge_extent_of` reads a merge extent observation in either
-//! record form. Only a test crate of the
-//! `cargo-berth` package can expand `env!("CARGO_BIN_EXE_cargo-berth")`, so
-//! each entry point here that runs `cargo-berth`, directly or through a git
-//! hook, takes that path as its `executable`.
-
-// Git and fixture commands compile the same deadline and cleanup implementation.
-#[path = "../../cargo-berth/src/git/child.rs"]
-mod child_process;
-#[path = "../../cargo-berth/src/git/spawn_lock.rs"]
-mod spawn_lock;
+//! Fixtures for the unit tests and integration tests of cargo-berth.
 
 mod berth_command;
-mod command_deadline;
 mod constants;
 mod directory_snapshot;
 mod fixture_cache;
@@ -40,22 +20,13 @@ mod journal_records;
 mod recorded_history;
 mod repository_template;
 mod scratch_repository;
-mod spawn_observation;
-mod test_process_group;
-
-use std::process::Command;
-use std::process::Output;
-use std::time::Duration;
 
 pub use berth_command::berth_command;
 pub use berth_command::use_git_read_subprocess;
-pub use command_deadline::ChildDeadlineExt;
-pub use command_deadline::CommandDeadlineExt;
 pub use constants::BLOCKED_BY_ORDERING_EXIT_CODE;
 pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use constants::CONFIGURATION_PATH;
 pub use constants::FIRST_RUN;
-use constants::GIT_COMMAND_DEADLINE;
 pub use constants::MAIN_COORDINATION_RUN_ID;
 pub use constants::PENDING_PREFIX;
 pub use constants::RESERVATION_OPEN_EXIT_CODE;
@@ -73,6 +44,7 @@ pub use git_driver::EXECUTABLE_ENVIRONMENT;
 pub use git_driver::GitDriver;
 pub use git_driver::OptionalLocks;
 pub use git_driver::fixture_git_command;
+pub(crate) use git_driver::fixture_git_command_with_program;
 pub use git_driver::git_command;
 pub use git_driver::remove_loose_object;
 pub use git_trace::GitTraceError;
@@ -116,26 +88,12 @@ pub use repository_template::LedgerTemplate;
 pub use repository_template::RepositoryTemplate;
 pub use repository_template::TemplateBuildTiming;
 pub use scratch_repository::build_scratch_repository;
-pub use spawn_observation::SpawnContention;
-pub use spawn_observation::observe_spawn_contention;
-pub use spawn_observation::with_spawn_lock;
-pub use test_process_group::TestProcessGroup;
 
-/// Capture a fixture command with bounded exit and pipe waits.
-///
-/// # Errors
-/// Returns a named timeout, spawn error, or pipe error.
-pub fn command_output(command: &mut Command) -> std::io::Result<Output> {
-    child_process::command_output(command, GIT_COMMAND_DEADLINE)
-}
-
-/// Capture a fixture whose full setup needs a caller-selected deadline.
-///
-/// # Errors
-/// Returns a spawn error, a named timeout, or a pipe error.
-pub fn fixture_output_with_deadline(
-    command: &mut FixtureCommand,
-    deadline: Duration,
-) -> std::io::Result<Output> {
-    child_process::command_output(command.command_mut(), deadline)
-}
+pub use super::git::fixture_commands::ChildDeadlineExt;
+pub use super::git::fixture_commands::CommandDeadlineExt;
+pub use super::git::fixture_commands::command_output;
+pub use super::git::fixture_commands::fixture_output_with_deadline;
+pub use super::git::fixture_commands::spawn_observation::SpawnContention;
+pub use super::git::fixture_commands::spawn_observation::observe_spawn_contention;
+pub use super::git::fixture_commands::test_process_group::TestProcessGroup;
+pub use super::git::fixture_commands::with_spawn_lock;

@@ -3,19 +3,19 @@
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::MAIN_COORDINATION_RUN_ID;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::build_scratch_repository;
+use crate::fixtures::json;
 use crate::recorded_history;
 
 const EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -154,9 +154,7 @@ fn run(root: &Path, arguments: &[&str]) -> std::process::Output {
     run_berth_with_session(root, arguments, "projection-size")
 }
 
-pub(super) fn build_git_repository(root: &Path) {
-    cargo_berth_test_support::build_scratch_repository(root, GIT);
-}
+pub(super) fn build_git_repository(root: &Path) { build_scratch_repository(root, GIT); }
 
 /// Three dirty checkouts before init enrolls their shared path.
 pub(super) const SHARED_ENROLLMENT: LedgerTemplate = LedgerTemplate {

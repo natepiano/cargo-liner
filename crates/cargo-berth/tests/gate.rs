@@ -5,21 +5,16 @@
 
 //! Behavior tests for gate.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
 
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
-use cargo_berth_test_support::DirectorySnapshot;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::PENDING_PREFIX;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::fixture_tempdir;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::read_journal;
-use cargo_berth_test_support::remove_loose_object;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
 use gate_fixtures::AssertReferenceTransactionRejectsStaleMarkerHistory;
@@ -171,6 +166,17 @@ use gate_fixtures::update_branch;
 use gate_fixtures::write_file;
 use gate_fixtures::write_private_hook;
 
+use crate::fixtures::CrossTargetPair;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::PENDING_PREFIX;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::fixture_tempdir;
+use crate::fixtures::journal_events;
+use crate::fixtures::read_journal;
+use crate::fixtures::remove_loose_object;
+
 #[path = "support/edges_templates.rs"]
 mod edges_templates;
 
@@ -197,7 +203,6 @@ mod timing;
 #[path = "support/split_rebase.rs"]
 mod split_rebase;
 
-pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
 pub use edges_templates::CROSS_TARGET_PAIR;
@@ -221,6 +226,8 @@ pub use edges_templates::legacy_negative_state;
 pub use edges_templates::legacy_negative_template;
 pub use edges_templates::retain_release;
 pub use edges_templates::successor_history_state;
+
+pub use crate::fixtures::CLAUDE_CODE_SESSION_ENVIRONMENT;
 
 #[path = "support/ordered_target_pair_template.rs"]
 mod ordered_target_pair_template;
@@ -1459,14 +1466,11 @@ fn run_command_with_raw_git_behavior(
     arguments: &[&str],
     raw_git_behavior: RawGitBehavior,
 ) -> (Output, Vec<RawGitInvocation>) {
-    let directory = cargo_berth_test_support::fixture_tempdir("raw-git-wrapper-");
+    let directory = fixture_tempdir("raw-git-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("raw-trace");
     fs::create_dir(&trace_path).expect("raw git trace directory should exist");
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        RAW_TRACING_GIT_WRAPPER,
-    );
+    DirectorySnapshot::write_shared_shell_script(&wrapper_path, RAW_TRACING_GIT_WRAPPER);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = match raw_git_behavior {
         RawGitBehavior::RemoveAfterTargetHistory => directory.path().as_os_str().to_owned(),
@@ -2115,7 +2119,7 @@ fn assert_enrollment_gate_decision(
 }
 
 /// Keep the external worktree layout used by the original hooked history.
-fn recorded_pending_pair(template: cargo_berth_test_support::LedgerTemplate) -> DeferredPair {
+fn recorded_pending_pair(template: LedgerTemplate) -> DeferredPair {
     let repository = template.instantiate();
     let root = fs::canonicalize(repository.path()).expect("main root should resolve");
     let embedded = root.join(".git/fixture-worktrees");
@@ -3312,7 +3316,7 @@ fn held_integrate_is_blocked_even_when_target_tip_is_unchanged() {
 
 #[test]
 fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository,
         predecessor_id,
         successor_id: _,
@@ -3363,7 +3367,7 @@ fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
 
 #[test]
 fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3414,7 +3418,7 @@ fn enforce_gate_rejects_cross_target_successor_before_integration_lands_on_main(
 /// that this one replaced does.
 #[test]
 fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3463,7 +3467,7 @@ fn enforce_gate_judges_a_cross_target_order_at_the_tip_that_lands() {
 /// the refusal says.
 #[test]
 fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_target() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         successor_id,
@@ -3533,7 +3537,7 @@ fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_targ
 /// commit is on `integration`. An update that brings it to `main` brings no work of the successor.
 #[test]
 fn enforce_gate_admits_an_update_that_brings_only_the_claim_start_of_a_successor() {
-    let cargo_berth_test_support::CrossTargetPair {
+    let CrossTargetPair {
         repository: repo,
         predecessor_id,
         ..
@@ -6824,9 +6828,7 @@ macro_rules! prepared_subject_cases {
     };
 }
 
-fn prepared_subject_history(
-    template: cargo_berth_test_support::LedgerTemplate,
-) -> PreparedGateScopedComparisonFixture {
+fn prepared_subject_history(template: LedgerTemplate) -> PreparedGateScopedComparisonFixture {
     let worktrees = tempdir().expect("worktree parent should exist");
     let repository = template.instantiate_with_external_worktrees(worktrees.path());
     let PreparedGateComparisonState {

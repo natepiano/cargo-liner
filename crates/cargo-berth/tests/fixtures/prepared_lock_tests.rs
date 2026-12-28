@@ -6,21 +6,22 @@ use std::io::Write as _;
 use std::path::Path;
 use std::process::Output;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::LedgerFixture;
-use cargo_berth_test_support::LedgerTemplate;
-use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
-use cargo_berth_test_support::OptionalLocks;
-use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::TemplateBuildTiming;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::last_journal_event;
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::GitDriver;
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::LedgerFixture;
+use crate::fixtures::LedgerTemplate;
+use crate::fixtures::MAIN_COORDINATION_RUN_ID;
+use crate::fixtures::OptionalLocks;
+use crate::fixtures::RepositoryTemplate;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::TemplateBuildTiming;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::json;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::reservation_row;
 
 const BERTH_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
@@ -290,7 +291,7 @@ fn prepare_content(root: &Path) -> FixtureResult<()> {
     let output = run(root, &["board", "--json"])?;
     assert_success(&output);
     let board = json(&output);
-    let row = cargo_berth_test_support::reservation_row(&board, &released.reservation_id);
+    let row = reservation_row(&board, &released.reservation_id);
     let status = &row["integration_evidence"]["status"];
     assert_eq!(status["status"], "integrated");
     assert_eq!(status["proof"], "scoped_patch_equivalent");
@@ -359,7 +360,7 @@ fn settle_protected_phase(
     let output = run(root, &["board", "--json"])?;
     assert_success(&output);
     let board = json(&output);
-    let row = cargo_berth_test_support::reservation_row(&board, &active.reservation_id);
+    let row = reservation_row(&board, &active.reservation_id);
     assert_eq!(
         row["lifecycle"]["stage"], "released",
         "ordinary reconciliation should settle the reachable checkpoint"

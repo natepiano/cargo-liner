@@ -5,9 +5,9 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::CommandDeadlineExt as _;
-use crate::DirectorySnapshot;
-use crate::git_command;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::DirectorySnapshot;
+use crate::fixtures::git_command;
 
 /// Copy a repository and its linked checkouts, then return their path mapping.
 ///

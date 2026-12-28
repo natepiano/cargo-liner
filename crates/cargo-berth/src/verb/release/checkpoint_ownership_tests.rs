@@ -6,10 +6,6 @@ use std::io;
 use std::path::Path;
 use std::process::Stdio;
 
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::TestProcessGroup;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::fixture_git_command;
 use serde_json::Value;
 use serde_json::json;
 
@@ -21,6 +17,10 @@ use super::ReleaseSelection;
 use super::ReleaseTransactionContext;
 use super::release_error_output;
 use super::release_operation_for_request;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::assert_success;
+use crate::fixtures::fixture_git_command;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;

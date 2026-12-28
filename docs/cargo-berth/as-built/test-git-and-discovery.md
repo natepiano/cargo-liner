@@ -8,12 +8,12 @@ Every git a cargo-berth test starts runs with git's auto maintenance off. Porcel
 
 ### Test git with auto maintenance off
 
-All of it lives in `crates/cargo-berth-test-support` (`publish = false`, a dev-dependency of `cargo-berth`).
+The unit tests and the integration tests share `crates/cargo-berth/tests/support/fixtures`.
 
-- `git_driver.rs`:
+- `git_driver/mod.rs`:
   - `AUTO_MAINTENANCE_DISABLED_CONFIGURATION` is the const table `[("maintenance.auto", "false"), ("gc.auto", "0")]`.
   - `pub(crate) fn disable_git_auto_maintenance(&mut FixtureCommand)` sets it as `GIT_CONFIG_COUNT=2` with fixed slots `GIT_CONFIG_KEY_0`/`_1` and `GIT_CONFIG_VALUE_0`/`_1`. It replaces an ambient `GIT_CONFIG_COUNT` instead of appending to it, so the test process's own overlay does not carry into test processes.
-  - `pub fn fixture_git_command() -> FixtureCommand` is `FixtureCommand::new("git")` with the setting applied, re-exported from `lib.rs`. Every unit-test git helper in `crates/cargo-berth/src` builds on it: `git/fixture.rs` `run_git`, `board/test_support.rs` `git`, `gate/rewrite.rs` `git_output`, `worktree/liveness.rs` `run_git`, `ledger/test_support.rs` `scratch_repository`, and one-off commands in `reconcile.rs` and `git/reachability.rs`.
+  - `mod.rs` exports `fixture_git_command`. This function creates a `FixtureCommand` for Git and disables automatic maintenance. The unit tests use it in `git/fixture.rs`, `board/test_support.rs`, `gate/rewrite.rs` and `worktree/liveness.rs`. The tests in `ledger/test_support.rs`, `reconcile.rs` and `git/reachability.rs` also use it.
   - `pub fn git_command(executable)` builds on `fixture_git_command`, names the built binary in `CARGO_BERTH_EXECUTABLE` and clears `CLAUDE_CODE_SESSION_ID`. Every `GitDriver` method reaches it through `prepare`. Its doc records the detached-maintenance races.
   - `GitDriver::stdout` answers `rev-parse` of `HEAD`, `main` or `integration` (short or full name) from the loose ref files or `packed-refs` without starting git (`fixture_reference_read`). Any other expression, or a ref it cannot read, starts git.
 - `fixture_command.rs`: `FixtureCommand` wraps a private `std::process::Command`. `spawn`, `status` and `output` take the shared spawn lock (`with_spawn_lock`, the same lock product code uses; see [check-under-load.md](check-under-load.md)), and `output` uses the bounded child runtime. Test support starts every fixture command through it, so no fixture child forks during another command's pipe setup.
@@ -22,7 +22,7 @@ All of it lives in `crates/cargo-berth-test-support` (`publish = false`, a dev-d
 
 The setting travels through the inherited environment. Git hands it to managed hooks. cargo-berth's own git (`git/command.rs`) strips only `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and `GIT_PREFIX`, and its retention-ref hook suppression appends after an inherited `GIT_CONFIG_COUNT`, so the gate merges and rebases a test's `cargo-berth` runs also start no maintenance.
 
-`commit_starts_no_background_maintenance` (the `git_driver.rs` test module) runs `git init` and an empty commit through `fixture_git_command` with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, traces the commit under `GIT_TRACE2`, and asserts that no `child_start` line names `maintenance`.
+`git_driver::commit_starts_no_background_maintenance` in `tests/temporary_directories.rs` runs `git init` and an empty commit through `fixture_git_command`. It checks the Git trace for a maintenance process.
 
 ### Fixture cache and scratch roots
 
@@ -85,7 +85,7 @@ Four tests run `cargo-berth` in a temporary directory that must not resolve to a
 
 - **A hand-built git command brings detached maintenance back.** Under git 2.55 the child holds `.git/objects/maintenance.lock` after `git commit` returns and deletes it later, so a `RepositoryTemplate` copy lists a file that is gone by the time it is read (`snapshot file should read: … NotFound` from `DirectorySnapshot::capture`). In 50 back-to-back commits the lock was still present at return 15 times on git 2.55 and 0 times on 2.54. A commit can also read a pack that a geometric repack deletes.
 - **git 2.54 hides the race.** Its forking parent deletes the lock before `commit` returns. The dev shell supplies no git, so CI runs the runner image's `/usr/bin/git`, which changes with the image. Reproduce with git 2.55 first on `PATH`.
-- **The regression test ignores machine config.** `commit_starts_no_background_maintenance` sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`, so a developer's own `maintenance.auto=false` cannot hide a missing setting.
+- **The regression test ignores machine configuration.** `fixture_git_command` sets `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`. This also protects direct test runs.
 - **The gate trace test is the one exception.** It starts `cargo-berth` with `Command::new(executable)` and a wrapped `PATH` in `tests/gate.rs`, so its git runs maintenance. It runs in a private copy, not a template, so no reader can see that child.
 - **One direct `git` command remains.** `check_reuses_merge_pairs_across_decision_passes` (`verb/check.rs`) calls `std::process::Command::new("git")`. It starts git with auto maintenance on and outside the spawn lock.
 - **The scratch check has a gap.** A test that nextest ends through `terminate-after` also ends the wrapper, so nothing checks that test's root.

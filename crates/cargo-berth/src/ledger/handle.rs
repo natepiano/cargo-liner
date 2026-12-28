@@ -3021,9 +3021,6 @@ mod tests {
     use std::thread;
     use std::thread::JoinHandle;
 
-    use cargo_berth_test_support::ChildDeadlineExt as _;
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Error;
     use serde_json::Value;
     use tempfile::TempDir;
@@ -3055,6 +3052,10 @@ mod tests {
     use crate::drift::WorkingTreeFingerprint;
     use crate::edge::EdgeReplayError;
     use crate::edge::OrderingDeclarationError;
+    use crate::fixtures::ChildDeadlineExt as _;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::FixtureCommand;
+    use crate::fixtures::fixture_git_command;
     use crate::git;
     use crate::git::AppendedRecords;
     use crate::git::ReferenceLookup;
@@ -3768,7 +3769,7 @@ mod tests {
             .open(&ledger.paths.lock)?;
         holder.lock()?;
         let ready = repository.path().join("acquiring");
-        let child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+        let child = FixtureCommand::new(std::env::current_exe()?)
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD_ROOT, repository.path())
             .env(
@@ -3842,7 +3843,7 @@ mod tests {
                 .open(&ledger.paths.lock)?;
             lock.lock()?;
             let ready = repository.path().join("session-prepared");
-            let mut child = cargo_berth_test_support::FixtureCommand::new(std::env::current_exe()?)
+            let mut child = FixtureCommand::new(std::env::current_exe()?)
                 .args(["--exact", TEST, "--nocapture"])
                 .env(CHILD_ROOT, repository.path())
                 .env(CHILD_MODE, mode)

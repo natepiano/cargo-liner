@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::GitDriver;
+use crate::fixtures::GitDriver;
 
 /// Build the main branch with one scratch commit under the caller's Git policy.
 ///

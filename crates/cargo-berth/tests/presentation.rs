@@ -1,12 +1,16 @@
 //! Built-binary acceptance tests for render-ready reservation responses.
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::assert_reservation_open;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::deferring_run_scope;
-use cargo_berth_test_support::read_journal;
+mod support;
+
+use support::fixtures;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::berth_command;
+use crate::fixtures::deferring_run_scope;
+use crate::fixtures::read_journal;
 
 #[path = "support/presentation_templates.rs"]
 mod presentation_templates;

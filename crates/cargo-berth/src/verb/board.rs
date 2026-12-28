@@ -314,9 +314,9 @@ fn execute_reservation_lifecycle(
 
 #[cfg(test)]
 mod tests {
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-
     use super::TerminalMaintenance;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::fixture_git_command;
     use crate::git::GitError;
     use crate::git::RetentionMaintenance;
     use crate::ids::ReservationId;
@@ -361,13 +361,13 @@ mod tests {
                 "initial",
             ],
         ] {
-            let output = cargo_berth_test_support::fixture_git_command()
+            let output = fixture_git_command()
                 .current_dir(repository.path())
                 .args(args)
                 .bounded_output()?;
             assert!(output.status.success(), "{output:?}");
         }
-        let tip = cargo_berth_test_support::fixture_git_command()
+        let tip = fixture_git_command()
             .current_dir(repository.path())
             .args(["rev-parse", "HEAD"])
             .bounded_output()?;
@@ -379,7 +379,7 @@ mod tests {
         ));
         std::fs::create_dir_all(lock.parent().ok_or("lock directory")?)?;
         std::fs::write(&lock, b"")?;
-        let output = cargo_berth_test_support::fixture_git_command()
+        let output = fixture_git_command()
             .current_dir(repository.path())
             .args(["config", "core.filesRefLockTimeout", "1"])
             .bounded_output()?;

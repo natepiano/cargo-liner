@@ -5,8 +5,8 @@ use std::io;
 use std::sync::TryLockError;
 use std::sync::mpsc::Sender;
 
-use crate::spawn_lock;
-use crate::spawn_lock::PROCESS_SPAWN;
+use super::super::spawn_lock;
+use super::super::spawn_lock::PROCESS_SPAWN;
 
 /// The lock state at the observed spawn boundary.
 #[derive(Debug, PartialEq, Eq)]

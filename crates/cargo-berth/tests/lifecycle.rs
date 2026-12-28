@@ -5,17 +5,16 @@
 
 //! Built-binary tests for reservation lifecycle and retained git evidence.
 
+mod support;
+
+use support::fixtures;
+
 #[path = "support/identity_refusals.rs"]
 mod identity_refusals;
 
-#[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
+#[path = "fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::SECOND_RUN;
-use cargo_berth_test_support::SESSION_ENVIRONMENT;
-use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
 use integration_templates::CHECKPOINT_WITH_LATER_WORK;
 use integration_templates::ENDED_FIRST_COVER;
 use integration_templates::MERGE_EXTENT_LANES_READY;
@@ -36,6 +35,14 @@ pub use prepared_lock_tests::read_history;
 use target_rebase_templates::ADVANCED_TARGET_CHECKPOINT;
 use target_rebase_templates::MISSING_TARGET_CHECKPOINT;
 use target_rebase_templates::STATE as TARGET_REBASE_STATE;
+
+use crate::fixtures::FIRST_RUN;
+use crate::fixtures::SECOND_RUN;
+use crate::fixtures::SESSION_ENVIRONMENT;
+use crate::fixtures::TestProcessGroup;
+use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+use crate::fixtures::assert_reservation_open;
+use crate::fixtures::use_git_read_subprocess;
 
 #[path = "support/loose_refs.rs"]
 mod loose_refs;
@@ -97,14 +104,6 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::git_command;
-use cargo_berth_test_support::journal_events;
-use cargo_berth_test_support::json;
-use cargo_berth_test_support::last_journal_event;
-use cargo_berth_test_support::read_journal;
 pub use edges_templates::COVER_LANDING;
 pub use edges_templates::CROSS_TARGET_AFTER_PAIR;
 pub use edges_templates::CROSS_TARGET_PAIR;
@@ -145,6 +144,15 @@ use tempfile::TempDir;
 use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
+
+use crate::fixtures::IntegrationRepository;
+use crate::fixtures::assert_success;
+use crate::fixtures::berth_command;
+use crate::fixtures::git_command;
+use crate::fixtures::journal_events;
+use crate::fixtures::json;
+use crate::fixtures::last_journal_event;
+use crate::fixtures::read_journal;
 
 /// A run that is not one of the two that hold the first reservations of a fixture.
 const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -215,16 +223,15 @@ mod integration_cover {
     use std::fs;
     use std::path::PathBuf;
 
-    use cargo_berth_test_support::IntegrationRepository;
-    use cargo_berth_test_support::assert_success;
-    use cargo_berth_test_support::json;
-    use cargo_berth_test_support::reservation_row;
-    use cargo_berth_test_support::worktree_identity_and_marker_run;
-
     use super::ENDED_FIRST_COVER;
     use super::FIRST_RUN;
     use super::INTEGRATION_STATE;
     use super::SECOND_RUN;
+    use crate::fixtures::IntegrationRepository;
+    use crate::fixtures::assert_success;
+    use crate::fixtures::json;
+    use crate::fixtures::reservation_row;
+    use crate::fixtures::worktree_identity_and_marker_run;
 
     #[test]
     fn first_lane_creates_a_cover_in_the_integration_worktree_with_its_main_diff() {
@@ -918,7 +925,7 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
             let ready_path = wrapper_directory.path().join("ready");
             let mut pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
                 .expect("continuation FIFO should be created");
-            let mut release = cargo_berth_test_support::TestProcessGroup::spawn(
+            let mut release = TestProcessGroup::spawn(
                 berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
                     .args(["release", &reservation_id, "--json"])
                     .current_dir(repository.path())
@@ -1439,16 +1446,14 @@ fn unspawnable_git_preserves_the_complete_io_diagnostic() {
     let repository = initialized_repository();
     let empty_path = tempdir().expect("empty PATH directory should exist");
 
-    let output = cargo_berth_test_support::use_git_read_subprocess(&mut berth_command(env!(
-        "CARGO_BIN_EXE_cargo-berth"
-    )))
-    .args(["init", "--json"])
-    .current_dir(repository.path())
-    .env("PATH", empty_path.path())
-    .env_remove(RUN_ENVIRONMENT)
-    .env_remove(SESSION_ENVIRONMENT)
-    .output()
-    .expect("cargo-berth should remain spawnable when git is unavailable");
+    let output = use_git_read_subprocess(&mut berth_command(env!("CARGO_BIN_EXE_cargo-berth")))
+        .args(["init", "--json"])
+        .current_dir(repository.path())
+        .env("PATH", empty_path.path())
+        .env_remove(RUN_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
+        .output()
+        .expect("cargo-berth should remain spawnable when git is unavailable");
     let envelope = json_output(&output);
     let diagnostic = envelope["message"]
         .as_str()
@@ -2717,27 +2722,6 @@ mod merge_extent {
     use std::process::Output;
     use std::time::Instant;
 
-    use cargo_berth_test_support::AmbientHarnessSession;
-    use cargo_berth_test_support::FIRST_RUN;
-    use cargo_berth_test_support::GitDriver;
-    use cargo_berth_test_support::HOLDER_MERGE_EXTENT_OBSERVED;
-    use cargo_berth_test_support::IntegrationRepository;
-    use cargo_berth_test_support::LedgerTemplate;
-    use cargo_berth_test_support::OptionalLocks;
-    use cargo_berth_test_support::RESERVATION_OPEN_EXIT_CODE;
-    use cargo_berth_test_support::RESERVATION_UNJUDGED_EXIT_CODE;
-    use cargo_berth_test_support::SECOND_RUN;
-    use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
-    use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-    use cargo_berth_test_support::assert_reservation_open;
-    use cargo_berth_test_support::assert_success;
-    use cargo_berth_test_support::berth_command;
-    use cargo_berth_test_support::claim_id;
-    use cargo_berth_test_support::is_merge_extent_observation;
-    use cargo_berth_test_support::lock_reference;
-    use cargo_berth_test_support::observes_merge_extent_of;
-    use cargo_berth_test_support::read_journal;
-    use cargo_berth_test_support::spawn_hook_verb;
     use serde_json::Value;
     use tempfile::TempDir;
     use tempfile::tempdir;
@@ -2821,6 +2805,28 @@ mod merge_extent {
     use super::integration_templates::UNDONE_LINE_BEFORE_CLAIM;
     use super::integration_templates::berth;
     use super::loose_refs;
+    use crate::fixtures::AmbientHarnessSession;
+    use crate::fixtures::FIRST_RUN;
+    use crate::fixtures::GitDriver;
+    use crate::fixtures::HOLDER_MERGE_EXTENT_OBSERVED;
+    use crate::fixtures::IntegrationRepository;
+    use crate::fixtures::LedgerTemplate;
+    use crate::fixtures::OptionalLocks;
+    use crate::fixtures::RESERVATION_OPEN_EXIT_CODE;
+    use crate::fixtures::RESERVATION_UNJUDGED_EXIT_CODE;
+    use crate::fixtures::SECOND_RUN;
+    use crate::fixtures::UNKNOWN_RESERVATION_ID;
+    use crate::fixtures::USAGE_ERROR_EXIT_CODE;
+    use crate::fixtures::assert_reservation_open;
+    use crate::fixtures::assert_success;
+    use crate::fixtures::berth_command;
+    use crate::fixtures::claim_id;
+    use crate::fixtures::git_command;
+    use crate::fixtures::is_merge_extent_observation;
+    use crate::fixtures::lock_reference;
+    use crate::fixtures::observes_merge_extent_of;
+    use crate::fixtures::read_journal;
+    use crate::fixtures::spawn_hook_verb;
 
     /// The built binary is also the only berth executable git hooks may invoke.
     const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
@@ -3041,7 +3047,7 @@ mod merge_extent {
 
     fn start_pending_merge(repo: &IntegrationRepository, parent: &str) {
         let lane = repo.recorded_lane("pending-merge-lane");
-        let merge = cargo_berth_test_support::git_command(env!("CARGO_BIN_EXE_cargo-berth"))
+        let merge = git_command(env!("CARGO_BIN_EXE_cargo-berth"))
             .args(["merge", "--no-ff", "--no-commit", parent])
             .current_dir(&lane)
             .output()

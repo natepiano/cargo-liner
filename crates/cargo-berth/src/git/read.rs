@@ -1690,7 +1690,6 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
     use gix::config::Source;
 
     use super::COMPARE_GIT_TREES;
@@ -1708,6 +1707,11 @@ mod tests {
     use super::filter_driver_read;
     use super::status;
     use crate::coordination_identity;
+    use crate::fixtures::CommandDeadlineExt as _;
+    use crate::fixtures::FixtureCommand;
+    use crate::fixtures::SpawnContention;
+    use crate::fixtures::fixture_git_command;
+    use crate::fixtures::observe_spawn_contention;
     use crate::git::child::ChildProcess;
     use crate::git::command;
     use crate::git::constants::ATTRIBUTES_FILE;
@@ -2408,7 +2412,7 @@ mod tests {
         let proof = tempfile::tempdir()?;
         let config = proof.path().join("gitconfig");
         std::fs::write(&config, "[berth]\nsystemProbe = visible\n")?;
-        let control = cargo_berth_test_support::fixture_git_command()
+        let control = fixture_git_command()
             .args(["config", "--system", "--get", KEY])
             .env("GIT_CONFIG_SYSTEM", &config)
             .env_remove("GIT_CONFIG_NOSYSTEM")
@@ -2430,14 +2434,13 @@ mod tests {
             "setup-recorded-templates.sh",
         ] {
             let mut command = if script == "control" {
-                let mut control = cargo_berth_test_support::FixtureCommand::new(&builder);
+                let mut control = FixtureCommand::new(&builder);
                 // Keep the installation probe from supplying the same file on a Mac.
                 let path = git_shim_path(proof.path(), "export GIT_CONFIG_SYSTEM=/dev/null")?;
                 control.env(CONTROL, &config).env("PATH", path);
                 control
             } else {
-                let mut wrapped =
-                    cargo_berth_test_support::FixtureCommand::new(scripts.join(script));
+                let mut wrapped = FixtureCommand::new(scripts.join(script));
                 wrapped.arg(&builder).env_remove(CONTROL);
                 wrapped
             };
@@ -2492,7 +2495,7 @@ mod tests {
         let root = installation.path();
         std::fs::write(root.join("excludes"), "*.ignored\n")?;
         let config = root.join("gitconfig");
-        let mut configure = cargo_berth_test_support::fixture_git_command();
+        let mut configure = fixture_git_command();
         let output = configure
             .args(["config", "--file"])
             .arg(&config)
@@ -2561,7 +2564,7 @@ mod tests {
             }
             let (attempting, attempted) = mpsc::channel();
             let other = scope.spawn(move || {
-                cargo_berth_test_support::observe_spawn_contention(attempting, || {
+                observe_spawn_contention(attempting, || {
                     let mut git = command::git_command(root)?;
                     git.arg("--version");
                     command::spawn_with_piped_output(&mut git)?.output(
@@ -2578,7 +2581,7 @@ mod tests {
             let output = other.join().map_err(|_| "Git worker panicked")??;
             assert_eq!(
                 contended?,
-                cargo_berth_test_support::SpawnContention::Waiting,
+                SpawnContention::Waiting,
                 "another child could start during the installation probe"
             );
             assert!(output.status.success(), "{output:?}");

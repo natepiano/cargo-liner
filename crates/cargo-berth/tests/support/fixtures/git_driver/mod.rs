@@ -13,11 +13,11 @@ use std::process::Output;
 
 pub use history::remove_loose_object;
 
-use crate::CommandDeadlineExt as _;
-use crate::FixtureCommand as Command;
-use crate::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use crate::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
-use crate::constants::SESSION_ENVIRONMENT;
+use crate::fixtures::CommandDeadlineExt as _;
+use crate::fixtures::FixtureCommand as Command;
+use crate::fixtures::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use crate::fixtures::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
+use crate::fixtures::constants::SESSION_ENVIRONMENT;
 
 /// Names a specific `cargo-berth` for a managed hook, ahead of the installed one.
 pub const EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
@@ -419,149 +419,4 @@ fn assert_success(output: &Output, arguments: &[OsString]) {
         "git {arguments:?} failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-
-    use tempfile::tempdir;
-
-    use super::fixture_git_command;
-    use crate::CommandDeadlineExt as _;
-    use crate::FixtureCommand as Command;
-
-    #[test]
-    fn fixture_reference_reads_need_no_git_for_loose_packed_and_linked_heads() {
-        const PROBE: &str = "CARGO_BERTH_FIXTURE_REF_PROBE";
-        if let Some(root) = std::env::var_os(PROBE) {
-            let driver = super::GitDriver {
-                executable:          "unused-berth",
-                optional_locks:      super::OptionalLocks::Taken,
-                cleared_environment: &[],
-            };
-            let root = std::path::Path::new(&root);
-            let main = std::env::var("CARGO_BERTH_FIXTURE_MAIN").expect("expected main");
-            let integration =
-                std::env::var("CARGO_BERTH_FIXTURE_INTEGRATION").expect("expected integration");
-            assert_eq!(driver.stdout(root, ["rev-parse", "HEAD"]), main);
-            assert_eq!(driver.stdout(root, ["rev-parse", "main"]), main);
-            assert_eq!(
-                driver.stdout(root, ["rev-parse", "integration"]),
-                integration
-            );
-            assert_eq!(
-                driver.stdout(&root.join("linked"), ["rev-parse", "HEAD"]),
-                integration
-            );
-            assert_eq!(
-                driver.stdout(&root.join("linked"), ["rev-parse", "main"]),
-                main
-            );
-            return;
-        }
-        let repository = tempdir().expect("fixture should exist");
-        let root = repository.path();
-        let run = |arguments: &[&str]| {
-            let output = fixture_git_command()
-                .args([
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@example.invalid",
-                ])
-                .args(arguments)
-                .current_dir(root)
-                .bounded_output()
-                .expect("fixture Git should run");
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            String::from_utf8(output.stdout)
-                .expect("Git output should be UTF-8")
-                .trim()
-                .to_owned()
-        };
-        run(&["init", "--quiet", "--initial-branch=main"]);
-        run(&["commit", "--quiet", "--allow-empty", "-m", "base"]);
-        let integration = run(&["rev-parse", "HEAD"]);
-        run(&["branch", "integration"]);
-        run(&["commit", "--quiet", "--allow-empty", "-m", "main"]);
-        let main = run(&["rev-parse", "HEAD"]);
-        run(&[
-            "worktree",
-            "add",
-            "--quiet",
-            "--detach",
-            "linked",
-            "integration",
-        ]);
-        let empty_path = tempdir().expect("empty PATH should exist");
-        let probe = || {
-            let output = Command::new(std::env::current_exe().expect("test binary should resolve"))
-                .args(["--exact", "git_driver::tests::fixture_reference_reads_need_no_git_for_loose_packed_and_linked_heads", "--nocapture"])
-                .env(PROBE, root)
-                .env("CARGO_BERTH_FIXTURE_MAIN", &main)
-                .env("CARGO_BERTH_FIXTURE_INTEGRATION", &integration)
-                .env("PATH", empty_path.path())
-                .bounded_output()
-                .expect("reference probe should run");
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-        };
-        probe();
-        run(&["pack-refs", "--all", "--prune"]);
-        probe();
-        let driver = super::GitDriver {
-            executable:          "unused-berth",
-            optional_locks:      super::OptionalLocks::Refused,
-            cleared_environment: &[],
-        };
-        assert_eq!(driver.stdout(root, ["rev-parse", "HEAD^{commit}"]), main);
-    }
-
-    #[test]
-    fn commit_starts_no_background_maintenance() {
-        let repository = tempdir().expect("temporary repository should exist");
-        let trace = repository.path().join("git-trace2.log");
-
-        let initialized = fixture_git_command()
-            .args(["init", "--quiet"])
-            .current_dir(repository.path())
-            .bounded_status()
-            .expect("git init should run");
-        assert!(initialized.success(), "git init should succeed");
-
-        let committed = fixture_git_command()
-            .args([
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "commit",
-                "--quiet",
-                "--allow-empty",
-                "-m",
-                "test commit",
-            ])
-            .env("GIT_TRACE2", &trace)
-            .current_dir(repository.path())
-            .bounded_status()
-            .expect("git commit should run");
-        assert!(committed.success(), "git commit should succeed");
-
-        let trace = fs::read_to_string(trace).expect("git trace should read");
-        assert!(
-            !trace
-                .lines()
-                .any(|line| line.contains("child_start") && line.contains("maintenance")),
-            "git commit started background maintenance:\n{trace}"
-        );
-    }
 }
