@@ -971,7 +971,32 @@ Otherwise, both memory settings take their defaults.
 `measure <scenario> --out <path> [--runs <number>]` runs other commands of the program and reports what each of them uses.
 The folder `--out` must be absent or empty, and its absolute path must not have a `:`, which ends a folder name in `PATH`. `--runs` repeats the scenario, and its default is 1.
 Each run has its own machine, and `limits` has one for each group of cases. A machine is a folder with its own settings, staff record and state. No command gets a variable or a path of the caller, and no message goes to a real conversation. `measure` does the work of the Claude Courier, the Codex server and the recipient. The report excludes model time.
-At the end, `measure` removes the machines. A signal that stops `measure` can leave folders with the name `courier-<process ID>-<number>` in `--out` and in `/tmp`. Remove them by hand.
+
+Each run keeps its sockets in a folder in `TMPDIR`.
+If you do not set `TMPDIR`, the system selects the temporary folder.
+The absolute path of the temporary folder must leave room for the process ID and the socket names.
+These limits allow for the longest process ID on each system.
+
+| System | Digits in the process ID | Maximum path length in bytes |
+| --- | ---: | ---: |
+| Linux | 7 | 45 |
+| macOS | 5 | 43 |
+
+Each digit less in the process ID permits one more byte in the path.
+The default temporary folder on macOS has a path that is too long.
+Set `TMPDIR` to a folder with a shorter path before you run `measure`.
+If the path is too long, `measure` returns 2 before it creates any file or folder.
+The command refuses paths with invalid UTF-8 or control characters.
+It also returns 2 if the folder is absent, the path names a file, or the program cannot make the path absolute.
+
+At the end, `measure` removes its machines.
+A signal that stops `measure` can leave these folders.
+
+- `--out` can contain `courier-<process ID>-<number>`.
+- The temporary folder can contain `c<process ID>-<digit>`, with a digit from 0 to 9.
+
+Remove the folders of the stopped process by hand.
+
 The command returns 0 for success, 2 for a usage error, and 3 when a run or a case failed. The first failed run is the last one.
 When `--out` has a file or a link with the name of a report file at the end, it stays as it is, and the command returns 3.
 
