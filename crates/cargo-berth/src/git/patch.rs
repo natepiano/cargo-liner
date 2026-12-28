@@ -2426,9 +2426,9 @@ mod tests {
     use crate::gate::rewrite_map::MappedPhaseInterval;
     use crate::gate::rewrite_map::PhaseRewriteMapping;
     use crate::gate::rewrite_map::RewriteMapPair;
+    use crate::git;
     use crate::git::command;
     use crate::git::command::GitCommandOutputAvailability;
-    use crate::git::command_fixture;
     use crate::git::error::GitError;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
@@ -2438,7 +2438,7 @@ mod tests {
     use crate::git::fixture::SCRIPT_PATH;
     use crate::git::fixture::SECONDARY_PATH;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
-    use crate::git::object::object_id;
+    use crate::git::object;
     use crate::git::reachability;
     use crate::git::refs;
     use crate::ids::GitObjectId;
@@ -3223,7 +3223,13 @@ mod tests {
             TargetScopedChangePosition::Unproven,
         ));
         check_failed_replay(CompleteChangeSearch::Unresolved(Box::new(PathComparison {
-            log:              command_fixture(Path::new("/repo"), GIT_LOG_COMMAND, 0, &[], &[])?,
+            log:              git::command_fixture(
+                Path::new("/repo"),
+                GIT_LOG_COMMAND,
+                0,
+                &[],
+                &[],
+            )?,
             introductions:    TargetIntroductions::linear([].iter()),
             ignored:          HashSet::new(),
             protected_merges: Vec::new(),
@@ -3242,7 +3248,8 @@ mod tests {
         target_branch: &str,
     ) -> FixtureResult<(PatchEquivalenceFixture, GitObjectId, GitObjectId)> {
         let fixture = PatchEquivalenceFixture::numbered_phase()?;
-        let base = object_id(fixture.root(), &format!("HEAD:{SECONDARY_PATH}"))?.to_string();
+        let base =
+            object::object_id(fixture.root(), &format!("HEAD:{SECONDARY_PATH}"))?.to_string();
         fixture.first_phase_edit()?;
         fixture.commit_main_edit()?;
         fixture.git(&["merge", "--no-ff", "-m", "merge main", "main"])?;
