@@ -25,6 +25,7 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::cli::recipient_options::RecipientOptions;
 use crate::config::Settings;
+use crate::constants::HomeError;
 use crate::constants::MACHINE;
 use crate::identity::Family;
 use crate::identity::MachineName;
@@ -114,7 +115,10 @@ impl Decision {
 
     /// Opens and ends the alerts to the owner. An error here changes no result, so only stderr has
     /// it.
-    pub(super) fn tell_owner(self, now: Timestamp, settings: &Settings) {
+    pub(super) fn tell_owner<'a>(
+        self,
+        make_alerts: impl FnOnce(AlertTime) -> Result<FailureAlerts<'a>, HomeError>,
+    ) {
         let AlertFacts {
             session_records,
             condition_change,
@@ -125,7 +129,7 @@ impl Decision {
             return;
         }
         let alert_time = AlertTime::Until(alert_end(self.deadline));
-        match FailureAlerts::of_this_machine(settings, now, alert_time) {
+        match make_alerts(alert_time) {
             Ok(failure_alerts) => {
                 failure_alerts.tell_owner(SEND_COMMAND, session_records, condition_change);
             },
@@ -572,14 +576,22 @@ mod tests {
     use tempfile::TempDir;
 
     use super::ALERT_TIME;
+    use super::AlertFacts;
+    use super::AlertTime;
     use super::Answer;
+    use super::ConditionChange;
     use super::DELIVERY_SETTLEMENT_TIME;
     use super::Deadline;
+    use super::Decision;
     use super::Delivered;
     use super::EndsError;
     use super::IdSource;
     use super::MessageId;
+    use super::Outcome;
+    use super::Report;
     use super::Retry;
+    use super::SessionRecords;
+    use super::SlotError;
     use super::Timestamp;
     use crate::budget;
     use crate::mailbox::MailboxError;
@@ -587,6 +599,7 @@ mod tests {
     use crate::outcome::HandoffWait;
     use crate::outcome::tests;
     use crate::routing::RoutingError;
+    use crate::send::failure_alert_tests::Scene;
     use crate::shared_fixture;
     use crate::transport::RouteError;
 
@@ -631,6 +644,41 @@ mod tests {
             let removal = end.for_settlement(2 * time);
             assert_eq!(budget::tests::end(removal), budget::tests::end(end));
         }
+    }
+
+    #[test]
+    fn send_gives_its_alerts_one_deadline_even_when_the_timer_stops() {
+        let deadline =
+            budget::tests::controlled(Duration::ZERO).settled_within(DELIVERY_SETTLEMENT_TIME);
+        let time = DELIVERY_SETTLEMENT_TIME + ALERT_TIME;
+        let expected = budget::tests::end(deadline) + time;
+        let scene = Scene::new();
+        let mut calls = 0;
+        scene.with_stopped_timer(time, |message, mut alerts| {
+            let failed = Err(SlotError::Busy.into());
+            let decision = Decision {
+                report: Report::new(Outcome::Failed, detail()),
+                deadline,
+                alert_facts: AlertFacts {
+                    session_records:  SessionRecords::NotSearched,
+                    condition_change: ConditionChange::after_direct(message, &failed),
+                },
+            };
+            decision.tell_owner(|alert_time| {
+                assert!(
+                    matches!(
+                        alert_time,
+                        AlertTime::Until(end) if budget::tests::end(end) == expected
+                    ),
+                    "expected one deadline at {expected:?}, got {alert_time:?}"
+                );
+                calls += 1;
+                alerts.alert_time = alert_time;
+                Ok(alerts)
+            });
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(deadline.clock.now(), expected);
     }
 
     fn detail() -> String { "a reason".to_owned() }
