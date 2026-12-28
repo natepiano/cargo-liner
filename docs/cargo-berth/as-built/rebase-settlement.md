@@ -42,6 +42,8 @@ A settling reservation gets `EvidenceRevalidated { status }` followed by `Releas
 
 Two later steps of the same plan also release by themselves, and neither claims integration. `append_orphan_retirements` retires an orphan as `RetiredOrphan` when its recorded merge extent proves nothing outstanding and its claim branch has no unmerged path. For a removed branch or a detached claim, `orphan_branch_work` compares the recorded head of the extent instead. Unmerged paths on the branch become the retained protection of the reservation. If Git gives no answer, the reservation stays and the next pass reads the branch again. Work on a branch other than the claim branch is not found. If the run did work, or its phase start was not in the target at the claim, the retirement also needs `confirm_merge`. Under `StaleScopeReleases::Observe` (a hand-run `board`, or claim capacity recovery at `maximum_reservations`), `append_stale_unchanged_releases` releases a stale reservation with a live holder as `UnchangedScopes { target_commit }` when `HolderScopeChanges` (`src/reservation/unchanged.rs`) finds no scope path changed between the holder and its judged target tip, and its merge extent protects no path in those scopes. The extent includes the unmerged paths on a claim branch that the holder left (`observe_left_work`). The target must also have the released work of an `Outstanding` reservation in all its `landing_scopes` (`target_has_released_work` in `src/reservation/phase_boundary/checkpoint.rs`). The same content is a proof. A protected commit with the content of the phase start has no work to land, so the reservation can end (List 6291). This is not a proof of the commit, which keeps its ref. In each other case, `prove_saved_work` accepts an ancestor, a scoped replay, or an older target commit from `discover_historical_integration_candidate`. Without a proof the reservation stays, and `ReconciliationReport::stale_unlanded` carries it as a `StaleUnlandedReservation`. `with_stale_unlanded_work` then adds a notice with the protected commit and the commands. Both skip a reservation the plan already releases and report through `ReconciledSettlement`. `append_stale_unchanged_releases` also skips a reservation that `TargetUpstreams::withholds` names. If the holder committed in the reserved scopes since the phase start, or if the phase start was not in the target at the claim (`target_holds_claimed_work`), it needs `confirm_merge` too, because the paths are unchanged only when the target contains that work.
 
+A release with no later Git check (`ReleaseRevalidationSubject::None`) cancels each order that waits for the reservation. The pass then writes no successor comparison for it (`PredecessorEvidenceStanding::OrdersCancelled`). Earlier programs could write one after a release of the same pass. The replay ignores such a record (`SuccessorComparisonPredecessor::OrdersCancelled`), and a different proof subject stays an error (List 3093).
+
 #### Upstream confirmation
 
 The local copy of an upstream can be old. `TargetUpstreams` (`src/target_upstreams.rs`) therefore confirms the target branch before a reservation ends as merged. `append_settlement_operations`, `append_merged_run_endings`, `append_orphan_retirements` and `append_stale_unchanged_releases` call `confirm_merge`. `reconcile_with_open_ledger` also calls it for the reservation of a bare `release`, if `CARGO_BERTH_NO_REMOTE_READ` is not `1` and `remote_can_confirm_saved_work` (`src/unconfirmed_merge.rs`) returns true. Only the local target branch must then have the saved commit. The holder must have no uncommitted change of a file of the reservation. If the worktree has a `HEAD`, it must be the saved commit (List 6298):
@@ -257,13 +259,22 @@ Both steps below require coverage without a change or conflict.
 2. After an initial or new `Unproven`, remove phase merges from the unmatched target commits and compute the position again.
    For example, Git lists a clean phase merge as unmatched after main edits another line of the same file.
    This step requires no unmatched protected commit.
-   If the position becomes `Contiguous`, cargo-berth also checks that main kept each restored file.
-   It replays the protected tip from each shared first-parent commit that changed a restored file.
+   cargo-berth checks for lost restorations only if this step gives `Contiguous`.
+   A shared main commit and a phase commit outside the first-parent line of main must both change the reserved file.
+   A phase merge changes a file if the result differs from any parent.
+   The file must match at the phase start and the protected tip.
+   cargo-berth replays the protected tip from each shared first-parent commit that changed a restored file.
    If the check finds a missing restoration or an unresolved conflict, it returns `Separated` and skips the check of separate files.
    If the check cannot compare the files, the comparison gives `Unavailable`.
    If the position stays `Unproven`, the check still examines separate files after a successful replay.
 
 The copies must still follow each other. Replay from the phase start must still pass.
+Ancestry proves a reachable protected tip before replay.
+Otherwise, a failed replay gives `Unavailable` before any position can give a verdict or start a proof by parts.
+Comparisons print nothing. Only `release` names `git merge-tree` or `git diff` when that command fails and prevents a verdict.
+Run `cargo-berth release <id>` again.
+If the same command fails again, run `cargo-berth release <id> --keep-work --why 'Keep the saved work'`.
+This ends the open reservation and keeps the work on its branch.
 
 Main can merge the first phase commit and include the text of the second phase commit in a commit with a different patch.
 If main has another unmatched commit in the same file, the check cannot identify the commit with that text.
@@ -287,7 +298,25 @@ Main can edit a file, merge a phase commit, edit the file again and merge a seco
 If Git lists both merges as unmatched, the direct edit separates them after the check counts them.
 This can give a false refusal even when the target contains both changes.
 Main can also discard a restoration by hand in a merge or undo it after a clean merge.
-Both losses can pass with or without a later unrelated merge.
+A different proof can still accept either loss.
+
+For example, the holder restores file `f` and edits file `g`.
+Main merges the work and repeats the earlier edit of `f`.
+These four histories can avoid the restoration check.
+
+1. A later unrelated merge edits `g`. Git omits the merge from the patch list, so the first check counts it as a copy.
+   The new target can therefore pass after the previous target failed.
+2. The shared main commit that changed `f` also edited `g`. That commit alone can prove the position.
+3. Main made no independent edit of `g` before the merge. The merge matches the holder in `g`, so Git can omit it.
+   The first check counts it as a copy.
+4. Two unmatched phase merges bring changes to different files. A direct edit between them prevents a single interval.
+   The position stays `Unproven`, but separate files can prove the phase.
+
+The check also misses a restoration that main took by fast-forward if no phase commit outside that line changed the file.
+A net change elsewhere in the same file excludes the file.
+The target log obeys `diff.ignoreSubmodules`, so it can omit a submodule change that the phase log lists with `--ignore-submodules=none`.
+Replay keeps the complete text conflict from main, so one changed line can hide the loss of a block.
+If main does not reach a holder merge of main, the parts can still prove the work after the whole phase fails.
 
 Coverage runs if the first check would ignore a shared target commit or exclude a holder merge from unmatched work.
 It also runs before the check excludes an omitted merge or counts an unmatched phase merge.
@@ -361,6 +390,8 @@ The combined positions must still be consecutive.
 New verdicts use `historical_candidate` and `shared_history`.
 Both caches keep the evaluator version and the position rules through compaction.
 Lookup reuses positive verdicts.
+The restoration check changes neither version nor position rules.
+An earlier positive verdict can still prove an open reservation even if a new comparison would find a loss.
 It retries a refusal for the same subject and target if the evaluator version or position rules differ from the current rules.
 Proof in parts has no separate rules value.
 For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.

@@ -4,6 +4,7 @@
 
 - Read the urgent time limit from `size.short.seconds` in `waits.conf`. Use `size.fast.seconds` for receipt reads and local Claude searches.
 - Report required wait times that have faults. Notify the owner once until repair. Continue stored delivery while receipt checks wait.
+- `measure` now keeps its sockets in `TMPDIR` and returns 2 if the path is too long.
 - Refuse new local mail to an unlisted Claude conversation when a complete search finds no session record or transcript.
 - Report the refusal of a Codex server that closes the connection before the upgrade request.
 - Refuse delivery while a possible Codex owner shows no command line.

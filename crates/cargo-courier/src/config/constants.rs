@@ -37,7 +37,7 @@ pub(super) const CODEX_REQUEST_TIMEOUT: Seconds = Seconds {
 pub(super) const ALL_SERVERS_MEMORY_MIB: Whole = Whole {
     key:     "courier.codex.all_servers_memory_mib",
     limits:  Limits::between(1, u64::MAX / MIB),
-    default: 544,
+    default: 288,
 };
 pub(super) const MIB: u64 = 1 << 20;
 pub(super) const SERVER_MEMORY_MIB: Whole = Whole {

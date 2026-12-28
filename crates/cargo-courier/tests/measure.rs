@@ -11,8 +11,12 @@ mod tree;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
 
 use measurement::REPORT_JSON;
 use measurement::assert_complete;
@@ -50,7 +54,15 @@ const LIMIT_CASES: [&str; 7] = [
     "receive-allowance",
     "restart",
 ];
+const MEASURE: &str = "measure";
+const OUT: &str = "--out";
+const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const REPORT_TABLE: &str = "report.md";
+const RUNS: &str = "--runs";
+const SEND_DIRECT_CLAUDE: &str = "send-direct-claude";
+const STARTUP: &str = "startup";
+const TEST_CLOCK: &str = "COURIER_TEST_CLOCK";
+const TMP: &str = "/tmp";
 
 /// The folders that the variables of the caller name, and the folder of its report.
 struct Caller {
@@ -82,7 +94,7 @@ impl Caller {
     /// Runs `scenario` with `options` and gives its report.
     fn measure(&self, scenario: &str, options: &[&str]) -> io::Result<Value> {
         let out = self.report.path().to_string_lossy();
-        let words = ["measure", scenario, "--out", &out];
+        let words = [MEASURE, scenario, OUT, &out];
         let variables = [
             ("CONF_DIR", self.path("config")),
             ("HOME", self.path("home")),
@@ -116,10 +128,95 @@ fn names(folder: &Path) -> io::Result<Vec<String>> {
     Ok(names)
 }
 
+/// The shell keeps its process ID across `exec`. Send it a path that fits that ID.
+#[test]
+fn the_socket_path_fits_at_the_limit_and_one_more_byte_stops_the_command() -> io::Result<()> {
+    // The parent and the process ID share the space left after /c, -0, the suffix and zero.
+    let available = if cfg!(target_os = "macos") { 48 } else { 52 };
+    for extra in [0, 1] {
+        let root = TempDir::new_in(TMP)?;
+        let report = folder::temporary()?;
+        let out = report.path().join("out");
+        let mut child = Command::new("/bin/sh")
+            .env_clear()
+            .env(TEST_CLOCK, MEASURE)
+            .args([
+                "-ec",
+                r#"read -r TMPDIR; export TMPDIR; exec "$@""#,
+                MEASURE,
+            ])
+            .arg(PROGRAM)
+            .args([MEASURE, SEND_DIRECT_CLAUDE, OUT])
+            .arg(&out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let limit = available - child.id().to_string().len();
+        let bytes = limit + extra;
+        let padding = "a".repeat(bytes - root.path().as_os_str().len() - 1);
+        let temporary = root.path().join(padding);
+        let setup = fs::create_dir(&temporary).and_then(|()| {
+            let mut input = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("no input pipe"))?;
+            writeln!(input, "{}", temporary.display())
+        });
+        // Close the pipe even if the setup failed.
+        drop(child.stdin.take());
+        let output = child.wait_with_output()?;
+        setup?;
+        if extra == 0 {
+            measurement::report(SEND_DIRECT_CLAUDE, &out, &output)?;
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert_eq!(output.stdout, b"");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "cargo-courier measure: `TMPDIR`: `{}` has {bytes} bytes. The limit is {limit} \
+                 bytes. Set `TMPDIR` to a shorter folder.\n",
+                temporary.display()
+            )
+        );
+        assert!(!out.try_exists()?);
+        assert_eq!(names(&temporary)?, [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn measure_uses_no_other_folder_when_it_cannot_write_in_tmpdir() -> io::Result<()> {
+    let temporary = TempDir::new_in(TMP)?;
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o555))?;
+    let out = folder::temporary()?;
+    let output = Command::new(PROGRAM)
+        .env_clear()
+        .env(TEST_CLOCK, MEASURE)
+        .env("TMPDIR", temporary.path())
+        .args([MEASURE, STARTUP, OUT])
+        .arg(out.path())
+        .output()?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+        "{output:?}"
+    );
+    assert_eq!(names(temporary.path())?, [""; 0], "{output:?}");
+    assert_eq!(
+        names(out.path())?,
+        [REPORT_JSON, REPORT_TABLE],
+        "{output:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn startup_writes_a_report_with_each_field() -> io::Result<()> {
     let caller = Caller::new()?;
-    let report = caller.measure("startup", &["--runs", "2"])?;
+    let report = caller.measure(STARTUP, &[RUNS, "2"])?;
     let runs = list(&report, "runs")?;
     assert_eq!(runs.len(), 2, "{report}");
     for run in runs {
@@ -143,7 +240,7 @@ fn startup_writes_a_report_with_each_field() -> io::Result<()> {
     let out = caller.report.path();
     assert_eq!(names(out)?, [REPORT_JSON, REPORT_TABLE]);
     let table = fs::read_to_string(out.join(REPORT_TABLE))?;
-    for text in ["startup", "cold start", "warm start"] {
+    for text in [STARTUP, "cold start", "warm start"] {
         assert!(table.contains(text), "{text}: {table}");
     }
     Ok(())
@@ -153,7 +250,7 @@ fn startup_writes_a_report_with_each_field() -> io::Result<()> {
 fn a_scenario_changes_no_file_of_the_caller() -> io::Result<()> {
     let caller = Caller::new()?;
     let before = caller.tree()?;
-    caller.measure("startup", &[])?;
+    caller.measure(STARTUP, &[])?;
     assert_eq!(caller.tree()?, before);
     Ok(())
 }
@@ -227,10 +324,10 @@ fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
         fs::create_dir(&folder)?;
         fs::write(folder.join(KNOWN), name)?;
     }
-    for (scenario, out) in [("startup", &used), ("other", &empty)] {
+    for (scenario, out) in [(STARTUP, &used), ("other", &empty)] {
         let before = tree::below(out.path())?;
         let path = out.path().to_string_lossy();
-        let output = courier(&["measure", scenario, "--out", &path], b"")?;
+        let output = courier(&[MEASURE, scenario, OUT, &path], b"")?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
         assert_eq!(output.stdout, b"", "{output:?}");
         // The command reads no settings of its caller, so no fault of them comes first.
@@ -252,11 +349,11 @@ fn a_measurement_refuses_a_still_clock_before_it_writes_a_file() -> io::Result<(
     let record = folder.join("record");
     let path = folder.to_string_lossy();
     let file = record.to_string_lossy();
-    let scenario = ["measure", "startup", "--out", &path];
-    let helper = ["measure", "child", &file, "--", "/bin/sh", "-c", "exit 0"];
+    let scenario = [MEASURE, STARTUP, OUT, &path];
+    let helper = [MEASURE, "child", &file, "--", "/bin/sh", "-c", "exit 0"];
     for words in [scenario.as_slice(), helper.as_slice()] {
         for clock in ["still", "still-no-flush"] {
-            let output = courier_with(words, b"", &[("COURIER_TEST_CLOCK", Path::new(clock))])?;
+            let output = courier_with(words, b"", &[(TEST_CLOCK, Path::new(clock))])?;
             assert_eq!(output.status.code(), Some(2), "{output:?}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stderr),

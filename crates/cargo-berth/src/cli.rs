@@ -19,6 +19,9 @@ use std::process::Command as ProcessCommand;
 use std::process::ExitCode;
 use std::process::Stdio;
 use std::sync::mpsc::RecvTimeoutError;
+use std::sync::mpsc::SyncSender;
+use std::thread;
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use clap::ArgGroup;
@@ -35,6 +38,8 @@ use crate::answer::OverlapAuthorizationRequest;
 use crate::answer::PermissiveOverlapAnswer;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
 use crate::answer::SequencedBlocker;
+use crate::board::tui;
+use crate::board::tui::TerminalAttachment;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::constants::GATE_TIMINGS_ENVIRONMENT;
@@ -66,6 +71,7 @@ use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::install::ManagedHookInactivity;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
 use crate::gate_timing;
+use crate::gate_timing::ClockRole;
 use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
@@ -121,6 +127,7 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
 use crate::session;
 use crate::session::HookHarnessSessionSelection;
+use crate::slow_call;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
@@ -412,6 +419,15 @@ enum ReferenceTransactionInputError {
 }
 
 impl ReferenceTransactionInputError {
+    fn report(&self) -> ExitCode {
+        write_reference_transaction_diagnostic(format_args!("{}", self.gate_refusal()));
+        match self {
+            Self::StandardInputUnreadable(_) => BerthExit::LedgerUnreadable,
+            Self::MalformedHookInput(_) => BerthExit::UsageError,
+        }
+        .into()
+    }
+
     fn operation_and_cause(&self) -> (&'static str, &dyn Display) {
         match self {
             Self::StandardInputUnreadable(error) => ("read", error),
@@ -867,6 +883,21 @@ impl Cli {
 
     /// Execute the parsed command and return its published process exit status.
     fn run(self) -> ExitCode {
+        let route = self.command.route();
+        let started = gate_timing::start(match route {
+            CommandLineRoute::ReferenceTransaction => ClockRole::GatePreparation,
+            _ => ClockRole::Command,
+        });
+        let interactive = matches!(&self.command, Command::Board(arguments) if !arguments.json_output.json)
+            && matches!(tui::terminal_attachment(), TerminalAttachment::Attached);
+        let status = self.dispatch();
+        if !interactive {
+            slow_call::record(route.name(), started.elapsed());
+        }
+        status
+    }
+
+    fn dispatch(self) -> ExitCode {
         self.command.invocation().select_harness_session();
         if !self.command.prepares_ledger_itself()
             && let Ok(directory) = env::current_dir()
@@ -886,6 +917,7 @@ impl Cli {
         let recovery_command_line = RecoveryCommandLine::current_process();
         match command.execute(output_format, &recovery_command_line) {
             CommandOutputOwnership::CallerRendersResponse(output_envelope) => {
+                let _step = GateStep::AnswerWrite.enter();
                 publish_envelope_response(output_format, &output_envelope).into()
             },
             CommandOutputOwnership::BoardPresentedAndTerminalRestored => BerthExit::Clear.into(),
@@ -1102,8 +1134,7 @@ impl Command {
         }
     }
 
-    /// Name the coverage row this parsed command belongs to.
-    #[cfg(test)]
+    /// Identify the call without its arguments.
     const fn route(&self) -> CommandLineRoute {
         match self {
             Self::Init(_) => CommandLineRoute::Init,
@@ -1150,12 +1181,8 @@ enum CommandResultReporting {
     GitHookProtocol,
 }
 
-/// One command line for every route the frozen interface publishes a result through.
-///
-/// A new [`Command`] variant forces a new member here through [`Command::route`], and a new
-/// member forces [`CommandLineRoute::ALL`] to grow, so no route can enter the parser without
-/// a row in the coverage the tests below assert over.
-#[cfg(test)]
+/// Each command has a route for timing and parser tests.
+/// A new [`Command`] variant forces a new member here through [`Command::route`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CommandLineRoute {
     /// `init` initializes the shared ledger.
@@ -1192,6 +1219,32 @@ enum CommandLineRoute {
     ReferenceTransaction,
     /// The private worker scheduled after a committed trunk-ref deletion.
     RefreshManagedHookAfterTrunkDeletion,
+}
+
+impl CommandLineRoute {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Board => "board",
+            Self::Check => "check",
+            Self::HookPreToolUse => "hook pre-tool-use",
+            Self::HookPostToolUse => "hook post-tool-use",
+            Self::HookSessionStart => "hook session-start",
+            Self::Claim => "claim",
+            Self::Drift => "drift",
+            Self::Release => "release",
+            Self::Sequence => "sequence",
+            Self::Integrate => "integrate",
+            Self::Resolve => "resolve",
+            Self::Renew => "renew",
+            Self::Retarget => "retarget",
+            Self::IdentityClearSession => "identity clear-session",
+            Self::ReferenceTransaction => "__reference-transaction",
+            Self::RefreshManagedHookAfterTrunkDeletion => {
+                "__refresh-managed-hook-after-trunk-deletion"
+            },
+        }
+    }
 }
 
 /// Who owns presenting a command's result once the command has run.
@@ -2108,6 +2161,29 @@ fn gate_lock_deadline_diagnostic(path: &Path) -> String {
     )
 }
 
+fn spawn_gate_worker(
+    invocation_directory: PathBuf,
+    issuing_directory: Option<PathBuf>,
+    transaction: ReferenceTransaction,
+    trunk_reference: FullRefName,
+    sender: SyncSender<GateWorkerEvent>,
+) -> JoinHandle<()> {
+    gate_timing::set_role(ClockRole::Observer);
+    thread::spawn(move || {
+        gate_timing::set_role(ClockRole::Gate);
+        let issuing_checkout = issuing_directory
+            .as_deref()
+            .map_or(IssuingCheckout::Unreported, IssuingCheckout::Reported);
+        let result = gate::evaluate_reference_transaction(
+            &invocation_directory,
+            issuing_checkout,
+            &transaction,
+            &trunk_reference,
+        );
+        let _ = sender.send(GateWorkerEvent::Decided(result));
+    })
+}
+
 fn run_reference_transaction(
     phase: ReferenceTransactionPhase,
     trunk_reference: FullRefName,
@@ -2118,19 +2194,10 @@ fn run_reference_transaction(
     }
     let gate_deadline = GateDeadline::from_environment();
     let started_at = std::time::Instant::now();
-    gate_timing::start(started_at);
+    gate_timing::start_gate();
     let transaction = match read_reference_transaction(phase) {
         Ok(transaction) => transaction,
-        Err(error) => {
-            write_reference_transaction_diagnostic(format_args!("{}", error.gate_refusal()));
-            return match error {
-                ReferenceTransactionInputError::StandardInputUnreadable(_) => {
-                    BerthExit::LedgerUnreadable
-                },
-                ReferenceTransactionInputError::MalformedHookInput(_) => BerthExit::UsageError,
-            }
-            .into();
-        },
+        Err(error) => return error.report(),
     };
     let _discovery = GateStep::Discovery.enter();
     let managed_trunk_deletion = transaction.managed_trunk_deletion(&trunk_reference);
@@ -2154,19 +2221,13 @@ fn run_reference_transaction(
             std::mem::drop(lock_wait_sender.try_send(GateWorkerEvent::MutationLockWait));
         });
     }
-    let gate_invocation_directory = invocation_directory.clone();
-    let gate_worker = std::thread::spawn(move || {
-        let issuing_checkout = issuing_directory
-            .as_deref()
-            .map_or(IssuingCheckout::Unreported, IssuingCheckout::Reported);
-        let result = gate::evaluate_reference_transaction(
-            &gate_invocation_directory,
-            issuing_checkout,
-            &transaction,
-            &trunk_reference,
-        );
-        let _ = sender.send(GateWorkerEvent::Decided(result));
-    });
+    let gate_worker = spawn_gate_worker(
+        invocation_directory.clone(),
+        issuing_directory,
+        transaction,
+        trunk_reference,
+        sender,
+    );
     let mut deadline_at = started_at + TOTAL_GATE_DEADLINE;
     let results = loop {
         match receiver
@@ -2205,6 +2266,7 @@ fn run_reference_transaction(
         ));
         return BerthExit::LedgerUnreadable.into();
     }
+    gate_timing::set_role(ClockRole::Gate);
     if env::var_os(GATE_TIMINGS_ENVIRONMENT).is_some() {
         write_reference_transaction_diagnostic(format_args!("{}", gate_timing::report()));
     }

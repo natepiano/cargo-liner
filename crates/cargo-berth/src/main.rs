@@ -45,6 +45,7 @@ mod recovery;
 mod reservation;
 mod scope;
 mod session;
+mod slow_call;
 mod target_upstreams;
 #[cfg(test)]
 mod test_work;
