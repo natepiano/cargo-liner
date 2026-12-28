@@ -19,6 +19,8 @@ pub(crate) mod git {
 
     #[path = "../../tests/support/fixtures/command_deadline.rs"]
     mod fixture_commands;
+    #[path = "../../tests/support/fixtures/spawn_observation.rs"]
+    mod spawn_observation;
     #[path = "../../tests/support/fixtures/test_process_group.rs"]
     mod test_process_group;
 
@@ -30,7 +32,7 @@ pub(crate) mod git {
     pub(crate) use fixture_commands::ChildDeadlineExt;
     pub(crate) use fixture_commands::CommandDeadlineExt;
     pub(crate) use fixture_commands::command_output;
-    pub(crate) use fixture_commands::with_spawn_lock;
+    pub(crate) use spawn_observation::with_spawn_lock;
     pub(crate) use test_process_group::TestProcessGroup;
 
     use crate::fixtures::FixtureCommand;

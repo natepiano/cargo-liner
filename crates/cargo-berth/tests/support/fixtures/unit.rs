@@ -1,18 +1,18 @@
-//! Fixtures for both unit and integration tests.
+//! Fixtures for unit tests.
 
 mod berth_command;
-pub(super) mod constants;
+mod constants;
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-pub(super) mod directory_snapshot;
-pub(super) mod exit_code;
+mod directory_snapshot;
+mod exit_code;
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-pub(super) mod fixture_cache;
+mod fixture_cache;
 mod fixture_command;
 #[allow(
     clippy::expect_used,
@@ -23,13 +23,13 @@ mod fixture_directory;
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-pub(super) mod git_driver;
+mod git_driver;
 mod git_trace;
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
 )]
-pub(super) mod repository_seed;
+mod repository_seed;
 #[allow(
     clippy::expect_used,
     reason = "tests should panic on unexpected values"
@@ -39,7 +39,6 @@ mod scratch_repository;
 pub use berth_command::berth_command;
 pub use directory_snapshot::DirectorySnapshot;
 pub use exit_code::assert_success;
-pub use fixture_cache::fixture_cache_root;
 pub use fixture_command::FixtureCommand;
 pub use fixture_directory::fixture_tempdir;
 pub use git_driver::GitDriver;

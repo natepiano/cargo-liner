@@ -5,12 +5,12 @@ use std::io;
 use std::sync::TryLockError;
 use std::sync::mpsc::Sender;
 
-use super::super::spawn_lock;
-use super::super::spawn_lock::PROCESS_SPAWN;
+use super::spawn_lock;
+use super::spawn_lock::PROCESS_SPAWN;
 
 /// The lock state at the observed spawn boundary.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SpawnContention {
+pub(super) enum SpawnContention {
     /// The thread acquired the lock without contention.
     Acquired,
     /// Another thread holds the lock; this thread must wait.
@@ -35,7 +35,7 @@ impl Drop for ObservationScope {
 }
 
 /// Observe spawn contention only within this thread's operation.
-pub(crate) fn observe_spawn_contention<T>(
+pub(super) fn observe_spawn_contention<T>(
     sender: Sender<SpawnContention>,
     operation: impl FnOnce() -> T,
 ) -> T {

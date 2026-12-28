@@ -47,6 +47,9 @@ mod fixture;
 #[path = "../../tests/support/fixtures/command_deadline.rs"]
 mod fixture_commands;
 #[cfg(test)]
+#[path = "../../tests/support/fixtures/spawn_observation.rs"]
+mod spawn_observation;
+#[cfg(test)]
 #[path = "../../tests/support/fixtures/test_process_group.rs"]
 mod test_process_group;
 
@@ -91,12 +94,6 @@ pub(crate) use fixture_commands::ChildDeadlineExt;
 pub(crate) use fixture_commands::CommandDeadlineExt;
 #[cfg(test)]
 pub(crate) use fixture_commands::command_output;
-#[cfg(test)]
-use fixture_commands::spawn_observation::SpawnContention;
-#[cfg(test)]
-use fixture_commands::spawn_observation::observe_spawn_contention;
-#[cfg(test)]
-use fixture_commands::with_spawn_lock as with_observed_spawn_lock;
 pub(crate) use history::HolderTipPaths;
 pub(crate) use history::RewritePhaseRange;
 pub(crate) use history::kept_holder_paths;
@@ -227,6 +224,10 @@ pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use snapshot::STATUS_MICROSECONDS;
 pub(crate) use snapshot::STATUS_PROCESSOR_MICROSECONDS;
 pub(crate) use snapshot::STATUS_READS;
+#[cfg(test)]
+use spawn_observation::SpawnContention;
+#[cfg(test)]
+use spawn_observation::observe_spawn_contention;
 #[cfg(test)]
 pub(crate) use test_process_group::TestProcessGroup;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;

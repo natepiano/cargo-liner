@@ -1,21 +1,17 @@
 //! Bounded standard-library command and child waits for fixtures.
 
-#[path = "spawn_observation.rs"]
-pub(super) mod spawn_observation;
-
 use std::io;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 
-pub(crate) use spawn_observation::with_spawn_lock;
-
 use super::child as child_process;
 use super::child::ChildProcess;
 use super::child::DescendantCleanup;
 use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::PIPE_EOF_DEADLINE;
+use super::spawn_observation;
 use crate::fixtures::FixtureCommand;
 
 /// Fixture command execution with the shared child-process deadline.
@@ -37,7 +33,7 @@ impl CommandDeadlineExt for Command {
     fn bounded_output(&mut self) -> io::Result<Output> { command_output(self) }
 
     fn bounded_status(&mut self) -> io::Result<ExitStatus> {
-        let mut process = with_spawn_lock(|| ChildProcess::spawn(self))??;
+        let mut process = spawn_observation::with_spawn_lock(|| ChildProcess::spawn(self))??;
         process.wait(GIT_COMMAND_DEADLINE)
     }
 }

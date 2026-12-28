@@ -18,4 +18,4 @@ pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
 
 // repository paths
 /// The main checkout within a completed fixture build.
-pub(in super::super) const REPOSITORY_DIRECTORY_NAME: &str = "repository";
+pub(super) const REPOSITORY_DIRECTORY_NAME: &str = "repository";

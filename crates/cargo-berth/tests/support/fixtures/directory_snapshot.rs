@@ -20,8 +20,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use super::fixture_cache;
 use crate::fixtures::FixtureCommand as Command;
-use crate::fixtures::fixture_cache_root;
 use crate::git::CommandDeadlineExt as _;
 
 /// The files and directories under one root, with each file's permissions.
@@ -158,16 +158,16 @@ impl DirectorySnapshot {
 
 /// An executable inode owned by the fixture cache and never rewritten by a copy.
 /// Callers replacing an installed hook must unlink its private name before writing.
-pub(in super::super) struct ImmutableShellExecutable {
+pub(super) struct ImmutableShellExecutable {
     source: PathBuf,
 }
 
 impl ImmutableShellExecutable {
-    pub(in super::super) fn prepare(contents: &[u8], permissions: Permissions) -> Self {
+    pub(super) fn prepare(contents: &[u8], permissions: Permissions) -> Self {
         let mut identity = DefaultHasher::new();
         contents.hash(&mut identity);
         permissions.mode().hash(&mut identity);
-        let cache = fixture_cache_root().join("executables");
+        let cache = fixture_cache::fixture_cache_root().join("executables");
         fs::create_dir_all(&cache).expect("executable cache should exist");
         let source = cache.join(format!("{:016x}", identity.finish()));
         let lock = File::create(source.with_extension("lock"))
@@ -201,7 +201,7 @@ impl ImmutableShellExecutable {
         Self { source }
     }
 
-    pub(in super::super) fn link(&self, destination: &Path) {
+    pub(super) fn link(&self, destination: &Path) {
         if destination.exists() {
             fs::remove_file(destination).expect("previous executable name should unlink");
         }

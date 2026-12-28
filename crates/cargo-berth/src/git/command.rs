@@ -30,7 +30,7 @@ use super::error::GitError;
 #[cfg(not(test))]
 use super::spawn_lock;
 #[cfg(test)]
-use super::with_observed_spawn_lock;
+use super::spawn_observation;
 
 impl ChildProcess {
     pub(super) fn git_error(&self, source: Error) -> GitError {
@@ -53,7 +53,7 @@ pub(super) fn spawn_with_piped_output(command: &mut Command) -> io::Result<Child
 pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T> {
     // Unit-test fixtures and product reads create pipes in the same process.
     #[cfg(test)]
-    return with_observed_spawn_lock(operation);
+    return spawn_observation::with_spawn_lock(operation);
     #[cfg(not(test))]
     spawn_lock::with_spawn_lock(operation)
 }

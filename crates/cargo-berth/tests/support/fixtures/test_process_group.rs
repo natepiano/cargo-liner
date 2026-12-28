@@ -5,7 +5,7 @@ use std::process::Output;
 
 use super::child::ChildProcess;
 use super::constants::GIT_COMMAND_DEADLINE;
-use super::with_spawn_lock;
+use super::spawn_observation;
 use crate::fixtures::FixtureCommand as Command;
 
 /// A test command whose entire process group is terminated when its owner unwinds.
@@ -21,7 +21,9 @@ impl TestProcessGroup {
     /// Returns the operating system error if the command cannot start.
     pub(crate) fn spawn(command: &mut Command) -> io::Result<Self> {
         Ok(Self {
-            process: with_spawn_lock(|| ChildProcess::spawn(command.command_mut()))??,
+            process: spawn_observation::with_spawn_lock(|| {
+                ChildProcess::spawn(command.command_mut())
+            })??,
         })
     }
 

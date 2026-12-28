@@ -152,10 +152,10 @@
 **Spec:**
 - The fixtures moved from `crates/cargo-berth-test-support/src` to `crates/cargo-berth/tests/support/fixtures`. `lib.rs` became `mod.rs`. Its three `fixtures` files moved to `crates/cargo-berth/tests/fixtures`.
 - The unit tests use the crate's Git modules. Each integration root mounts `child.rs` and `spawn_lock.rs` through `tests/support/mod.rs`. The support module includes `constants/child.rs`. Each process has one spawn lock. Only the unit tests mount `src/git/child_tests.rs`.
-- Under `#[cfg(test)]`, `src/main.rs` mounts `tests/support/fixtures/shared/mod.rs` as `fixtures`. The 19 integration roots use `mod support;`. Their `fixtures/mod.rs` declares `mod shared;` and the integration modules. It exports the names that the roots use.
+- Under `#[cfg(test)]`, `src/main.rs` mounts `tests/support/fixtures/unit.rs` as `fixtures`. The 19 integration roots use `mod support;`. Their `fixtures/mod.rs` declares the same modules as `unit.rs` and adds the integration modules. Each mount exports the names its tests use.
 - Each fixture module declaration permits `clippy::expect_used` only if its file or a child calls `.expect()`.
 - The unit mounts have no lint expectations. In `tests/support/mod.rs`, the inner `dead_code` expectation covers unused fixture methods and Git child helpers. The outer `unused_imports` expectation covers only `mod fixtures`.
-- Both Git mounts use `command_deadline.rs` and `test_process_group.rs`. Only `support::git` adds `child_mut`, `wait_with_output` and `fixture_output_with_deadline`.
+- Both Git mounts use `command_deadline.rs`, `spawn_observation.rs` and `test_process_group.rs`. Only `support::git` adds `child_mut`, `wait_with_output` and `fixture_output_with_deadline`.
 - Move the seven direct checks outside the tree that each root includes, so each registers once.
 - `git/command.rs` in the test build uses the local spawn observation. Keep the lock proof in `src/git/read.rs`.
 - In `.config/nextest.toml`, the scratch wrapper and the slow-timeout filter become `package(cargo-berth)`.
@@ -238,31 +238,31 @@
 - `crates/cargo-berth/tests/support/edges_fixtures.rs` — uses the local fixtures
 - `crates/cargo-berth/tests/support/edges_templates.rs` — uses the local fixtures
 - `crates/cargo-berth/tests/support/engine_instruction_templates.rs` — uses the local fixtures
-- `crates/cargo-berth/tests/support/fixtures/shared/berth_command.rs` — new place of the command fixture
+- `crates/cargo-berth/tests/support/fixtures/berth_command.rs` — new place of the command fixture
 - `crates/cargo-berth/tests/support/fixtures/command_deadline.rs` — moved from `cargo-berth-test-support/src/command_deadline.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/constants.rs` — moved from `cargo-berth-test-support/src/constants.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/directory_snapshot.rs` — moved from `cargo-berth-test-support/src/directory_snapshot.rs`
+- `crates/cargo-berth/tests/support/fixtures/constants.rs` — moved from `cargo-berth-test-support/src/constants.rs`
+- `crates/cargo-berth/tests/support/fixtures/directory_snapshot.rs` — moved from `cargo-berth-test-support/src/directory_snapshot.rs`
 - `crates/cargo-berth/tests/support/fixtures/fixture-storage.sh` — moved from `cargo-berth-test-support/src/fixture-storage.sh`
-- `crates/cargo-berth/tests/support/fixtures/shared/fixture_cache.rs` — moved from `cargo-berth-test-support/src/fixture_cache.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/fixture_command.rs` — moved from `cargo-berth-test-support/src/fixture_command.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/fixture_directory.rs` — moved from `cargo-berth-test-support/src/fixture_directory.rs`
+- `crates/cargo-berth/tests/support/fixtures/fixture_cache.rs` — moved from `cargo-berth-test-support/src/fixture_cache.rs`
+- `crates/cargo-berth/tests/support/fixtures/fixture_command.rs` — moved from `cargo-berth-test-support/src/fixture_command.rs`
+- `crates/cargo-berth/tests/support/fixtures/fixture_directory.rs` — moved from `cargo-berth-test-support/src/fixture_directory.rs`
 - `crates/cargo-berth/tests/support/fixtures/integration_driver/history.rs` — moved from `cargo-berth-test-support/src/git_driver/history.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/git_driver.rs` — moved from `cargo-berth-test-support/src/git_driver/mod.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/git_trace.rs` — moved from `cargo-berth-test-support/src/git_trace.rs`
+- `crates/cargo-berth/tests/support/fixtures/git_driver.rs` — moved from `cargo-berth-test-support/src/git_driver/mod.rs`
+- `crates/cargo-berth/tests/support/fixtures/git_trace.rs` — moved from `cargo-berth-test-support/src/git_trace.rs`
 - `crates/cargo-berth/tests/support/fixtures/hook_command.rs` — moved from `cargo-berth-test-support/src/hook_command.rs`
 - `crates/cargo-berth/tests/support/fixtures/hook_history.rs` — moved from `cargo-berth-test-support/src/hook_history.rs`
 - `crates/cargo-berth/tests/support/fixtures/integration_driver/{mod,output}.rs` — Git output and reference reads for integration tests
 - `crates/cargo-berth/tests/support/fixtures/integration_command.rs` — integration commands and shell scripts
 - `crates/cargo-berth/tests/support/fixtures/integration_constants.rs` — constants for integration tests
-- `crates/cargo-berth/tests/support/fixtures/shared/exit_code.rs` — exit code checks
-- `crates/cargo-berth/tests/support/fixtures/shared/repository_seed.rs` — shared Git seeds
-- `crates/cargo-berth/tests/support/fixtures/shared/mod.rs` — exports for unit and integration tests
+- `crates/cargo-berth/tests/support/fixtures/exit_code.rs` — exit code checks
+- `crates/cargo-berth/tests/support/fixtures/repository_seed.rs` — shared Git seeds
+- `crates/cargo-berth/tests/support/fixtures/unit.rs` — modules and exports for unit tests
 - `crates/cargo-berth/tests/support/fixtures/integration_repository.rs` — moved from `cargo-berth-test-support/src/integration_repository.rs`
 - `crates/cargo-berth/tests/support/fixtures/journal_records.rs` — moved from `cargo-berth-test-support/src/journal_records.rs`
 - `crates/cargo-berth/tests/support/fixtures/mod.rs` — moved from `cargo-berth-test-support/src/lib.rs`
 - `crates/cargo-berth/tests/support/fixtures/recorded_history.rs` — moved from `cargo-berth-test-support/src/recorded_history.rs`
 - `crates/cargo-berth/tests/support/fixtures/repository_template.rs` — moved from `cargo-berth-test-support/src/repository_template.rs`
-- `crates/cargo-berth/tests/support/fixtures/shared/scratch_repository.rs` — moved from `cargo-berth-test-support/src/scratch_repository.rs`
+- `crates/cargo-berth/tests/support/fixtures/scratch_repository.rs` — moved from `cargo-berth-test-support/src/scratch_repository.rs`
 - `crates/cargo-berth/tests/support/fixtures/spawn_observation.rs` — moved from `cargo-berth-test-support/src/spawn_observation.rs`
 - `crates/cargo-berth/tests/support/fixtures/test_process_group.rs` — moved from `cargo-berth-test-support/src/test_process_group.rs`
 - `crates/cargo-berth/tests/support/gate_fixtures.rs` — uses the local fixtures

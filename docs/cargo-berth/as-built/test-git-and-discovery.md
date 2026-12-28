@@ -10,15 +10,15 @@ Every git a cargo-berth test starts runs with git's auto maintenance off. Porcel
 
 The unit tests and the integration tests share `crates/cargo-berth/tests/support/fixtures`.
 
-The unit tests mount `shared/mod.rs`. The 19 integration roots mount `fixtures/mod.rs` through `tests/support/mod.rs`. The integration module uses `mod shared;` for the same Git constructors.
+The unit tests mount `unit.rs`. The 19 integration roots mount `fixtures/mod.rs` through `tests/support/mod.rs`. Both modules declare the same Git constructors through `mod git_driver;`.
 
-- `shared/git_driver.rs` defines `AUTO_MAINTENANCE_DISABLED_CONFIGURATION`. The table sets `maintenance.auto=false` and `gc.auto=0`.
+- `git_driver.rs` defines `AUTO_MAINTENANCE_DISABLED_CONFIGURATION`. The table sets `maintenance.auto=false` and `gc.auto=0`.
   - `pub(super) fn disable_git_auto_maintenance` replaces the inherited Git configuration count with `GIT_CONFIG_COUNT=2`. It writes the keys and values in slots 0 and 1.
   - `fixture_git_command` creates a Git command and disables automatic maintenance.
   - `git_command` sets `CARGO_BERTH_EXECUTABLE` and clears `CLAUDE_CODE_SESSION_ID`. `GitDriver::prepare` uses this constructor.
 - `integration_driver/output.rs` adds `GitDriver::stdout`. It reads loose or packed references for `rev-parse` of `HEAD`, `main` and `integration`. It accepts short and full branch names. Git handles other expressions and unreadable references.
-- `shared/fixture_command.rs` keeps the standard command private. `spawn` and `output` use the shared spawn lock. The integration method `status` in `integration_command.rs` calls `spawn` and bounds the wait.
-- In `shared/berth_command.rs`, `berth_command` applies `disable_git_auto_maintenance` to the `cargo-berth` under test.
+- `fixture_command.rs` keeps the standard command private. `spawn` and `output` use the shared spawn lock. The integration method `status` in `integration_command.rs` calls `spawn` and bounds the wait.
+- In `berth_command.rs`, `berth_command` applies `disable_git_auto_maintenance` to the `cargo-berth` under test.
 - `repository_template.rs`: the `RepositoryTemplate::build` field doc requires the build to return with no process it started still running in the root, and names `git_command`, `GitDriver` and `berth_command` as the way to start them.
 
 The setting travels through the inherited environment. Git hands it to managed hooks. cargo-berth's own git (`git/command.rs`) strips only `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR` and `GIT_PREFIX`, and its retention-ref hook suppression appends after an inherited `GIT_CONFIG_COUNT`, so the gate merges and rebases a test's `cargo-berth` runs also start no maintenance.

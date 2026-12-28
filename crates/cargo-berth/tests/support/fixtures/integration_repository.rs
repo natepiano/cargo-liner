@@ -15,28 +15,24 @@ use std::process::Output;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::constants::REPOSITORY_DIRECTORY_NAME;
+use super::exit_code;
 use super::integration_constants::CONFIGURATION_PATH;
 use super::integration_constants::FIRST_RUN;
 use super::integration_constants::JOURNAL_PATH;
 use super::integration_constants::PENDING_PREFIX;
 use super::integration_constants::RESERVATION_OPEN_EXIT_CODE;
 use super::integration_constants::SECOND_RUN;
-use super::shared::constants::REPOSITORY_DIRECTORY_NAME;
-use super::shared::exit_code::assert_exit_code;
-use super::shared::repository_seed::fixture_build_directory;
-use super::shared::repository_seed::prepare_fixture_build;
+use super::recorded_history;
+use super::repository_seed;
+use super::repository_template::IdentityRenewal;
+use crate::fixtures;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::GitDriver;
 use crate::fixtures::LedgerTemplate;
 use crate::fixtures::OptionalLocks;
 use crate::fixtures::RepositoryTemplate;
 use crate::fixtures::SESSION_ENVIRONMENT;
-use crate::fixtures::assert_success;
-use crate::fixtures::berth_command;
-use crate::fixtures::copy_recorded_repository;
-use crate::fixtures::fixture_tempdir;
-use crate::fixtures::relocate_tree;
-use crate::fixtures::repository_template::IdentityRenewal;
 use crate::git::CommandDeadlineExt as _;
 
 /// The linked checkouts within an integration pair build.
@@ -172,7 +168,7 @@ impl IntegrationRepository {
         write_file(root, "README.md", "initial\n");
         git.run(root, ["add", "README.md"]);
         git.run(root, ["commit", "--quiet", "-m", "initial"]);
-        assert_success(&berth_output(executable, root, &["init", "--json"]));
+        fixtures::assert_success(&berth_output(executable, root, &["init", "--json"]));
         git.run(root, ["add", "--force", CONFIGURATION_PATH]);
         // The gate's unreserved-trunk test proves these hooks write no state.
         git.run_without_hooks(
@@ -200,7 +196,7 @@ impl IntegrationRepository {
         write_file(root, "staged.rs", "base\n");
         git.run(root, ["add", "."]);
         git.run(root, ["commit", "--quiet", "-m", "base"]);
-        let initialized = berth_command(executable)
+        let initialized = fixtures::berth_command(executable)
             .args(["init", "--json"])
             .current_dir(root)
             .env("CARGO_BERTH_RUN", FIRST_RUN)
@@ -208,7 +204,7 @@ impl IntegrationRepository {
             .env_remove("CARGO_BERTH_BYPASS")
             .bounded_output()
             .expect("fixture init should run");
-        assert_success(&initialized);
+        fixtures::assert_success(&initialized);
         let mut contents =
             fs::read_to_string(&configuration).expect("initialized git config should read");
         contents.push_str("\n[core]\n hooksPath = /dev/null\n");
@@ -310,7 +306,7 @@ impl IntegrationRepository {
         git.run(root, ["config", "branch.cross-x.cargoBerthTarget", "main"]);
         let run = |checkout: &Path, arguments: &[&str]| {
             let output = berth_output(executable, checkout, arguments);
-            assert_success(&output);
+            fixtures::assert_success(&output);
             output
         };
         let first_run = FIRST_RUN;
@@ -434,8 +430,9 @@ impl IntegrationRepository {
     /// # Panics
     /// Panics when a fixture path or its snapshot cannot be copied.
     pub fn write_recorded_template(&self, root: &Path) {
-        let relocations = copy_recorded_repository(self.executable, root, self.root());
-        relocate_tree(root, &relocations);
+        let relocations =
+            recorded_history::copy_recorded_repository(self.executable, root, self.root());
+        fixtures::relocate_tree(root, &relocations);
     }
 
     /// Prepare the active cover and committed lane before testing either landing mode.
@@ -446,7 +443,7 @@ impl IntegrationRepository {
         let repository = Self::new(executable);
         let lane = repository.lane("landing-lane", "integration");
         let claimed = repository.claim(&lane, "file:lane.txt", FIRST_RUN, None);
-        assert_success(&claimed);
+        fixtures::assert_success(&claimed);
         let _ = repository.board();
         let lane_id = json(&claimed)["payload"]["data"]["reservation_id"].clone();
         let cover_id = repository.cover_claims()[0]["reservation_id"].clone();
@@ -482,7 +479,7 @@ impl IntegrationRepository {
     pub fn build_covered_branch_hook(root: &Path, executable: &'static str) {
         let repository = Self::new(executable);
         let lane = repository.lane("cover-hook-lane", "integration");
-        assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
+        fixtures::assert_success(&repository.claim(&lane, "file:lane.txt", SECOND_RUN, None));
         // Observe the cover before the merge: a later board could settle it.
         drop(repository.board());
         let cover = repository.cover_claims()[0]["reservation_id"].clone();
@@ -495,7 +492,7 @@ impl IntegrationRepository {
             .git_driver()
             .run(&repository.integration, ["add", "integration.txt"]);
         // Preserve the fixture's ordering without waiting for Git's timestamp resolution.
-        assert_success(&repository.git_driver().output_with_environment(
+        fixtures::assert_success(&repository.git_driver().output_with_environment(
             &repository.integration,
             &[
                 "-c",
@@ -747,7 +744,7 @@ impl IntegrationRepository {
     #[must_use]
     pub fn board(&self) -> Value {
         let output = self.run(self.root(), &["board", "--json"]);
-        assert_success(&output);
+        fixtures::assert_success(&output);
         json(&output)
     }
 
@@ -808,7 +805,7 @@ impl IntegrationRepository {
             own_claim.extend(["--target", target]);
         }
         own_claim.push("--json");
-        assert_success(&self.run(checkout, &own_claim));
+        fixtures::assert_success(&self.run(checkout, &own_claim));
         self.run(
             checkout,
             &[
@@ -889,7 +886,7 @@ impl IntegrationRepository {
 /// Run `cargo-berth` in `checkout` without the `CARGO_BERTH_RUN` and `CARGO_BERTH_SESSION_ID` of
 /// this process.
 fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
-    berth_command(executable)
+    fixtures::berth_command(executable)
         .args(arguments)
         .current_dir(checkout)
         .env_remove("CARGO_BERTH_RUN")
@@ -909,7 +906,7 @@ fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -
 /// Panics when `output` has a different exit code.
 #[track_caller]
 pub fn assert_reservation_open(output: &Output) {
-    assert_exit_code(output, RESERVATION_OPEN_EXIT_CODE);
+    exit_code::assert_exit_code(output, RESERVATION_OPEN_EXIT_CODE);
 }
 
 /// Each event of `operation` in the journal of the repository at `root`, in recorded order.
@@ -1042,7 +1039,7 @@ pub fn claim_id(output: &Output) -> String {
 }
 
 /// The reservation entries across every `board --json` reservation section.
-pub fn board_reservation_entries(board: &Value) -> impl Iterator<Item = &Value> {
+fn board_reservation_entries(board: &Value) -> impl Iterator<Item = &Value> {
     let data = &board["payload"]["data"];
     [
         "ready_now",
@@ -1136,9 +1133,10 @@ struct InitializedMainSeed {
 
 impl InitializedMainSeed {
     fn prepare(executable: &'static str) -> Self {
-        let builds = fixture_build_directory(executable, "initialized-main", "main");
+        let builds =
+            repository_seed::fixture_build_directory(executable, "initialized-main", "main");
         let root = builds.join(REPOSITORY_DIRECTORY_NAME);
-        prepare_fixture_build(&builds, &[&root], || {
+        repository_seed::prepare_fixture_build(&builds, &[&root], || {
             IntegrationRepository::build_main_seed(&root, executable);
         });
         Self { root }
@@ -1160,8 +1158,8 @@ impl PreparedIntegrationPair {
         build_main: impl FnOnce(&Path),
     ) -> IntegrationRepository {
         let prepared = Self::prepare(executable, name, build_main);
-        let repository = fixture_tempdir(prefix);
-        let worktrees = fixture_tempdir("worktrees-");
+        let repository = fixtures::fixture_tempdir(prefix);
+        let worktrees = fixtures::fixture_tempdir("worktrees-");
         let repository_root =
             fs::canonicalize(repository.path()).expect("repository should resolve");
         let worktree_root = fs::canonicalize(worktrees.path()).expect("worktrees should resolve");
@@ -1196,10 +1194,10 @@ impl PreparedIntegrationPair {
     }
 
     fn prepare(executable: &'static str, name: &str, build_main: impl FnOnce(&Path)) -> Self {
-        let builds = fixture_build_directory(executable, "integration-pair", name);
+        let builds = repository_seed::fixture_build_directory(executable, "integration-pair", name);
         let root = builds.join(REPOSITORY_DIRECTORY_NAME);
         let worktrees = builds.join(WORKTREES_DIRECTORY_NAME);
-        prepare_fixture_build(&builds, &[&root, &worktrees], || {
+        repository_seed::prepare_fixture_build(&builds, &[&root, &worktrees], || {
             build_main(&root);
             let integration = worktrees.join("integration");
             let git = GitDriver {

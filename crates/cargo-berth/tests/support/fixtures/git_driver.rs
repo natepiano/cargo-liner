@@ -182,7 +182,7 @@ impl GitDriver {
     }
 
     /// Build the command this policy describes, and its arguments for diagnostics.
-    pub(in super::super) fn prepare<Arguments, Argument>(
+    pub(super) fn prepare<Arguments, Argument>(
         self,
         repository_root: &Path,
         arguments: Arguments,
@@ -211,7 +211,7 @@ impl GitDriver {
 }
 
 /// Put the `HOOKS_DISABLED_CONFIGURATION` option before `arguments`.
-pub(in super::super) fn arguments_without_hooks<Arguments, Argument>(
+pub(super) fn arguments_without_hooks<Arguments, Argument>(
     arguments: Arguments,
 ) -> impl Iterator<Item = OsString>
 where
@@ -228,11 +228,11 @@ where
         )
 }
 
-pub(in super::super) fn capture(command: &mut Command) -> Output {
+pub(super) fn capture(command: &mut Command) -> Output {
     command.bounded_output().expect("git should run")
 }
 
-pub(in super::super) fn assert_success(output: &Output, arguments: &[OsString]) {
+pub(super) fn assert_success(output: &Output, arguments: &[OsString]) {
     assert!(
         output.status.success(),
         "git {arguments:?} failed: {}",

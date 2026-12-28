@@ -9,10 +9,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Output;
 
-use super::super::shared::git_driver::GitDriver;
-use super::super::shared::git_driver::arguments_without_hooks;
-use super::super::shared::git_driver::assert_success;
-use super::super::shared::git_driver::capture;
+use crate::fixtures::GitDriver;
+use crate::fixtures::git_driver;
 use crate::git::CommandDeadlineExt as _;
 
 impl GitDriver {
@@ -34,8 +32,8 @@ impl GitDriver {
         {
             return object;
         }
-        let output = capture(&mut command);
-        assert_success(&output, &arguments);
+        let output = git_driver::capture(&mut command);
+        git_driver::assert_success(&output, &arguments);
         String::from_utf8(output.stdout)
             .expect("git output should be UTF-8")
             .trim()
@@ -54,7 +52,7 @@ impl GitDriver {
         Argument: AsRef<OsStr>,
     {
         let (mut command, _) = self.prepare(repository_root, arguments);
-        capture(&mut command)
+        git_driver::capture(&mut command)
     }
 
     /// Run git with one variable set, overriding whatever this policy clears.
@@ -75,7 +73,7 @@ impl GitDriver {
     ) -> Output {
         let (mut command, _) = self.prepare(repository_root, arguments);
         command.env(name, value);
-        capture(&mut command)
+        git_driver::capture(&mut command)
     }
 
     /// Run git without capturing its streams and report whether it succeeded.
@@ -105,7 +103,10 @@ impl GitDriver {
         Arguments: IntoIterator<Item = Argument>,
         Argument: AsRef<OsStr>,
     {
-        self.output(repository_root, arguments_without_hooks(arguments))
+        self.output(
+            repository_root,
+            git_driver::arguments_without_hooks(arguments),
+        )
     }
 }
 

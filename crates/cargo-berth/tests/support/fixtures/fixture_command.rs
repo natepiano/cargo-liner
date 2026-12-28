@@ -9,8 +9,7 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 
-use crate::git::command_output;
-use crate::git::with_spawn_lock;
+use crate::git;
 
 /// A fixture command whose launches share Git's pipe-creation lock.
 /// The standard command stays private so builder calls cannot escape that boundary.
@@ -90,13 +89,13 @@ impl FixtureCommand {
     ///
     /// # Errors
     /// Returns a spawn error or a poisoned spawn-lock error.
-    pub fn spawn(&mut self) -> io::Result<Child> { with_spawn_lock(|| self.command.spawn())? }
+    pub fn spawn(&mut self) -> io::Result<Child> { git::with_spawn_lock(|| self.command.spawn())? }
 
     /// Capture both output streams with the shared exit and cleanup deadlines.
     ///
     /// # Errors
     /// Returns a spawn, timeout, or pipe error.
-    pub fn output(&mut self) -> io::Result<Output> { command_output(&mut self.command) }
+    pub fn output(&mut self) -> io::Result<Output> { git::command_output(&mut self.command) }
 
     pub(crate) const fn command_mut(&mut self) -> &mut Command { &mut self.command }
 }

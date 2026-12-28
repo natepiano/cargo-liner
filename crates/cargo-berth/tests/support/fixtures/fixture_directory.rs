@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use tempfile::TempDir;
 
-use crate::fixtures::fixture_cache_root;
+use super::fixture_cache;
 
 /// Only the owner can read, write or enter a private fixture directory.
 pub(super) const PRIVATE_MODE: u32 = 0o700;
@@ -21,8 +21,10 @@ pub(super) const PRIVATE_MODE: u32 = 0o700;
 /// Panics if the fixture parent or private directory cannot be resolved.
 #[must_use]
 pub fn fixture_tempdir(prefix: &str) -> TempDir {
-    let parent = env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT")
-        .map_or_else(|| fixture_cache_root().join("private"), Into::into);
+    let parent = env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").map_or_else(
+        || fixture_cache::fixture_cache_root().join("private"),
+        Into::into,
+    );
     fs::create_dir_all(&parent).expect("private fixture parent should exist");
     tempfile::Builder::new()
         .prefix(prefix)

@@ -13,7 +13,7 @@ pub fn assert_success(output: &Output) { assert_exit_code(output, 0); }
 
 /// Assert that `output` has `exit_code`, and show both of its streams when it does not.
 #[track_caller]
-pub(in super::super) fn assert_exit_code(output: &Output, exit_code: i32) {
+pub(super) fn assert_exit_code(output: &Output, exit_code: i32) {
     assert_eq!(
         output.status.code(),
         Some(exit_code),

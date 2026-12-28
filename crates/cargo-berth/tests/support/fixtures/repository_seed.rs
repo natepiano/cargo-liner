@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use tempfile::TempDir;
 
 use super::constants::REPOSITORY_DIRECTORY_NAME;
+use super::fixture_cache;
+use crate::fixtures;
 use crate::fixtures::DirectorySnapshot;
-use crate::fixtures::fixture_cache_root;
-use crate::fixtures::fixture_tempdir;
 
 /// The lock that gives one process ownership of a fixture build.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -23,11 +23,7 @@ const BUILD_LOCK_FILE_NAME: &str = "build.lock";
 const COMPLETE_FILE_NAME: &str = "complete";
 
 /// Use both executables to locate immutable fixtures in the cache.
-pub(in super::super) fn fixture_build_directory(
-    executable: &str,
-    category: &str,
-    name: &str,
-) -> PathBuf {
+pub(super) fn fixture_build_directory(executable: &str, category: &str, name: &str) -> PathBuf {
     let mut identity = DefaultHasher::new();
     name.hash(&mut identity);
     for binary in [
@@ -41,7 +37,7 @@ pub(in super::super) fn fixture_build_directory(
             .expect("executable modification should read")
             .hash(&mut identity);
     }
-    let builds = fixture_cache_root()
+    let builds = fixture_cache::fixture_cache_root()
         .join(category)
         .join(format!("{:016x}", identity.finish()));
     fs::create_dir_all(&builds).expect("fixture build directory should exist");
@@ -49,11 +45,7 @@ pub(in super::super) fn fixture_build_directory(
 }
 
 /// Publish one complete fixture, rebuilding any directories an interrupted build left.
-pub(in super::super) fn prepare_fixture_build(
-    builds: &Path,
-    directories: &[&Path],
-    build: impl FnOnce(),
-) {
+pub(super) fn prepare_fixture_build(builds: &Path, directories: &[&Path], build: impl FnOnce()) {
     let lock =
         File::create(builds.join(BUILD_LOCK_FILE_NAME)).expect("fixture build lock should open");
     lock.lock().expect("one fixture builder should run");
@@ -89,7 +81,7 @@ pub fn copy_git_repository_seed<E: Debug>(
     prepare_fixture_build(&builds, &[&source], || {
         build(&source).expect("plain Git seed should build");
     });
-    let repository = fixture_tempdir("git-seed-");
+    let repository = fixtures::fixture_tempdir("git-seed-");
     let destination = fs::canonicalize(repository.path()).expect("seed destination should resolve");
     let mut snapshot = DirectorySnapshot::capture(&source);
     drop(snapshot.replace_text(&source.to_string_lossy(), &destination.to_string_lossy()));

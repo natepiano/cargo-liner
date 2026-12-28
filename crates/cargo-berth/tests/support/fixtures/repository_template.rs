@@ -29,9 +29,8 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::integration_constants::JOURNAL_PATH;
+use crate::fixtures;
 use crate::fixtures::DirectorySnapshot;
-use crate::fixtures::fixture_cache_root;
-use crate::fixtures::fixture_tempdir;
 
 /// Beside a template's builds, the file whose lock one builder at a time holds.
 const BUILD_LOCK_FILE_NAME: &str = "build.lock";
@@ -207,7 +206,7 @@ impl RepositoryTemplate {
     #[must_use]
     pub fn before_run_directory(self) -> PathBuf {
         let binary = env::current_exe().expect("builder path should resolve");
-        fixture_cache_root()
+        fixtures::fixture_cache_root()
             .join("before-run")
             .join(self.key(&binary))
     }
@@ -234,7 +233,7 @@ impl LedgerTemplate {
     /// Panics when the fixture cannot be built, copied or relocated.
     #[must_use]
     pub fn instantiate(self) -> TempDir {
-        let repository = fixture_tempdir("repository-");
+        let repository = fixtures::fixture_tempdir("repository-");
         self.restore_into(repository.path());
         repository
     }
@@ -301,7 +300,7 @@ impl LedgerTemplate {
         let test_binary =
             fs::canonicalize(env::current_exe().expect("test binary path should resolve"))
                 .expect("test binary should canonicalize");
-        let builds = fixture_cache_root()
+        let builds = fixtures::fixture_cache_root()
             .join(
                 test_binary
                     .file_name()
@@ -334,7 +333,7 @@ impl LedgerTemplate {
         let embedded = fs::canonicalize(repository.path().join(".git/fixture-worktrees"))
             .expect("embedded worktree parent should resolve");
         let destination = fs::canonicalize(worktrees).expect("worktree parent should resolve");
-        crate::fixtures::relocate_tree(
+        fixtures::relocate_tree(
             repository.path(),
             &[(
                 embedded.to_string_lossy().into_owned(),

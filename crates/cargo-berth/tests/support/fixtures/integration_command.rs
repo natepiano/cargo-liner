@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitStatus;
 
-use super::shared::directory_snapshot::ImmutableShellExecutable;
+use super::directory_snapshot::ImmutableShellExecutable;
 use crate::fixtures::DirectorySnapshot;
 use crate::fixtures::FixtureCommand;
 use crate::git::ChildDeadlineExt as _;
