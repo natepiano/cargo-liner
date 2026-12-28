@@ -671,10 +671,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   merges of shared work between copies (List 6543). Replay must find no change
   or conflict. Main can take the first part by merge or fast-forward.
 - Automatic release and `resolve --integrated-as` no longer refuse work because main has
-  other merges with `--no-ff` beside the copy (List 6543). Git leaves a merge out of its
-  list if its files are equal to those of one parent. cargo-berth counted each such omitted
-  merge as a copy. It now excludes the omitted merges that brought no copy, if the copies
-  stay separate and replay finds no change or conflict.
+  unrelated `--no-ff` merges beside the copy (List 6543). Git omits such a merge from its
+  patch list. cargo-berth now excludes it from the check of the complete change. The target
+  must have a known copy: an equal patch or a merge of holder commits. Replay must find no
+  change or conflict.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.

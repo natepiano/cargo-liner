@@ -975,11 +975,15 @@ first checks the whole phase.
 1. Git replays the complete change from `phase_start_head` to `protected_tip`
    on the candidate commit. No protected file can have a conflict or change.
 2. The target commits that brought the work must follow each other in the
-   first-parent history of the affected files. This rule also applies when
-   different commits brought different files.
-   An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
-   If the copies stay separate, the check can exclude omitted merges that brought no copy.
-   This requires a known copy and a coverage check that finds no change or conflict.
+   first-parent history of the affected files.
+   Git omits a merge from its patch list if its files match those of one parent.
+   If copies remain separate, the check for the complete change can exclude omitted merges that brought no known copy.
+   The target must have a known copy. Coverage must find no change or conflict.
+   If no scoped target commit is a patch copy or brought one, the check looks for a merge of phase commits.
+   A scoped merge then counts as a copy if the protected tip reaches a later parent and the phase start does not.
+
+When different commits brought different files of one change, `separate_paths_position` excludes only shared history.
+An omitted merge outside that shared history still separates the two parts of the change.
 
 The position check normally ignores a target commit that the protected tip contains.
 It also ignores a target merge if the protected tip contains all parents after the first.
@@ -999,6 +1003,8 @@ Even with all target commits, the check can accept the extra text that the sixth
 
 If at least two target commits changed affected files and one was a merge, Git also runs `git rev-list --parents`.
 This read identifies which merge brought each commit, even when no copy exists.
+After `Separated`, the check can run one more `git rev-list` per comparison ([hook-cost.md](hook-cost.md#the-cost-of-an-omitted-merge)).
+
 The following coverage check runs if the first position check would ignore shared history or exclude a holder merge.
 It also runs if the copies stay separate and the check can exclude an omitted merge.
 One comparison runs it at most once.
@@ -2126,6 +2132,7 @@ The following limits apply to writes between Bash checks.
   Another hook can already have saved the new contents.
 - If `update_baseline` cannot acquire the lock, it discards the baseline even if this call replaced nothing.
   This can occur when the hook removes a vanished file. The fingerprint still lists the rewritten file, so the rewrite stays hidden.
+- A failed hook also discards the baseline if a parallel hook holds the lock. If that other hook passes and publishes the fingerprint with the file, the write of the failed hook can stay hidden.
 - If the process ends after it saves the baseline but before it claims the file, the baseline can hide a rewrite.
 - A parallel hook can overwrite another hook’s baseline with an older status.
   The next call can name the same file again. The told record hides the repeated line for the same reader.
