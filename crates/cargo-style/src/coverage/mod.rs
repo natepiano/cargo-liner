@@ -55,6 +55,7 @@ use reply::RuleTally;
 use rusqlite::Connection;
 use serde::de::IgnoredAny;
 use summary::CellSummary;
+use summary::LedgerDependency;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
 pub(crate) use ticket::TicketCoverage;
@@ -290,9 +291,10 @@ impl CoverageFilter {
         let synced_tip = ledger.sync.commit.clone();
         let membership = native.membership_key(source, &synced_tip)?;
         let summary = CellSummary::new(
-            ledger.connection,
+            &ledger,
             &SummaryRequest::coverage(self),
             &SummaryInputs {
+                ledger:     LedgerDependency::Revision,
                 membership: &membership,
                 rules:      &rules.digest,
                 synced_tip: &synced_tip,
@@ -504,10 +506,15 @@ pub(crate) fn project_cells(
         pins,
         sites,
     };
+    let ledger = CoverageLedger::read(connection, synced_tip)?;
     let summary = CellSummary::new(
-        connection,
+        &ledger,
         &SummaryRequest::Cells,
         &SummaryInputs {
+            ledger: LedgerDependency::CellContent {
+                sites,
+                catalog: &catalog,
+            },
             membership: sites.summary_key(),
             rules: &pins.digest()?,
             synced_tip,
@@ -520,7 +527,6 @@ pub(crate) fn project_cells(
         }
         Reuse::Cells.miss(Miss::InvalidData);
     }
-    let ledger = CoverageLedger::read(connection, synced_tip)?;
     let report = filter.report(ledger, source, inputs)?;
     let cells = match report.cells {
         CellProjection::IncludeCells(cells) => cells,

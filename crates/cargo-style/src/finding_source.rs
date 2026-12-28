@@ -1647,9 +1647,60 @@ mod tests {
     use std::fs;
 
     use super::*;
+    use crate::constants::LEDGER_SCHEMA_VERSIONS;
+    use crate::fact_store::FollowSpoolFailure;
+    use crate::ledger_read;
     use crate::state_directory::STATE_DIRECTORY;
     use crate::test_process;
     use crate::test_process::TestProcess;
+
+    #[test]
+    fn failed_spool_append_stops_collection_and_preserves_the_reply() -> Result<(), Box<dyn Error>>
+    {
+        let directory = test_process::private_directory("cargo-style-memo-failure-");
+        let repository = gix::init(directory.path())?;
+        let tip = repository.write_blob(b"follow result")?.to_string();
+        let ledger = directory.path().join("ledger.sqlite");
+        let database = Connection::open(&ledger)?;
+        database.execute_batch(
+            "CREATE TABLE schema_version(version INTEGER);
+             CREATE TABLE sync(id INTEGER, tip TEXT, style_branch TEXT);",
+        )?;
+        database.execute(
+            "INSERT INTO schema_version VALUES(?1)",
+            [LEDGER_SCHEMA_VERSIONS[0]],
+        )?;
+        database.execute("INSERT INTO sync VALUES(1,?1,'main')", [&tip])?;
+        drop(database);
+
+        let source = FindingSource::open(directory.path())?;
+        let reply = source.read_ledger(&ledger, |source, db| -> Result<_, Box<dyn Error>> {
+            let memo = || {
+                MemoUpdate::Store(FollowMemo {
+                    finding_id: "first".to_owned(),
+                    key:        tip.clone(),
+                    tip:        tip.clone(),
+                    reads:      "[]".to_owned(),
+                    result:     tip.as_bytes().to_vec(),
+                })
+            };
+            let file = tempfile::NamedTempFile::new_in(directory.path())?;
+            let mut rows = PendingMemos::from(fs::File::open(file.path())?);
+            assert!(matches!(
+                rows.keep(memo()),
+                Err(FollowSpoolFailure::Append(_))
+            ));
+            source.follow_memos = FollowMemoWrites::Collecting {
+                unit: "names".to_owned(),
+                rows,
+            };
+            source.keep_follow_memo(memo());
+            assert!(matches!(source.follow_memos, FollowMemoWrites::Inactive));
+            Ok(ledger_read::read_synced_tip(db)?)
+        })?;
+        assert_eq!(reply, tip);
+        Ok(())
+    }
 
     #[test]
     fn reuses_parsed_syntax_after_source_eviction() -> Result<(), Box<dyn Error>> {

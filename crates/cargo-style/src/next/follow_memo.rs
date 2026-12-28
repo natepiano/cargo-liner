@@ -103,7 +103,7 @@ impl FollowMemos {
     }
 
     /// The kept result of `finding_id`, when its key is `key` and each of its tip reads gives the
-    /// same answer at `tip`. A result read at an older tip is kept again at `tip`.
+    /// same answer at `tip`. Only the tip changes when the stored proof stays valid.
     pub(super) fn recall(
         &mut self,
         source: &mut FindingSource<'_>,
@@ -139,10 +139,12 @@ impl FollowMemos {
             return Err(Miss::GitChanged);
         }
         if stored.tip != tip {
-            source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
-                tip: tip.to_owned(),
-                ..stored
-            }));
+            source.keep_follow_memo(MemoUpdate::Advance {
+                finding_id: stored.finding_id,
+                key:        stored.key,
+                previous:   stored.tip,
+                tip:        tip.to_owned(),
+            });
         }
         Ok(Box::new(result))
     }
