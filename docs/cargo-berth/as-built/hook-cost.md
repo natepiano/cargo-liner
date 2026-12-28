@@ -12,18 +12,27 @@ When the cheap comparison adds rewrites, drift reads and writes the fingerprint 
 This applies to first claims and to rewrites beside active claims.
 Drift removes only those paths and keeps any mark for unchecked history.
 Drift removes the paths before the second status read.
-The hook discards its replacement Bash baseline on an execution error, a refusal of scope acquisition or an incomplete file judgment.
-The next call sees the missing names as new changes and retries without another write.
+On an execution error, a refusal of scope acquisition or an incomplete file judgment, the hook tries to restore the prior Bash baseline.
+This costs one read and one write of the baseline file under its lock. It also reads the `.git` metadata to find the repository. It starts no Git process and reads no working files.
+The hook keeps the files from its last save until the check ends.
+It restores only entries that still match that save. Later Edit marks take precedence over earlier marks.
+A prior baseline can prove the write even without a drift fingerprint. The hook saves no quiet note for a pending retry.
+If a parallel hook saves a quiet note before the restore, that note can delay the retry by up to 5 minutes.
+If the process ends after it saves the baseline but before it claims the file, the baseline can hide the rewrite.
 When another holder blocks a widening, drift permits scope acquisition but reports the collision.
-The hook keeps the baseline and reports the collision only once.
-If the extra fingerprint write fails, the old fingerprint can hide the rewrite.
-A full comparison leaves the names in the fingerprint.
-If drift withholds the result or fails, the active claim can end before the next check.
-The old fingerprint can then hide the rewrite.
+The hook keeps the new baseline and reports the collision only once.
+If the extra fingerprint write and the restore both fail, the old fingerprint can hide the rewrite.
+
+The cheap comparison also finds a new write to a file that the old fingerprint still lists but the baseline does not.
+This occurs after a failed check that saw the file clean. The hook handles this write as a rewrite, at the same cost.
+A usual new file is already in the comparison, so it adds no status read and no fingerprint write.
 
 The first call has no baseline.
 A failure before the comparison keeps the old baseline, so the next complete check finds the write.
-A failure after the comparison can leave the next call without a baseline.
+Without a prior baseline, the hook marks matching entries as `Unknown`. A full comparison can still claim free files.
+If the lock, read or write fails during the restore, the hook removes the baseline without waiting.
+If the restore fails, a full comparison can leave a rewrite in the fingerprint.
+That fingerprint can hide the rewrite if the active claim ends before the next call.
 Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
 That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
 
@@ -46,7 +55,8 @@ This preparation can run Git. Each request for more journal history repeats vali
 When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
 This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
 When direct drift publishes a fingerprint, it updates the paths in an existing baseline.
-It keeps known contents and Edit marks. It reads only new files and files with unknown contents.
+It keeps existing entries and Edit marks. It reads only new files. A cheap comparison can claim a file with unknown contents only if its entry in the fingerprint path lists changed.
+A full comparison can also claim it.
 If a baseline update fails, the caller discards the baseline without waiting for its lock.
 A file that disappears after acquisition keeps its reservation until the usual rules remove it.
 

@@ -965,20 +965,13 @@ fn enrollment_authorization(
     let overlaps = reservations
         .conflicts_for_claim(&candidate.scopes, candidate.worktree_id, path_case)
         .into_iter()
-        .filter_map(|mut conflict| {
-            if let Some(remainder) = remainders.get(&conflict.holder_worktree_id()) {
-                let shared = conflict
-                    .overlapping_scopes
-                    .as_slice()
-                    .iter()
-                    .filter(|scope| remainder.contains(scope, path_case))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let Ok(shared) = ReservationScopeSet::try_from(shared) else {
-                    return None;
-                };
-                conflict.overlapping_scopes = shared;
-            }
+        .filter_map(|conflict| {
+            let conflict = match remainders.get(&conflict.holder_worktree_id()) {
+                Some(remainder) => {
+                    conflict.retain_overlap(|scope| remainder.contains(scope, path_case))?
+                },
+                None => conflict,
+            };
             Some(AuthorizedOverlap::from(&conflict))
         })
         .collect::<Vec<_>>();
