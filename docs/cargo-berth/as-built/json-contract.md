@@ -1668,7 +1668,8 @@ These operation fields use the following tagged values:
   Reconciliation reuses positive verdicts. It rechecks a refusal from older rules
   once for the same subject and target.
   Proof in parts has no separate rules value.
-  Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+  For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
+  The refusal stays until the target moves or you run `release` explicitly.
   For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
   It reuses the refusal until that `HEAD` moves, even if main moves.
   A definitive replacement takes precedence in either journal order.

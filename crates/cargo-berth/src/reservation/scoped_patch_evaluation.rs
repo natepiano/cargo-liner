@@ -69,7 +69,10 @@ pub(crate) enum ScopedPatchPositionRules {
     /// If copies remain separate, exclude omitted merges that brought no known copy.
     /// Require a known copy on the target and no change or conflict in any coverage replay.
     /// If the scoped target history has no patch copy, check the later parents of scoped merges.
-    /// Count a merge as a copy if a later parent belongs to the holder's phase.
+    /// A phase merge has a later parent in the phase.
+    /// The protected tip reaches that parent and the phase start does not.
+    /// Count unmatched phase merges only if the position is unproven and coverage passes.
+    /// No protected commit can remain unmatched.
     SharedHistory,
 }
 

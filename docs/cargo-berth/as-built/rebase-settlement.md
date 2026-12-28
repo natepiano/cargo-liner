@@ -244,20 +244,43 @@ The remaining commits that brought the work of that range must follow each other
 The check keeps all commits if none would remain or no protected patch needs a separate copy.
 It also keeps all commits for a rename inside the reservation or a coverage replay that finds a change or conflict.
 In these cases the check counts scoped holder merges as unmatched work.
-`--cherry-mark` leaves out a merge whose files are equal to those of one parent. This is an omitted merge.
+`--cherry-mark` can omit a merge whose affected files match one parent. This is an omitted merge.
+Git still lists it if the only matching parent is an excluded commit outside the merge bases and named boundaries.
 The first position check counts each omitted merge as a copy.
-Only if the copies stay separate (`Separated`), a second position check excludes the omitted merges that brought no known copy.
-If no scoped target commit is a patch copy or brought one, the check looks for a merge of phase commits.
-A scoped merge then counts as a copy if the protected tip reaches a later parent and the phase start does not.
-The second check has two conditions. A scoped target commit is a copy or brought a copy. The coverage replay finds no change or conflict.
+A phase merge has a parent after the first that the protected tip reaches and the phase start does not.
+Both steps below require coverage without a change or conflict.
+
+1. After `Separated`, exclude omitted merges that brought no known copy and compute the position again.
+   This step needs a known patch copy or a phase merge.
+   If a fast-forward now proves the position, keep that proof.
+2. After an initial or new `Unproven`, remove phase merges from the unmatched target commits and compute the position again.
+   This step requires no unmatched protected commit.
+   If counting the phase merges gives no proof, the check still examines separate files after a successful replay.
+   For example, Git lists a clean phase merge as unmatched after main edits another line of the same file.
+
+The copies must still follow each other. Replay from the phase start must still pass.
+If main merges the holder commit, reverts a line and restores it through a later merge, the result is `Equivalent`.
+Main reaches the holder commit and the target tip contains the line.
+If both merges bring patch copies, the result stays `Different`.
+Main never reaches the holder commit, and the direct revert separates the two copies.
 
 The check can miss a copy through another branch.
 For example, branch Y merges the holder commit and then changes the same file.
 Main merges Y. The protected tip does not reach the tip of Y, so the check sees no known copy.
 An unrelated omitted merge can then cause a refusal.
+A fast-forward can also give a false refusal.
+Main takes the holder commit by fast-forward and edits another line of the same file.
+An unrelated merge of that file then separates the apparent copies across the direct edit.
+The fast-forward supplies no later merge parent to prove the copy.
+
+Main can edit a file, merge a phase commit, edit the file again and merge a second phase commit.
+If Git lists both merges as unmatched, the direct edit separates them after the check counts them.
+This can give a false refusal even when the target contains both changes.
+Main can also discard a restoration by hand in a merge or undo it after a clean merge.
+Both losses can pass with or without a later unrelated merge.
 
 Coverage runs if the first check would ignore a shared target commit or exclude a holder merge from unmatched work.
-It also runs if the copies stay separate and the check can exclude an omitted merge.
+It also runs before the check excludes an omitted merge or counts an unmatched phase merge.
 One comparison runs it at most once.
 It skips protected renames.
 It can run even when the replay from the phase start already reports missing work.
@@ -275,7 +298,7 @@ N has no limit.
 One evaluation can compare the historical candidate and then the current target.
 If each list has N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 Each comparison can also start one `git rev-list --parents`, even without a copy.
-After `Separated`, the check can run one more `git rev-list` per comparison ([hook-cost.md](hook-cost.md#the-cost-of-an-omitted-merge)).
+One evaluation can start up to two extra `git rev-list` processes to identify phase merges ([hook-cost.md](hook-cost.md#the-cost-of-finding-phase-merges)).
 
 A conflict that the holder resolved earlier does not by itself make the check keep all commits.
 
@@ -330,7 +353,8 @@ Both caches keep the evaluator version and the position rules through compaction
 Lookup reuses positive verdicts.
 It retries a refusal for the same subject and target if the evaluator version or position rules differ from the current rules.
 Proof in parts has no separate rules value.
-Reconciliation reuses a refusal that an older program stored under the current rules until the target moves or you run `release`.
+For the same protected work, reconciliation reuses a refusal that an earlier program version stored under the current rules.
+The refusal stays until the target moves or you run `release` explicitly.
 For the same protected work, the successor check uses the waiting worktree's `HEAD` as its target.
 It reuses the refusal until that `HEAD` moves, even if main moves.
 The new verdict takes precedence in either journal order.

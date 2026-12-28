@@ -376,6 +376,12 @@ struct ScopedSymmetricDifference {
     equivalent_commits: HashSet<GitObjectId>,
 }
 
+#[derive(Default)]
+struct ScopedMergeRoles {
+    omitted_without_copy: HashSet<GitObjectId>,
+    phase_merges:         HashSet<GitObjectId>,
+}
+
 impl ScopedSymmetricDifference {
     /// A shared commit or a merge of shared work cannot separate two copies.
     /// Update `unmatched` and `protected_merges` for the comparison.
@@ -417,7 +423,7 @@ impl ScopedSymmetricDifference {
                 self.protected_merges.clear();
             }
         }
-        // `--cherry-mark` omits merges whose scoped files match one parent.
+        // `--cherry-mark` can omit merges whose scoped files match one parent.
         // It marks each merge it lists as unmatched, even if the merge brought a copy.
         for commit in &self.equivalent_commits {
             if let Some(merge) = introductions.brought_by(commit)
@@ -442,69 +448,132 @@ impl ScopedSymmetricDifference {
         }
     }
 
-    fn omitted_merges_without_copies(
+    const fn needs_merge_roles(
+        &self,
+        position: &TargetScopedChangePosition,
+        rename_detection: ScopedReplayRenameDetection,
+    ) -> bool {
+        // With unmatched protected work, counting a merge can make the last unmatched edit look
+        // like a copy.
+        matches!(
+            self.unmatched.protected_unmatched_commit,
+            ProtectedUnmatchedCommit::Absent
+        ) && matches!(
+            position,
+            TargetScopedChangePosition::Separated | TargetScopedChangePosition::Unproven
+        ) && matches!(
+            rename_detection,
+            ScopedReplayRenameDetection::DisabledWithoutProtectedRename
+        )
+    }
+
+    fn scoped_merge_roles(
         &self,
         repository_root: &Path,
         phase_start_head: &GitObjectId,
-        protected_tip: &GitObjectId,
+        range: ScopedRange<'_>,
         history: &TargetFirstParentHistory,
         introductions: &TargetIntroductions,
-    ) -> Result<HashSet<GitObjectId>, GitError> {
-        let mut copies = self
-            .equivalent_commits
-            .iter()
-            .filter_map(|commit| introductions.brought_by(commit))
-            .collect::<HashSet<_>>();
-        let mut omitted = history
+        position: &TargetScopedChangePosition,
+    ) -> Result<ScopedMergeRoles, GitError> {
+        let mut roles = ScopedMergeRoles::default();
+        let scoped_commits = history.scoped_commits.iter().collect::<HashSet<_>>();
+        let merges = history
             .scoped_merges
             .iter()
-            .map(|(merge, _)| merge)
-            .filter(|&merge| {
-                !copies.contains(merge)
-                    && introductions.brought_by(merge) == Some(merge)
-                    && !self.unmatched.target_unmatched_commits.contains(merge)
-            })
-            .cloned()
-            .collect::<HashSet<_>>();
-        let has_scoped_copy = |copies: &HashSet<&GitObjectId>| {
-            history
-                .scoped_commits
+            .filter(|(merge, _)| scoped_commits.contains(merge));
+        if matches!(position, TargetScopedChangePosition::Separated) {
+            let patch_copies = self
+                .equivalent_commits
                 .iter()
-                .any(|commit| copies.contains(commit))
-        };
-        if omitted.is_empty() || has_scoped_copy(&copies) {
-            return Ok(omitted);
-        }
-        // A parent without an introduction can belong to the phase or precede it.
-        let mut possible_copies = history
-            .scoped_merges
-            .iter()
-            .filter(|(_, parents)| {
-                parents
-                    .iter()
-                    .any(|parent| introductions.brought_by(parent).is_none())
-            })
-            .peekable();
-        if possible_copies.peek().is_some() {
-            let phase_commits = reachability::newly_reachable_commits(
-                repository_root,
-                phase_start_head,
-                protected_tip,
-            )?
-            .into_iter()
-            .collect::<HashSet<_>>();
-            for (merge, parents) in possible_copies {
-                if parents.iter().any(|parent| phase_commits.contains(parent)) {
-                    omitted.remove(merge);
-                    copies.insert(merge);
-                }
+                .filter_map(|commit| introductions.brought_by(commit))
+                .collect::<HashSet<_>>();
+            roles.omitted_without_copy = merges
+                .clone()
+                .map(|(merge, _)| merge)
+                .filter(|&merge| {
+                    !patch_copies.contains(merge)
+                        && introductions.brought_by(merge) == Some(merge)
+                        && !self.unmatched.target_unmatched_commits.contains(merge)
+                })
+                .cloned()
+                .collect();
+            if roles.omitted_without_copy.is_empty() || !scoped_commits.is_disjoint(&patch_copies) {
+                return Ok(roles);
             }
         }
-        // Without a known copy, an omitted merge could be the only copy of the work.
-        if !has_scoped_copy(&copies) {
-            omitted.clear();
+        // The target reaches every merge parent and no commit in a phase part.
+        let ScopedRange::Phase(protected_tip) = range else {
+            return Ok(ScopedMergeRoles::default());
+        };
+        // A parent without an introduction can belong to the phase or precede it.
+        let candidates = merges.filter(|(_, parents)| {
+            parents
+                .iter()
+                .any(|parent| introductions.brought_by(parent).is_none())
+        });
+        // A sole omitted merge cannot both prove a copy and leave the history.
+        if !candidates.clone().any(|(merge, _)| {
+            roles.omitted_without_copy.len() != 1 || !roles.omitted_without_copy.contains(merge)
+        }) {
+            return Ok(ScopedMergeRoles::default());
         }
-        Ok(omitted)
+        let phase_commits = reachability::newly_reachable_commits(
+            repository_root,
+            phase_start_head,
+            protected_tip,
+        )?
+        .into_iter()
+        .collect::<HashSet<_>>();
+        for (merge, parents) in candidates {
+            if parents.iter().any(|parent| phase_commits.contains(parent)) {
+                roles.omitted_without_copy.remove(merge);
+                roles.phase_merges.insert(merge.clone());
+            }
+        }
+        // An omitted merge could contain the only copy.
+        if roles.phase_merges.is_empty() {
+            roles.omitted_without_copy.clear();
+        }
+        Ok(roles)
+    }
+
+    fn position_with_merge_roles(
+        &mut self,
+        repository_root: &Path,
+        history: &mut TargetFirstParentHistory,
+        mut position: TargetScopedChangePosition,
+        roles: ScopedMergeRoles,
+        mut coverage: impl FnMut(
+            &TargetFirstParentHistory,
+        ) -> Result<ReplayCoverage, ScopedPatchComparisonError>,
+    ) -> Result<TargetScopedChangePosition, ScopedPatchComparisonError> {
+        if matches!(position, TargetScopedChangePosition::Separated)
+            && !roles.omitted_without_copy.is_empty()
+            && matches!(coverage(history)?, ReplayCoverage::CanFilterSharedHistory)
+        {
+            history.remove_scoped_commits(&roles.omitted_without_copy);
+            position = self.position(repository_root, history)?;
+        }
+        // Removing `omitted_without_copy` can prove a fast-forward.
+        // Count `phase_merges` only if the position is still `Unproven`.
+        if matches!(position, TargetScopedChangePosition::Unproven)
+            && !roles.phase_merges.is_empty()
+            && matches!(coverage(history)?, ReplayCoverage::CanFilterSharedHistory)
+        {
+            for merge in roles.phase_merges {
+                self.unmatched.target_unmatched_commits.remove(&merge);
+            }
+            // Return `Unproven` for any other result, so that `separate_paths_position`
+            // can still prove the change.
+            if matches!(
+                self.position(repository_root, history)?,
+                TargetScopedChangePosition::Contiguous
+            ) {
+                return Ok(TargetScopedChangePosition::Contiguous);
+            }
+        }
+        Ok(position)
     }
 }
 
@@ -719,7 +788,7 @@ fn compare_scoped_patch(
         repository_root,
         phase_start_head,
         scopes,
-        protected_tip,
+        ScopedRange::Phase(protected_tip),
         target,
         target_history,
     )?;
@@ -899,7 +968,7 @@ fn prove_phase_parts(
                 repository_root,
                 start,
                 scopes,
-                last,
+                ScopedRange::Part(last),
                 target,
                 ScopedPatchTargetHistory::NeedsGitQueries,
             )? {
@@ -941,6 +1010,20 @@ fn prove_phase_parts(
     Ok(PhasePartsProof::Proven)
 }
 
+#[derive(Clone, Copy)]
+enum ScopedRange<'a> {
+    Phase(&'a GitObjectId),
+    Part(&'a GitObjectId),
+}
+
+impl<'a> ScopedRange<'a> {
+    const fn tip(self) -> &'a GitObjectId {
+        match self {
+            Self::Phase(tip) | Self::Part(tip) => tip,
+        }
+    }
+}
+
 enum ScopedRangeComparison {
     Unrelated,
     NoChanges,
@@ -951,10 +1034,11 @@ fn compare_scoped_range(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
     scopes: &ReservationScopeSet,
-    protected_tip: &GitObjectId,
+    range: ScopedRange<'_>,
     target: &GitObjectId,
     target_history: ScopedPatchTargetHistory<'_>,
 ) -> Result<ScopedRangeComparison, ScopedPatchComparisonError> {
+    let protected_tip = range.tip();
     let InitialScopedPatchEvidence {
         history_relationship,
         protected_scoped_changes,
@@ -999,7 +1083,7 @@ fn compare_scoped_range(
         target_scoped_change_position(
             repository_root,
             phase_start_head,
-            protected_tip,
+            range,
             target,
             &affected_paths,
             scopes,
@@ -1421,12 +1505,13 @@ pub(super) fn scoped_name_diff(
 fn target_scoped_change_position(
     repository_root: &Path,
     phase_start_head: &GitObjectId,
-    protected_tip: &GitObjectId,
+    range: ScopedRange<'_>,
     target: &GitObjectId,
     affected_paths: &[String],
     scopes: &ReservationScopeSet,
     rename_detection: ScopedReplayRenameDetection,
 ) -> Result<CompleteChangeSearch, ScopedPatchComparisonError> {
+    let protected_tip = range.tip();
     let (log, symmetric_difference) = concurrent_scoped_patch_reads(
         repository_root,
         || target_first_parent_log(repository_root, phase_start_head, target),
@@ -1493,23 +1578,24 @@ fn target_scoped_change_position(
         })?;
     target_history.remove_scoped_commits(&ignored);
     let mut position = symmetric_difference.position(repository_root, &target_history)?;
-    if matches!(position, TargetScopedChangePosition::Separated) {
-        let omitted = symmetric_difference.omitted_merges_without_copies(
+    if !target_history.scoped_merges.is_empty()
+        && symmetric_difference.needs_merge_roles(&position, rename_detection)
+    {
+        let roles = symmetric_difference.scoped_merge_roles(
             repository_root,
             phase_start_head,
-            protected_tip,
+            range,
             &target_history,
             &introductions,
+            &position,
         )?;
-        if !omitted.is_empty()
-            && matches!(
-                coverage(&target_history)?,
-                ReplayCoverage::CanFilterSharedHistory
-            )
-        {
-            target_history.remove_scoped_commits(&omitted);
-            position = symmetric_difference.position(repository_root, &target_history)?;
-        }
+        position = symmetric_difference.position_with_merge_roles(
+            repository_root,
+            &mut target_history,
+            position,
+            roles,
+            coverage,
+        )?;
     }
     Ok(match position {
         TargetScopedChangePosition::Unproven => {
@@ -1956,6 +2042,7 @@ fn scope_pathspecs(scopes: &ReservationScopeSet) -> impl Iterator<Item = String>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::error::Error;
     use std::fs;
     use std::io;
@@ -1978,15 +2065,24 @@ mod tests {
     use super::GitOutputSource;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::ProtectedChangeReplay;
+    use super::ProtectedUnmatchedCommit;
     use super::ScopedPatchComparison;
     use super::ScopedPatchComparisonError;
     use super::ScopedPatchTargetHistory;
+    use super::ScopedRange;
+    use super::ScopedRangeComparison;
     use super::ScopedReplayBase;
     use super::ScopedReplayConflicts;
     use super::ScopedReplayRenameDetection;
+    use super::ScopedSymmetricDifference;
     use super::TARGET_FIRST_PARENT_RECORD_MARKER;
+    use super::TargetFirstParentHistory;
+    use super::TargetIntroductions;
+    use super::TargetScopedChangePosition;
+    use super::UnmatchedCommits;
     use super::UnprovenPhasePart;
     use super::compare_merged_tree;
+    use super::compare_scoped_range;
     use super::concurrent_scoped_patch_reads;
     use super::discover_historical_integration_candidate;
     use super::first_unproven_part;
@@ -3001,6 +3097,60 @@ mod tests {
             Ok(fixture)
         }
 
+        fn finish_phase_outside_reservation(&self) -> FixtureResult<GitObjectId> {
+            self.write(SECONDARY_PATH, "outside the reservation\n")?;
+            self.commit("E")
+        }
+
+        fn compare_primary(
+            &self,
+            protected_tip: &GitObjectId,
+            target: &GitObjectId,
+        ) -> FixtureResult<ScopedPatchComparison> {
+            let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+            Ok(self.equivalence(&scopes, protected_tip, target)?)
+        }
+
+        fn first_phase_edit(&self) -> FixtureResult<GitObjectId> {
+            self.edit_primary_line(20, "phase work")?;
+            self.commit("w")
+        }
+
+        fn two_phase_edits(&self) -> FixtureResult<(GitObjectId, GitObjectId)> {
+            let first = self.first_phase_edit()?;
+            self.edit_primary_line(10, "second edit")?;
+            Ok((first, self.commit("h2")?))
+        }
+
+        fn earlier_main_edit(&self) -> FixtureResult {
+            self.git(&["switch", "main"])?;
+            self.edit_primary_line(30, "earlier main change")?;
+            self.commit("D0")?;
+            Ok(())
+        }
+
+        fn merge_after_main_edit(&self, work: &GitObjectId) -> FixtureResult<GitObjectId> {
+            self.earlier_main_edit()?;
+            self.merge_phase_work(work)?;
+            Ok(refs::head_object_id(self.root())?)
+        }
+
+        fn direct_edit(&self) -> FixtureResult<GitObjectId> {
+            self.edit_primary_line(50, "direct change")?;
+            self.commit("D")
+        }
+
+        fn add_missing_work(&self) -> FixtureResult {
+            self.edit_primary_line(60, "missing work")?;
+            self.commit("h")?;
+            Ok(())
+        }
+
+        fn merge_phase_work(&self, work: &GitObjectId) -> FixtureResult {
+            self.git(&["merge", "--no-ff", "-m", "K", &work.to_string()])?;
+            Ok(())
+        }
+
         fn compare_phase_with_two_main_merges(
             case: PhaseHistory,
         ) -> FixtureResult<ScopedPatchComparison> {
@@ -3240,19 +3390,19 @@ mod tests {
         }
         fixture.git(&["switch", "main"])?;
         fixture.git(&["merge", "--no-ff", "-m", "M1", "first"])?;
-        if matches!(
-            changes,
-            TargetMerges::RevertedCopy | TargetMerges::CopyAfterRevert
-        ) {
-            fixture.edit_primary_line(20, "line 20")?;
-        } else {
-            fixture.edit_primary_line(30, "direct change")?;
-        }
+        let (line, text) = match changes {
+            TargetMerges::RevertedCopy | TargetMerges::CopyAfterRevert => (20, "line 20"),
+            TargetMerges::Unrelated => (50, "direct change"),
+            TargetMerges::Copy | TargetMerges::NestedCopy | TargetMerges::SplitCopy => {
+                (30, "direct change")
+            },
+        };
+        fixture.edit_primary_line(line, text)?;
         fixture.commit("D")?;
 
         let second = match changes {
             TargetMerges::CopyAfterRevert => SecondChange::Copy,
-            _ => SecondChange::Line40,
+            _ => SecondChange::Line(40),
         };
         merge_second_change(fixture, second)
     }
@@ -3260,7 +3410,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum SecondChange {
         Copy,
-        Line40,
+        RestorePhaseWork,
+        Line(usize),
     }
 
     fn merge_second_change(
@@ -3270,8 +3421,9 @@ mod tests {
         fixture.git(&["switch", "-c", "second"])?;
         match change {
             SecondChange::Copy => fixture.git(&["cherry-pick", "-x", "phase"])?,
-            SecondChange::Line40 => {
-                fixture.edit_primary_line(40, "second change")?;
+            SecondChange::RestorePhaseWork => fixture.git(&["revert", "--no-edit", "HEAD"])?,
+            SecondChange::Line(line) => {
+                fixture.edit_primary_line(line, "second change")?;
                 fixture.commit("second change")?;
             },
         }
@@ -3465,8 +3617,9 @@ mod tests {
 
         fixture.git(&["switch", "-c", "first", "main"])?;
         fixture.git(&["cherry-pick", "-x", "phase"])?;
+        let earlier = refs::head_object_id(fixture.root())?;
         check(
-            refs::head_object_id(fixture.root())?,
+            earlier.clone(),
             &[
                 GIT_DIFF_COMMAND,
                 GIT_DIFF_COMMAND,
@@ -3479,8 +3632,9 @@ mod tests {
 
         fixture.git(&["switch", "main"])?;
         fixture.git(&["merge", "--no-ff", "-m", "M1", "first"])?;
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
         check(
-            merge_second_change(&fixture, SecondChange::Line40)?,
+            target.clone(),
             &[
                 GIT_DIFF_COMMAND,
                 GIT_DIFF_COMMAND,
@@ -3490,7 +3644,53 @@ mod tests {
                 GIT_REV_LIST_COMMAND,
                 GIT_REV_LIST_COMMAND,
             ],
+        )?;
+
+        check_part_starts_no_merge_lookup(
+            &fixture,
+            &protected_tip,
+            earlier,
+            target,
+            Path::new(&trace),
         )
+    }
+
+    fn check_part_starts_no_merge_lookup(
+        fixture: &PatchEquivalenceFixture,
+        protected_tip: &GitObjectId,
+        earlier: GitObjectId,
+        target: GitObjectId,
+        trace: &Path,
+    ) -> FixtureResult {
+        // Model an unmatched merge with a later parent at the start of the part.
+        // The first position check in the comparisons above never needs this lookup.
+        let history = TargetFirstParentHistory {
+            commits:        vec![target.clone(), earlier.clone()],
+            scoped_commits: vec![target.clone(), earlier.clone()],
+            scoped_merges:  vec![(target.clone(), vec![fixture.phase_start_head.clone()])],
+        };
+        let introductions = TargetIntroductions::linear(history.scoped_commits.iter());
+        let difference = ScopedSymmetricDifference {
+            unmatched:          UnmatchedCommits {
+                protected_unmatched_commit: ProtectedUnmatchedCommit::Absent,
+                target_unmatched_commits:   HashSet::from([target, earlier]),
+            },
+            protected_merges:   Vec::new(),
+            equivalent_commits: HashSet::new(),
+        };
+        let size = fs::metadata(trace)?.len();
+        let roles = difference.scoped_merge_roles(
+            fixture.root(),
+            &fixture.phase_start_head,
+            ScopedRange::Part(protected_tip),
+            &history,
+            &introductions,
+            &TargetScopedChangePosition::Unproven,
+        )?;
+        assert!(roles.omitted_without_copy.is_empty());
+        assert!(roles.phase_merges.is_empty());
+        assert_eq!(fs::metadata(trace)?.len(), size);
+        Ok(())
     }
 
     #[test]
@@ -3521,6 +3721,124 @@ mod tests {
             ScopedPatchComparison::Equivalent
         );
         assert!(part.is_none());
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum UnrelatedBranchStart {
+        BeforeSecondParent,
+        AfterFirstParentMerge,
+    }
+
+    fn check_merge_with_both_parents_on_target(
+        case: PhaseHistory,
+        branch_start: UnrelatedBranchStart,
+        expected: ScopedPatchComparison,
+    ) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.first_phase_edit()?;
+        fixture.merge_main_twice(case)?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+
+        let merge_outside_reservation = |branch: &str| -> FixtureResult {
+            fixture.git(&["switch", "-c", branch])?;
+            fixture.write(SECONDARY_PATH, branch)?;
+            fixture.commit(branch)?;
+            fixture.git(&["switch", "main"])?;
+            fixture.git(&["merge", "--no-ff", "-m", branch, branch])?;
+            Ok(())
+        };
+        // Main is the second parent. Its parent is the merge base of the two parents.
+        fixture.git(&["switch", "main"])?;
+        match branch_start {
+            UnrelatedBranchStart::BeforeSecondParent => {
+                fixture.git(&["switch", "-c", "earlier", "main^"])?;
+                fixture.edit_primary_line(60, "unrelated change")?;
+                fixture.commit("unrelated change")?;
+                fixture.git(&["switch", "main"])?;
+                fixture.git(&["merge", "--no-ff", "-m", "merge earlier", "earlier"])?;
+            },
+            UnrelatedBranchStart::AfterFirstParentMerge => merge_outside_reservation("before-one")?,
+        }
+        merge_outside_reservation("before-two")?;
+        fixture.git(&["merge", "--no-ff", "-m", "merge first parent", "phase^1"])?;
+        let target = match branch_start {
+            UnrelatedBranchStart::BeforeSecondParent => {
+                merge_outside_reservation("after")?;
+                refs::head_object_id(fixture.root())?
+            },
+            UnrelatedBranchStart::AfterFirstParentMerge => {
+                merge_second_change(&fixture, SecondChange::Line(60))?
+            },
+        };
+
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+        if matches!(branch_start, UnrelatedBranchStart::BeforeSecondParent) {
+            // The two unmatched merges leave the whole phase without a proof.
+            let whole = compare_scoped_range(
+                fixture.root(),
+                &fixture.phase_start_head,
+                &scopes,
+                ScopedRange::Phase(&protected_tip),
+                &target,
+                ScopedPatchTargetHistory::NeedsGitQueries,
+            );
+            assert!(matches!(
+                whole,
+                Ok(ScopedRangeComparison::Compared(
+                    ScopedPatchComparison::Different
+                ))
+            ));
+        }
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            expected
+        );
+        if case == Case::ManualMergeEdit {
+            let part = first_unproven_part(
+                fixture.root(),
+                &fixture.phase_start_head,
+                &scopes,
+                &protected_tip,
+                &target,
+            );
+            assert!(
+                matches!(part, Some(UnprovenPhasePart::Merge(commit)) if commit == protected_tip)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_parents_on_the_target_prove_a_clean_merge_after_unrelated_merges() -> FixtureResult {
+        check_merge_with_both_parents_on_target(
+            Case::Complete,
+            UnrelatedBranchStart::AfterFirstParentMerge,
+            ScopedPatchComparison::Equivalent,
+        )
+    }
+
+    #[test]
+    fn both_parents_on_the_target_leave_a_manual_merge_edit_unproven() -> FixtureResult {
+        check_merge_with_both_parents_on_target(
+            Case::ManualMergeEdit,
+            UnrelatedBranchStart::AfterFirstParentMerge,
+            ScopedPatchComparison::Different,
+        )
+    }
+
+    #[test]
+    fn the_cut_proves_only_the_clean_merge_when_two_target_merges_are_unmatched() -> FixtureResult {
+        for (case, expected) in [
+            (Case::Complete, ScopedPatchComparison::Equivalent),
+            (Case::ManualMergeEdit, ScopedPatchComparison::Different),
+        ] {
+            check_merge_with_both_parents_on_target(
+                case,
+                UnrelatedBranchStart::BeforeSecondParent,
+                expected,
+            )?;
+        }
         Ok(())
     }
 
@@ -3557,57 +3875,304 @@ mod tests {
         Kept,
         Reverted,
         RevertedWithMissingWork,
+        Restored,
+        FastForward,
     }
 
-    fn check_merged_phase_before_and_after_unrelated_merge(case: MergedPhase) -> FixtureResult {
-        let fixture = PatchEquivalenceFixture::numbered_phase()?;
-        fixture.edit_primary_line(20, "phase work")?;
-        let work = fixture.commit("w")?;
-        if matches!(case, MergedPhase::RevertedWithMissingWork) {
-            fixture.edit_primary_line(10, "missing work")?;
-            fixture.commit("missing work")?;
-        }
-        fixture.write(SECONDARY_PATH, "outside the reservation\n")?;
-        let protected_tip = fixture.commit("E")?;
+    fn check_missing_work(fixture: &PatchEquivalenceFixture, work: &GitObjectId) -> FixtureResult {
+        fixture.add_missing_work()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
         fixture.git(&["switch", "main"])?;
-        fixture.git(&["merge", "--no-ff", "-m", "M1", &work.to_string()])?;
-        let expected = match case {
-            MergedPhase::Kept => {
+        fixture.merge_phase_work(work)?;
+        let target = merge_branches_around_direct_commit(fixture, TargetMerges::Unrelated)?;
+        assert_eq!(
+            fixture.compare_primary(&protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    fn check_phase_around_later_merge(case: MergedPhase) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let work = fixture.first_phase_edit()?;
+        if matches!(case, MergedPhase::RevertedWithMissingWork) {
+            fixture.add_missing_work()?;
+        }
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.git(&["switch", "main"])?;
+        if matches!(case, MergedPhase::FastForward) {
+            fixture.git(&["merge", "--ff-only", &work.to_string()])?;
+        } else {
+            fixture.merge_phase_work(&work)?;
+        }
+        let before = match case {
+            MergedPhase::Kept | MergedPhase::FastForward => {
                 fixture.edit_primary_line(30, "direct change")?;
                 ScopedPatchComparison::Equivalent
             },
-            MergedPhase::Reverted | MergedPhase::RevertedWithMissingWork => {
+            MergedPhase::Reverted
+            | MergedPhase::RevertedWithMissingWork
+            | MergedPhase::Restored => {
                 fixture.edit_primary_line(20, "line 20")?;
                 ScopedPatchComparison::Different
             },
         };
         let direct = fixture.commit("D")?;
-        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+        assert_eq!(fixture.compare_primary(&protected_tip, &direct)?, before);
+        let (change, after) = match case {
+            MergedPhase::Restored => (
+                SecondChange::RestorePhaseWork,
+                ScopedPatchComparison::Equivalent,
+            ),
+            MergedPhase::FastForward => (SecondChange::Line(40), ScopedPatchComparison::Different),
+            _ => (SecondChange::Line(40), before),
+        };
+        let target = merge_second_change(&fixture, change)?;
+        assert_eq!(fixture.compare_primary(&protected_tip, &target)?, after);
+        Ok(())
+    }
+
+    #[test]
+    fn a_clean_phase_merge_counts_after_an_earlier_main_edit_to_the_same_file() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let work = fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.merge_after_main_edit(&work)?;
+        let target = merge_branches_around_direct_commit(&fixture, TargetMerges::Unrelated)?;
         assert_eq!(
-            fixture.equivalence(&scopes, &protected_tip, &direct)?,
-            expected
-        );
-        let target = merge_second_change(&fixture, SecondChange::Line40)?;
-        assert_eq!(
-            fixture.equivalence(&scopes, &protected_tip, &target)?,
-            expected
+            fixture.compare_primary(&protected_tip, &target)?,
+            ScopedPatchComparison::Equivalent
         );
         Ok(())
     }
 
     #[test]
+    fn a_direct_edit_after_a_phase_merge_preserves_the_proof() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let work = fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        let merged = fixture.merge_after_main_edit(&work)?;
+        let direct = fixture.direct_edit()?;
+        for commit in [merged, direct] {
+            assert_eq!(
+                fixture.compare_primary(&protected_tip, &commit)?,
+                ScopedPatchComparison::Equivalent
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_unrelated_merge_preserves_proof_by_fast_forward_before_a_phase_merge() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let (first, second) = fixture.two_phase_edits()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.git(&["switch", "main"])?;
+        fixture.git(&["merge", "--ff-only", &first.to_string()])?;
+        fixture.direct_edit()?;
+        fixture.git(&["merge", "--no-ff", "-m", "K", &second.to_string()])?;
+        let merged = refs::head_object_id(fixture.root())?;
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
+        for commit in [merged, target] {
+            assert_eq!(
+                fixture.compare_primary(&protected_tip, &commit)?,
+                ScopedPatchComparison::Equivalent
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn separate_files_prove_the_change_between_two_phase_merges() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.write(SCRIPT_PATH, "#!/bin/sh\necho phase\nexit 0\n")?;
+        let first = fixture.commit("h1")?;
+        fixture.write(PRIMARY_BACKUP_PATH, "phase backup\n")?;
+        fixture.edit_primary_line(10, "shared edit")?;
+        let second = fixture.commit("h2")?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+
+        fixture.git(&["switch", "main"])?;
+        fixture.git(&["merge", "--no-ff", "--no-commit", &first.to_string()])?;
+        fixture.write(SCRIPT_PATH, "#!/bin/sh\necho phase\nexit 0\n# main\n")?;
+        fixture.commit("K1")?;
+        fixture.edit_primary_line(10, "shared edit")?;
+        fixture.edit_primary_line(50, "main only")?;
+        fixture.commit("X")?;
+        fixture.git(&["merge", "--no-ff", "-m", "K2", &second.to_string()])?;
+
+        let target = refs::head_object_id(fixture.root())?;
+        let scopes = fixture::file_scopes(&[SCRIPT_PATH, PRIMARY_BACKUP_PATH, PRIMARY_PATH])?;
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            ScopedPatchComparison::Equivalent
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn limit_a_direct_edit_separates_two_unmatched_phase_merges() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let (first, second) = fixture.two_phase_edits()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.merge_after_main_edit(&first)?;
+        fixture.direct_edit()?;
+        fixture.git(&["merge", "--no-ff", "-m", "K2", &second.to_string()])?;
+        let target = refs::head_object_id(fixture.root())?;
+        assert_eq!(
+            fixture.compare_primary(&protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_phase_merge_cannot_turn_an_unmatched_main_edit_into_a_copy() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let (first, protected_tip) = fixture.two_phase_edits()?;
+        // The extra parent keeps K outside shared history. D0 has the text but a different patch.
+        fixture.git(&["switch", "-c", "other", "main"])?;
+        fixture.write(SECONDARY_PATH, "other work\n")?;
+        fixture.commit("other")?;
+        fixture.git(&["switch", "main"])?;
+        fixture.edit_primary_line(10, "second edit")?;
+        fixture.edit_primary_line(30, "main only")?;
+        fixture.commit("D0")?;
+        fixture.git(&["merge", "--no-ff", "-m", "K", &first.to_string(), "other"])?;
+        let target = refs::head_object_id(fixture.root())?;
+        assert_eq!(
+            fixture.compare_primary(&protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    #[derive(Clone, Copy)]
+    enum LostLine {
+        NewText,
+        RestoredInCleanMerge,
+        RestoredInManualMerge,
+    }
+
+    fn check_lost_line(case: LostLine, expected: ScopedPatchComparison) -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        if !matches!(case, LostLine::RestoredInCleanMerge) {
+            fixture.git(&["switch", "main"])?;
+        }
+        fixture.edit_primary_line(10, "bad")?;
+        let earlier = fixture.commit("earlier edit")?;
+        if !matches!(case, LostLine::RestoredInCleanMerge) {
+            fixture.git(&["switch", "phase"])?;
+            fixture.git(&["merge", "--ff-only", "main"])?;
+        }
+        let text = match case {
+            LostLine::NewText => "new holder text",
+            _ => "line 10",
+        };
+        fixture.edit_primary_line(10, text)?;
+        fixture.edit_primary_line(20, "kept")?;
+        let work = fixture.commit("holder edit")?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.git(&["switch", "main"])?;
+        match case {
+            LostLine::RestoredInCleanMerge => {
+                fixture.git(&["merge", "--ff-only", &earlier.to_string()])?;
+                fixture.merge_phase_work(&work)?;
+                fixture.edit_primary_line(10, "bad")?;
+            },
+            LostLine::NewText | LostLine::RestoredInManualMerge => {
+                fixture.git(&["merge", "--no-ff", "--no-commit", &work.to_string()])?;
+                fixture.edit_primary_line(10, "bad")?;
+                fixture.commit("K")?;
+                fixture.edit_primary_line(30, "direct change")?;
+            },
+        }
+        let direct = fixture.commit("D")?;
+        assert_eq!(fixture.compare_primary(&protected_tip, &direct)?, expected);
+        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
+        assert_eq!(fixture.compare_primary(&protected_tip, &target)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_merge_after_a_main_edit_cannot_drop_new_holder_text() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.edit_primary_line(10, "new holder text")?;
+        let work = fixture.first_phase_edit()?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
+        fixture.earlier_main_edit()?;
+        fixture.git(&["merge", "--no-ff", "--no-commit", &work.to_string()])?;
+        fixture.edit_primary_line(10, "line 10")?;
+        let target = fixture.commit("K")?;
+        assert_eq!(
+            fixture.compare_primary(&protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_merge_cannot_drop_new_holder_text() -> FixtureResult {
+        check_lost_line(LostLine::NewText, ScopedPatchComparison::Different)
+    }
+
+    #[test]
+    fn limit_main_can_undo_a_restoration_after_a_clean_merge() -> FixtureResult {
+        check_lost_line(
+            LostLine::RestoredInCleanMerge,
+            ScopedPatchComparison::Equivalent,
+        )
+    }
+
+    #[test]
+    fn limit_main_can_discard_a_restoration_in_a_manual_merge() -> FixtureResult {
+        check_lost_line(
+            LostLine::RestoredInManualMerge,
+            ScopedPatchComparison::Equivalent,
+        )
+    }
+
+    #[test]
+    fn a_phase_merge_cannot_prove_a_missing_later_commit() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let work = fixture.first_phase_edit()?;
+        check_missing_work(&fixture, &work)
+    }
+
+    #[test]
+    fn merging_another_units_commit_cannot_prove_missing_holder_work() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.git(&["switch", "-c", "other"])?;
+        fixture.edit_primary_line(20, "other unit")?;
+        let other = fixture.commit("X")?;
+        fixture.git(&["switch", "phase"])?;
+        fixture.git(&["merge", "--ff-only", "other"])?;
+        check_missing_work(&fixture, &other)
+    }
+
+    #[test]
+    fn a_later_merge_can_restore_reverted_work_that_main_reaches() -> FixtureResult {
+        check_phase_around_later_merge(MergedPhase::Restored)
+    }
+
+    #[test]
+    fn limit_an_unrelated_merge_can_block_proof_after_a_fast_forward() -> FixtureResult {
+        check_phase_around_later_merge(MergedPhase::FastForward)
+    }
+
+    #[test]
     fn an_unrelated_merge_preserves_proof_by_ancestry() -> FixtureResult {
-        check_merged_phase_before_and_after_unrelated_merge(MergedPhase::Kept)
+        check_phase_around_later_merge(MergedPhase::Kept)
     }
 
     #[test]
     fn a_revert_blocks_proof_by_ancestry_with_or_without_an_unrelated_merge() -> FixtureResult {
-        check_merged_phase_before_and_after_unrelated_merge(MergedPhase::Reverted)
+        check_phase_around_later_merge(MergedPhase::Reverted)
     }
 
     #[test]
     fn a_merge_of_an_earlier_commit_cannot_prove_reverted_and_missing_work() -> FixtureResult {
-        check_merged_phase_before_and_after_unrelated_merge(MergedPhase::RevertedWithMissingWork)
+        check_phase_around_later_merge(MergedPhase::RevertedWithMissingWork)
     }
 
     #[test]
@@ -3617,8 +4182,7 @@ mod tests {
         let work = fixture.commit("w")?;
         fixture.edit_primary_line(20, "second change")?;
         let later = fixture.commit("v")?;
-        fixture.write(SECONDARY_PATH, "outside the reservation\n")?;
-        let protected_tip = fixture.commit("E")?;
+        let protected_tip = fixture.finish_phase_outside_reservation()?;
 
         fixture.git(&["switch", "-c", "side", "main"])?;
         fixture.write(SCRIPT_PATH, "#!/bin/sh\necho side\n")?;
@@ -3647,7 +4211,7 @@ mod tests {
 
         fixture.git(&["switch", "main"])?;
         fixture.git(&["cherry-pick", "-x", &earlier.to_string()])?;
-        merge_second_change(&fixture, SecondChange::Line40)?;
+        merge_second_change(&fixture, SecondChange::Line(40))?;
         fixture.git(&["cherry-pick", "-x", "phase"])?;
         let target = refs::head_object_id(fixture.root())?;
         let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
