@@ -143,9 +143,8 @@ impl CheapDeltaChanges {
         if rewritten.is_empty() {
             return;
         }
-        // Remove these paths from the stored `WorkingTreeFingerprint` until drift succeeds, so the
-        // next call reports them as changes. The process can stop before it restores the Bash
-        // baseline, or the restore can fail.
+        // Remove these paths so the next cheap comparison includes them if the restore fails
+        // and the hook discards the Bash baseline.
         fingerprint::remove_rewrites(cache_path, &rewritten);
         for (changes, paths) in [
             (&mut self.tracked.0, &current.tracked_paths),

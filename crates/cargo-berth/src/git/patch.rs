@@ -58,8 +58,8 @@ use super::error::GitOutputSource;
 use super::error::GitText;
 use super::path_patches::PathPatch;
 use super::path_patches::PathPatches;
+use super::reachability;
 use super::reachability::PhaseStartTargetFirstParentHistories;
-use super::reachability::newly_reachable_commits;
 use super::target_introductions;
 use super::target_introductions::TargetIntroductions;
 use crate::ids::GitObjectId;
@@ -486,10 +486,13 @@ impl ScopedSymmetricDifference {
             })
             .peekable();
         if possible_copies.peek().is_some() {
-            let phase_commits =
-                newly_reachable_commits(repository_root, phase_start_head, protected_tip)?
-                    .into_iter()
-                    .collect::<HashSet<_>>();
+            let phase_commits = reachability::newly_reachable_commits(
+                repository_root,
+                phase_start_head,
+                protected_tip,
+            )?
+            .into_iter()
+            .collect::<HashSet<_>>();
             for (merge, parents) in possible_copies {
                 if parents.iter().any(|parent| phase_commits.contains(parent)) {
                     omitted.remove(merge);

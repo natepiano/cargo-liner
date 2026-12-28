@@ -546,15 +546,19 @@ Before a first claim with a valid comparison, the hook checks that the files rem
 Beside an active claim, it checks only rewrites outside local reservations for restoration.
 
 Direct drift and post-commit drift update an existing Bash baseline only when they publish the drift fingerprint.
-They keep known contents and Edit marks. They remove files absent from the fingerprint.
-They read new files and files with unknown contents. The next Bash comparison can still find a rewrite.
+They keep existing entries and Edit marks. They remove files absent from the fingerprint.
+They read only new files. A cheap comparison can claim a file with unknown contents only if its entry in the fingerprint path lists changed.
+A full comparison can also claim it.
 A failure before comparison leaves the old baseline intact.
 After comparison, a failure, refusal or request for a recheck makes the hook restore the baseline for a retry.
-The hook tries the baseline lock once. It reads the saved files and restores their contents from the first observation of this call.
-It removes files that the prior baseline did not list. It keeps both earlier and later Edit marks.
+The hook tries the baseline lock once. It compares each stored entry with the last contents that this call saved.
+It keeps entries that another hook added or changed. Two unknown entries match for this restore.
+For each match, the hook restores the entry from the first read or removes it if the prior baseline omitted the file.
+Without a prior baseline, the hook marks each match as `Unknown`. This entry neither proves nor excludes a write.
+The hook restores earlier Edit marks. Later marks take precedence.
 It never restores files that left the saved list because they became clean or vanished.
 It can bring back the Edit mark of such a file. Without the fingerprint, a later shell write to that file then gives no collision stop.
-If the prior baseline was missing or the lock, read or write fails, the hook removes `cargo-berth-bash.json` without waiting.
+If the lock, read or write fails during the restore, the hook removes `cargo-berth-bash.json` without waiting.
 If removal fails, the hook tries to empty the file.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 
@@ -921,7 +925,8 @@ Two cases can hide a collision after the notice.
   After release, the Bash hook can stop the acting unit for a new write or a rewrite.
   The cheap comparison adds a rewrite only if no open reservation of the acting worktree covers the file.
   The saved baseline must show a change between two known contents. The file must have no Edit mark.
-  A collision can remove the drift fingerprint. The next Bash call still reports any write that the baseline proves.
+  A collision can remove the drift fingerprint. The next Bash call checks writes that the baseline proves.
+  The told record hides lines that this reader already received.
   Without the fingerprint, a first claim gives no collision stop for a file with unknown contents or an Edit mark.
   It also gives no collision stop without a saved Bash baseline.
   A Bash write of the holder to a declared file gives no stop.
@@ -2127,9 +2132,18 @@ The following limits apply to writes between Bash checks.
   Another hook can already have saved the new contents.
 - If `update_baseline` cannot acquire the lock, it discards the baseline even if this call replaced nothing.
   This can occur when the hook removes a vanished file. The fingerprint still lists the rewritten file, so the rewrite stays hidden.
-- If the process ends after it saves the baseline but before it removes the fingerprint entry, a rewrite can stay hidden.
-- Two hooks can run at the same time in one worktree. If one fails, its restore can remove a file that the other hook saved and claimed.
-  If that claim ends before the next complete check, the next call can claim the file again or give a stop without a new write.
+- A failed hook also discards the baseline if a parallel hook holds the lock. If that other hook passes and publishes the fingerprint with the file, the write of the failed hook can stay hidden.
+- If the process ends after it saves the baseline but before it claims the file, the baseline can hide a rewrite.
+- A parallel hook can overwrite another hook’s baseline with an older status.
+  The next call can name the same file again. The told record hides the repeated line for the same reader.
+  A subagent with a separate record can still receive it.
+- Two hooks of one reader can run at the same time. If one saves a quiet note and the other restores the baseline, the note can delay the retry by up to 5 minutes.
+- Two hooks can start without a saved baseline. If one fails and the other publishes the drift fingerprint, a write of the failed hook can stay hidden.
+  The fingerprint lists the file, and its saved contents are unknown. The write stays hidden until the contents change after the next Bash check.
+- A hook can read the baseline again for more history. If a parallel hook restores the baseline between the two reads, the write of that hook can stay hidden.
+- Direct drift can publish the fingerprint while the saved contents of a file are unknown. A rewrite before the next Bash check can then stay hidden.
+- With unrelated histories, Git cannot prove that this worktree already contains the work of the holder.
+  The hook stops as a precaution.
 - A failed baseline save hides the rewrite.
 - The hook reads reservations before it locks the ledger.
   If a parallel command releases the file then, the hook can still count it as held and skip the rewrite.
