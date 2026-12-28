@@ -60,7 +60,7 @@ Each line is the behavior that one phase made true. The phase id finds its notes
 - A released phase's commits raise no incursion against the next reservation (Phase 64).
 - The cargo-berth template setup survives a slow git protocol reply on the CI runner (Phase 65).
 - The `shim_modes` native mirror test requires native capture and reports the fallback cause on failure (Phase 66).
-- Old test fixtures no longer fill the Mac cache (Phase 67).
+- Cleanup removes old native fixtures from `<build folder>/tmp/cargo-tile-test-cache/native-fixtures` when no reader holds a lock (Phase 67).
 - cargo-berth tests run under 1 s on the Mac (Phase 68).
 - A plan shrink edit joins the worktree's active reservation (Phase 70).
 - A capture shim lock that no install holds does not block (Phase 71).

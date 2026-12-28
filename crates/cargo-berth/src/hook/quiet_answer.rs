@@ -31,10 +31,12 @@ use super::bash_observation;
 use super::constants::NOTE_LIFETIME;
 use super::state_digest::StateDigest;
 use super::told_record::HookReader;
+use crate::gate_timing::GateStep;
 use crate::ids::ReservationScopePath;
 use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
 use crate::session;
+use crate::slow_call;
 
 /// The state one Bash call is checked against, read before the check starts.
 pub(super) struct ObservedState<'reader> {
@@ -57,8 +59,10 @@ impl<'reader> ObservedState<'reader> {
     ///
     /// `None` means that some part has no certain value, so no note applies and none is written.
     pub(super) fn read(reader: &'reader HookReader) -> Option<Self> {
+        let _step = GateStep::BashStateRead.enter();
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
+        slow_call::remember_directory(&worktree_context.ledger_directory());
         let program = std::env::current_exe().ok()?;
         let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {

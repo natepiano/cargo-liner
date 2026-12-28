@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Release builds temporarily try to record calls above two seconds, including quiet Bash hooks.
+  The file `cargo-berth/slow-calls.jsonl` in the common Git directory gives step times, Git process times and status reads.
+  The interactive board, argument errors and calls that end before ledger discovery produce no line.
+  A missing directory, a failed write, the 1 MiB limit or an interrupted call can prevent a record.
+  Debug builds require `CARGO_BERTH_SLOW_CALL_MS` to enable the recorder.
+
 - An open `release` with the status `evidence_revalidated` and the evidence
   `not_integrated` has `pending_paths`: the reserved or accepted files that the
   integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).
@@ -208,6 +214,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- The journal opens again after one pass releases an old reservation as `unchanged_scopes` and saves
+  a comparison of its successor (List 3093). Such a release cancels the orders that wait for the reservation,
+  so `cargo-berth` now writes no comparison for them and ignores a saved one.
 
 - The Bash hook now reports a new write to a held file when no drift fingerprint exists, for example after a collision removes it (List 6826).
 
@@ -677,9 +687,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Without a scoped patch copy, a merge can count as a copy even after an earlier main edit to the same file.
   The protected tip must reach a parent after the first that the phase start does not reach.
   This includes commits from other units.
-  The check keeps a fast-forward proof if it succeeds after the check excludes unrelated merges.
+  If only the count of unmatched phase merges proves the position, cargo-berth checks reserved files without a net change for lost restorations.
+  The phase log now counts a difference from any merge parent.
+  This can detect a file that the holder restored while merging main.
+  Other proofs can still accept a loss. Earlier positive verdicts still apply.
+  The restoration check keeps a fast-forward proof if the proof still holds after cargo-berth excludes unrelated merges.
   A direct edit between two phase merges after an earlier main edit can still cause a false refusal.
   After a fast-forward, a direct edit and an unrelated merge of the same file can still cause a false refusal.
+  If main contains the saved commit, that fact still proves the work first.
+  Otherwise, a failed replay stops the comparison before the position or the phase parts can hide the failure.
+  Only `release` names the failed Git command when that failure prevents a verdict.
+  If it fails again after a retry, use `release <id> --keep-work --why <reason>`.
+  This ends the open reservation and keeps the work on its branch.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.

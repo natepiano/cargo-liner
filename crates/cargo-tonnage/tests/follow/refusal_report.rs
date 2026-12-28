@@ -13,7 +13,6 @@ use serde_json::json;
 use super::SizesFile;
 use crate::drive;
 use crate::drive::Drive;
-use crate::fixture;
 use crate::measure;
 use crate::output::DriveReport;
 use crate::output::DriveState;
@@ -62,7 +61,7 @@ fn refusal_report(follow: FollowMode) -> serde_json::Result<Value> {
 }
 
 fn root_read_reports() -> anyhow::Result<[Value; 3]> {
-    let root = fixture::tempdir()?;
+    let root = tempfile::tempdir()?;
     let drive = Drive::folder_with_report_path(root.path(), Path::new("/build"))?;
     fs::set_permissions(root.path(), fs::Permissions::from_mode(0o000))?;
     let reports = [

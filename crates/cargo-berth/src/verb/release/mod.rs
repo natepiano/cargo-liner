@@ -55,6 +55,7 @@ use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ReservationCheckpointCommits;
+use crate::git::ScopedPatchComparisonError;
 use crate::git::UNUSED_ENTRY_REMOVAL_ADVICE;
 use crate::git::UnlandedAcceptedFiles;
 use crate::git::UnownedCheckpointPath;
@@ -81,7 +82,6 @@ use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerCommittedActionOutcome;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionError;
-use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReleaseSource;
 use crate::ledger::ReplayedLedgerState;
 use crate::ledger::ReservationJudgingBranch;
@@ -778,6 +778,13 @@ fn checkpoint_ownership_output(
     )
 }
 
+fn keep_work_command(reservation_id: ReservationId) -> String {
+    format!(
+        "cargo-berth release {reservation_id} --keep-work --why {}",
+        coordination_identity::shell_quote(KEEP_WORK_REASON)
+    )
+}
+
 fn checkpoint_recovery_command(
     reservation_id: ReservationId,
     check: CheckpointOwnershipCheck,
@@ -792,10 +799,7 @@ fn checkpoint_recovery_command(
         if !matches!(recovery, CheckpointRecovery::Standard) {
             return Some(format!("git show --stat {commit}"));
         }
-        return Some(format!(
-            "cargo-berth release {reservation_id} --keep-work --why {}",
-            coordination_identity::shell_quote(KEEP_WORK_REASON)
-        ));
+        return Some(keep_work_command(reservation_id));
     }
     RecoveryCommandLine::scope_command(
         std::iter::empty(),
@@ -1275,7 +1279,7 @@ fn operation_for_state(
             context.invoking_worktree_id,
             reservation.actor().worktree,
         ),
-        phase_start_head: reservation.phase_start_head(),
+        reservation,
         scopes: &landing_scopes,
         merge_extent: reservation.merge_extent(),
         observed_integration: context.observed_integration,
@@ -1435,7 +1439,7 @@ fn with_unproven_part(
     };
     let Some(part) = git::first_unproven_part(
         context.repository.repository_root(),
-        context.phase_start_head.as_ref(),
+        context.reservation.phase_start_head().as_ref(),
         context.scopes,
         protected_tip.as_ref(),
         &target,
@@ -1825,22 +1829,39 @@ impl ReleaseRepositoryContext<'_> {
         current: &GitObjectId,
         prior: PriorIntegrationStatus,
     ) -> ReleaseEvidence {
+        let phase_start = self.reservation.phase_start_head();
         let result = reservation::outstanding_integration_status(
             self.repository.repository_root(),
-            self.phase_start_head,
+            phase_start,
             self.scopes,
             tip,
             previous,
             current,
             prior,
         );
-        match result {
-            Ok(IntegrationEvidenceStatus::ObjectUnknown) => Err(git_diagnostic(
+        let unavailable = |detail: &str| {
+            Err(git_diagnostic(
                 &self.repository.object_reader(),
-                &[tip.as_ref(), current, self.phase_start_head.as_ref()],
-                format!("Git could not compare the scoped patches for {tip} and {current}"),
-            )),
-            Err((error, subject)) => Err(git_diagnostic(
+                &[tip.as_ref(), current, phase_start.as_ref()],
+                format!("Git could not compare the scoped patches for {tip} and {current}{detail}"),
+            ))
+        };
+        match result {
+            Ok(IntegrationEvidenceStatus::ObjectUnknown)
+            | Err((ScopedPatchComparisonError::CoverageUnavailable, _)) => unavailable(""),
+            Err((ScopedPatchComparisonError::ReplayFailed(command), _)) => {
+                if matches!(
+                    self.reservation.lifecycle(),
+                    ReservationLifecycle::Released { .. }
+                ) {
+                    return unavailable(&format!(". `git {command}` failed"));
+                }
+                let keep_work = keep_work_command(self.reservation.id());
+                unavailable(&format!(
+                    ". `git {command}` failed. If it fails again after a retry, run `{keep_work}`. This ends the reservation and keeps the work on its branch"
+                ))
+            },
+            Err((ScopedPatchComparisonError::Git(error), subject)) => Err(git_diagnostic(
                 &self.repository.object_reader(),
                 &[subject, current],
                 error.to_string(),
@@ -2451,7 +2472,7 @@ struct ReleaseRepositoryContext<'repository> {
     reservations:         &'repository RetainedReservationSet,
     judging_branch:       ReservationJudgingBranch<'repository>,
     holder_worktree:      HolderWorktree,
-    phase_start_head:     &'repository ProtectedPhaseStartHead,
+    reservation:          &'repository Reservation,
     scopes:               &'repository ReservationScopeSet,
     /// The observed paths used when the target lacks the protected tip.
     merge_extent:         &'repository MergeExtent,
@@ -3693,15 +3714,15 @@ mod tests {
         };
         let target = IntegrationTarget::from_branch_argument("main")?;
         let release_repository_context = super::ReleaseRepositoryContext {
-            repository:           &repository,
-            repository_trunk:     &target,
-            coordination_events:  &events,
-            reservations:         &reservations,
-            judging_branch:       super::ReservationJudgingBranch::RepositoryTrunk(&target),
-            holder_worktree:      super::HolderWorktree::Different,
-            phase_start_head:     reservation.phase_start_head(),
-            scopes:               reservation.scopes(),
-            merge_extent:         &extent,
+            repository: &repository,
+            repository_trunk: &target,
+            coordination_events: &events,
+            reservations: &reservations,
+            judging_branch: super::ReservationJudgingBranch::RepositoryTrunk(&target),
+            holder_worktree: super::HolderWorktree::Different,
+            reservation,
+            scopes: reservation.scopes(),
+            merge_extent: &extent,
             observed_integration: None,
         };
         let tip = tip.parse()?;

@@ -13,6 +13,7 @@ pub(crate) mod failure_alert;
 mod failure_alert_tests;
 mod failure_mark;
 mod options;
+mod recipient_search;
 mod refusal;
 mod report;
 

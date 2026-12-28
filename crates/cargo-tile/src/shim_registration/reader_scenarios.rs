@@ -214,12 +214,13 @@ fn reader_script_result(scenario: &str, deadline: ScenarioDeadline) -> ReaderSce
     let executable = if scenario.starts_with("--") {
         executable
     } else {
-        reader_executable::stage(&executable).expect("stage the reader outside the build directory")
+        reader_executable::stage(&executable).expect("stage the reader in the test cache")
     };
     // The script times its CPU observation against the reader's own windows.
     let cadence = CensusCadence::for_test();
     let mut command = Command::new("python3");
-    python_cache::cache_python_modules(&mut command);
+    python_cache::cache_python_modules(&mut command)
+        .expect("select the Python cache in the build folder");
     command
         .arg("-S")
         .arg(READER_SCENARIO_SCRIPT)

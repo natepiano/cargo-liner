@@ -1,5 +1,7 @@
 //! Named values owned by flat top-level modules.
 
+use std::time::Duration;
+
 // concurrent holder reads
 /// The largest number of holder worktrees that one pass reads at the same time.
 ///
@@ -91,3 +93,9 @@ pub(crate) const MAXIMUM_NAMED_COMMITS: usize = 3;
 pub(crate) const MAXIMUM_NAMED_COVERED_FILES: usize = 5;
 /// The most changed files that one warning names without a claim.
 pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
+
+// slow calls
+pub(crate) const MAXIMUM_SLOW_CALL_BYTES: u64 = 1_048_576;
+pub(crate) const SLOW_CALL_FILE_NAME: &str = "slow-calls.jsonl";
+pub(crate) const SLOW_CALL_LIMIT: Duration = Duration::from_secs(2);
+pub(crate) const SLOW_CALL_LIMIT_ENVIRONMENT: &str = "CARGO_BERTH_SLOW_CALL_MS";

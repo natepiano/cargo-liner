@@ -25,7 +25,6 @@ use std::time::SystemTime;
 
 use serde_json::Value;
 
-use self::support::BINARY;
 use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
@@ -40,7 +39,7 @@ mod namespace_test;
 mod support;
 
 impl ServicePaths {
-    fn socket_path(&self) -> PathBuf { self.runtime.join("control.sock") }
+    fn socket_path(&self) -> PathBuf { self.runtime().join("control.sock") }
 
     fn connect(&self) -> UnixStream {
         let socket = UnixStream::connect(self.socket_path()).expect("connect to the service");
@@ -162,7 +161,8 @@ fn rewalk_without_a_service_exits_with_one_line() {
 #[test]
 fn rewalk_accepts_all_drives_or_a_known_mount() {
     let paths = ServicePaths::new();
-    let mut service = TonnageProcess::start(&mut paths.command(&["tonnage", "serve"]));
+    let mut service =
+        TonnageProcess::start(&mut service_without_admin(&paths, &["tonnage", "serve"]));
     paths.first_sizes(&mut service);
 
     let (status, stderr) = exit_output(&mut paths.command(&["rewalk"]));
@@ -185,7 +185,7 @@ fn concurrent_starts_leave_one_reachable_service() {
     let barrier = Barrier::new(2);
     let (mut first, mut second) = thread::scope(|scope| {
         let start = || {
-            let mut command = paths.command(&["serve"]);
+            let mut command = service_without_admin(&paths, &["serve"]);
             barrier.wait();
             TonnageProcess::start(&mut command)
         };
@@ -220,7 +220,7 @@ fn concurrent_starts_leave_one_reachable_service() {
 #[test]
 fn a_partial_line_does_not_block_the_next_request() {
     let paths = ServicePaths::new();
-    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let mut service = TonnageProcess::start(&mut service_without_admin(&paths, &["serve"]));
     paths.first_sizes(&mut service);
     let mut partial = paths.connect();
     partial.write_all(b"rewalk").expect("send a partial line");
@@ -244,7 +244,7 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
     const REPLACEMENT_DEPTH: u8 = 1;
 
     let paths = ServicePaths::new();
-    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let mut service = TonnageProcess::start(&mut service_without_admin(&paths, &["serve"]));
     let previous = paths.first_sizes(&mut service);
     let file = paths.sizes_path();
     let mut previous_reader = File::open(&file).expect("open the old sizes file");
@@ -254,7 +254,7 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
     assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
 
     paths.write_settings(&paths.settings(REPLACEMENT_DEPTH));
-    let mut replacement = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let mut replacement = TonnageProcess::start(&mut service_without_admin(&paths, &["serve"]));
     let next = paths.wait_for_progress(&mut replacement, "read the replacement sizes file", || {
         let bytes = fs::read(&file).expect("the path stays readable during replacement");
         let sizes = parse_sizes(&bytes);
@@ -279,17 +279,18 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
 #[test]
 fn a_regular_file_at_the_socket_path_survives_a_refused_start() {
     let paths = ServicePaths::new();
-    fs::create_dir(&paths.runtime).expect("create the runtime directory");
+    fs::create_dir(paths.runtime()).expect("create the runtime directory");
     let socket = paths.socket_path();
     let contents = b"keep this file";
     fs::write(&socket, contents).expect("write a file at the socket path");
 
-    let (status, stderr) = exit_output(&mut paths.command(&["serve"]));
+    let (status, stderr) = exit_output(&mut service_without_admin(&paths, &["serve"]));
     one_error_line(status, &stderr);
     assert_eq!(fs::read(socket).expect("read the preserved file"), contents);
 }
 
-fn service_without_admin(paths: &ServicePaths) -> Command {
+// A privileged service would mark the whole filesystem that contains TMPDIR.
+fn service_without_admin(paths: &ServicePaths, arguments: &[&str]) -> Command {
     const CAP_SYS_ADMIN: u64 = 1 << 21;
 
     let status = fs::read_to_string("/proc/self/status").expect("read process capabilities");
@@ -298,22 +299,14 @@ fn service_without_admin(paths: &ServicePaths) -> Command {
         .find_map(|line| line.strip_prefix("CapEff:\t"))
         .expect("get effective capabilities");
     let mask = u64::from_str_radix(capabilities, 16).expect("parse effective capabilities");
+    let service = paths.command(arguments);
     if mask & CAP_SYS_ADMIN == 0 {
-        return paths.command(&["serve"]);
+        return service;
     }
 
     let mut command = Command::new("setpriv");
-    command
-        .args([
-            "--bounding-set=-sys_admin",
-            "--no-new-privs",
-            "--",
-            BINARY,
-            "serve",
-            "--config",
-        ])
-        .arg(paths.config_path());
-    command
+    command.args(["--bounding-set=-sys_admin", "--no-new-privs", "--"]);
+    support::wrap(command, &service)
 }
 
 fn count_open_attempts(trace_path: &Path) -> usize {
@@ -329,7 +322,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let mut settings = paths.settings(TRACKED_DEPTH);
     "0.02".clone_into(&mut settings[3].1);
     paths.write_settings(&settings);
-    let mut command = service_without_admin(&paths);
+    let mut command = service_without_admin(&paths, &["serve"]);
     let trace_path = paths.directory.path().join("open-tree.trace");
     let probe = Command::new("strace")
         .args(["-D", "-o", "/dev/null", "--", "true"])
@@ -357,7 +350,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     assert_eq!(drive["folders"][mount]["bytes"], 0);
 
     for (path, mode) in [
-        (paths.runtime.clone(), 0o755),
+        (paths.runtime(), 0o755),
         (paths.sizes_path(), 0o644),
         (paths.socket_path(), 0o600),
     ] {

@@ -23,6 +23,7 @@ use super::constants::RECORD_FIELD_BYTES;
 use super::constants::TEXT_COPIES;
 use super::constants::TRANSCRIPT_EXTENSION;
 use super::frame;
+use super::matches::Matches;
 use crate::bounded::file_tail;
 use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
@@ -174,7 +175,7 @@ pub(super) fn transcript_end(
     session: &str,
     budget: &mut Budget,
 ) -> Result<Cursor, RouteError> {
-    let path = transcript(projects, session, budget)?;
+    let path = transcript(projects, session, budget, Matches::All)?;
     Ok(file_tail::cursor_at_end(&path, budget)?)
 }
 
@@ -209,7 +210,12 @@ pub(super) fn check(
 
 /// Finds the transcript by the ID of the conversation. The name of the project folder does not
 /// help, because the transcript stays in its first folder when the conversation changes its folder.
-fn transcript(projects: &Path, session: &str, budget: &Budget) -> Result<PathBuf, RouteError> {
+pub(super) fn transcript(
+    projects: &Path,
+    session: &str,
+    budget: &Budget,
+    matches: Matches,
+) -> Result<PathBuf, RouteError> {
     let name = format!("{session}.{TRANSCRIPT_EXTENSION}");
     let mut found = None;
     for (index, project) in fs::read_dir(projects)?.enumerate() {
@@ -227,6 +233,9 @@ fn transcript(projects: &Path, session: &str, budget: &Budget) -> Result<PathBuf
                 _ => return Err(error.into()),
             },
         };
+        if matches!(matches, Matches::First) {
+            return Ok(path);
+        }
         if found.as_ref().is_some_and(|other| *other != path) {
             return Err(RouteError::SeveralTranscripts);
         }
