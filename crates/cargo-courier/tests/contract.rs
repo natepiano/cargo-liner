@@ -1,5 +1,7 @@
 //! The result line and the exit code that a caller reads.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::io;

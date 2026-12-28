@@ -1,5 +1,7 @@
 //! The command table of the executable.
 
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 
 use std::fs;

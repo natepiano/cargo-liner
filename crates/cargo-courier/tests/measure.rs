@@ -4,6 +4,8 @@
 mod folder;
 #[path = "support/measurement.rs"]
 mod measurement;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 mod support;
 #[path = "support/tree.rs"]
 mod tree;
@@ -58,7 +60,6 @@ const RUNS: &str = "--runs";
 const SEND_DIRECT_CLAUDE: &str = "send-direct-claude";
 const STARTUP: &str = "startup";
 const TEST_CLOCK: &str = "COURIER_TEST_CLOCK";
-const TMP: &str = "/tmp";
 
 /// The folders that the variables of the caller name, and the folder of its report.
 struct Caller {
@@ -130,7 +131,7 @@ fn the_socket_path_fits_at_the_limit_and_one_more_byte_stops_the_command() -> io
     // The parent and the process ID share the space left after /c, -0, the suffix and zero.
     let available = if cfg!(target_os = "macos") { 48 } else { 52 };
     for extra in [0, 1] {
-        let root = TempDir::new_in(TMP)?;
+        let root = short_folder::create()?;
         let report = folder::temporary()?;
         let out = report.path().join("out");
         let mut child = Command::new("/bin/sh")
@@ -185,7 +186,7 @@ fn the_socket_path_fits_at_the_limit_and_one_more_byte_stops_the_command() -> io
 
 #[test]
 fn measure_uses_no_other_folder_when_it_cannot_write_in_tmpdir() -> io::Result<()> {
-    let temporary = TempDir::new_in(TMP)?;
+    let temporary = short_folder::create()?;
     fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o555))?;
     let out = folder::temporary()?;
     let output = Command::new(PROGRAM)

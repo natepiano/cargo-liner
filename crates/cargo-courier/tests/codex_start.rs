@@ -12,6 +12,8 @@ mod codex_unit;
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/short_folder.rs"]
+mod short_folder;
 #[path = "support/staff_record.rs"]
 mod staff_record;
 #[path = "support/temporary_machine.rs"]

@@ -291,7 +291,7 @@ class Session:
 @contextmanager
 def session(program: Path, texts: list[str]) -> Generator[Session]:
     # The path of a socket has little room.
-    with tempfile.TemporaryDirectory(prefix="courier-", dir="/tmp") as folder:
+    with tempfile.TemporaryDirectory(prefix="courier-", dir=os.getenv("TEST_SOCKET_DIR") or "/tmp") as folder:
         # A signal during the start waits, because only a complete object can stop its process.
         STOPPER.is_held = True
         started = Session(program, Path(folder), texts)
