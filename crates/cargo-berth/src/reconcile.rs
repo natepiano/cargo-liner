@@ -1561,6 +1561,9 @@ enum PredecessorEvidenceStanding {
     },
     /// The predecessor never reached a checkpoint, so no successor evidence applies to it.
     NoProtectedTip,
+    /// The predecessor ended with no later Git check. The orders that wait for it are cancelled, so
+    /// no comparison of a successor has an effect, and the replay keeps none.
+    OrdersCancelled,
 }
 
 impl PredecessorEvidenceStanding {
@@ -1582,9 +1585,10 @@ impl PredecessorEvidenceStanding {
                     ReleaseRevalidationSubject::RewrittenIntegration(witness) => {
                         SuccessorIncorporationSubject::RewrittenIntegrationWitness(witness.clone())
                     },
-                    ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                    ReleaseRevalidationSubject::ProtectedTip => {
                         SuccessorIncorporationSubject::CheckpointTip(protected_tip.clone())
                     },
+                    ReleaseRevalidationSubject::None => return Self::OrdersCancelled,
                 };
                 (subject, integration_status)
             },

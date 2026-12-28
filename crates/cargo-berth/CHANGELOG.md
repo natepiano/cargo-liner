@@ -207,6 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The journal opens again after one pass releases an old reservation as `unchanged_scopes` and saves
+  a comparison of its successor (List 3093). Such a release cancels the orders that wait for the reservation,
+  so `cargo-berth` now writes no comparison for them and ignores a saved one.
+
 - The Bash hook now reports a new write to a held file when no drift fingerprint exists, for example after a collision removes it (List 6826).
 
 - The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
