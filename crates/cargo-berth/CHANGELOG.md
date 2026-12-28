@@ -207,6 +207,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Bash hook now reports a new write to a held file when no drift fingerprint exists, for example after a collision removes it (List 6826).
+
 - The Bash hook claims a file again when a shell command rewrites it after `release --keep-work` or `release --abandon` (List 6817).
   The hook widens the only active claim of the acting run in this worktree.
   With two or more eligible claims, it reports `attribution_required` once and widens none.
@@ -668,11 +670,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Automatic release and `resolve --integrated-as` now allow shared commits and
   merges of shared work between copies (List 6543). Replay must find no change
   or conflict. Main can take the first part by merge or fast-forward.
-- Automatic release and `resolve --integrated-as` no longer refuse work because main has
-  other merges with `--no-ff` beside the copy (List 6543). Git leaves a merge out of its
-  list if its files are equal to those of one parent. cargo-berth counted each such omitted
-  merge as a copy. It now excludes the omitted merges that brought no copy, if the copies
-  stay separate and replay finds no change or conflict.
+- Automatic release and `resolve --integrated-as` can ignore unrelated merges that Git
+  omits from the patch list (List 6543). Replay must find no change or conflict.
+  Without a scoped patch copy, a merge can count as a copy even after an earlier main edit to the same file.
+  The protected tip must reach a parent after the first that the phase start does not reach.
+  This includes commits from other units.
+  Before counting an unmatched phase merge, cargo-berth checks whether main lost a file that the holder restored to its original state.
+  The check keeps a fast-forward proof if it succeeds after the check excludes unrelated merges.
+  A direct edit between two phase merges after an earlier main edit can still cause a false refusal.
+  After a fast-forward, a direct edit and an unrelated merge of the same file can still cause a false refusal.
 - If the holder merged main, cargo-berth can prove the phase in parts (List 6543).
   A later edit on main to a line from main no longer blocks that proof.
   A merge of the holder's own branches or a merge with more than two parents keeps the old check.
@@ -681,8 +687,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A rename within the reservation keeps the old check. If main copied a change
   that the holder later removed, the old check applies when the replay list
   includes the original holder commit.
-- The coverage check runs when cargo-berth would otherwise ignore shared history, or
-  when the copies stay separate and it can exclude an omitted merge (List 6543).
+- The coverage check runs when cargo-berth would otherwise ignore shared history,
+  when the copies stay separate and it can exclude an omitted merge, or before it
+  counts an unmatched phase merge (List 6543).
   It can run even if the first replay reports missing work.
   A replay from the real merge base costs up to two Git processes.
   If that replay finds no change or conflict, one process lists commits on

@@ -22,6 +22,7 @@ use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ReservationPurpose;
+use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 
 /// Whether a command must still prove that the target has the saved work of a holder.
@@ -73,6 +74,22 @@ pub(crate) struct ReservationConflict {
 }
 
 impl ReservationConflict {
+    /// Keep only the overlapping scopes that `keep` accepts. Return `None` if none remains.
+    pub(crate) fn retain_overlap(
+        mut self,
+        keep: impl Fn(&ReservationScope) -> bool,
+    ) -> Option<Self> {
+        let scopes = self
+            .overlapping_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| keep(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        self.overlapping_scopes = ReservationScopeSet::try_from(scopes).ok()?;
+        Some(self)
+    }
+
     /// Describe `holder` as `conflicts_overlapping_holders` and `DriftCoverageProbe::coverage`
     /// both report it: its identity and provenance, the overlap, and its freshness at
     /// `observed_at`.

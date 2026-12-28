@@ -21346,7 +21346,7 @@
         },
         {
           "const": "shared_history",
-          "description": "List scoped phase commits outside the target's first-parent line.\nReplay from the real merge base and each listed commit.\nIgnore shared history only if no replay changes a reserved file or finds a conflict.",
+          "description": "List scoped phase commits outside the target's first-parent line.\nReplay from the real merge base and each listed commit.\nIgnore shared history only if no replay changes a reserved file or finds a conflict.\nIf copies remain separate, exclude omitted merges that brought no known copy.\nRequire a known copy on the target and no change or conflict in any coverage replay.\nIf the scoped target history has no patch copy, check the later parents of scoped merges.\nA phase merge has a later parent in the phase.\nThe protected tip reaches that parent and the phase start does not.\nCount unmatched phase merges only if the position is unproven and coverage passes.\nNo protected commit can remain unmatched.",
           "type": "string"
         }
       ],

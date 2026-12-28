@@ -66,6 +66,13 @@ pub(crate) enum ScopedPatchPositionRules {
     /// List scoped phase commits outside the target's first-parent line.
     /// Replay from the real merge base and each listed commit.
     /// Ignore shared history only if no replay changes a reserved file or finds a conflict.
+    /// If copies remain separate, exclude omitted merges that brought no known copy.
+    /// Require a known copy on the target and no change or conflict in any coverage replay.
+    /// If the scoped target history has no patch copy, check the later parents of scoped merges.
+    /// A phase merge has a later parent in the phase.
+    /// The protected tip reaches that parent and the phase start does not.
+    /// Count unmatched phase merges only if the position is unproven and coverage passes.
+    /// No protected commit can remain unmatched.
     SharedHistory,
 }
 

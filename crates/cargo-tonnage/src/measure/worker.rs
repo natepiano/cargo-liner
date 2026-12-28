@@ -9,6 +9,8 @@ use std::time::Instant;
 
 use anyhow::Context;
 
+#[cfg(test)]
+pub(super) use self::tests::du_bytes;
 use super::MeasureLimits;
 use super::tracked::MeasurePass;
 use super::tracked::TrackedFolders;
@@ -440,7 +442,7 @@ mod tests {
 
     #[test]
     fn a_refusal_keeps_the_settle_time_while_a_sibling_waits() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir()?;
+        let directory = tempfile::tempdir()?;
         let parent = directory.path();
         let refused = parent.join("refused");
         let sibling = Path::new("sibling");
@@ -499,7 +501,7 @@ mod tests {
         Ok(sample.bytes())
     }
 
-    fn du_bytes(path: &Path) -> anyhow::Result<u64> {
+    pub(in crate::measure) fn du_bytes(path: &Path) -> anyhow::Result<u64> {
         let output = Command::new("du").args(["-sx", "-B1"]).arg(path).output()?;
         assert!(output.status.success(), "{output:?}");
         let line = String::from_utf8(output.stdout)?;
@@ -536,7 +538,7 @@ mod tests {
             (Depth::Children, "a", "a"),
             (Depth::Grandchildren, "b", "b/x"),
         ] {
-            let directory = crate::fixture::tempdir()?;
+            let directory = tempfile::tempdir()?;
             let root = directory.path();
             let original = root.join("a");
             let moved = root.join("b");
@@ -623,7 +625,7 @@ mod tests {
             Drain,
         }
         for delivery in [Delivery::Settled, Delivery::Drain] {
-            let directory = crate::fixture::tempdir()?;
+            let directory = tempfile::tempdir()?;
             let root = directory.path();
             // The live mount and the open folder have different devices.
             let drive = Drive::folder_with_report_path(root, Path::new("/proc"))?;
@@ -713,7 +715,7 @@ mod tests {
             LinkEvent::ChangeAfterCreate,
             LinkEvent::UnsupportedHandle,
         ] {
-            let directory = crate::fixture::tempdir()?;
+            let directory = tempfile::tempdir()?;
             let root = directory.path().join("root");
             let outside = directory.path().join("outside");
             let quiet = root.join("quiet");
@@ -799,7 +801,7 @@ mod tests {
 
     #[test]
     fn the_first_ready_sum_counts_a_link_from_a_later_part_once() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir()?;
+        let directory = tempfile::tempdir()?;
         let parent = directory.path();
         let first = parent.join("first");
         let later = parent.join("later");
@@ -859,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_child_retry_clears_the_refusal_and_updates_the_parent_sum() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir()?;
+        let directory = tempfile::tempdir()?;
         let parent = directory.path();
         let child = parent.join("child");
         let depth = Depth::Children;
@@ -930,6 +932,8 @@ mod tests {
             .as_u64()
             .expect("read the new child size");
         assert!(new_child > old_child);
+        assert_eq!(new_child, du_bytes(&child)?);
+        assert_eq!(*new_parent, du_bytes(parent)?);
         assert_eq!(*new_parent, old_parent + new_child - old_child);
         Ok(())
     }

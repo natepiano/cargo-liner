@@ -35,19 +35,35 @@ pub(super) struct WebSocket {
 impl WebSocket {
     /// Asks the server at the other end of `stream` for the WebSocket protocol.
     pub(super) fn open(stream: UnixStream, budget: &mut Budget) -> Result<Self, WebSocketError> {
-        TimedStream::new(&stream, budget.deadline).write_message(UPGRADE_REQUEST)?;
         let socket = Self { stream };
+        let written =
+            TimedStream::new(&socket.stream, budget.deadline).write_message(UPGRADE_REQUEST);
+        if let Err(error) = written {
+            // The server can send a refusal and close before the client writes.
+            let (WriteError::NothingWritten(cause) | WriteError::Partial(cause)) = &error;
+            if cause.kind() == ErrorKind::BrokenPipe
+                && matches!(socket.check_upgrade(budget), Err(WebSocketError::Refused))
+            {
+                return Err(WebSocketError::Refused);
+            }
+            return Err(error.into());
+        }
+        socket.check_upgrade(budget)?;
+        Ok(socket)
+    }
+
+    fn check_upgrade(&self, budget: &mut Budget) -> Result<(), WebSocketError> {
         let mut head = Vec::new();
         while !head.ends_with(HEAD_END) {
             if head.len() == HANDSHAKE_BYTES {
                 return Err(ReadError::TooLarge.into());
             }
             // One byte at a time, because the next byte can be the start of a frame.
-            let [byte] = socket.read_array(budget)?;
+            let [byte] = self.read_array(budget)?;
             head.push(byte);
         }
         if head.starts_with(SWITCHING_PROTOCOLS) {
-            Ok(socket)
+            Ok(())
         } else {
             Err(WebSocketError::Refused)
         }
@@ -175,7 +191,11 @@ mod tests {
     use super::WebSocket;
     use super::WebSocketError;
     use crate::bounded::ReadError;
+    use crate::budget::ReadAllowance;
     use crate::budget::tests;
+    use crate::stream::WriteError;
+    use crate::transport::RouteError;
+    use crate::transport::codex::client::ClientError;
     use crate::transport::codex::fixture;
     use crate::transport::codex::fixture::ACCEPTED;
 
@@ -232,7 +252,10 @@ mod tests {
         let mut budget = tests::ample();
         let socket = WebSocket::open(client, &mut budget).unwrap();
         let error = socket.receive(&mut budget).unwrap_err();
-        assert!(matches!(error, WebSocketError::Read(ReadError::TooLarge)));
+        assert!(
+            matches!(error, WebSocketError::Read(ReadError::TooLarge)),
+            "{error:?}"
+        );
         assert_eq!(budget.reads.used(), (ACCEPTED.len() + header.len()) as u64);
     }
 
@@ -256,21 +279,61 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_before_the_upgrade_write_reaches_the_route() {
+        let (client, server) = fixture::connection(b"HTTP/1.1 403 Forbidden\r\n\r\n");
+        drop(server);
+        let error = WebSocket::open(client, &mut tests::ample()).unwrap_err();
+        assert!(matches!(error, WebSocketError::Refused), "{error:?}");
+        let route = RouteError::from(ClientError::from(error));
+        assert!(matches!(route, RouteError::ServerRefused), "{route:?}");
+    }
+
+    #[test]
+    fn a_broken_pipe_without_a_complete_refusal_keeps_the_write_error() {
+        let refusal: &[u8] = b"HTTP/1.1 403 Forbidden\r\n\r\n";
+        for (reply, allowance) in [
+            (b"".as_slice(), u64::MAX),
+            (b"HTTP/1.1 403 Forbidden\r\n", u64::MAX),
+            (ACCEPTED, u64::MAX),
+            (refusal, refusal.len() as u64 - 1),
+        ] {
+            let (client, server) = fixture::connection(reply);
+            drop(server);
+            let mut budget = tests::ample();
+            budget.reads = ReadAllowance::new(allowance);
+            let error = WebSocket::open(client, &mut budget).unwrap_err();
+            assert!(
+                matches!(
+                    &error,
+                    WebSocketError::Write(WriteError::NothingWritten(cause))
+                        if cause.kind() == io::ErrorKind::BrokenPipe
+                ),
+                "{reply:?} {allowance} {error:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_server_that_does_not_accept_is_refused() {
         let (client, _server) = fixture::connection(b"HTTP/1.1 403 Forbidden\r\n\r\n");
         let error = WebSocket::open(client, &mut tests::ample()).unwrap_err();
-        assert!(matches!(error, WebSocketError::Refused));
+        assert!(matches!(error, WebSocketError::Refused), "{error:?}");
 
         let (client, mut server) = fixture::connection(b"");
         thread::scope(|scope| {
-            scope.spawn(move || {
+            // The server stays open until the client writes `UPGRADE_REQUEST` and reads
+            // `HANDSHAKE_BYTES`.
+            scope.spawn(|| {
                 let input = &mut io::repeat(b'a').take(2 * HANDSHAKE_BYTES as u64);
                 // The client closes the connection at its limit.
                 drop(io::copy(input, &mut server));
             });
             let mut budget = tests::ample();
             let error = WebSocket::open(client, &mut budget).unwrap_err();
-            assert!(matches!(error, WebSocketError::Read(ReadError::TooLarge)));
+            assert!(
+                matches!(error, WebSocketError::Read(ReadError::TooLarge)),
+                "{error:?}"
+            );
             assert_eq!(budget.reads.used(), HANDSHAKE_BYTES as u64);
         });
     }

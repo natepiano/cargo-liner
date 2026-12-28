@@ -12,18 +12,27 @@ When the cheap comparison adds rewrites, drift reads and writes the fingerprint 
 This applies to first claims and to rewrites beside active claims.
 Drift removes only those paths and keeps any mark for unchecked history.
 Drift removes the paths before the second status read.
-The hook discards its replacement Bash baseline on an execution error, a refusal of scope acquisition or an incomplete file judgment.
-The next call sees the missing names as new changes and retries without another write.
+On an execution error, a refusal of scope acquisition or an incomplete file judgment, the hook tries to restore the prior Bash baseline.
+This costs one read and one write of the baseline file under its lock. It also reads the `.git` metadata to find the repository. It starts no Git process and reads no working files.
+The hook keeps the files from its last save until the check ends.
+It restores only entries that still match that save. Later Edit marks take precedence over earlier marks.
+A prior baseline can prove the write even without a drift fingerprint. The hook saves no quiet note for a pending retry.
+If a parallel hook saves a quiet note before the restore, that note can delay the retry by up to 5 minutes.
+If the process ends after it saves the baseline but before it claims the file, the baseline can hide the rewrite.
 When another holder blocks a widening, drift permits scope acquisition but reports the collision.
-The hook keeps the baseline and reports the collision only once.
-If the extra fingerprint write fails, the old fingerprint can hide the rewrite.
-A full comparison leaves the names in the fingerprint.
-If drift withholds the result or fails, the active claim can end before the next check.
-The old fingerprint can then hide the rewrite.
+The hook keeps the new baseline and reports the collision only once.
+If the extra fingerprint write and the restore both fail, the old fingerprint can hide the rewrite.
+
+The cheap comparison also finds a new write to a file that the old fingerprint still lists but the baseline does not.
+This occurs after a failed check that saw the file clean. The hook handles this write as a rewrite, at the same cost.
+A usual new file is already in the comparison, so it adds no status read and no fingerprint write.
 
 The first call has no baseline.
 A failure before the comparison keeps the old baseline, so the next complete check finds the write.
-A failure after the comparison can leave the next call without a baseline.
+Without a prior baseline, the hook marks matching entries as `Unknown`. A full comparison can still claim free files.
+If the lock, read or write fails during the restore, the hook removes the baseline without waiting.
+If the restore fails, a full comparison can leave a rewrite in the fingerprint.
+That fingerprint can hide the rewrite if the active claim ends before the next call.
 Without a baseline, the hook cannot detect another write to a file that the fingerprint already lists.
 That call saves a baseline. The next write with different contents triggers a claim if the file remains free.
 
@@ -46,7 +55,8 @@ This preparation can run Git. Each request for more journal history repeats vali
 When drift permits acquisition, the Bash hook removes vanished free paths and their marks from the saved baseline.
 This includes an incursion that prevents fingerprint publication. The hook reads no working files again for this removal.
 When direct drift publishes a fingerprint, it updates the paths in an existing baseline.
-It keeps known contents and Edit marks. It reads only new files and files with unknown contents.
+It keeps existing entries and Edit marks. It reads only new files. A cheap comparison can claim a file with unknown contents only if its entry in the fingerprint path lists changed.
+A full comparison can also claim it.
 If a baseline update fails, the caller discards the baseline without waiting for its lock.
 A file that disappears after acquisition keeps its reservation until the usual rules remove it.
 
@@ -357,16 +367,20 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 The position check reads merge parents when at least two target commits changed affected files and one was a merge.
 This adds one `git rev-list --parents` per such comparison, even without a copy.
 
-The coverage check runs when the position check would ignore shared target commits or exclude holder merges from unmatched work.
-It also runs when the copies stay separate and the target has an omitted merge that brought no copy.
+Coverage runs when the first position check would ignore shared target commits or exclude holder merges from unmatched work.
+That check skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
+If the copies remain separate, a second position check can exclude omitted merges.
+It needs a known copy and the coverage result.
 An omitted merge is a merge that Git leaves out of its list, because its files are equal to those of one parent.
-It skips coverage if no scoped target commit would remain or no protected patch needs a separate copy.
-It also skips coverage for a rename within the reservation.
+An initial or new `Unproven` can also require coverage before the check counts unmatched phase merges.
+The checks skip coverage replays for a rename within the reservation.
 Coverage can run even when the replay from the phase start already reports missing work.
 
 1. A replay from the real merge base starts up to two processes, `git merge-tree` and `git diff`.
-2. If the replay finds no change or conflict, one `git rev-list --full-history` lists holder commits that changed reserved files during the phase.
+2. If replay finds no change or conflict, one `git rev-list --full-history` lists commits that changed a reserved file.
+   The protected tip reaches each commit, and the phase start does not.
    The check excludes commits on the target's first-parent line.
+   If the holder merged main, N includes qualifying commits from side branches that main merged earlier.
 3. Each of the N remaining commits costs up to two replay processes.
    The check stops at the first replay that does not confirm the work.
 
@@ -376,30 +390,68 @@ One evaluation can compare a historical candidate and then the current target.
 If both lists have N commits, coverage adds up to `2 × (2 + 1 + 2N)` processes.
 The parent reads cost up to two more processes in that evaluation.
 
-### The cost of an omitted merge
+### The cost of finding phase merges
 
-The check for omitted merges starts no Git process before the coverage check.
-It runs only after the position check finds separate copies.
+The check can run `git rev-list <protected_tip> ^<phase_start>` once per whole phase comparison.
+The initial position must be `Separated` or `Unproven`.
+All these conditions apply.
+
+- The protected work has no unmatched commit or protected rename.
+- No remaining scoped target commit is a patch copy or brought one.
+- The phase start or the protected tip reaches a parent after the first of a remaining scoped merge.
+- After `Separated`, a different remaining merge must be an omitted merge without a patch copy.
+  An initial `Unproven` needs no omitted merge.
+
+The command lists commits that the protected tip reaches and the phase start does not.
+A scoped merge with one of these commits as a later parent then counts as a known copy.
+One evaluation starts at most two such processes, one for a historical candidate and one for the current target.
+Each nonempty phase part adds a comparison but starts no such process.
+The target reaches every parent of its merges and no commit in a part.
+After `Separated`, the check first excludes omitted merges without copies.
+Only an initial or new `Unproven` can then require removal of phase merges from the unmatched set.
+Both steps use the same list.
+An initial `Unproven` can start the lookup and the coverage processes above.
+In this case, the lookup and coverage run before the check of separate files.
+If a Git process fails in either one, the comparison gives no verdict.
 If the position check proves the work directly, the comparison starts no more processes.
 Some phases get their proof from their parts, or from a later comparison with the current target.
 Such a phase can start coverage checks before it gets that proof.
-Each earlier comparison with separate copies can add one coverage check.
-One comparison uses one coverage result for both checks, so the limit of `2 + 1 + 2N` stays the same.
+All position checks in one comparison share one coverage result.
 
-These commands and hooks can reach the check:
+### The cost of checking restored files
+
+This check runs only when counting phase merges would prove the position.
+It reuses the phase commit list and the paths from the first-parent log of main.
+If no shared main commit changed a reserved file without a net change, the check starts no process.
+Otherwise, one `git log --no-walk` reads the paths of all phase commits outside that line, if any.
+Without a restored file, the check adds zero replays and at most one Git process.
+
+Each shared first-parent commit that changed a restored file adds one replay.
+Each replay starts `git merge-tree` and at most one `git diff`.
+If replay from an older commit changes the target, a second replay can check the latest shared main commit from the same base.
+Equal results mean that main alone accounts for the change.
+The check starts at each phase commit outside the first-parent line of main that changed a restored file.
+It follows first parents in the path log, including commits that changed only other files.
+The second replay does not run if any chain fails to reach the first-parent line of main at the latest shared commit.
+For R qualifying commits and C such comparisons, the check adds at most `1 + 2R + 2C` processes.
+A failed read or replay gives `Unavailable`.
+
+### Commands and hooks that can check shared history
+
+The following commands and hooks can reach the shared history check.
 
 - A complete pass can reach it. The commands `board`, `check`, `drift`, `claim`, `sequence`, `retarget`, `renew`, `release`, `resolve` and `integrate` can make a complete pass. The edit hook, the shell hook, the session start hook, the post-commit hook, the prepared gate and the committed gate can also make one.
 - An explicit `release` compares the work of its reservation itself. It does not use the recorded answer, unless an earlier proof is still in the history of the target. It can also compare the work with the repository trunk and with local branches. It can compare later commits. It can repeat the parts to name the part without proof.
 - `resolve --integrated-as` compares the work with the commit that the command names.
 - A `board` or `release` that is not a hook call examines kept commits. It proves at most 8 commits, with at most two comparisons for each commit. Kept commits have their own record.
 - The end of a removed holder, and a checkpoint that ends earlier work, can compare saved work with the target.
-- The check of an ordering edge can compare the earlier work with the `HEAD` of the waiting worktree. One pass admits one such comparison and records its answer for that `HEAD`.
+- The check of an ordering edge can compare the earlier work with the `HEAD` of the waiting worktree. One preparation admits one such comparison and records its answer for that `HEAD`.
 
 A complete pass records each finished answer for the protected work and the target commit.
 It also records the answer that the work is not proved.
 The next pass uses that answer until the target moves or the protected work changes.
 A reservation keeps the answers for its last two targets.
-Thus the complete passes make one evaluation of one reservation for each target commit, with these exceptions:
+Without preparation retries, complete passes evaluate one reservation once per target commit, with these exceptions:
 
 - A comparison that Git could not finish records no answer, and a later pass makes it again.
 - A pass that stops before it writes its records loses the answer.
@@ -408,18 +460,28 @@ Thus the complete passes make one evaluation of one reservation for each target 
 
 The plan hold and the stale reservation stay open without a proof, or while the remote must still confirm the merge.
 
-One pass admits one new evaluation for each target commit.
+A pass prepares its answer outside the ledger lock.
+If another process changes the journal before the pass acquires the lock, the pass prepares again.
+After eight failed attempts outside the lock, the pass holds the lock for the ninth preparation.
+Each preparation has a new evaluation budget and a new cache.
+Thus one pass can cost up to nine times the process counts for one preparation.
+
+One preparation admits one new evaluation for each target commit.
 A gate pass can evaluate two target commits, the current tip and the proposed commit.
 One evaluation starts at most `2 × S` coverage processes.
 S is the sum of `2 + 1 + 2N` for the whole phase and for each nonempty part, each with its own N.
 For a phase without parts, one evaluation starts at most `2 × (2 + 1 + 2N)` coverage processes.
 
-If R reservations have no proof on one target, a new target commit costs at most R evaluations, plus the exceptions.
+Without retries or the exceptions above, a new target commit costs at most R evaluations for R reservations without proof.
 R includes a released reservation that lost its proof.
 These evaluations need at least R passes, if no two reservations have the same comparison.
 All of them together start at most the sum of `2 × S` over the R reservations.
 For example, take 20 reservations without parts, with 10 commits each.
-For one target commit and without the exceptions, they cost at most 46 processes in one pass and 920 in all passes.
+For one target commit, the following coverage limits apply if none of the exceptions occur.
+
+- Without retries, coverage starts at most 46 processes in one pass and 920 in all 20 passes.
+- With nine preparations per pass, coverage starts at most 414 processes in one pass and 8,280 in all 20 passes.
+
 If the target moves before these passes are complete, some reservations get no evaluation for the earlier commit. The count starts again for the new commit.
 A reservation with a proof starts no coverage process while the commit of that proof stays in the history of the target.
 

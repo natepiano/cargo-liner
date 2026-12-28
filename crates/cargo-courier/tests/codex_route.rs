@@ -22,14 +22,15 @@ use std::fs;
 use std::io;
 use std::io::Read;
 use std::io::Write;
-use std::net::Shutdown;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 
 use codex_faults::Behavior;
+use codex_faults::TestClient;
 use codex_server::CodexServer;
 use codex_server::QUEUE_ADD;
 use jiff::Timestamp;
@@ -53,6 +54,7 @@ const SENDER_THREAD: &str = "00000000-0000-4000-8000-00000000000a";
 
 /// A machine on which builder and courier are Codex conversations of one account.
 struct Scene {
+    client:  TestClient,
     machine: TemporaryMachine,
     history: PathBuf,
     /// The thread of builder. Each scene has its own one, because the program looks for clients in
@@ -81,6 +83,7 @@ impl Scene {
         ));
         fs::write(&history, b"")?;
         let scene = Self {
+            client: TestClient::default(),
             machine,
             history,
             thread: thread.to_string(),
@@ -135,11 +138,17 @@ impl Scene {
     fn send(&self) -> io::Result<Output> { self.send_to("builder") }
 
     fn send_to(&self, recipient: &str) -> io::Result<Output> {
-        self.machine
-            .command(&["send", "--to", recipient, "--urgent", "--text", BODY])
+        self.send_command(recipient).output()
+    }
+
+    fn send_command(&self, recipient: &str) -> Command {
+        let mut command = self
+            .machine
+            .command(&["send", "--to", recipient, "--urgent", "--text", BODY]);
+        command
             .env(CODEX_THREAD, SENDER_THREAD)
-            .stdin(Stdio::null())
-            .output()
+            .stdin(Stdio::null());
+        command
     }
 }
 
@@ -273,9 +282,9 @@ fn a_conversation_with_no_known_account_gets_no_request() -> io::Result<()> {
 }
 
 fn assert_closed_before_request(scene: &Scene, server: &CodexServer) -> io::Result<()> {
-    let output = scene.send()?;
+    let output = scene.client.output(&mut scene.send_command("builder"))?;
     assert_outcome(&output, "FAILED: ", 3);
-    // The system decides which write of the client is the first one that fails.
+    // The client reads the reply after the close. Its write of `initialized` must fail.
     let line = String::from_utf8_lossy(&output.stdout);
     assert!(line.contains("Broken pipe"), "{line}");
     assert_eq!(server.received(QUEUE_ADD), Vec::<Value>::new());
@@ -285,7 +294,7 @@ fn assert_closed_before_request(scene: &Scene, server: &CodexServer) -> io::Resu
 #[test]
 fn another_client_does_not_count_as_the_first_connection() -> io::Result<()> {
     let scene = Scene::new()?;
-    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    let server = scene.owner(Behavior::CloseBeforeRequest(scene.client.clone()))?;
     let mut other = UnixStream::connect(scene.socket())?;
     other.write_all(
         b"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -296,7 +305,6 @@ fn another_client_does_not_count_as_the_first_connection() -> io::Result<()> {
     // A mask of four zero bytes leaves the text unchanged.
     other.write_all(&[0x81, 0x80 | length, 0, 0, 0, 0])?;
     other.write_all(request)?;
-    other.shutdown(Shutdown::Write)?;
     let mut reply = Vec::new();
     other.read_to_end(&mut reply)?;
     let reply = String::from_utf8_lossy(&reply);
@@ -318,7 +326,7 @@ fn another_client_does_not_count_as_the_first_connection() -> io::Result<()> {
 #[test]
 fn a_connection_that_closes_before_the_request_permits_another_send() -> io::Result<()> {
     let scene = Scene::new()?;
-    let server = scene.owner(Behavior::CloseBeforeRequest)?;
+    let server = scene.owner(Behavior::CloseBeforeRequest(scene.client.clone()))?;
     assert_closed_before_request(&scene, &server)?;
     drop(server);
     fs::remove_file(scene.socket())?;

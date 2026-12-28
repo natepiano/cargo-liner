@@ -58,7 +58,7 @@ A build can therefore change the Disk column up to one poll interval later.
 ## Deletion and dismissal
 
 1. The watcher reports measurements and missing projects through background messages.
-2. `tui/app/async_tasks/disk_handlers.rs` updates the project's measurement and visibility.
+2. `tui/app/mod.rs` updates the project's measurement and visibility.
 3. `Visibility::Deleted` keeps the row visible and permits dismissal.
 4. Dismissal changes the state to `Visibility::Dismissed` and removes the visible row.
 5. A full rescan clears the old roots and installs only discovered roots.
@@ -69,7 +69,7 @@ Late zero or positive disk replies do not restore a dismissed row.
 Individual refreshes preserve relevant deletion states.
 A full rescan deliberately does not preserve Deleted rows.
 
-`tui/app/selection_paths.rs` records explicit selection changes.
+`record_selection_choice` in `tui/app/mod.rs` records explicit selection changes.
 A rescan restores the saved choice when it remains selectable.
 Otherwise it selects the first visible row without saving that fallback as the user's choice.
 
