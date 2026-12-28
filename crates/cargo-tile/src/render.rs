@@ -1124,6 +1124,25 @@ mod expanded_view_tests {
         Ok(())
     }
 
+    /// Prepare the grid for Enter without painting the three unused frames.
+    fn settle_summary_grid(app: &mut App) {
+        let area = Rect::new(0, 0, 160, 36);
+        let tiles = &app.loaded_config.config.tiles;
+        app.tiles.set_view(tiles.view);
+        let growth = tiles.growth();
+        for _ in 0..3 {
+            let now = Instant::now();
+            app.grid_view.advance(now);
+            app.roster
+                .advance(now, app.loaded_config.config.tiles.fade());
+            let display_time = app.display_frame_time();
+            let prepared = super::prepare_panes(app, area.height, display_time);
+            let cells = super::Cells::from_prepared(prepared);
+            app.tiles.prepare_covered(area, growth, &cells);
+            app.tiles.settle_for_test();
+        }
+    }
+
     #[test]
     fn an_expanded_summary_updates_its_disk_footer_after_scroll_and_resize()
     -> Result<(), Box<dyn Error>> {
@@ -1133,10 +1152,7 @@ mod expanded_view_tests {
             .collect::<Vec<_>>();
         app.roster = tests::memory_roster(&memories);
         app.free_disk_space = super::FreeDiskSpace::Available(super::BYTES_PER_GIBIBYTE);
-        for _ in 0..3 {
-            paint(&mut app, Instant::now(), 160, 36)?;
-            app.tiles.settle_for_test();
-        }
+        settle_summary_grid(&mut app);
         press(&mut app, KeyCode::Enter);
         let first = paint(&mut app, Instant::now() + Duration::from_secs(2), 160, 14)?;
         assert!(tests::buffer_rows(&first)[12].contains("mem 30.0G  disk 1.0G"));
@@ -1363,10 +1379,7 @@ mod expanded_view_tests {
             })
             .collect();
         app.roster.observe(groups, Instant::now());
-        for _ in 0..3 {
-            paint(&mut app, Instant::now(), 160, 36)?;
-            app.tiles.settle_for_test();
-        }
+        settle_summary_grid(&mut app);
         press(&mut app, KeyCode::Enter);
         let start = paint(&mut app, Instant::now() + Duration::from_secs(2), 160, 14)?;
         let header = tests::buffer_rows(&start)[1].clone();
@@ -1420,10 +1433,7 @@ mod expanded_view_tests {
             .map(|pid| tests::cargo_group(tests::invocation(pid, &["check"])))
             .collect();
         app.roster.observe(groups, Instant::now());
-        for _ in 0..3 {
-            paint(&mut app, Instant::now(), 160, 36)?;
-            app.tiles.settle_for_test();
-        }
+        settle_summary_grid(&mut app);
         press(&mut app, KeyCode::Enter);
         let start = paint(&mut app, Instant::now() + Duration::from_secs(2), 160, 14)?;
         let header = tests::buffer_rows(&start)[1].clone();
@@ -21258,12 +21268,32 @@ mod tests {
         let former = blank_rows_beside_hidden_content(&roster, &former_grid, &former_buffer, area);
         assert!(former.contains(&target));
 
-        let cells = Cells::new(&roster, &hidden, view);
-        for height in 53..=67 {
-            let area = Rect { height, ..area };
-            let mut grid = test_cell_grid();
-            grid.prepare_covered(area, SETTLED_TEST_GROWTH, &cells);
-            let (grid, buffer) = paint_settled_test_grid(grid, &cells, area);
+        check_column_mates(&roster, 53..=57);
+    }
+
+    #[test]
+    fn a_command_cell_leaves_no_spare_row_at_middle_heights() {
+        check_column_mates(&directory_rich_roster(&[4, 5, 4, 5, 4, 5]), 58..=62);
+    }
+
+    #[test]
+    fn a_command_cell_leaves_no_spare_row_at_tall_heights() {
+        check_column_mates(&directory_rich_roster(&[4, 5, 4, 5, 4, 5]), 63..=67);
+    }
+
+    /// Prepare the layout without painting the frame that precedes settlement.
+    fn settled_command_grid(cells: &Cells, area: Rect) -> (TileGrid<InvocationId>, Buffer) {
+        let mut grid = test_cell_grid();
+        grid.prepare_covered(area, SETTLED_TEST_GROWTH, cells);
+        paint_settled_test_grid(grid, cells, area)
+    }
+
+    fn check_column_mates(roster: &Roster, heights: impl Iterator<Item = u16>) {
+        let hidden = hidden_commands();
+        let cells = Cells::new(roster, &hidden, CommandView::short());
+        for height in heights {
+            let area = Rect::new(0, 0, 200, height);
+            let (grid, buffer) = settled_command_grid(&cells, area);
             assert_no_command_cell_keeps_a_row_beside_hidden_content(&cells, &grid, &buffer, area);
         }
     }
@@ -21286,12 +21316,21 @@ mod tests {
 
     #[test]
     fn a_command_cell_uses_its_spare_row_between_the_last_two_directory_groups() {
+        check_directory_gaps([57, 59, 61]);
+    }
+
+    #[test]
+    fn a_command_cell_uses_its_spare_row_between_directory_groups_at_tall_heights() {
+        check_directory_gaps([63, 65, 67]);
+    }
+
+    fn check_directory_gaps(heights: [u16; 3]) {
         let roster = directory_rich_roster(&[4, 5, 4, 5, 4, 5]);
         let hidden = hidden_commands();
         let cells = Cells::new(&roster, &hidden, CommandView::short());
-        for height in (57..=67).step_by(2) {
+        for height in heights {
             let area = Rect::new(0, 0, 200, height);
-            let (grid, buffer) = settled_buffer_with_cells(&cells, area);
+            let (grid, buffer) = settled_command_grid(&cells, area);
             let placements = grid.placements(area, SETTLED_TEST_GROWTH);
             let mut last_group_gaps = 0;
             for placement in placements
@@ -21610,83 +21649,83 @@ mod tests {
 
     #[test]
     fn every_command_cell_shows_a_process() {
-        let cases = [
-            (Rect::new(0, 0, 40, 50), 6, Vec::new(), Some(12)),
-            (Rect::new(0, 0, 48, 50), 6, Vec::new(), Some(12)),
-            (Rect::new(0, 0, 64, 50), 6, Vec::new(), Some(12)),
-            (Rect::new(0, 0, 200, 50), 10, Vec::new(), None),
-            (Rect::new(0, 0, 126, 80), 6, long_chain(), None),
-        ];
-        let growth = TileGrowth {
-            initial_rows:  12,
-            fill:          TileFill::Redistribute,
-            widen_summary: false,
-        };
-
-        for (area, command_count, ancestry, expected_summary_rows) in cases {
-            let roster = tiled_roster(command_count, &ancestry);
-            let (grid, buffer) = settled_cells_buffer(&roster, area);
-            let placements = grid.placements(area, growth);
-            if let Some(expected) = expected_summary_rows {
-                let widths: Vec<_> = placements
-                    .iter()
-                    .map(|placement| (placement.content.clone(), placement.frame.inner().width))
-                    .collect();
-                let demands =
-                    tile_demands(&roster, &widths, &hidden_commands(), CommandView::long());
-                assert_eq!(demands.summary, expected, "{area:?}");
-            }
-            let commands: Vec<_> = placements
+        let roster = tiled_roster(6, &[]);
+        let hidden = hidden_commands();
+        let cells = Cells::new(&roster, &hidden, CommandView::long());
+        for width in [40, 48, 64] {
+            let area = Rect::new(0, 0, width, 50);
+            let (grid, buffer) = settled_command_grid(&cells, area);
+            let placements = grid.placements(area, SETTLED_TEST_GROWTH);
+            let widths: Vec<_> = placements
                 .iter()
-                .filter(|placement| matches!(&placement.content, TileContent::Group(_)))
+                .map(|placement| (placement.content.clone(), placement.frame.inner().width))
                 .collect();
-            assert_ne!(
-                commands,
-                [] as [&tui_pane::TilePlacement<census::process_identity::InvocationId>; 0]
-            );
+            let demands = tile_demands(&roster, &widths, &hidden, CommandView::long());
+            assert_eq!(demands.summary, 12, "{area:?}");
+            check_command_cells(&roster, area, &placements, &buffer);
+        }
+    }
 
-            for placement in commands {
-                let TileContent::Group(id) = &placement.content else {
-                    continue;
-                };
-                let group = roster
-                    .groups()
-                    .iter()
-                    .find(|group| &group.id == id)
-                    .unwrap();
-                let pid = group.lead.process.pid.to_string();
-                let inner = placement.frame.inner();
-                let lines: Vec<String> = (inner.top()..inner.bottom())
-                    .map(|y| {
-                        (inner.left()..inner.right())
-                            .map(|x| buffer[(x, y)].symbol())
-                            .collect()
-                    })
-                    .collect();
-                let header = lines
-                    .iter()
-                    .position(|line| {
-                        line.contains(TABLE_HEADERS[PID_COLUMN])
-                            && line.contains(TABLE_HEADERS[COMMAND_COLUMN])
-                    })
-                    .unwrap();
-                assert!(
-                    placement_text(&buffer, placement)
-                        .lines()
-                        .next()
-                        .unwrap()
-                        .contains("cargo-liner"),
-                    "{area:?}: {lines:#?}"
-                );
-                assert!(lines[header + 1].contains(&pid), "{area:?}: {lines:#?}");
-                assert!(lines[header + 1].contains("cargo"), "{area:?}: {lines:#?}");
-                assert!(
-                    lines
-                        .last()
-                        .is_some_and(|line| line.contains("content rows:")),
-                    "{area:?}: {lines:#?}"
-                );
-            }
+    #[test]
+    fn every_command_cell_shows_a_process_in_a_wide_grid() {
+        for (area, roster) in [
+            (Rect::new(0, 0, 200, 50), tiled_roster(10, &[])),
+            (Rect::new(0, 0, 126, 80), tiled_roster(6, &long_chain())),
+        ] {
+            let cells = Cells::new(&roster, &hidden_commands(), CommandView::long());
+            let (grid, buffer) = settled_command_grid(&cells, area);
+            let placements = grid.placements(area, SETTLED_TEST_GROWTH);
+            check_command_cells(&roster, area, &placements, &buffer);
+        }
+    }
+
+    fn check_command_cells(
+        roster: &Roster,
+        area: Rect,
+        placements: &[TilePlacement<InvocationId>],
+        buffer: &Buffer,
+    ) {
+        let commands: Vec<_> = placements
+            .iter()
+            .filter(|placement| matches!(&placement.content, TileContent::Group(_)))
+            .collect();
+        assert_ne!(commands, [] as [&TilePlacement<InvocationId>; 0]);
+
+        for placement in commands {
+            let TileContent::Group(id) = &placement.content else {
+                continue;
+            };
+            let group = roster
+                .groups()
+                .iter()
+                .find(|group| &group.id == id)
+                .unwrap();
+            let pid = group.lead.process.pid.to_string();
+            let inner = placement.frame.inner();
+            let lines: Vec<String> = (inner.top()..inner.bottom())
+                .map(|y| rectangle_row_text(buffer, inner, y))
+                .collect();
+            let header = lines
+                .iter()
+                .position(|line| {
+                    line.contains(TABLE_HEADERS[PID_COLUMN])
+                        && line.contains(TABLE_HEADERS[COMMAND_COLUMN])
+                })
+                .unwrap();
+            assert!(
+                lines
+                    .first()
+                    .is_some_and(|line| line.contains("cargo-liner")),
+                "{area:?}: {lines:#?}"
+            );
+            assert!(lines[header + 1].contains(&pid), "{area:?}: {lines:#?}");
+            assert!(lines[header + 1].contains("cargo"), "{area:?}: {lines:#?}");
+            assert!(
+                lines
+                    .last()
+                    .is_some_and(|line| line.contains("content rows:")),
+                "{area:?}: {lines:#?}"
+            );
         }
     }
 
