@@ -411,6 +411,8 @@ After `Separated`, the check first excludes omitted merges without copies.
 Only an initial or new `Unproven` can then require removal of phase merges from the unmatched set.
 Both steps use the same list.
 An initial `Unproven` can start the lookup and the coverage processes above.
+In this case, the lookup and coverage run before the check of separate files.
+If a Git process fails in either one, the comparison gives no verdict.
 If the position check proves the work directly, the comparison starts no more processes.
 Some phases get their proof from their parts, or from a later comparison with the current target.
 Such a phase can start coverage checks before it gets that proof.

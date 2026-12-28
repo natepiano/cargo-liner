@@ -2043,6 +2043,8 @@ fn scope_pathspecs(scopes: &ReservationScopeSet) -> impl Iterator<Item = String>
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::env::current_exe;
+    use std::env::var_os;
     use std::error::Error;
     use std::fs;
     use std::io;
@@ -2097,6 +2099,7 @@ mod tests {
     use crate::gate::rewrite_map::PhaseRewriteMapping;
     use crate::gate::rewrite_map::RewriteMapPair;
     use crate::git::command::GitCommandOutputAvailability;
+    use crate::git::command::query;
     use crate::git::error::GitError;
     use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
@@ -3560,16 +3563,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_proved_comparison_starts_no_process_for_an_omitted_merge() -> FixtureResult {
-        const CHILD: &str = "CARGO_BERTH_TEST_PROVED_COMPARISON";
-        const TEST: &str =
-            "git::patch::tests::a_proved_comparison_starts_no_process_for_an_omitted_merge";
+    fn trace_comparison(
+        test: &str,
+        run: impl FnOnce(&PatchEquivalenceFixture, &GitObjectId, &Path) -> FixtureResult,
+    ) -> FixtureResult {
+        const CHILD: &str = "CARGO_BERTH_TEST_TRACED_COMPARISON";
         const TRACE: &str = "GIT_TRACE2_EVENT";
-        if std::env::var_os(CHILD).is_none() {
+        if var_os(CHILD).is_none() {
             let trace = tempdir()?;
-            let output = Command::new(std::env::current_exe()?)
-                .args(["--exact", TEST, "--nocapture"])
+            let output = Command::new(current_exe()?)
+                .args(["--exact", test, "--nocapture"])
                 .env(CHILD, "1")
                 .env(TRACE, trace.path().join("git.json"))
                 .bounded_output()?;
@@ -3582,77 +3585,104 @@ mod tests {
         }
 
         let fixture = PatchEquivalenceFixture::numbered_phase()?;
-        fixture.edit_primary_line(20, "phase work")?;
-        let protected_tip = fixture.commit("phase work")?;
-        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
-        let trace = std::env::var_os(TRACE).ok_or("trace path")?;
-        let check = |target: GitObjectId, expected: &[&str]| -> FixtureResult {
-            let mut file = fs::File::open(&trace)?;
-            file.seek(SeekFrom::End(0))?;
-            assert_eq!(
-                fixture.equivalence(&scopes, &protected_tip, &target)?,
-                ScopedPatchComparison::Equivalent
-            );
-            let mut events = String::new();
-            file.read_to_string(&mut events)?;
-            let mut starts = Vec::new();
-            for line in events.lines() {
-                let mut event: Value = serde_json::from_str(line)?;
-                if event["event"] == "start"
-                    && !event["sid"].as_str().ok_or("Git sid")?.contains('/')
-                {
-                    starts.push(event["argv"].take());
-                }
+        let protected_tip = fixture.first_phase_edit()?;
+        let trace = var_os(TRACE).ok_or("trace path")?;
+        run(&fixture, &protected_tip, Path::new(&trace))
+    }
+
+    fn check_comparison_processes(
+        fixture: &PatchEquivalenceFixture,
+        protected_tip: &GitObjectId,
+        target: &GitObjectId,
+        trace: &Path,
+        expected: &[&str],
+    ) -> FixtureResult {
+        let mut file = fs::File::open(trace)?;
+        file.seek(SeekFrom::End(0))?;
+        assert_eq!(
+            fixture.compare_primary(protected_tip, target)?,
+            ScopedPatchComparison::Equivalent
+        );
+        let mut events = String::new();
+        file.read_to_string(&mut events)?;
+        let mut starts = Vec::new();
+        for line in events.lines() {
+            let mut event: Value = serde_json::from_str(line)?;
+            if event["event"] == "start" && !event["sid"].as_str().ok_or("Git sid")?.contains('/') {
+                starts.push(event["argv"].take());
             }
-            // Git receives --no-optional-locks before the command. Concurrent reads can start in
-            // any order.
-            let mut commands = starts
-                .iter()
-                .map(|argv| argv[2].as_str().unwrap_or_default())
-                .collect::<Vec<_>>();
-            commands.sort_unstable();
-            assert_eq!(commands, expected, "{starts:?}");
-            Ok(())
-        };
+        }
+        // Git receives --no-optional-locks before the command.
+        // Concurrent reads can start in any order.
+        let mut commands = starts
+            .iter()
+            .map(|argv| argv[2].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        commands.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(commands, expected, "{starts:?}");
+        Ok(())
+    }
 
-        fixture.git(&["switch", "-c", "first", "main"])?;
-        fixture.git(&["cherry-pick", "-x", "phase"])?;
-        let earlier = refs::head_object_id(fixture.root())?;
-        check(
-            earlier.clone(),
-            &[
-                GIT_DIFF_COMMAND,
-                GIT_DIFF_COMMAND,
-                GIT_LOG_COMMAND,
-                GIT_MERGE_BASE_COMMAND,
-                GIT_MERGE_TREE_COMMAND,
-                GIT_REV_LIST_COMMAND,
-            ],
-        )?;
+    const MERGE_COMPARISON: [&str; 7] = [
+        GIT_DIFF_COMMAND,
+        GIT_DIFF_COMMAND,
+        GIT_LOG_COMMAND,
+        GIT_MERGE_BASE_COMMAND,
+        GIT_MERGE_TREE_COMMAND,
+        GIT_REV_LIST_COMMAND,
+        GIT_REV_LIST_COMMAND,
+    ];
 
-        fixture.git(&["switch", "main"])?;
-        fixture.git(&["merge", "--no-ff", "-m", "M1", "first"])?;
-        let target = merge_second_change(&fixture, SecondChange::Line(40))?;
-        check(
-            target.clone(),
-            &[
-                GIT_DIFF_COMMAND,
-                GIT_DIFF_COMMAND,
-                GIT_LOG_COMMAND,
-                GIT_MERGE_BASE_COMMAND,
-                GIT_MERGE_TREE_COMMAND,
-                GIT_REV_LIST_COMMAND,
-                GIT_REV_LIST_COMMAND,
-            ],
-        )?;
+    #[test]
+    fn counting_one_phase_merge_adds_six_git_processes_for_one_phase_commit() -> FixtureResult {
+        const TEST: &str = "git::patch::tests::counting_one_phase_merge_adds_six_git_processes_for_one_phase_commit";
+        const PHASE_MERGE: [&str; 6] = [
+            GIT_REV_LIST_COMMAND,   // Find the phase parent.
+            GIT_MERGE_TREE_COMMAND, // Replay from the real merge base.
+            GIT_DIFF_COMMAND,
+            GIT_REV_LIST_COMMAND,   // List the scoped phase commits.
+            GIT_MERGE_TREE_COMMAND, // Replay from the only scoped phase commit.
+            GIT_DIFF_COMMAND,
+        ];
+        trace_comparison(TEST, |fixture, protected_tip, trace| {
+            let target = fixture.merge_after_main_edit(protected_tip)?;
+            let expected = [MERGE_COMPARISON.as_slice(), PHASE_MERGE.as_slice()].concat();
+            assert_eq!(expected.len(), 13);
+            check_comparison_processes(fixture, protected_tip, &target, trace, &expected)
+        })
+    }
 
-        check_part_starts_no_merge_lookup(
-            &fixture,
-            &protected_tip,
-            earlier,
-            target,
-            Path::new(&trace),
-        )
+    #[test]
+    fn a_proved_comparison_starts_no_process_for_an_omitted_merge() -> FixtureResult {
+        const TEST: &str =
+            "git::patch::tests::a_proved_comparison_starts_no_process_for_an_omitted_merge";
+        trace_comparison(TEST, |fixture, protected_tip, trace| {
+            fixture.git(&["switch", "-c", "first", "main"])?;
+            fixture.git(&["cherry-pick", "-x", "phase"])?;
+            let earlier = refs::head_object_id(fixture.root())?;
+            check_comparison_processes(
+                fixture,
+                protected_tip,
+                &earlier,
+                trace,
+                &[
+                    GIT_DIFF_COMMAND,
+                    GIT_DIFF_COMMAND,
+                    GIT_LOG_COMMAND,
+                    GIT_MERGE_BASE_COMMAND,
+                    GIT_MERGE_TREE_COMMAND,
+                    GIT_REV_LIST_COMMAND,
+                ],
+            )?;
+
+            fixture.git(&["switch", "main"])?;
+            fixture.git(&["merge", "--no-ff", "-m", "M1", "first"])?;
+            let target = merge_second_change(fixture, SecondChange::Line(40))?;
+            check_comparison_processes(fixture, protected_tip, &target, trace, &MERGE_COMPARISON)?;
+            check_part_starts_no_merge_lookup(fixture, protected_tip, earlier, target, trace)
+        })
     }
 
     fn check_part_starts_no_merge_lookup(
@@ -3943,6 +3973,78 @@ mod tests {
             fixture.compare_primary(&protected_tip, &target)?,
             ScopedPatchComparison::Equivalent
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_phase_merge_cannot_prove_a_missing_restoration_in_another_reserved_file() -> FixtureResult
+    {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        fixture.git(&["switch", "main"])?;
+        fixture.write(SECONDARY_PATH, "main edit\n")?;
+        fixture.commit("X")?;
+        fixture.git(&["switch", "phase"])?;
+        fixture.git(&["merge", "--ff-only", "main"])?;
+        let first = fixture.first_phase_edit()?;
+        fixture.git(&[
+            "restore",
+            "--source",
+            &fixture.phase_start_head.to_string(),
+            "--",
+            SECONDARY_PATH,
+        ])?;
+        let protected_tip = fixture.commit("h2")?;
+        let target = fixture.merge_after_main_edit(&first)?;
+
+        // Only the primary file has a net change. Replay from the first edit detects the missing
+        // restoration.
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH, SECONDARY_PATH])?;
+        assert_eq!(
+            fixture.equivalence(&scopes, &protected_tip, &target)?,
+            ScopedPatchComparison::Different
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_phase_merge_proves_the_whole_phase_with_two_merge_bases() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::numbered_phase()?;
+        let work = fixture.first_phase_edit()?;
+        fixture.git(&["switch", "main"])?;
+        let outside = fixture.finish_phase_outside_reservation()?;
+        fixture.git(&["switch", "phase"])?;
+        // The holder merge matches its first parent in the only reserved file.
+        fixture.git(&["merge", "--no-ff", "-m", "merge outside work", "main"])?;
+        let protected_tip = refs::head_object_id(fixture.root())?;
+        let target = fixture.merge_after_main_edit(&work)?;
+        let bases = query(
+            fixture.root(),
+            [GIT_MERGE_BASE_COMMAND, "--all", "phase", "main"],
+        )?
+        .success()?;
+        assert_eq!(
+            GitOutputSource::Child(&bases.source)
+                .commits(bases.output.stdout)?
+                .into_iter()
+                .collect::<HashSet<_>>(),
+            HashSet::from([work, outside])
+        );
+
+        let scopes = fixture::file_scopes(&[PRIMARY_PATH])?;
+        let whole = compare_scoped_range(
+            fixture.root(),
+            &fixture.phase_start_head,
+            &scopes,
+            ScopedRange::Phase(&protected_tip),
+            &target,
+            ScopedPatchTargetHistory::NeedsGitQueries,
+        );
+        assert!(matches!(
+            whole,
+            Ok(ScopedRangeComparison::Compared(
+                ScopedPatchComparison::Equivalent
+            ))
+        ));
         Ok(())
     }
 

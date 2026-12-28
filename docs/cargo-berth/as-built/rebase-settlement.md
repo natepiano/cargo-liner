@@ -248,6 +248,7 @@ In these cases the check counts scoped holder merges as unmatched work.
 Git still lists it if the only matching parent is an excluded commit outside the merge bases and named boundaries.
 The first position check counts each omitted merge as a copy.
 A phase merge has a parent after the first that the protected tip reaches and the phase start does not.
+A phase merge with manual edits also counts, and replay from the phase start protects each net change.
 Both steps below require coverage without a change or conflict.
 
 1. After `Separated`, exclude omitted merges that brought no known copy and compute the position again.
@@ -259,6 +260,11 @@ Both steps below require coverage without a change or conflict.
    For example, Git lists a clean phase merge as unmatched after main edits another line of the same file.
 
 The copies must still follow each other. Replay from the phase start must still pass.
+
+Main can merge `h1` and include the text of `h2` in a commit with a different patch.
+If main has another unmatched commit in the same file, the check cannot identify the commit with that text.
+It then gives a false refusal (`Different`).
+
 If main merges the holder commit, reverts a line and restores it through a later merge, the result is `Equivalent`.
 Main reaches the holder commit and the target tip contains the line.
 If both merges bring patch copies, the result stays `Different`.
