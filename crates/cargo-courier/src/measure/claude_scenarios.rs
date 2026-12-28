@@ -120,12 +120,12 @@ impl StoredDelivery {
     }
 }
 
-/// The command that sends the urgent `text` to builder and stores nothing.
+/// The command that sends the urgent `text` to builder without storing its text.
 pub(super) fn direct(attempt: &Attempt, name: &str, text: &str) -> Command {
     direct_to(attempt, name, BUILDER_NAME, text)
 }
 
-/// The command that sends the urgent `text` to `recipient` and stores nothing.
+/// The command that sends the urgent `text` to `recipient` without storing its text.
 pub(super) fn direct_to(attempt: &Attempt, name: &str, recipient: &str, text: &str) -> Command {
     let words = [SEND, TO, recipient, URGENT, TEXT, text];
     attempt.command(name, &words)

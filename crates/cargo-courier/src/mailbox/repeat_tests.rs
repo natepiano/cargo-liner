@@ -2,8 +2,6 @@
 
 use std::array;
 use std::fs;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,6 +19,7 @@ use super::delivery_tests::WRITTEN;
 use super::delivery_tests::WriterState;
 use super::fixture;
 use super::fixture::Fixture;
+use super::fixture::FlushMode;
 use super::lock::MailboxLock;
 use super::receipts::ReceiptResult;
 use super::recovery_tests;
@@ -33,7 +32,6 @@ use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::budget::tests;
 use crate::config::Settings;
-use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::Checksum;
 use crate::identity::Priority;
 use crate::message::Protection;
@@ -59,6 +57,7 @@ fn count(
         &mut fixture::budget(),
     )
     .unwrap()
+    .decision
 }
 
 #[test]
@@ -92,7 +91,7 @@ fn the_third_copy_inside_the_window_is_held() {
     let person = Protection::Protected;
     let text = fixture::message("text");
     let decision = repeat::count(&lock, &text, person, now, settings, &mut fixture::budget());
-    assert_eq!(decision.unwrap(), RepeatDecision::Pass);
+    assert_eq!(decision.unwrap().decision, RepeatDecision::Pass);
 
     let after = now.plus(window);
     assert_eq!(count(&lock, &text, after, settings), RepeatDecision::Pass);
@@ -200,19 +199,17 @@ fn a_damaged_record_is_replaced_and_stops_no_mail() {
 }
 
 #[test]
-fn a_count_that_cannot_be_flushed_still_gives_its_decision() {
+fn a_count_stores_its_decision_without_a_flush() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();
     let settings = &fixture.settings;
     let lock = mailbox.lock(&fixture.budget).unwrap();
     let copy = fixture::message("text");
-    // The folder takes the new name of the record. Its flush fails, because nothing can open it.
-    let folder = mailbox.folder.clone();
-    fixture::at_next_flush(move || {
-        fs::set_permissions(folder, Permissions::from_mode(0o300)).unwrap();
+    let (decision, flushes) = fixture::with_flushes(FlushMode::Counted, || {
+        count(&lock, &copy, start(), settings)
     });
-    let decision = count(&lock, &copy, start(), settings);
-    fs::set_permissions(&mailbox.folder, Permissions::from_mode(PRIVATE_FOLDER_MODE)).unwrap();
+    assert_eq!(flushes, 0);
+    assert_eq!(fixture::flushed(), Vec::<(u64, u64)>::new());
     assert_eq!(decision, RepeatDecision::Pass);
     let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
     assert_eq!(record["entries"][0]["count"], 1);
@@ -246,7 +243,7 @@ fn a_message_that_is_taken_back_is_no_copy_of_any_text() {
         let decision = count(&lock, counted, start(), settings);
         assert_eq!(decision, RepeatDecision::Pass);
     }
-    repeat::take_back(&lock, message.id, settings, fixture.budget.deadline);
+    repeat::take_back(&lock, message.id, settings, fixture.budget.deadline).unwrap();
     let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
     let entries = record["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
@@ -273,11 +270,11 @@ fn a_removal_at_the_settlement_end_reads_and_changes_nothing() {
     deadline.clock.advance(limit + SETTLEMENT_TIME);
     let mut budget = settlement::budget_after(deadline, settings);
     let used = budget.reads.used();
-    repeat::take_back_all(&lock, &[message.id], &mut budget);
+    repeat::take_back_all(&lock, &[message.id], &mut budget).unwrap_err();
     assert_eq!(budget.reads.used(), used);
     assert_eq!(record(), before);
 
-    repeat::take_back(&lock, message.id, settings, deadline);
+    repeat::take_back(&lock, message.id, settings, deadline).unwrap_err();
     assert_eq!(record(), before);
 }
 
@@ -349,7 +346,7 @@ fn a_lost_message_takes_only_itself_out_of_the_copies() {
             {
                 let budget = &mut fixture::budget();
                 let lock = scene.mailbox.lock(budget).unwrap();
-                repeat::take_back_all(&lock, &[lost.id], budget);
+                repeat::take_back_all(&lock, &[lost.id], budget).unwrap();
             }
             recovery_tests::stop_writers(&scene);
             recovery_tests::recover(&scene, now, 1).unwrap();

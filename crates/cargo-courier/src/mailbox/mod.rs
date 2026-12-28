@@ -184,6 +184,13 @@ pub(crate) struct Mailbox {
     folder: PathBuf,
 }
 
+/// The first cleanup of a new mailbox.
+#[derive(Clone, Copy)]
+enum FirstCleanup {
+    Unscheduled,
+    RepeatWindowEnd(Timestamp),
+}
+
 /// Why the mailbox cannot be used.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MailboxError {
@@ -298,13 +305,25 @@ impl Mailbox {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
+        Self::open_with_cleanup(root, id, settings, budget, FirstCleanup::Unscheduled)
+    }
+
+    fn open_with_cleanup(
+        root: &Path,
+        id: &MailboxId,
+        settings: &Settings,
+        budget: &mut Budget,
+        cleanup: FirstCleanup,
+    ) -> Result<Self, MailboxError> {
         let mailbox = Self::at(root, id);
+        budget.deadline.remaining()?;
         // `create` flushes the names of the new folders before the index and the schedule.
         durable::create_unflushed_folder_below(mailbox.state_root(), &mailbox.folder)?;
         let lock = mailbox.lock(budget)?;
+        budget.deadline.remaining()?;
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => {
-                mailbox.create(&lock, settings, budget)?;
+                mailbox.create(&lock, settings, budget, cleanup)?;
             },
             schedule => {
                 schedule?;
@@ -389,9 +408,14 @@ impl Mailbox {
         lock: &MailboxLock,
         settings: &Settings,
         budget: &mut Budget,
+        cleanup: FirstCleanup,
     ) -> Result<(), MailboxError> {
-        let schedule = self.initial_schedule(lock, settings, budget)?;
+        let mut schedule = self.initial_schedule(lock, settings, budget)?;
+        if let FirstCleanup::RepeatWindowEnd(end) = cleanup {
+            schedule::keep_earliest(&mut schedule.deadlines.cleanup, end);
+        }
         let version = schedule.index_version;
+        budget.deadline.remaining()?;
         schedule.store(lock, version)?;
         Ok(())
     }
@@ -423,6 +447,7 @@ impl Mailbox {
             TEMPORARY_FOLDER,
             URGENT_RECEIPTS_FOLDER,
         ] {
+            budget.deadline.remaining()?;
             durable::create_unflushed_folder_below(&self.folder, &self.folder.join(folder))?;
         }
         // The name of a folder can be not durable before this point, also when an interrupted call
@@ -431,15 +456,18 @@ impl Mailbox {
         // index and the schedule: the parent of the state root, the state root, the folder of all
         // mailboxes, this folder and the folder of the receipts.
         for folder in self.folder.ancestors().take(3) {
+            budget.deadline.remaining()?;
             durable::flush_parent(folder)?;
         }
         for folder in [PENDING_FOLDER, ROUTINE_RECEIPTS_FOLDER] {
+            budget.deadline.remaining()?;
             durable::flush_parent(&self.folder.join(folder))?;
         }
         let index = if let Some(index) = self.index_without_schedule(budget)? {
             index
         } else {
             let index = Index::first();
+            budget.deadline.remaining()?;
             durable::replace(lock, INDEX_FILE, &index.to_bytes()?)?;
             index
         };

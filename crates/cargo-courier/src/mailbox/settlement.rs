@@ -300,7 +300,7 @@ impl<'a> Books<'a> {
         if !held.is_empty() {
             let ids: Vec<_> = held.iter().map(|(id, _)| *id).collect();
             // After a stop, the next attempt finds the same messages and does this again.
-            repeat::take_back_all(self.lock, &ids, budget);
+            let _ = repeat::take_back_all(self.lock, &ids, budget);
         }
         for (id, error) in held {
             let rejected = RejectedClaim {

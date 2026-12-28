@@ -28,11 +28,13 @@ use crate::identity::MachineName;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::mailbox;
+use crate::mailbox::AdmitRefusal;
 use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery::Retry;
+use crate::mailbox::direct::DirectCount;
 use crate::message;
 use crate::message::AddressType;
 use crate::message::Protection;
@@ -239,7 +241,7 @@ pub(super) fn decide(draft: Draft, now: Timestamp, settings: &Settings) -> Decis
                 IdSource::New => Ok(()),
             };
             match check.and_then(|()| mailbox::check_time(request.message.sent_at, now, settings)) {
-                Ok(()) => send_direct(&request.message, &recipient, budget, settings),
+                Ok(()) => counted_delivery(&request, &recipient, now, budget, settings),
                 Err(refusal) => first_report(Answer::from(refusal), &settings.zone).into(),
             }
         },
@@ -274,6 +276,33 @@ fn id_and_time(id_source: IdSource, now: Timestamp) -> (MessageId, Timestamp) {
         },
         IdSource::Given(id) => (id, now),
     }
+}
+
+fn counted_delivery(
+    request: &AdmitRequest,
+    recipient: &Recipient,
+    now: Timestamp,
+    budget: Budget,
+    settings: &Settings,
+) -> Attempt {
+    let deadline = budget.deadline;
+    let count = mailbox::direct::count(request, now, deadline, settings).unwrap_or_else(|error| {
+        report::print_cause(error);
+        DirectCount::Unchanged
+    });
+    if let DirectCount::Held { copy } = count {
+        let refusal = AdmitRefusal::RepeatHeld { copy };
+        return first_report(Answer::from(refusal), &settings.zone).into();
+    }
+    let attempt = send_direct(&request.message, recipient, budget, settings);
+    if attempt.result.is_err()
+        && let DirectCount::Added(mailbox) = count
+        && let Err(error) =
+            mailbox::direct::take_back(&mailbox, request.message.id, deadline, settings)
+    {
+        report::print_cause(error);
+    }
+    attempt
 }
 
 /// Delivers the message direct.

@@ -23,11 +23,11 @@ use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::claim::ClaimFacts;
 use super::cleanup::CleanupStep;
+use super::constants::BEST_EFFORT_WAIT;
 use super::constants::LOCK_FILE;
 use super::constants::LOG_FILE_NAME;
 use super::constants::LOG_FILE_SUFFIX;
 use super::constants::LOG_FOLDER;
-use super::constants::LOG_LOCK_WAIT;
 use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
 use super::damaged::ItemPlace;
@@ -367,7 +367,7 @@ fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Resu
     let wait = if cfg!(test) {
         Duration::ZERO
     } else {
-        LOG_LOCK_WAIT
+        BEST_EFFORT_WAIT
     };
     let lock = LockedFile::acquire(&folder, LOCK_FILE, wait)?;
     let changed = work(&folder);
