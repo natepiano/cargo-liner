@@ -32,6 +32,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use codex_faults::Behavior;
+use codex_faults::TestClient;
 use codex_server::CodexServer;
 use codex_server::QUEUE_ADD;
 use machine::BUILDER;
@@ -144,11 +145,15 @@ impl Scene {
 
     fn wake(&self) -> io::Result<()> {
         let schedule = self.schedule()?;
+        self.run(&Self::wake_words(&schedule)?)
+    }
+
+    fn wake_words(schedule: &Value) -> io::Result<[&str; 5]> {
         let version = schedule["wake"]["unit"]
             .as_str()
             .and_then(|unit| unit.rsplit('-').next())
             .ok_or(io::ErrorKind::InvalidData)?;
-        self.run(&["wake", "--mailbox", BUILDER, "--version", version])
+        Ok(["wake", "--mailbox", BUILDER, "--version", version])
     }
 
     fn schedule(&self) -> io::Result<Value> {
@@ -324,17 +329,27 @@ fn a_direct_send_keeps_a_record_even_if_the_reply_was_lost() -> io::Result<()> {
 
 #[test]
 fn a_failed_urgent_delivery_keeps_both_messages() -> io::Result<()> {
+    let client = TestClient::default();
     for behavior in [
         Behavior::RefuseExperimental,
-        Behavior::CloseBeforeRequest,
+        Behavior::CloseBeforeRequest(client.clone()),
         Behavior::Refuse,
         #[cfg(target_os = "linux")]
         Behavior::SwitchThread(Box::new(|| Err(io::ErrorKind::ConnectionAborted.into()))),
     ] {
         let scene = Scene::waiting(CODEX_ON)?;
+        let close_before_request = matches!(behavior, Behavior::CloseBeforeRequest(_));
         let server = scene.server(behavior)?;
         scene.urgent()?;
-        scene.wake()?;
+        let schedule = scene.schedule()?;
+        let words = Scene::wake_words(&schedule)?;
+        let mut command = scene.machine.command(&words);
+        let output = if close_before_request {
+            client.output(&mut command)?
+        } else {
+            command.output()?
+        };
+        assert!(output.status.success(), "{words:?} {output:?}");
         assert_eq!(scene.machine.pending(BUILDER)?.len(), 2);
         assert_ne!(server.received("initialize"), Vec::<Value>::new());
     }
