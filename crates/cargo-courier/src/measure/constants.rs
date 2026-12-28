@@ -1,5 +1,6 @@
 //! The names and the numbers of the scenarios.
 
+use std::ops::Range;
 use std::time::Duration;
 
 use rustix::process::Signal;
@@ -75,8 +76,10 @@ pub(super) const TESTER_NAME: &str = "tester";
 // folder
 /// The records of the helper processes, below the folder of a machine.
 pub(super) const RECORDS_FOLDER: &str = "records";
-/// The folder of the sockets. The address of a socket has little room for a path.
-pub(super) const RUNTIME_PARENT: &str = "/tmp";
+/// One digit keeps the length of the socket paths the same for all runs.
+pub(super) const RUNTIME_DIGITS: Range<u8> = 0..10;
+/// The longest socket suffix is `/cargo-courier/<32 hexadecimal digits>/req`.
+pub(super) const SOCKET_SUFFIX_BYTES: usize = 51;
 /// The words of each call of a timer program, below the folder of a machine.
 pub(super) const TIMER_CALLS: &str = "timer-calls";
 
