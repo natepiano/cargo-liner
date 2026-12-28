@@ -90,6 +90,18 @@ After a rejection of stored urgent mail, `send` reports `KEPT` with `SEND_STATE:
 The first line says whether the mailbox tries again.
 After the last attempt or a stop during the attempt, the mailbox does not try again.
 The owner decides with `review`.
+
+By default, the mailbox makes up to four attempts. The retry delays are 30, 60 and 120 seconds.
+When a Codex server refuses a stored message, the mailbox pauses all stored mail for that recipient.
+A refusal of a direct message starts no pause.
+The pause starts at the refusal and lasts for the retry delay. After the last refusal, the mailbox uses the first retry delay.
+A longer delay in `courier.retry.delays_seconds` extends the pause up to 15 minutes. The limit does not change the retry time.
+A second refusal cannot shorten an active pause.
+After the pause, `wake` tries the oldest urgent message with no previous attempt first.
+It tries all new urgent mail before urgent retries, routine retries and new routine mail.
+A `send` command tries its own urgent message first.
+Waiting uses no attempt. Direct sends, receipt checks, cleanup and notices continue.
+
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 The direct count starts no new step after 100 ms or the urgent deadline, whichever comes first.
@@ -363,6 +375,8 @@ The notice about due mail has the cause in its text. These causes keep mail:
 
 - The recipient is not live: it has no conversation, its conversation does not run or the staff record does not have it.
 - The route to the conversation is not proved.
+- A Codex server refused a stored message. The pause lasts for the retry delay, or the first delay after the last attempt.
+  A longer configured delay extends the pause up to 15 minutes. The pause preserves the start time of the delay.
 - The delivery needs more reads than `courier.attempt.read_bytes` permits.
 - The send limit of the recipient is reached, or each delivery slot is in use.
 - The `wake` used its processor time before the delivery and no work moved.
@@ -902,6 +916,7 @@ Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `statu
 The commands record mailbox results as JSON lines in `log/courier.jsonl` in the state folder.
 When the local Claude search refuses a message, `send` writes no log line.
 For direct urgent mail, only a held copy gets an admission line with the outcome `repeat_held`.
+The outcome `paused` means that an earlier refusal kept the mail. The outcome `later` means that the route takes the mail later.
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
 When a folder or another entry that is no file has the name of a log file, for example `courier.5.jsonl`, the rotation moves and removes nothing. The commands still write their lines to `courier.jsonl` and name the entry on stderr. While the entry stays, `courier.jsonl` can pass its size limit.
