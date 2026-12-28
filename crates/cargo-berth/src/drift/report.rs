@@ -25,6 +25,7 @@ use crate::ledger::ReservationScopeAdditionSet;
 use crate::ledger::ReservationScopeRemovalSet;
 use crate::ledger::ReservationScopeSet;
 use crate::reservation::ReservationConflict;
+use crate::unread_holder::DriftFileJudgment;
 use crate::verb::claim::ReservationAcquisition;
 
 /// A completed comparison and a deferred check carry different facts.
@@ -53,7 +54,7 @@ pub(super) enum DriftComparisonMode {
     CheapDelta,
     /// The caller selected the complete phase-start comparison.
     FullPhaseStart,
-    /// An absent or unreadable cache required the complete comparison.
+    /// An absent, unreadable or marked cache required the complete comparison.
     FullPhaseStartFallback,
 }
 
@@ -73,7 +74,10 @@ pub(crate) struct DriftReport {
     /// beside them rather than in place of them: a refused run's report still states every
     /// consequence the commit had, and states the refusal too.
     pub(crate) scope_acquisition: DriftScopeAcquisition,
-    /// The files that commits before `HEAD` changed and no reservation holds.
+    /// `DriftFileJudgment::Withheld` blocks acquisition for this call only.
+    #[serde(skip)]
+    pub(crate) file_judgment:     DriftFileJudgment,
+    /// Files that a commit before `HEAD` changed and no open reservation declares.
     ///
     /// Only the message names them. They are no effect, and they stop no run.
     #[serde(skip)]
@@ -89,6 +93,7 @@ impl DriftReport {
             comparison:        drift_comparison_mode,
             path_attribution:  DriftPathAttributionOutcome::NotNeeded,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            file_judgment:     DriftFileJudgment::Clear,
             unreserved_files:  Vec::new(),
             results:           reservation_ids
                 .iter()
@@ -123,6 +128,7 @@ impl DriftReport {
             path_attribution,
             results,
             scope_acquisition: _,
+            file_judgment: _,
             unreserved_files: _,
         } = self;
         let mut fact_effects = vec![
@@ -238,6 +244,9 @@ impl DriftReport {
             &self.path_attribution
         {
             blocking.extend(conflicts.iter().map(|conflict| conflict.reservation_id));
+        }
+        if let DriftFileJudgment::Withheld(refusal) = &self.file_judgment {
+            blocking.extend_from_slice(&refusal.reservations);
         }
         WireOrderedReservationIds::sorted_and_deduplicated(blocking)
     }
@@ -427,11 +436,11 @@ pub(crate) enum DriftEffect {
         /// that caused it is the one the reader just made.
         commits:                 Vec<IncursionCommit>,
     },
-    /// A path that was initially unheld gained a blocker before the widening lock.
+    /// A reservation that did not hold the path at the first read blocks it under the lock.
     Collision {
-        /// The reservations that prevented the locked widening.
+        /// The reservations that became blockers after the first read.
         foreign_reservation_ids: ForeignReservationIdSet,
-        /// The paths that could not be widened.
+        /// The paths that these reservations now block.
         paths:                   CollisionPathSet,
     },
 }

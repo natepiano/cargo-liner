@@ -208,7 +208,7 @@ pub(super) fn try_attach_worktree(
     let RootItem::Rust(linked) = &*item else {
         return ProjectPlacement::Unplaced(item);
     };
-    if !linked.worktree_status().is_linked_worktree()
+    if !matches!(linked.worktree_status(), WorktreeStatus::Linked { .. })
         || linked.worktree_status().primary_root() != item_worktree_identity(existing)
     {
         return ProjectPlacement::Unplaced(item);

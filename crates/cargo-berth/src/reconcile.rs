@@ -63,15 +63,18 @@ use crate::git::CheckpointRefusal;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::CommitTargetReachabilityObservation;
+use crate::git::FailedGitRead;
 use crate::git::GitError;
 use crate::git::HeldCommits;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
+use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::PreparedRetentionRefTransaction;
 use crate::git::ProtectedTipSuccessorHeadClassification;
 use crate::git::ProtectedTipSuccessorHeads;
 use crate::git::Reachability;
+use crate::git::ReferenceLookup;
 use crate::git::ReservationRetentionRefRepair;
 use crate::git::ResolvedBatchCommitCandidates;
 use crate::git::RetentionMaintenance;
@@ -158,8 +161,8 @@ use crate::reservation::ScopeChangeEvidence;
 use crate::reservation::ScopedPatchComparisonObservation;
 use crate::reservation::ScopedPatchEquivalenceVerdict;
 use crate::reservation::ScopedPatchEvaluationPriority;
-use crate::reservation::ScopedPatchEvaluatorVersion;
 use crate::reservation::ScopedPatchIntegrationEvaluation;
+use crate::reservation::ScopedPatchRules;
 use crate::reservation::ScopedPatchTargetVerdictAvailability;
 use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
@@ -812,6 +815,41 @@ impl ReservationEvidenceRead {
     }
 }
 
+/// A missing upstream ref permits the local tip as `TargetObservation::ExtentOnly`.
+fn unresolved_target(
+    repository: &git::RepositorySnapshot,
+    branch: &str,
+    error: &GitError,
+) -> TargetObservation {
+    let unavailable = |error: &GitError| {
+        if error.is_clear_target_answer() {
+            TargetObservation::ObjectUnknown
+        } else {
+            TargetObservation::NotRead(FailedGitRead::from(error))
+        }
+    };
+    let GitError::MissingCommitExpression { expression, .. } = error else {
+        return unavailable(error);
+    };
+    let objects = repository.object_reader();
+    let upstream = match git::IntegrationProofRef::resolve(&objects, branch) {
+        Ok(IntegrationProofRef::Upstream(reference)) => reference,
+        Ok(IntegrationProofRef::LocalOnly(_)) => return TargetObservation::ObjectUnknown,
+        Err(error) => return unavailable(&error),
+    };
+    if upstream.as_str() != expression.as_str() {
+        return TargetObservation::ObjectUnknown;
+    }
+    match git::reference_lookup(repository.repository_root(), expression) {
+        Ok(ReferenceLookup::Missing) => match git::branch_object_id(&objects, branch) {
+            Ok(tip) => TargetObservation::ExtentOnly(tip),
+            Err(error) => unavailable(&error),
+        },
+        Ok(ReferenceLookup::Present(_)) => TargetObservation::ObjectUnknown,
+        Err(error) => unavailable(&error),
+    }
+}
+
 impl TargetIntegrationReachability {
     fn observe_configured_trunk(
         repository: &git::RepositorySnapshot,
@@ -831,15 +869,18 @@ impl TargetIntegrationReachability {
         )?;
         let observation =
             git::branch_commit_reachability(repository, trunk_branch, &candidate_ancestors);
-        let Ok(observation) = observation else {
-            return Ok((
-                TargetObservation::ObjectUnknown,
-                Self {
-                    by_ancestor:         HashMap::new(),
-                    resolved_candidates: git::ResolvedBatchCommitCandidates::default(),
-                    target_histories:    git::PhaseStartTargetFirstParentHistories::default(),
-                },
-            ));
+        let observation = match observation {
+            Ok(observation) => observation,
+            Err(error) => {
+                return Ok((
+                    unresolved_target(repository, trunk_branch, &error),
+                    Self {
+                        by_ancestor:         HashMap::new(),
+                        resolved_candidates: git::ResolvedBatchCommitCandidates::default(),
+                        target_histories:    git::PhaseStartTargetFirstParentHistories::default(),
+                    },
+                ));
+            },
         };
         let CommitTargetReachabilityObservation {
             reachability,
@@ -1307,7 +1348,10 @@ fn observed_predecessor_target_tips(
         .filter_map(|target| targets.get(target))
         .filter_map(|observation| match observation {
             TargetObservation::Resolved(commit) => Some(commit.clone()),
-            TargetObservation::Missing | TargetObservation::ObjectUnknown => None,
+            TargetObservation::Missing
+            | TargetObservation::ExtentOnly(_)
+            | TargetObservation::ObjectUnknown
+            | TargetObservation::NotRead(_) => None,
         })
         .collect()
 }
@@ -2941,6 +2985,9 @@ pub(crate) struct PreparedRewriteReconciliation<'operation> {
     preflight:  RewriteReconciliationPreflight,
 }
 
+/// The mapped tips of refused moves that the marker pairs must identify on a retry.
+type RefusedRewriteTips = HashMap<ReservationId, HashMap<PathBuf, GitObjectId>>;
+
 /// Accepted rewrite proofs, deferred entry candidates, and their shared comparison budget.
 #[derive(Clone, Default)]
 struct RewriteReconciliationPreflight {
@@ -2952,6 +2999,8 @@ struct RewriteReconciliationPreflight {
     completed_markers:      Vec<PendingBranchRewriteMarker>,
     /// Partial marker progress published by the committed action.
     updated_markers:        Vec<PendingBranchRewriteMarker>,
+    /// The pass removes each refused tip that the last matching pair identifies.
+    tips_without_pair:      RefusedRewriteTips,
     /// Pending destinations conservatively included in the gate's entry decision.
     deferred_subjects:      Vec<DeferredRewriteIntegrationSubject>,
     /// The new commit of each rewrite that did not move its checkpoint. No record names it.
@@ -3212,6 +3261,7 @@ fn read_rewrite_preflight(
         &reservations,
         &preflight.rewritten_commits,
         std::mem::take(&mut preflight.phase_commits),
+        &mut preflight.tips_without_pair,
     );
     Ok(preflight)
 }
@@ -3239,6 +3289,7 @@ fn unmoved_rewritten_commits(
     reservations: &RetainedReservationSet,
     mapped: &[(ReservationId, GitObjectId)],
     mut phase_commits: HashMap<ReservationId, HashSet<GitObjectId>>,
+    tips_without_pair: &mut RefusedRewriteTips,
 ) -> Vec<(ReservationId, GitObjectId)> {
     let mut unmoved = Vec::new();
     // An earlier pass can have written the ref of a refused rewrite and deleted its marker.
@@ -3281,6 +3332,12 @@ fn unmoved_rewritten_commits(
                 newest.remove(&pair.old);
             }
             newest.insert(&last.new);
+            // A later pass skips a completed subject. It then has only the last matching pair.
+            if let Some(tips) = tips_without_pair.get_mut(&id)
+                && tips.get(&marker.path) == Some(&last.new)
+            {
+                tips.remove(&marker.path);
+            }
             // After a reset without hooks, a later marker can start at any commit before or in this
             // rewrite. A split gives new commits that no pair names.
             let rewritten = pairs
@@ -3975,6 +4032,12 @@ fn import_rewrite_candidates(
                 preflight.operations.push(*operation);
             },
             MappedPhaseOutcome::Refused => {
+                let mapped_tip = rewritten_phase.interval.protected_tip;
+                preflight
+                    .tips_without_pair
+                    .entry(reservation_id)
+                    .or_default()
+                    .insert(rewrite.marker.path.clone(), mapped_tip);
                 rewrite
                     .marker
                     .rewrite
@@ -4145,6 +4208,7 @@ fn prepare_reconciliation_transaction(
     reconciliation_plan.action.record_rewrite_progress(
         rewrite_preflight.completed_markers,
         rewrite_preflight.updated_markers,
+        &rewrite_preflight.tips_without_pair,
     );
     reconciliation_plan.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let coordination_events = match state.loaded_coordination_events() {
@@ -4185,6 +4249,22 @@ struct HolderMergeProtection {
     left_work: HashMap<ReservationId, LeftClaimBranch>,
 }
 
+impl HolderMergeProtection {
+    /// Include work on a claim branch that the holder left.
+    fn reservation_share(
+        &self,
+        reservation: &Reservation,
+        reservations: &RetainedReservationSet,
+        snapshot: &RepositorySnapshot,
+    ) -> MergeExtent {
+        let share = reservation_merge_extent(reservation, reservations, snapshot, &self.extent);
+        match self.left_work.get(&reservation.id()) {
+            Some(left_branch) => with_left_branch(share, left_branch),
+            None => share,
+        }
+    }
+}
+
 /// Add the work on a claim branch to the share that its reservation has at the holder's commit.
 fn with_left_branch(share: MergeExtent, left_branch: &LeftClaimBranch) -> MergeExtent {
     let (key, mut scopes) = match share {
@@ -4211,20 +4291,21 @@ enum HolderReadFailure {
     /// No folder is proved to be the worktree of the holder, or its target has no commit.
     NotAvailable(String),
     /// The worktree is there, but this pass has no answer about its files.
-    NotRead(String),
+    NotRead(FailedGitRead),
 }
 
 impl HolderReadFailure {
     /// The text that the journal keeps with the last extent.
-    fn text(&self) -> &str {
+    fn text(&self) -> String {
         match self {
-            Self::NotAvailable(text) | Self::NotRead(text) => text,
+            Self::NotAvailable(text) => text.clone(),
+            Self::NotRead(failure) => failure.to_string(),
         }
     }
 }
 
-/// Each holder with a [`HolderReadFailure::NotRead`] in one reconciliation, with its text.
-type UnreadHolders = BTreeMap<(WorktreeId, IntegrationTarget), String>;
+/// Each holder with a [`HolderReadFailure::NotRead`] in one reconciliation, with its cause.
+type UnreadHolders = BTreeMap<(WorktreeId, IntegrationTarget), FailedGitRead>;
 
 /// One result per distinct holder and recorded target in a reconciliation pass.
 type HolderMergeExtentObservations =
@@ -4297,7 +4378,7 @@ fn reject_moved_holders(
         return;
     }
     let current_heads = WorktreeRegistry::read_heads(&repository.fresh_observation())
-        .map_err(|error| error.to_string());
+        .map_err(|error| format!("Cannot read git worktree list: {error}"));
     for ((worktree, _), observation) in observations {
         let Some(observed_head) = observation
             .as_ref()
@@ -4320,11 +4401,16 @@ fn reject_moved_holders(
         let refusal = match &current_heads {
             Ok(heads) => match heads.get(root.as_ref()) {
                 Some(WorktreeHead::Resolved(head)) if head == observed_head => continue,
+                Some(WorktreeHead::Unavailable) => {
+                    format!("git worktree list returned no usable HEAD for {root}")
+                },
                 _ => MergeExtent::holder_moved(root),
             },
             Err(failure) => failure.clone(),
         };
-        *observation = Err(HolderReadFailure::NotRead(refusal));
+        *observation = Err(HolderReadFailure::NotRead(FailedGitRead::Diagnostic(
+            refusal,
+        )));
     }
 }
 
@@ -4366,6 +4452,7 @@ fn derive_merge_extents_with_observer(
         observe_holder_merge_extents(reservations, snapshot, planned, git_cost, &observe);
     reject_moved(&mut observed_by_worktree);
     let mut changes: Vec<HolderMergeExtentChange> = Vec::new();
+    let mut observed_by_holder = HashMap::new();
     for reservation in reservations.iter().filter(|reservation| {
         !matches!(
             reservation.lifecycle(),
@@ -4379,26 +4466,32 @@ fn derive_merge_extents_with_observer(
         let Some(observed) = observed_by_worktree.get(&holder) else {
             continue;
         };
-        let extent = observed.as_ref().map_or_else(
-            |failure| {
-                reservation
-                    .merge_extent()
-                    .unavailable(failure.text().to_owned())
-            },
-            |observation| {
-                let share = reservation_merge_extent(
-                    reservation,
-                    reservations,
-                    snapshot,
-                    &observation.extent,
-                );
-                match observation.left_work.get(&reservation.id()) {
-                    Some(left_branch) => with_left_branch(share, left_branch),
-                    None => share,
-                }
-            },
-        );
-        if extent == *reservation.merge_extent() {
+        let recorded = reservation.merge_extent();
+        let extent = if matches!(
+            snapshot.holder_extent_target(reservation.id()),
+            TargetObservation::ExtentOnly(_)
+        ) {
+            let failure = unavailable_target(snapshot, reservation.id());
+            match observed {
+                Ok(observation) => recorded.grow_protection_without_target(
+                    observation.reservation_share(reservation, reservations, snapshot),
+                    failure,
+                ),
+                Err(_) => recorded.unavailable(failure),
+            }
+        } else {
+            match observed {
+                Err(failure) => recorded.unavailable(failure.text()),
+                Ok(observation) => {
+                    // Only a complete observation counts for cover and HEAD retention.
+                    observed_by_holder
+                        .entry(holder.clone())
+                        .or_insert_with(|| observation.extent.clone());
+                    observation.reservation_share(reservation, reservations, snapshot)
+                },
+            }
+        };
+        if extent == *recorded {
             continue;
         }
         let observed_reservation = ObservedReservation {
@@ -4438,15 +4531,6 @@ fn derive_merge_extents_with_observer(
             });
         }
     }
-    let observed_by_holder = observed_by_worktree
-        .iter()
-        .filter_map(|(key, observation)| {
-            observation
-                .as_ref()
-                .ok()
-                .map(|observation| (key.clone(), observation.extent.clone()))
-        })
-        .collect();
     let unread_by_holder = observed_by_worktree
         .into_iter()
         .filter_map(|(key, observation)| match observation {
@@ -4715,9 +4799,9 @@ fn observed_holder_head<'snapshot>(
     reservation: &Reservation,
     snapshot: &'snapshot RepositorySnapshot,
 ) -> Result<&'snapshot GitObjectId, HolderReadFailure> {
-    let holder = snapshot
-        .reservation(reservation.id())
-        .map_err(|error| HolderReadFailure::NotRead(error.to_string()))?;
+    let holder = snapshot.reservation(reservation.id()).map_err(|error| {
+        HolderReadFailure::NotRead(FailedGitRead::Diagnostic(error.to_string()))
+    })?;
     let unavailable = MergeExtent::holder_unavailable(reservation.worktree_root());
     // A locked registration stays Unavailable in the liveness report, but its HEAD
     // is usable here only after the registry validates the accessible checkout's identity.
@@ -4725,11 +4809,67 @@ fn observed_holder_head<'snapshot>(
         (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Resolved(head)) => {
             Ok(head)
         },
-        (WorktreeLiveness::Live, WorktreeHead::Unavailable) => {
-            Err(HolderReadFailure::NotRead(unavailable))
-        },
+        (WorktreeLiveness::Live, WorktreeHead::Unavailable) => Err(HolderReadFailure::NotRead(
+            FailedGitRead::Diagnostic(format!(
+                "{unavailable}. git worktree list returned no usable HEAD for {}",
+                reservation.worktree_root()
+            )),
+        )),
         _ => Err(HolderReadFailure::NotAvailable(unavailable)),
     }
+}
+
+/// Without a proof target, use the first available recorded trunk commit in reservation ID order.
+/// If none is available, keep the local tip or the missing or unknown result. Preserve Git errors.
+fn pin_holder_comparisons(
+    repository: &git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    snapshot: &mut RepositorySnapshot,
+) {
+    let mut groups = HashMap::new();
+    for holder in reservations.iter() {
+        let target = snapshot.recorded_target(holder.id());
+        if !matches!(holder.lifecycle(), ReservationLifecycle::Released { .. })
+            && matches!(
+                snapshot.extent_target(target),
+                TargetObservation::ExtentOnly(_)
+                    | TargetObservation::Missing
+                    | TargetObservation::ObjectUnknown
+            )
+        {
+            groups
+                .entry((holder.actor().worktree, target.clone()))
+                .or_insert_with(Vec::new)
+                .push(holder);
+        }
+    }
+    let objects = repository.object_reader();
+    let mut comparisons = HashMap::new();
+    for mut group in groups.into_values() {
+        group.sort_unstable_by_key(|holder| holder.id());
+        for holder in &group {
+            let Some(key) = holder.merge_extent().last_observed_key() else {
+                continue;
+            };
+            let comparison = match objects.commit_is_available(&key.trunk) {
+                Ok(true) => TargetObservation::ExtentOnly(key.trunk.clone()),
+                Ok(false) => continue,
+                Err(error) => TargetObservation::NotRead(FailedGitRead::from(&error)),
+            };
+            for member in &group {
+                comparisons.insert(member.id(), comparison.clone());
+            }
+            break;
+        }
+    }
+    snapshot.set_extent_comparisons(comparisons);
+}
+
+fn unavailable_target(snapshot: &RepositorySnapshot, reservation_id: ReservationId) -> String {
+    format!(
+        "cannot derive merge extent: integration target {} is unavailable",
+        snapshot.recorded_target(reservation_id).short_name()
+    )
 }
 
 /// Read the dirty union even on a cache hit: a fingerprint cannot be assumed unchanged. A cheap
@@ -4746,11 +4886,17 @@ fn observe_merge_extent(
     holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
 ) -> Result<MergeExtent, HolderReadFailure> {
-    let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
-        return Err(HolderReadFailure::NotAvailable(format!(
-            "cannot derive merge extent: integration target {} is unavailable",
-            snapshot.recorded_target(reservation.id()).short_name()
-        )));
+    let trunk = match snapshot.holder_extent_target(reservation.id()) {
+        TargetObservation::Resolved(tip) | TargetObservation::ExtentOnly(tip) => tip,
+        TargetObservation::NotRead(error) => {
+            return Err(HolderReadFailure::NotRead(error.clone()));
+        },
+        TargetObservation::Missing | TargetObservation::ObjectUnknown => {
+            return Err(HolderReadFailure::NotAvailable(unavailable_target(
+                snapshot,
+                reservation.id(),
+            )));
+        },
     };
     let head = observed_holder_head(reservation, snapshot)?;
     let root = current_worktree_root(reservation, planned);
@@ -4796,9 +4942,9 @@ fn observe_merge_extent(
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
         .map_err(|error| {
-            HolderReadFailure::NotRead(format!(
+            HolderReadFailure::NotRead(FailedGitRead::Diagnostic(format!(
                 "Cannot compare merge paths from {head} into {trunk}: {error}"
-            ))
+            )))
         })?;
     git_cost.path_queries += path_queries;
     let mut paths = committed_paths;
@@ -4820,7 +4966,7 @@ fn observe_left_work(
     holders: &[&Reservation],
     extent: &MergeExtent,
     git_cost: &mut MergeExtentGitCost,
-) -> Result<HashMap<ReservationId, LeftClaimBranch>, String> {
+) -> Result<HashMap<ReservationId, LeftClaimBranch>, FailedGitRead> {
     let Some(key) = extent.last_observed_key() else {
         return Ok(HashMap::new());
     };
@@ -4829,14 +4975,14 @@ fn observe_left_work(
     for holder in holders {
         let Some(tip) = holder
             .claim_branch_tip(root)
-            .map_err(|error| error.to_string())?
+            .map_err(|error| FailedGitRead::from(&error))?
             .filter(|tip| *tip != key.head)
         else {
             continue;
         };
         let (paths, path_queries) = repository
             .unmerged_branch_paths(root, &key.trunk, &tip)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         let landing_scopes = holder.landing_scopes();
         let own = crate::scope::ScopeContainmentIndex::new(landing_scopes.as_slice().iter());
@@ -4850,7 +4996,7 @@ fn observe_left_work(
         }
         let (missing, path_queries) = repository
             .unmerged_branch_paths(root, &key.head, &tip)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| FailedGitRead::from(&error))?;
         git_cost.path_queries += path_queries;
         scopes.retain(|scope| missing.contains(&scope.path));
         if let Ok(scopes) = ReservationScopeSet::try_from(scopes) {
@@ -4992,6 +5138,11 @@ fn complete_reconciliation_plan(
     plan: &mut ReconciliationPlan,
 ) -> Result<(), ReservationReplayError> {
     append_cover_claims(reservations, worktree_registry, plan);
+    pin_holder_comparisons(
+        context.repository,
+        reservations,
+        &mut plan.action.repository_snapshot,
+    );
     let extents = derive_merge_extents(
         context.repository,
         reservations,
@@ -5414,7 +5565,7 @@ fn replace_completed_repository_snapshot(
         &observed_trunk,
         &plan.action.trunk_reachability,
     );
-    plan.action.repository_snapshot = RepositorySnapshot::new(
+    let mut completed = RepositorySnapshot::new(
         repository_trunk,
         targets,
         reservation_targets,
@@ -5422,6 +5573,8 @@ fn replace_completed_repository_snapshot(
         successor_incorporation,
         cross_target_predecessors,
     );
+    completed.inherit_extent_comparisons(&mut plan.action.repository_snapshot);
+    plan.action.repository_snapshot = completed;
     Ok(())
 }
 
@@ -5681,7 +5834,11 @@ fn trunk_candidates(
             *target == trunk
                 || matches!(
                     observations.get(*target),
-                    Some(TargetObservation::ObjectUnknown)
+                    Some(
+                        TargetObservation::ExtentOnly(_)
+                            | TargetObservation::ObjectUnknown
+                            | TargetObservation::NotRead(_)
+                    )
                 )
         })
         .flat_map(|(_, selected)| selected.iter().copied())
@@ -5896,9 +6053,10 @@ fn observe_target_group_evidence(
                         TargetObservation::Resolved(commit) => {
                             JudgedTargetTip::Resolved(commit.clone())
                         },
-                        TargetObservation::Missing | TargetObservation::ObjectUnknown => {
-                            JudgedTargetTip::ObjectUnknown
-                        },
+                        TargetObservation::Missing
+                        | TargetObservation::ExtentOnly(_)
+                        | TargetObservation::ObjectUnknown
+                        | TargetObservation::NotRead(_) => JudgedTargetTip::ObjectUnknown,
                     },
                 );
         let mut context = TargetIntegrationEvidenceContext {
@@ -6079,6 +6237,7 @@ pub(crate) fn prepare_gate_reconciliation(
     reconciliation.action.record_rewrite_progress(
         rewrite_preflight.completed_markers,
         rewrite_preflight.updated_markers,
+        &rewrite_preflight.tips_without_pair,
     );
     reconciliation.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let reservations = match purpose {
@@ -6443,6 +6602,18 @@ fn proposed_target_reachability(
         &context.evidence_read,
     )
     .map_err(GateReconciliationError::Reservation)
+}
+
+/// A rejected gate has no append repairs. Report only the refs that Git already refused.
+/// Convert after the ledger releases its lock.
+impl From<GateReconciliation> for RetentionMaintenance {
+    fn from(rejected: GateReconciliation) -> Self {
+        rejected
+            .reconciliation
+            .action
+            .unrecorded_commits
+            .report_with(Self::Completed)
+    }
 }
 
 impl GateReconciliation {
@@ -7569,7 +7740,7 @@ fn merged_run_integration(
     ))
 }
 
-/// Select the tip for a merged run from its full worktree observation.
+/// Select a tip only when the target resolves and the holder has a complete observation.
 fn merged_run_head<'head>(
     reservation: &Reservation,
     reservations: &RetainedReservationSet,
@@ -7577,6 +7748,12 @@ fn merged_run_head<'head>(
     context: &ReconciliationEvidenceContext<'_>,
     snapshot: &RepositorySnapshot,
 ) -> Option<(&'head MergeExtentKey, GitObjectId)> {
+    if matches!(
+        snapshot.target_for(reservation.id()),
+        JudgedTargetTip::ObjectUnknown
+    ) {
+        return None;
+    }
     let checkpoint_requested = matches!(
         context.merged_run_endings,
         MergedRunEndings::CheckpointRequested { reservation_id, worktree_id }
@@ -7861,7 +8038,7 @@ enum OrphanBranchWork {
     /// The target has all the work of the branch.
     Landed,
     /// The branch has these paths and the target does not.
-    Unmerged(MergeExtent),
+    Unmerged(Box<MergeExtent>),
     /// Git gave no answer, so the next pass asks again.
     Unknown,
 }
@@ -7898,7 +8075,9 @@ fn orphan_branch_work(
         ..proved_empty.clone()
     };
     match MergeExtent::derived(key, scopes) {
-        merge_extent @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(merge_extent),
+        merge_extent @ MergeExtent::Protected { .. } => {
+            OrphanBranchWork::Unmerged(Box::new(merge_extent))
+        },
         _ if at_phase_start => OrphanBranchWork::NoCommit,
         _ => OrphanBranchWork::Landed,
     }
@@ -8219,7 +8398,8 @@ fn append_scoped_patch_journal_update(
             target:            target.clone(),
             verdict:           *verdict,
             witness:           witness.clone(),
-            evaluator_version: ScopedPatchEvaluatorVersion::HistoricalCandidate,
+            evaluator_version: ScopedPatchRules::CURRENT.evaluator_version,
+            position_rules:    ScopedPatchRules::CURRENT.position_rules,
         }),
     }
 }
@@ -8594,7 +8774,8 @@ fn record_successor_scoped_patch_verdict(
                 subject:                    candidate.subject,
                 successor_head:             candidate.successor_head,
                 verdict:                    SuccessorScopedPatchEquivalenceVerdict::Equivalent,
-                evaluator_version:          ScopedPatchEvaluatorVersion::HistoricalCandidate,
+                evaluator_version:          ScopedPatchRules::CURRENT.evaluator_version,
+                position_rules:             ScopedPatchRules::CURRENT.position_rules,
             });
         },
         ScopedPatchComparison::Different => {
@@ -8603,7 +8784,8 @@ fn record_successor_scoped_patch_verdict(
                 subject:                    candidate.subject,
                 successor_head:             candidate.successor_head,
                 verdict:                    SuccessorScopedPatchEquivalenceVerdict::Different,
-                evaluator_version:          ScopedPatchEvaluatorVersion::HistoricalCandidate,
+                evaluator_version:          ScopedPatchRules::CURRENT.evaluator_version,
+                position_rules:             ScopedPatchRules::CURRENT.position_rules,
             });
         },
         ScopedPatchComparison::Unavailable => {
@@ -8721,18 +8903,34 @@ fn reservation_alerts(
 }
 
 impl ReconciliationAction {
-    /// Set `completed_rewrite_markers` and `updated_rewrite_markers`, unless Git refused a ref.
-    ///
-    /// Only a marker names the commit of a rewrite that did not move. After a refused ref, the next
-    /// pass thus needs all the markers.
+    /// Only the marker names the commit of a rewrite that did not move its checkpoint.
+    /// If Git refuses a ref, keep all markers in `updated_rewrite_markers` and leave
+    /// `completed_rewrite_markers` empty. Repeat comparisons for refused refs in
+    /// `tips_without_pair`.
     fn record_rewrite_progress(
         &mut self,
         completed: Vec<PendingBranchRewriteMarker>,
         updated: Vec<PendingBranchRewriteMarker>,
+        tips_without_pair: &RefusedRewriteTips,
     ) {
+        self.updated_rewrite_markers = updated;
         if self.unrecorded_commits.refused_refs.is_empty() {
             self.completed_rewrite_markers = completed;
-            self.updated_rewrite_markers = updated;
+            return;
+        }
+        self.updated_rewrite_markers.extend(completed);
+        for (id, _) in &self.unrecorded_commits.refused_refs {
+            let Some(tips) = tips_without_pair.get(id) else {
+                continue;
+            };
+            for marker in &mut self.updated_rewrite_markers {
+                if tips.contains_key(&marker.path) {
+                    marker
+                        .rewrite
+                        .completed_subjects
+                        .retain(|subject| subject.reservation_id != *id);
+                }
+            }
         }
     }
 
@@ -9828,9 +10026,7 @@ mod tests {
                     extent
                 },
                 Err(failure) => {
-                    let extent = reservation
-                        .merge_extent()
-                        .unavailable(failure.text().to_owned());
+                    let extent = reservation.merge_extent().unavailable(failure.text());
                     if let super::HolderReadFailure::NotRead(failure) = failure {
                         serial_unread.insert(key, failure);
                     }
@@ -10111,7 +10307,7 @@ mod tests {
                     super::HolderStatusRead::JudgedFiles(&read),
                     &mut cost,
                 )
-                .map_err(|failure| failure.text().to_owned())?;
+                .map_err(|failure| failure.text())?;
                 Ok::<_, Box<dyn std::error::Error>>(cost.worktree_status_queries)
             };
             assert_eq!(complete_reads(&[], &reservations)?, landed, "no file");
@@ -10171,7 +10367,9 @@ mod tests {
                 calls
                     .lock()
                     .map_err(|_| {
-                        super::HolderReadFailure::NotRead("observer call mutex poisoned".to_owned())
+                        super::HolderReadFailure::NotRead(super::FailedGitRead::Diagnostic(
+                            "observer call mutex poisoned".to_owned(),
+                        ))
                     })?
                     .push(reservation.id());
                 super::observe_merge_extent(
@@ -10274,7 +10472,7 @@ mod tests {
             reconciliation
                 .unread_by_holder
                 .values()
-                .filter(|failure| **failure == moved)
+                .filter(|failure| failure.to_string() == moved)
                 .count(),
             2,
             "both targets of the worktree that moved"
@@ -10317,7 +10515,8 @@ mod tests {
                 super::HolderStatusRead::Complete,
                 &mut super::MergeExtentGitCost::default(),
             ),
-            Err(super::HolderReadFailure::NotRead(_))
+            Err(super::HolderReadFailure::NotRead(failure))
+                if failure.to_string().contains("git worktree list returned no usable HEAD")
         ));
         Ok(())
     }
@@ -10881,6 +11080,7 @@ mod tests {
             &reservations,
             &[],
             HashMap::new(),
+            &mut HashMap::new(),
         );
         assert!(unmoved.is_empty(), "{unmoved:?}");
         Ok(())

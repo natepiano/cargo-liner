@@ -1,47 +1,50 @@
-//! The route to a Codex conversation.
+//! The route to a Codex conversation through the queue of its account.
 
-use serde::Deserialize;
-use serde::Serialize;
+mod client;
+// Only Linux exposes the open files of a client through /proc.
+#[cfg(target_os = "linux")]
+mod client_process;
+mod codex_transport;
+mod constants;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod fixture;
+mod history;
+mod owners;
+mod receipt;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod receipt_tests;
+mod route;
+#[cfg(target_os = "linux")]
+mod server_constants;
+#[cfg(target_os = "linux")]
+mod server_ends;
+#[cfg(target_os = "linux")]
+mod service_manager;
+#[cfg(target_os = "linux")]
+mod slice;
+mod socket;
+#[cfg(target_os = "linux")]
+mod unit;
+mod websocket;
 
-use super::Destination;
-use super::ExpectedText;
-use super::PreWrite;
-use super::ProvenRoute;
-use super::ReceiptCheck;
-use super::RejectionReason;
-use super::RouteError;
-use super::StopReason;
-use super::Submission;
-use super::SubmitResult;
-use super::Transport;
-use crate::budget::Budget;
-use crate::identity::NativeId;
-
-pub(super) struct CodexTransport;
-
-impl Transport for CodexTransport {
-    fn prove(&self, _: &Destination, _: &mut Budget) -> Result<ProvenRoute, RouteError> {
-        Err(RouteError::NotBuilt)
-    }
-
-    fn submit(
-        &self,
-        _: &ProvenRoute,
-        _: &Submission,
-        _: &dyn Fn(&mut Budget) -> PreWrite,
-        _: &mut Budget,
-    ) -> SubmitResult {
-        SubmitResult::Rejected(RejectionReason::NotBuilt)
-    }
-
-    fn check(&self, _: &mut ProvenRoute, _: &ExpectedText, _: &mut Budget) -> ReceiptCheck {
-        ReceiptCheck::Stopped(StopReason::NotBuilt)
-    }
-}
-
-/// The facts that `CodexTransport::prove` found.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CodexRoute {
-    pub(super) native_id: NativeId,
-}
+pub(super) use codex_transport::CodexTransport;
+pub(crate) use constants::CONTROL_SOCKET;
+pub(crate) use constants::HISTORY_PREFIX;
+pub(crate) use constants::HISTORY_SUFFIX;
+pub(crate) use constants::SESSIONS;
+pub(crate) use history::Content;
+pub(crate) use history::Event;
+pub(crate) use history::HistoryRecord;
+pub(crate) use history::Item;
+pub(crate) use history::TurnTrigger;
+pub(crate) use history::history_file;
+pub(super) use receipt::proves_read;
+pub(super) use route::CodexRoute;

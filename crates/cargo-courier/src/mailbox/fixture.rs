@@ -8,6 +8,7 @@ use std::fs::Permissions;
 use std::io;
 use std::num::NonZeroU64;
 use std::os::unix::fs as unix_fs;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -53,7 +54,8 @@ use crate::wake::timer::Timers;
 
 /// The bytes that the reads of one scenario can use.
 const READ_BYTES: u64 = 64 * 1_024 * 1_024;
-pub(super) const WAIT: Duration = Duration::from_secs(10);
+/// A positive wait on the still clock. Only the test runner limits the wait.
+pub(super) const WAIT: Duration = Duration::MAX;
 
 /// The folder with one file for each unit that the service manager does not know.
 const ABSENT_UNITS: &str = "absent";
@@ -146,31 +148,20 @@ pub(super) fn write_at(path: &Path, at: Timestamp) {
     file.set_modified(UNIX_EPOCH + since_1970).unwrap();
 }
 
-/// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
-/// while another program flushes that disk.
-pub(crate) fn folder() -> TempDir {
-    if cfg!(target_os = "linux") {
-        TempDir::new_in("/dev/shm").unwrap()
-    } else {
-        TempDir::new().unwrap()
-    }
-}
+/// Creates a folder in the system temporary directory.
+pub(crate) fn folder() -> TempDir { TempDir::new().unwrap() }
 
 /// A mailbox in its own state folder.
 pub(crate) struct Fixture {
     state:               TempDir,
     root:                PathBuf,
-    pub(super) settings: Settings,
+    pub(crate) settings: Settings,
     pub(super) budget:   Budget,
 }
 
 impl Fixture {
-    pub(crate) fn new() -> Self { Self::in_folder(folder()) }
-
-    /// A mailbox on the disk, for a test that measures the disk.
-    pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
-
-    fn in_folder(state: TempDir) -> Self {
+    pub(crate) fn new() -> Self {
+        let state = folder();
         let root = state.path().join(MAILBOXES_FOLDER);
         fs::create_dir(&root).unwrap();
         Self {
@@ -330,7 +321,7 @@ pub(super) fn write_published(lock: &MailboxLock, message: &StoredMessage) -> In
 
 /// What a flush does in this thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum FlushMode {
+pub(crate) enum FlushMode {
     /// It is only counted. A real flush waits for a disk that can be busy.
     Counted,
     Real,
@@ -345,7 +336,11 @@ pub(super) enum FlushMode {
 /// Work that waits for the read of one file.
 type WorkAtRead = (PathBuf, Box<dyn FnOnce()>);
 
+/// The device and the number of a file or a folder.
+type FileId = (u64, u64);
+
 thread_local! {
+    static FLUSHED: RefCell<Vec<FileId>> = const { RefCell::new(Vec::new()) };
     static FLUSHES: Cell<u32> = const { Cell::new(0) };
     static ON_READ: RefCell<Option<WorkAtRead>> = const { RefCell::new(None) };
     static ON_FLUSH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
@@ -375,6 +370,8 @@ pub(super) fn flush(file: &File) -> io::Result<()> {
     }
     let number = FLUSHES.get() + 1;
     FLUSHES.set(number);
+    let metadata = file.metadata()?;
+    FLUSHED.with_borrow_mut(|flushed| flushed.push((metadata.dev(), metadata.ino())));
     match FLUSH_MODE.with_borrow(FlushMode::clone) {
         FlushMode::Counted => Ok(()),
         FlushMode::Real => file.sync_all(),
@@ -399,12 +396,21 @@ fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 /// Runs `work` with flushes of `mode`, and gives the number of its flushes too.
-pub(super) fn with_flushes<T>(mode: FlushMode, work: impl FnOnce() -> T) -> (T, u32) {
+pub(crate) fn with_flushes<T>(mode: FlushMode, work: impl FnOnce() -> T) -> (T, u32) {
     let before = FLUSH_MODE.replace(mode);
     FLUSHES.set(0);
+    FLUSHED.take();
     let result = work();
     FLUSH_MODE.set(before);
     (result, FLUSHES.get())
+}
+
+/// The files and folders of the flushes of the last `with_flushes`, in their order.
+pub(super) fn flushed() -> Vec<FileId> { FLUSHED.with_borrow(Vec::clone) }
+
+pub(super) fn file_id(path: &Path) -> FileId {
+    let metadata = fs::metadata(path).unwrap();
+    (metadata.dev(), metadata.ino())
 }
 
 pub(super) fn stored(folder: &Path, file: &str) -> Value {

@@ -25,7 +25,7 @@ There is no application copy of the shared toggle algorithm.
 
 ## Columns and names
 
-`tui/columns/project.rs` defines `ProjectListWidths` and `ProjectColumnLayout`.
+`tui/columns/project.rs` defines `ProjectListWidths`, and `tui/panes/layout.rs` defines `ProjectColumnLayout`.
 The layout records preferred, minimum, and already-shown widths for pane allocation.
 Names give up width before the value columns disappear.
 At narrow widths, Main, Sync, and Disk release unused reserve before the column-drop fallback applies.

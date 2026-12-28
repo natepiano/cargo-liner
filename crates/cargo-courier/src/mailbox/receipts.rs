@@ -23,6 +23,7 @@ use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::constants::URGENT_RECEIPTS_FOLDER;
 use super::durable;
 use super::durable::DurableError;
+use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
@@ -135,6 +136,12 @@ impl ReceiptEntry {
             expires: at.max(message.sent_at).plus(settings.receipts.keep),
         }
     }
+
+    /// This receipt gives the result if it is `Confirmed` or the same delivery claims `entry`.
+    /// A retry keeps the old failure until the new delivery ends.
+    pub(super) fn applies_to(&self, entry: &IndexEntry) -> bool {
+        self.result == ReceiptResult::Confirmed || entry.state == EntryState::Claimed(self.delivery)
+    }
 }
 
 impl Page {
@@ -239,6 +246,35 @@ pub(super) fn record(
         durable::replace(lock, &file, &json)?;
     }
     Ok(added)
+}
+
+/// A retry by the owner already removed these failures from the count. A move must also
+/// remove them from their pages before their index entries disappear.
+pub(super) fn remove_failures<'a>(
+    lock: &MailboxLock,
+    messages: impl Iterator<Item = &'a IndexEntry>,
+    pages: NonZeroU64,
+    budget: &mut Budget,
+) -> Result<(), ReceiptError> {
+    let mut batches: BTreeMap<String, BTreeSet<MessageId>> = BTreeMap::new();
+    for message in messages {
+        let file = file_name(page_of(message.id, pages), message.priority);
+        batches.entry(file).or_default().insert(message.id);
+    }
+    for (file, ids) in batches {
+        // A damaged page still prevents admission of the same ID.
+        let mut page = match Page::read(lock.folder(), &file, budget) {
+            Err(error) if error.is_damaged() => continue,
+            page => page?,
+        };
+        let before = page.entries.len();
+        page.entries
+            .retain(|entry| !ids.contains(&entry.id) || entry.result == ReceiptResult::Confirmed);
+        if page.entries.len() != before {
+            durable::replace(lock, &file, &page.to_json()?)?;
+        }
+    }
+    Ok(())
 }
 
 /// The budget for the pages of one claim with `messages` messages.

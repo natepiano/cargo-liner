@@ -553,7 +553,7 @@ mod tests {
     fn includes_vendored_projects() {
         let workspace = Workspace {
             path: test_path("~/rust/hana"),
-            name: Some("hana".to_string()),
+            name: Some("hana".to_string()).into(),
             rust: RustInfo {
                 vendored: vec![VendoredPackage {
                     path: test_path("~/rust/hana/crates/clay-layout"),

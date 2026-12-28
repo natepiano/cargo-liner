@@ -3,16 +3,20 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::MailboxError;
 use super::constants::REPEAT_COPIES;
 use super::constants::REPEAT_FILE;
 use super::constants::REPEAT_LIMITS;
 use super::constants::REPEAT_TEXTS;
 use super::durable;
+use super::durable::Flush;
 use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
 use super::settlement;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::MessageId;
@@ -31,6 +35,35 @@ pub(super) enum RepeatDecision {
     },
 }
 
+/// Stored mail keeps the decision even if the write fails.
+/// Direct mail can undo only a count that this attempt added.
+#[derive(Debug)]
+pub(super) struct Count {
+    pub(super) decision: RepeatDecision,
+    pub(super) change:   Result<CopyChange, MailboxError>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CopyChange {
+    Added,
+    Unchanged,
+}
+
+impl CopyChange {
+    /// A stored admission keeps its original failure if removal also fails.
+    pub(super) fn undo(
+        self,
+        lock: &MailboxLock,
+        id: MessageId,
+        settings: &Settings,
+        deadline: Deadline,
+    ) {
+        if matches!(self, Self::Added) {
+            let _ = take_back(lock, id, settings, deadline);
+        }
+    }
+}
+
 /// One counted message.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,8 +79,8 @@ struct RepeatEntry {
     /// The checksum of the sender key and the body.
     fingerprint: Checksum,
     count:       u64,
-    /// The last counted copies in the order of their count, stored or held. The number of copies
-    /// has the limit `REPEAT_COPIES`.
+    /// The last counted copies in the order of their count, direct, stored or held. The number of
+    /// copies has the limit `REPEAT_COPIES`.
     copies:      Vec<CountedCopy>,
 }
 
@@ -60,7 +93,7 @@ impl RepeatEntry {
         })
     }
 
-    /// The number that message `id` had when it was counted.
+    /// The current number of `id`. Removing an earlier copy reduces this number.
     fn number_of(&self, id: MessageId) -> Option<u64> {
         let later = self.copies.iter().rev().position(|copy| copy.id == id)?;
         Some(self.count.saturating_sub(later as u64))
@@ -78,17 +111,23 @@ impl RepeatRecord {
     /// Reads the record. An absent or damaged one is empty, because it only counts copies and must
     /// stop no mail.
     fn read(lock: &MailboxLock, budget: &mut Budget) -> Result<Self, RecordError> {
-        match record::read(&lock.folder().join(REPEAT_FILE), REPEAT_LIMITS, budget) {
+        match Self::load(lock, budget) {
             Err(error) if error.is_lost() => Ok(Self::default()),
             record => record,
         }
     }
 
-    /// Stores the record. An error stops no mail. The next count then uses the record that stays.
-    fn save(&self, lock: &MailboxLock) {
-        if let Ok(json) = record::to_bytes(self, REPEAT_LIMITS) {
-            let _ = durable::replace(lock, REPEAT_FILE, &json);
-        }
+    fn load(lock: &MailboxLock, budget: &mut Budget) -> Result<Self, RecordError> {
+        record::read(&lock.folder().join(REPEAT_FILE), REPEAT_LIMITS, budget)
+    }
+
+    /// This record only counts copies. A machine stop can remove or damage it.
+    /// The next read treats it as empty, so neither the file nor the folder needs a flush.
+    fn save(&self, lock: &MailboxLock, deadline: Deadline) -> Result<(), MailboxError> {
+        let json = record::to_bytes(self, REPEAT_LIMITS)?;
+        deadline.remaining()?;
+        durable::replace_with(lock, REPEAT_FILE, &json, Flush::Skip)?;
+        Ok(())
     }
 
     /// Removes the entry of a text.
@@ -101,8 +140,7 @@ impl RepeatRecord {
     }
 }
 
-/// Counts `message` as one more copy of its text. The same message again gets the same decision and
-/// is not counted.
+/// Count a new message once. A known ID uses its current copy number.
 pub(super) fn count(
     lock: &MailboxLock,
     message: &StoredMessage,
@@ -110,11 +148,19 @@ pub(super) fn count(
     now: Timestamp,
     settings: &Settings,
     budget: &mut Budget,
-) -> Result<RepeatDecision, RecordError> {
+) -> Result<Count, RecordError> {
     if protection == Protection::Protected {
-        return Ok(RepeatDecision::Pass);
+        return Ok(Count {
+            decision: RepeatDecision::Pass,
+            change:   Ok(CopyChange::Unchanged),
+        });
     }
     let mut record = RepeatRecord::read(lock, budget)?;
+    // A missing file skips the deadline check. An empty record gives the first copy,
+    // so this check cannot replace a hold decision.
+    if record.entries.is_empty() {
+        budget.deadline.remaining().map_err(ReadError::Deadline)?;
+    }
     record
         .entries
         .retain(|entry| entry.is_recent(now, settings));
@@ -125,7 +171,10 @@ pub(super) fn count(
         copies: Vec::new(),
     });
     if let Some(number) = entry.number_of(message.id) {
-        return Ok(decision(number, settings));
+        return Ok(Count {
+            decision: decision(number, settings),
+            change:   Ok(CopyChange::Unchanged),
+        });
     }
     entry.count = entry.count.saturating_add(1);
     entry.copies.push(CountedCopy {
@@ -137,22 +186,37 @@ pub(super) fn count(
     record.entries.push(entry);
     let keys = usize::try_from(settings.repeats.keys).unwrap_or(usize::MAX);
     drop_oldest(&mut record.entries, keys.min(REPEAT_TEXTS));
-    record.save(lock);
-    Ok(decision)
+    let change = record
+        .save(lock, budget.deadline)
+        .map(|()| CopyChange::Added);
+    Ok(Count { decision, change })
 }
 
-/// Removes the message `id` from the copies of each text, because it did not enter for a reason
-/// other than its text. It has a budget of its own, because that reason can be the end of the
-/// budget. After an error the text only has one copy more.
-pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) {
-    take_back_all(lock, &[id], &mut settlement::budget(settings));
+/// Removes `id` from the copies of each text after a refusal or a failed commit.
+/// A caller with no reads left can refuse the message. The removal therefore has its own read
+/// allowance. It keeps the settlement end of the caller.
+/// An error or a removal after the settlement end can leave one extra copy until the text window
+/// ends.
+pub(super) fn take_back(
+    lock: &MailboxLock,
+    id: MessageId,
+    settings: &Settings,
+    deadline: Deadline,
+) -> Result<(), MailboxError> {
+    take_back_all(
+        lock,
+        &[id],
+        &mut settlement::budget_after(deadline, settings),
+    )
 }
 
 /// Does the same as `take_back` for all of `ids`, with one read and one store of the record.
-pub(super) fn take_back_all(lock: &MailboxLock, ids: &[MessageId], budget: &mut Budget) {
-    let Ok(mut record) = RepeatRecord::read(lock, budget) else {
-        return;
-    };
+pub(super) fn take_back_all(
+    lock: &MailboxLock,
+    ids: &[MessageId],
+    budget: &mut Budget,
+) -> Result<(), MailboxError> {
+    let mut record = RepeatRecord::load(lock, budget).map_err(MailboxError::Repeat)?;
     let mut removed = 0;
     for entry in &mut record.entries {
         let before = entry.copies.len();
@@ -162,14 +226,14 @@ pub(super) fn take_back_all(lock: &MailboxLock, ids: &[MessageId], budget: &mut 
         removed += taken;
     }
     if removed == 0 {
-        return;
+        return Ok(());
     }
     record.entries.retain(|entry| !entry.copies.is_empty());
     // The text with the oldest last copy stays the first one.
     record
         .entries
         .sort_by_key(|entry| entry.copies.last().map(|copy| copy.at));
-    record.save(lock);
+    record.save(lock, budget.deadline)
 }
 
 /// The time when the last text leaves its window. It is absent when each text is outside its window

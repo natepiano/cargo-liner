@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -30,10 +31,32 @@ struct MemberFolder {
     machine: Option<MachineName>,
 }
 
+/// An absent field leaves delivery with the old mailbox.
+#[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(try_from = "String")]
+pub(super) enum StaffMailbox {
+    Courier,
+    #[default]
+    Old,
+}
+
+impl TryFrom<String> for StaffMailbox {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        match value.as_str() {
+            "cargo-courier" => Ok(Self::Courier),
+            _ => Err("mailbox must be cargo-courier"),
+        }
+    }
+}
+
 /// One staff member, with the fields of the staff record that the crate uses.
 #[derive(Debug, Deserialize)]
 pub(super) struct StaffRow {
     pub(super) id:              StaffId,
+    #[serde(default)]
+    pub(super) mailbox:         StaffMailbox,
     /// The staff record adds kinds, so each text is valid.
     pub(super) kind:            String,
     pub(super) name:            String,
@@ -50,7 +73,6 @@ pub(super) struct StaffRow {
     #[serde(default)]
     delivery_generation:        Value,
     family:                     Option<Family>,
-    /// The configuration folder of the account.
     home:                       Option<String>,
     launch_folder:              Option<MemberFolder>,
     worktree:                   Option<MemberFolder>,
@@ -105,6 +127,15 @@ impl StaffRow {
                 _ => None,
             })
             .ok_or_else(|| RoutingError::NoFamily(self.id.clone()))
+    }
+
+    /// The configuration folder of the account.
+    pub(super) fn account_home(&self) -> Result<PathBuf, RoutingError> {
+        self.home
+            .as_deref()
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or_else(|| RoutingError::NoAccountHome(self.id.clone()))
     }
 
     pub(super) fn native_id(&self) -> Result<Option<NativeId>, RoutingError> {
@@ -163,5 +194,45 @@ impl StaffRow {
         self.kind
             .strip_prefix(TEST_KIND_PREFIX)
             .unwrap_or(&self.kind)
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::json;
+
+    use super::RoutingError;
+    use super::StaffRow;
+    use crate::routing::fixture;
+
+    #[test]
+    fn the_mailbox_field_refuses_an_object_and_an_unknown_service() {
+        for value in [
+            json!({"cargo-courier": null}),
+            json!("unknown"),
+            json!(null),
+        ] {
+            let mut row = fixture::row(&json!({}));
+            row["mailbox"] = value;
+            assert!(serde_json::from_value::<StaffRow>(row).is_err());
+        }
+    }
+
+    #[test]
+    fn only_a_row_with_a_folder_gives_the_home_of_the_account() {
+        let home = |changes| fixture::staff_rows(&[fixture::row(&changes)])[0].account_home();
+        assert_eq!(home(json!({ "home": "/a" })).unwrap(), Path::new("/a"));
+        for value in [json!(null), json!("")] {
+            assert!(matches!(
+                home(json!({ "home": value })),
+                Err(RoutingError::NoAccountHome(_))
+            ));
+        }
     }
 }

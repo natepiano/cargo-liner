@@ -6,9 +6,12 @@ use std::error::Error;
 use std::rc::Rc;
 
 use crate::enclosing_items;
+use crate::enclosing_items::UnreadableItems;
+use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SourceText;
 use crate::finding_source::TreeBlobs;
+use crate::finding_source::TreeEntries;
 use crate::source_lines::SourceLines;
 use crate::tokenizer;
 use crate::word_syntax;
@@ -20,8 +23,41 @@ pub(super) struct Destination {
 
 #[derive(Default)]
 struct Modules {
+    readable: bool,
     children: HashMap<String, bool>,
     tests:    Vec<(String, String)>,
+}
+
+#[derive(PartialEq, Eq)]
+enum ModuleLocation {
+    Root,
+    Child,
+    FileOnly,
+}
+
+fn has_file(entries: &TreeEntries, path: &str) -> bool {
+    entries
+        .get(path)
+        .is_some_and(|entry| entry.kind != EntryKind::Directory)
+}
+
+fn crate_roots(entries: &TreeEntries) -> HashSet<&str> {
+    let mut roots = HashSet::new();
+    for path in entries.keys().filter(|path| has_file(entries, path)) {
+        let Some((folder, name)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if matches!(name, "lib.rs" | "main.rs" | "mod.rs")
+            && (folder == "src"
+                || folder
+                    .strip_suffix("/src")
+                    .is_some_and(|parent| has_file(entries, &format!("{parent}/Cargo.toml"))))
+            && !has_file(entries, &format!("{folder}/Cargo.toml"))
+        {
+            roots.insert(folder);
+        }
+    }
+    roots
 }
 
 pub(super) fn read(
@@ -32,74 +68,87 @@ pub(super) fn read(
         return Err(format!("cannot read test file tree {commit}").into());
     };
     let entries = Rc::clone(entries);
+    let file = |path: &str| has_file(&entries, path);
     let mut pending = Vec::new();
-    for path in entries.keys() {
-        let Some((folder, name)) = path.rsplit_once('/') else {
-            continue;
+    for folder in crate_roots(&entries) {
+        let root = if file(&format!("{folder}/lib.rs")) {
+            "lib"
+        } else {
+            "main"
         };
-        if !matches!(name, "lib.rs" | "main.rs")
-            || folder != "src"
-                && !folder
-                    .strip_suffix("/src")
-                    .is_some_and(|parent| entries.contains_key(&format!("{parent}/Cargo.toml")))
-        {
-            continue;
-        }
-        if name == "lib.rs" || !entries.contains_key(&format!("{folder}/lib.rs")) {
-            pending.push((path.clone(), true));
-        }
+        pending.push((
+            folder.to_owned(),
+            vec![format!("{folder}/{root}.rs"), format!("{folder}/mod.rs")],
+            ModuleLocation::Root,
+        ));
     }
     let mut choices = HashMap::new();
-    let mut visited = HashSet::new();
-    while let Some((path, root)) = pending.pop() {
-        if !visited.insert(path.clone()) {
-            continue;
-        }
-        let Ok(SourceText::Utf8(file)) = source.source(&entries[&path].object) else {
-            continue;
-        };
-        let Some(modules) = scan_source(&file.lines, root) else {
-            continue;
-        };
-        let Some((folder, name)) = path.rsplit_once('/') else {
-            continue;
-        };
-        let base = if root || name == "mod.rs" {
-            folder
-        } else {
-            path.trim_end_matches(".rs")
-        };
-        for (child, safe) in modules.children {
-            if !safe || root && child == "bin" {
+    'module: while let Some((base, paths, location)) = pending.pop() {
+        let root = location == ModuleLocation::Root;
+        // Python checks every file of the same module before it follows a child.
+        let mut children = HashMap::new();
+        let mut tests = Vec::new();
+        let mut readable = true;
+        for path in paths {
+            if !file(&path) {
                 continue;
             }
-            for candidate in [
-                format!("{base}/{child}.rs"),
-                format!("{base}/{child}/mod.rs"),
-            ] {
-                if entries.contains_key(&candidate)
-                    && !entries.contains_key(&format!("{base}/{child}/Cargo.toml"))
-                {
-                    pending.push((candidate, false));
+            let lines = match source.source(&entries[&path].object) {
+                Ok(SourceText::Utf8(parent)) => Rc::clone(&parent.lines),
+                Ok(SourceText::NotUtf8(text)) => Rc::new(SourceLines::from(text.clone())),
+                Err(_) => continue 'module,
+            };
+            let Some(modules) = scan_source(&lines, root) else {
+                continue 'module;
+            };
+            readable &= modules.readable;
+            for (name, safe) in modules.children {
+                children
+                    .entry(name)
+                    .and_modify(|allowed| *allowed &= safe)
+                    .or_insert(safe);
+            }
+            for (module, literal) in modules.tests {
+                let Some(test) = test_file(&path, &base, &module, &literal) else {
+                    continue;
+                };
+                if test.ends_with("_tests.rs") && file(&test) {
+                    tests.push((
+                        test,
+                        Destination {
+                            path: path.clone(),
+                            module,
+                        },
+                    ));
                 }
             }
         }
-        for (module, literal) in modules.tests {
-            let test = if literal.is_empty() {
-                format!("{base}/{module}.rs")
+        for (test, destination) in tests {
+            choices
+                .entry(test)
+                .and_modify(|choice| *choice = None)
+                .or_insert(Some(destination));
+        }
+        if !readable || location == ModuleLocation::FileOnly {
+            continue;
+        }
+        for (child, safe) in children {
+            if !safe {
+                continue;
+            }
+            let folder = format!("{base}/{child}");
+            let mut paths = Vec::new();
+            if !(root && matches!(child.as_str(), "lib" | "main")) {
+                paths.push(format!("{folder}.rs"));
+            }
+            let location = if root && child == "bin" || file(&format!("{folder}/Cargo.toml")) {
+                ModuleLocation::FileOnly
             } else {
-                format!("{folder}/{literal}")
+                paths.push(format!("{folder}/mod.rs"));
+                ModuleLocation::Child
             };
-            if test.ends_with("_tests.rs") && entries.contains_key(&test) {
-                choices
-                    .entry(test)
-                    .and_modify(|choice| *choice = None)
-                    .or_insert_with(|| {
-                        Some(Destination {
-                            path: path.clone(),
-                            module,
-                        })
-                    });
+            if paths.iter().any(|path| file(path)) {
+                pending.push((folder, paths, location));
             }
         }
     }
@@ -109,6 +158,18 @@ pub(super) fn read(
         .collect())
 }
 
+fn test_file(path: &str, base: &str, module: &str, literal: &str) -> Option<String> {
+    let (folder, name) = path.rsplit_once('/')?;
+    if !literal.is_empty() {
+        return Some(format!("{folder}/{literal}"));
+    }
+    let directory = match name {
+        "lib.rs" | "main.rs" | "mod.rs" => folder,
+        _ => base,
+    };
+    Some(format!("{directory}/{module}.rs"))
+}
+
 #[cfg(test)]
 fn scan(text: &str, root: bool) -> Option<Modules> {
     scan_source(&SourceLines::from(text.to_owned()), root)
@@ -116,8 +177,11 @@ fn scan(text: &str, root: bool) -> Option<Modules> {
 
 fn scan_source(source: &SourceLines, root: bool) -> Option<Modules> {
     let reading = tokenizer::read_with_comments(&source.text().chars().collect::<Vec<_>>());
-    let items = enclosing_items::read(source, &reading.tokens).ok()?;
-    let words = word_syntax::plain_words(&reading.tokens);
+    let words: Vec<_> = reading
+        .tokens
+        .iter()
+        .map(|token| token.value.clone())
+        .collect();
     if !root
         && word_syntax::attribute_spans(&words)
             .into_iter()
@@ -129,6 +193,12 @@ fn scan_source(source: &SourceLines, root: bool) -> Option<Modules> {
         return None;
     }
     let mut modules = Modules::default();
+    let items = match enclosing_items::read(source, &reading.tokens) {
+        Ok(items) => items,
+        Err(UnreadableItems::Tokens) => return None,
+        Err(UnreadableItems::Items) => return Some(modules),
+    };
+    modules.readable = true;
     for item in items {
         if item.identity.len() != 1 || item.kind != "mod" || words[item.tokens.end - 1] != ";" {
             continue;
@@ -161,7 +231,15 @@ fn scan_source(source: &SourceLines, root: bool) -> Option<Modules> {
 }
 
 fn attribute(words: &[String], inner: bool) -> bool {
+    let second = word_syntax::word(words, 1);
+    if second == "::" || word_syntax::identifier(second) {
+        return false;
+    }
     match word_syntax::word(words, 0) {
+        "derive" if second == "(" && words.last().is_some_and(|word| word == ")") => words
+            [2..words.len() - 1]
+            .split(|word| word == ",")
+            .all(standard_derive),
         "cfg" | "allow" | "deny" | "warn" | "forbid" | "doc" | "expect" => true,
         "must_use" | "inline" | "cold" | "repr" | "non_exhaustive" | "default" => !inner,
         "cfg_attr"
@@ -190,6 +268,20 @@ fn attribute(words: &[String], inner: bool) -> bool {
         },
         _ => false,
     }
+}
+
+fn standard_derive(words: &[String]) -> bool {
+    let Some((name, prefix)) = words.split_last() else {
+        return true;
+    };
+    matches!(
+        name.as_str(),
+        "Debug" | "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Default"
+    ) && (prefix.is_empty()
+        || prefix == ["std", "::"]
+        || prefix == ["core", "::"]
+        || prefix == ["::", "std", "::"]
+        || prefix == ["::", "core", "::"])
 }
 
 fn test_path(words: &[String]) -> Option<String> {

@@ -474,7 +474,7 @@ fn a_refused_delivery_keeps_its_mail_and_its_receipts() {
     let transport = ScriptedTransport::with(&[REFUSED], &[]);
     let selection = delivery_tests::select(&messages.each_ref());
     let result = scene.deliver(&transport, &selection, delivery_tests::due());
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
 
     let now = delivery_tests::due().plus(TWO_DAYS);
     assert_mail_stays(&scene, &messages, now);
@@ -494,8 +494,8 @@ fn an_uncertain_delivery_keeps_its_mail_after_48_hours() {
     scene
         .deliver(&transport, &selection, delivery_tests::due())
         .unwrap();
-    for offset in &scene.settings.receipts.check_offsets[1..] {
-        let at = delivery_tests::due().plus(*offset);
+    for age in &scene.settings.receipts.check_ages[1..] {
+        let at = delivery_tests::due().plus(*age);
         scene.check(&transport, scene.delivery(), at).unwrap();
     }
     let claims = scene.claims();

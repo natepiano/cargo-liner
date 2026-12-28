@@ -13,6 +13,7 @@ use super::claim::Cause;
 use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
+use super::constants::PROMPT_HOLDS;
 use super::constants::SCHEDULE_FILE;
 use super::constants::SCHEDULE_HEAD_BYTES;
 use super::constants::SCHEDULE_HEAD_FIELDS;
@@ -68,10 +69,38 @@ pub(super) enum CleanupPosition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PromptHold {
-    thread: String,
-    turn:   String,
-    at:     Timestamp,
-    digest: Checksum,
+    pub(super) thread: String,
+    pub(super) turn:   String,
+    pub(super) at:     Timestamp,
+    pub(super) digest: Checksum,
+}
+
+/// The history can identify several queue inputs with the same text.
+pub(crate) enum TurnProof {
+    User,
+    Queue(Vec<DeliveryId>),
+    Unknown,
+}
+
+/// What the caller must do after the mailbox releases the lock.
+pub(crate) enum WakeChange {
+    Keep,
+    ArmEarlier(ArmedWake),
+}
+
+/// The latest prompt that can delay routine mail.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LastPrompt {
+    None,
+    At(Timestamp),
+}
+
+/// What the history and the mailbox prove about a hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HoldEnd {
+    UserPrompt,
+    QueueTurn,
+    NotProved,
 }
 
 /// The time of each kind of work. An absent time means no such work.
@@ -343,6 +372,8 @@ pub(crate) enum ScheduleError {
     },
     #[error("the schedule has the last version, and no version comes after it")]
     LastVersion,
+    #[error("the mailbox has the last writer generation")]
+    LastGeneration,
     #[error(transparent)]
     Durable(#[from] DurableError),
 }
@@ -385,6 +416,23 @@ pub(super) struct ScheduleHead {
     pub(super) receipt_pages:     NonZeroU64,
 }
 
+/// Whether the mailbox takes mail. The writer generation shows it: an odd number takes mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WriterState {
+    Taking,
+    Stopped,
+}
+
+impl WriterState {
+    pub(super) const fn of(generation: u64) -> Self {
+        if generation % 2 == 1 {
+            Self::Taking
+        } else {
+            Self::Stopped
+        }
+    }
+}
+
 /// Whether mail of one priority waits for a delivery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Waiting {
@@ -422,6 +470,18 @@ pub(crate) struct Schedule {
 }
 
 impl Schedule {
+    pub(crate) const fn writer_state(&self) -> WriterState {
+        WriterState::of(self.writer_generation)
+    }
+
+    pub(super) fn change_writer_state(&mut self) -> Result<(), ScheduleError> {
+        self.writer_generation = self
+            .writer_generation
+            .checked_add(1)
+            .ok_or(ScheduleError::LastGeneration)?;
+        Ok(())
+    }
+
     /// The schedule of a mailbox with no mail, an index of version `index_version` and
     /// `receipt_pages` pages in each group of receipts.
     pub(super) fn first(index_version: u64, receipt_pages: NonZeroU64) -> Self {
@@ -505,14 +565,65 @@ impl Schedule {
         self.last_user_prompt = self.last_user_prompt.max(Some(at));
     }
 
+    /// Returns the latest time among user prompts and unresolved holds.
+    pub(super) fn last_prompt(&self) -> LastPrompt {
+        self.prompt_holds
+            .iter()
+            .map(|hold| hold.at)
+            .chain(self.last_user_prompt)
+            .max()
+            .map_or(LastPrompt::None, LastPrompt::At)
+    }
+
+    /// Checks whether the schedule has a hold for this thread and turn.
+    pub(crate) fn holds_turn(&self, thread: &str, turn: &str) -> bool {
+        self.prompt_holds
+            .iter()
+            .any(|hold| hold.thread == thread && hold.turn == turn)
+    }
+
+    /// A full list counts the oldest hold as a user prompt.
+    pub(super) fn add_hold(&mut self, hold: PromptHold) {
+        self.prompt_holds.push(hold);
+        if self.prompt_holds.len() > PROMPT_HOLDS
+            && let Some((oldest, _)) = self
+                .prompt_holds
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, hold)| hold.at)
+        {
+            let removed = self.prompt_holds.remove(oldest);
+            self.record_prompt(removed.at);
+        }
+    }
+
+    /// Ends only the hold that the history and the mailbox prove.
+    pub(super) fn end_hold(&mut self, hold: &PromptHold, end: HoldEnd) {
+        if end != HoldEnd::NotProved
+            && let Some(index) = self.prompt_holds.iter().position(|stored| stored == hold)
+        {
+            self.prompt_holds.remove(index);
+            if end == HoldEnd::UserPrompt {
+                self.record_prompt(hold.at);
+            }
+        }
+    }
+
+    /// Removes holds whose quiet period ended by `now`.
+    pub(super) fn remove_expired_holds(&mut self, now: Timestamp, quiet: Duration) {
+        self.prompt_holds.retain(|hold| hold.at.plus(quiet) > now);
+    }
+
     /// The end of the quiet period of the waiting routine mail.
     pub(crate) fn delivery_due(&self, quiet: Duration) -> Option<Timestamp> {
-        self.batch_start
-            .map(|start| {
-                self.last_user_prompt
-                    .map_or(start, |prompt| prompt.max(start))
-            })
-            .map(|start| start.plus(quiet))
+        let start = self.batch_start?;
+        Some(
+            match self.last_prompt() {
+                LastPrompt::None => start,
+                LastPrompt::At(at) => start.max(at),
+            }
+            .plus(quiet),
+        )
     }
 
     /// The time when routine mail can go. It is absent when nothing keeps the mail.
@@ -521,7 +632,10 @@ impl Schedule {
         attempt_kind: AttemptKind,
         quiet: Duration,
     ) -> Option<Timestamp> {
-        let after_prompt = self.last_user_prompt.map(|prompt| prompt.plus(quiet));
+        let after_prompt = match self.last_prompt() {
+            LastPrompt::None => None,
+            LastPrompt::At(at) => Some(at.plus(quiet)),
+        };
         match attempt_kind {
             AttemptKind::First => self.delivery_due(quiet).or(after_prompt),
             // A retry had its batch interval before the first attempt.
@@ -602,6 +716,9 @@ impl Schedule {
     }
 
     fn waits(&self, index: &Index, priority: Priority) -> Waiting {
+        if self.writer_state() == WriterState::Stopped {
+            return Waiting::Nothing;
+        }
         let reserved = || {
             self.open_reservations()
                 .any(|held| held.priority == priority)
@@ -917,6 +1034,7 @@ mod tests {
 
     use super::ArmedWake;
     use super::Cause;
+    use super::Checksum;
     use super::CleanupPosition;
     use super::Counts;
     use super::Deadlines;
@@ -926,8 +1044,10 @@ mod tests {
     use super::MailboxCondition;
     use super::Notice;
     use super::NoticeRecord;
+    use super::PROMPT_HOLDS;
     use super::PageNumber;
     use super::ProcessIdentity;
+    use super::PromptHold;
     use super::ReceiptUsage;
     use super::RequestedNotice;
     use super::Reservation;
@@ -945,6 +1065,7 @@ mod tests {
     use crate::mailbox::constants::DIRECT_CLAIMS;
     use crate::mailbox::constants::MAILBOX_MESSAGES;
     use crate::mailbox::constants::TEMPORARY_FOLDER;
+    use crate::mailbox::constants::TURN_BYTES;
     use crate::mailbox::damaged::ItemPlace;
     use crate::mailbox::fixture;
     use crate::mailbox::fixture::Fixture;
@@ -1050,6 +1171,14 @@ mod tests {
             ..fixture::reservation(MessageId::new(), u64::MAX, &fixture.settings)
         };
         let mut schedule = full_schedule(now);
+        for _ in 0..PROMPT_HOLDS {
+            schedule.add_hold(PromptHold {
+                thread: MessageId::new().to_string(),
+                turn:   "\u{1}".repeat(TURN_BYTES),
+                at:     now,
+                digest: Checksum::of("prompt"),
+            });
+        }
         for _ in 0..MAILBOX_MESSAGES {
             let message = MessageId::new();
             schedule.reservations.push(Reservation {

@@ -3524,7 +3524,7 @@
             },
             {
               "const": "full_phase_start_fallback",
-              "description": "An absent or unreadable cache required the complete comparison.",
+              "description": "An absent, unreadable or marked cache required the complete comparison.",
               "type": "string"
             }
           ]
@@ -3605,11 +3605,11 @@
               "type": "object"
             },
             {
-              "description": "A path that was initially unheld gained a blocker before the widening lock.",
+              "description": "A reservation that did not hold the path at the first read blocks it under the lock.",
               "properties": {
                 "foreign_reservation_ids": {
                   "$ref": "#/$defs/ForeignReservationIdSet",
-                  "description": "The reservations that prevented the locked widening."
+                  "description": "The reservations that became blockers after the first read."
                 },
                 "kind": {
                   "const": "collision",
@@ -3617,7 +3617,7 @@
                 },
                 "paths": {
                   "$ref": "#/$defs/CollisionPathSet",
-                  "description": "The paths that could not be widened."
+                  "description": "The paths that these reservations now block."
                 }
               },
               "required": [
@@ -4809,7 +4809,7 @@
               "type": "object"
             },
             {
-              "description": "Failure preserves the last answer and explains why no fresh answer is available.",
+              "description": "An incomplete observation retains protection and can add files.",
               "properties": {
                 "failure": {
                   "description": "Why the current observation could not establish a replacement answer.",
@@ -4817,7 +4817,7 @@
                 },
                 "retained_evidence": {
                   "$ref": "#/$defs/RetainedMergeEvidence",
-                  "description": "The preceding answer, or explicit evidence that none has yet succeeded."
+                  "description": "Earlier evidence and any additional protection."
                 },
                 "status": {
                   "const": "unavailable",
@@ -6143,14 +6143,14 @@
           "type": "array"
         },
         "RetainedMergeEvidence": {
-          "description": "Evidence retained through failure, distinguishing an initial declaration from a successful\nobservation.",
+          "description": "A failed read keeps earlier protection. A partial comparison can add files.",
           "oneOf": [
             {
-              "description": "No Git observation has succeeded; keep the acquisition's conservative protection.",
+              "description": "No complete observation has succeeded.",
               "properties": {
                 "protection": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "The immutable acquisition scope protects until the first successful observation."
+                  "description": "The declaration and any additional files that partial comparisons found."
                 },
                 "status": {
                   "const": "not_derived",
@@ -6182,15 +6182,22 @@
               "type": "object"
             },
             {
-              "description": "A completed observation established these exact unmerged paths.",
+              "description": "A complete observation supplied a key. Later comparisons can extend protection.",
               "properties": {
+                "kept": {
+                  "description": "Earlier scopes that the current comparison does not explain.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScope"
+                  },
+                  "type": "array"
+                },
                 "key": {
                   "$ref": "#/$defs/MergeExtentKey",
-                  "description": "The exact inputs that established the protected surface."
+                  "description": "The latest comparison key. It can describe only part of the protection."
                 },
                 "scopes": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "Net branch and dirty paths, independent of the run's declaration."
+                  "description": "All paths that still need protection."
                 },
                 "status": {
                   "const": "protected",
@@ -12514,7 +12521,7 @@
             },
             {
               "const": "full_phase_start_fallback",
-              "description": "An absent or unreadable cache required the complete comparison.",
+              "description": "An absent, unreadable or marked cache required the complete comparison.",
               "type": "string"
             }
           ]
@@ -12595,11 +12602,11 @@
               "type": "object"
             },
             {
-              "description": "A path that was initially unheld gained a blocker before the widening lock.",
+              "description": "A reservation that did not hold the path at the first read blocks it under the lock.",
               "properties": {
                 "foreign_reservation_ids": {
                   "$ref": "#/$defs/ForeignReservationIdSet",
-                  "description": "The reservations that prevented the locked widening."
+                  "description": "The reservations that became blockers after the first read."
                 },
                 "kind": {
                   "const": "collision",
@@ -12607,7 +12614,7 @@
                 },
                 "paths": {
                   "$ref": "#/$defs/CollisionPathSet",
-                  "description": "The paths that could not be widened."
+                  "description": "The paths that these reservations now block."
                 }
               },
               "required": [
@@ -13799,7 +13806,7 @@
               "type": "object"
             },
             {
-              "description": "Failure preserves the last answer and explains why no fresh answer is available.",
+              "description": "An incomplete observation retains protection and can add files.",
               "properties": {
                 "failure": {
                   "description": "Why the current observation could not establish a replacement answer.",
@@ -13807,7 +13814,7 @@
                 },
                 "retained_evidence": {
                   "$ref": "#/$defs/RetainedMergeEvidence",
-                  "description": "The preceding answer, or explicit evidence that none has yet succeeded."
+                  "description": "Earlier evidence and any additional protection."
                 },
                 "status": {
                   "const": "unavailable",
@@ -15055,14 +15062,14 @@
           "type": "array"
         },
         "RetainedMergeEvidence": {
-          "description": "Evidence retained through failure, distinguishing an initial declaration from a successful\nobservation.",
+          "description": "A failed read keeps earlier protection. A partial comparison can add files.",
           "oneOf": [
             {
-              "description": "No Git observation has succeeded; keep the acquisition's conservative protection.",
+              "description": "No complete observation has succeeded.",
               "properties": {
                 "protection": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "The immutable acquisition scope protects until the first successful observation."
+                  "description": "The declaration and any additional files that partial comparisons found."
                 },
                 "status": {
                   "const": "not_derived",
@@ -15094,15 +15101,22 @@
               "type": "object"
             },
             {
-              "description": "A completed observation established these exact unmerged paths.",
+              "description": "A complete observation supplied a key. Later comparisons can extend protection.",
               "properties": {
+                "kept": {
+                  "description": "Earlier scopes that the current comparison does not explain.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScope"
+                  },
+                  "type": "array"
+                },
                 "key": {
                   "$ref": "#/$defs/MergeExtentKey",
-                  "description": "The exact inputs that established the protected surface."
+                  "description": "The latest comparison key. It can describe only part of the protection."
                 },
                 "scopes": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "Net branch and dirty paths, independent of the run's declaration."
+                  "description": "All paths that still need protection."
                 },
                 "status": {
                   "const": "protected",
@@ -19812,7 +19826,7 @@
               "type": "object"
             },
             {
-              "description": "Failure preserves the last answer and explains why no fresh answer is available.",
+              "description": "An incomplete observation retains protection and can add files.",
               "properties": {
                 "failure": {
                   "description": "Why the current observation could not establish a replacement answer.",
@@ -19820,7 +19834,7 @@
                 },
                 "retained_evidence": {
                   "$ref": "#/$defs/RetainedMergeEvidence",
-                  "description": "The preceding answer, or explicit evidence that none has yet succeeded."
+                  "description": "Earlier evidence and any additional protection."
                 },
                 "status": {
                   "const": "unavailable",
@@ -20372,14 +20386,14 @@
           "type": "array"
         },
         "RetainedMergeEvidence": {
-          "description": "Evidence retained through failure, distinguishing an initial declaration from a successful\nobservation.",
+          "description": "A failed read keeps earlier protection. A partial comparison can add files.",
           "oneOf": [
             {
-              "description": "No Git observation has succeeded; keep the acquisition's conservative protection.",
+              "description": "No complete observation has succeeded.",
               "properties": {
                 "protection": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "The immutable acquisition scope protects until the first successful observation."
+                  "description": "The declaration and any additional files that partial comparisons found."
                 },
                 "status": {
                   "const": "not_derived",
@@ -20411,15 +20425,22 @@
               "type": "object"
             },
             {
-              "description": "A completed observation established these exact unmerged paths.",
+              "description": "A complete observation supplied a key. Later comparisons can extend protection.",
               "properties": {
+                "kept": {
+                  "description": "Earlier scopes that the current comparison does not explain.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScope"
+                  },
+                  "type": "array"
+                },
                 "key": {
                   "$ref": "#/$defs/MergeExtentKey",
-                  "description": "The exact inputs that established the protected surface."
+                  "description": "The latest comparison key. It can describe only part of the protection."
                 },
                 "scopes": {
                   "$ref": "#/$defs/ReservationScopeSet",
-                  "description": "Net branch and dirty paths, independent of the run's declaration."
+                  "description": "All paths that still need protection."
                 },
                 "status": {
                   "const": "protected",
@@ -21313,6 +21334,23 @@
         }
       ],
       "title": "scoped_patch_evaluator_version"
+    },
+    "scoped_patch_position_rules": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The rules for the position of the protected work in the target history.",
+      "oneOf": [
+        {
+          "const": "all_commits",
+          "description": "Count all target commits that touch the protected files.",
+          "type": "string"
+        },
+        {
+          "const": "shared_history",
+          "description": "List scoped phase commits outside the target's first-parent line.\nReplay from the real merge base and each listed commit.\nIgnore shared history only if no replay changes a reserved file or finds a conflict.\nIf copies remain separate, exclude omitted merges that brought no known copy.\nRequire a known copy on the target and no change or conflict in any coverage replay.\nIf the scoped target history has no patch copy, check the later parents of scoped merges.\nA phase merge has a later parent in the phase.\nThe protected tip reaches that parent and the phase start does not.\nCount unmatched phase merges only if the position is unproven and coverage passes.\nNo protected commit can remain unmatched.",
+          "type": "string"
+        }
+      ],
+      "title": "scoped_patch_position_rules"
     }
   },
   "version": 7

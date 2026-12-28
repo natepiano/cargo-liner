@@ -27,6 +27,7 @@ use liveness_fixtures::BEFORE_REWRITTEN_INTEGRATION_REPLACEMENT_VALIDATES_EVIDEN
 use liveness_fixtures::BEFORE_UNRESOLVED_TRUNK_ALERT_SURVIVES_AND_DEFERS_INTEGRATED_AS_RECOVERY;
 use liveness_fixtures::BERTH_EXECUTABLE;
 use liveness_fixtures::DirectReleaseWaitsForACoverAtAPresentIntegrationTargetHistory;
+use liveness_fixtures::ExpectedRetirementAdvice;
 use liveness_fixtures::FIRST_RUN;
 use liveness_fixtures::GIT;
 use liveness_fixtures::HISTORY_ASSERT_CHECK_SESSION_REJECTIONS_PREPARED;
@@ -2976,6 +2977,7 @@ fn rewritten_integration_replacement_validates_evidence() {
         &rewritten_id,
         &unrelated_commit,
         &unreachable_tip,
+        ExpectedRetirementAdvice::Withheld,
     );
 
     // A trunk commit carrying identical scoped content proves the work, so reconciliation
@@ -3044,6 +3046,7 @@ fn rewritten_integration_replacement_accepts_equivalent_content() {
         &rewritten_id,
         &unrelated_commit,
         &unreachable_tip,
+        ExpectedRetirementAdvice::Offered,
     );
     commit_rewritten_trunk_without_hooks(repository, "squashed again");
     let equivalent_commit = loose_refs::read_loose_ref(repository, "refs/heads/main");
@@ -3523,6 +3526,160 @@ fn release_keeps_an_absent_holders_unmerged_head() {
 }
 
 #[test]
+fn release_keeps_an_absent_holders_work_from_an_earlier_comparison() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    remove_holder_with_kept_work(root, &history);
+
+    let id = &history.reservation_id;
+    let message = pending_holder_refusal(root, &["release", id, "--json"]);
+    assert!(
+        message.contains("No record confirms a clean HEAD"),
+        "{message}"
+    );
+    assert!(message.contains(HOLDER_WORK_PATH), "{message}");
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(reservation_row(&board, id)["lifecycle"]["stage"], "active");
+}
+
+#[test]
+fn release_keeps_later_work_when_only_the_removed_holders_checkpoint_landed() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let id = &history.reservation_id;
+    assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
+    remove_holder_with_kept_work(root, &history);
+
+    let release = run_berth(root, &["release", id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(
+        release.status.code(),
+        Some(RESERVATION_UNJUDGED_EXIT_CODE),
+        "{answer}"
+    );
+    assert_eq!(answer["payload"]["reservation_state"], "open", "{answer}");
+    assert_eq!(
+        answer["payload"]["cause"]["kind"], "git_inconclusive",
+        "{answer}"
+    );
+    let detail = answer["payload"]["cause"]["detail"]
+        .as_str()
+        .expect("cause detail");
+    assert!(detail.contains(HOLDER_WORK_PATH), "{answer}");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains(HOLDER_WORK_PATH), "{message}");
+    assert_absent_holder_recovery_steps(message, id);
+    assert_eq!(
+        answer["payload"]["data"]["evidence"]["status"], "object_unknown",
+        "{answer}"
+    );
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    assert_eq!(
+        reservation_row(&board, id)["lifecycle"]["stage"],
+        "outstanding"
+    );
+}
+
+#[test]
+fn recovery_after_release_refusal_protects_later_work_in_the_replacement_worktree() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let id = &history.reservation_id;
+    assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
+    remove_holder_with_kept_work(root, &history);
+    let release = run_berth(root, &["release", id, "--json"]);
+    assert_eq!(release.status.code(), Some(RESERVATION_UNJUDGED_EXIT_CODE));
+    let answer = json_output(&release);
+    assert_absent_holder_recovery_steps(answer["message"].as_str().expect("release message"), id);
+
+    let parent = tempdir().expect("create the worktree parent");
+    let replacement = parent.path().join("replacement");
+    let path = replacement.to_str().expect("replacement path");
+    GIT.run_without_hooks(root, ["worktree", "add", path, "later-work"]);
+    let recovered = run_berth(&replacement, &["resolve", id, "--recovered", "--json"]);
+    assert_success(&recovered);
+    assert_eq!(json_output(&recovered)["status"], "recovered");
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    let row = reservation_row(&board, id);
+    assert_eq!(row["lifecycle"]["stage"], "outstanding", "{board}");
+    assert_eq!(row["merge_extent"]["status"], "protected", "{board}");
+    assert!(
+        row["merge_extent"]["scopes"]
+            .as_array()
+            .expect("protected scopes")
+            .iter()
+            .any(|scope| scope["path"] == HOLDER_WORK_PATH),
+        "{board}"
+    );
+}
+
+#[test]
+fn release_reports_later_claim_branch_work_before_kept_paths() {
+    let repository = LATER_UNMERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let id = &history.reservation_id;
+    assert_reservation_open(&run_berth(&history.holder, &["release", id, "--json"]));
+    remove_holder_with_kept_work(root, &history);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "absent-holder"]);
+    commit_file(
+        root,
+        HOLDER_WORK_PATH,
+        "later change\n",
+        "later claim branch work",
+    );
+    GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+
+    let release = run_berth(root, &["release", id, "--json"]);
+    assert_reservation_open(&release);
+    let answer = json_output(&release);
+    assert_eq!(answer["status"], "outstanding", "{answer}");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains(HOLDER_WORK_PATH), "{message}");
+    assert!(
+        message.contains("later work of refs/heads/absent-holder"),
+        "{message}"
+    );
+}
+
+/// The target contains the claim branch. Only the second branch contains the later change.
+fn remove_holder_with_kept_work(root: &Path, history: &AbsentHolderHistory) {
+    let holder = &history.holder;
+    let upstream = "refs/heads/base";
+    GIT.run_without_hooks(holder, ["switch", "--quiet", "-c", "later-work"]);
+    commit_file(
+        holder,
+        HOLDER_WORK_PATH,
+        "work on another branch\n",
+        "later work",
+    );
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "absent-holder"]);
+    GIT.run_without_hooks(root, ["update-ref", upstream, "main"]);
+    git(root, &["config", "branch.main.remote", "."]);
+    git(root, &["config", "branch.main.merge", upstream]);
+    let id = &history.reservation_id;
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    let extent = &reservation_row(&board, id)["merge_extent"];
+    assert_eq!(extent["status"], "protected", "{board}");
+    assert_eq!(
+        extent["key"]["head"],
+        git_stdout(holder, &["rev-parse", "HEAD"])
+    );
+
+    GIT.run_without_hooks(root, ["update-ref", "-d", upstream]);
+    GIT.run_without_hooks(holder, ["switch", "--quiet", "absent-holder"]);
+    let board = json_output(&run_berth(root, &["board", "--json"]));
+    let retained = &reservation_row(&board, id)["merge_extent"]["retained_evidence"];
+    assert_eq!(retained["key"]["head"], history.work_head, "{board}");
+    assert_eq!(retained["kept"][0]["path"], HOLDER_WORK_PATH, "{board}");
+    remove_integration_holder(root, history);
+    GIT.run_without_hooks(root, ["update-ref", upstream, "main"]);
+}
+
+#[test]
 fn release_keeps_recorded_edits_when_only_the_commit_reaches_trunk() {
     let repository = LATER_UNMERGED_HOLDER.instantiate();
     let root = repository.path();
@@ -3927,7 +4084,11 @@ fn pending_holder_refusal(root: &Path, args: &[&str]) -> String {
 
 fn assert_pending_holder_guidance(message: &str, id: &str) {
     assert!(message.contains("2 pending paths"), "{message}");
-    assert!(message.contains(&format!("Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`.")), "{message}");
+    assert_absent_holder_recovery_steps(message, id);
+}
+
+fn assert_absent_holder_recovery_steps(message: &str, id: &str) {
+    assert!(message.contains(&format!("Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree that contains this work. If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`.")), "{message}");
     assert!(!message.contains("cargo-berth release"), "{message}");
 }
 

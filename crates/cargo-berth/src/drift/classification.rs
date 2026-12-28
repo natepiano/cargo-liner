@@ -1,17 +1,20 @@
 //! Classification of observed paths into widening, incursion, and collision effects.
 
+use std::borrow::Borrow;
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
+use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
 use super::observation::ReservationPhaseHistory;
 use super::ordering;
 use super::provenance;
 use super::provenance::CommittedForeignPathHistory;
 use super::provenance::CoveredPathContribution;
+use super::provenance::FastForwardHolders;
 use super::provenance::PathCommitAuthorship;
-use super::report::DriftComparisonMode;
 use super::report::DriftEffect;
 use super::report::DriftEffectSet;
 use super::report::DriftPathAttributionOutcome;
@@ -25,7 +28,6 @@ use super::widening::UnheldWideningPath;
 use super::widening::WideningAdmission;
 use super::widening::WideningPathAdmission;
 use crate::coordination_identity::IssuingWorktreeRun;
-use crate::ids::CommitterTime;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
@@ -46,12 +48,15 @@ use crate::reservation::DriftBlockingCoverage;
 use crate::reservation::DriftCoverageProbe;
 use crate::reservation::EditBlockingStatus;
 use crate::reservation::IncursionObservation;
+use crate::reservation::MergeExtent;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::WidenScopeBinding;
 use crate::scope::PathCase;
+use crate::unread_holder::DriftFileJudgment;
+use crate::verb::claim::FreePathDecision;
 
 enum WideningAttempt {
     NotNeeded,
@@ -63,13 +68,18 @@ enum HolderComparison {
     PathAndHolder { foreign_worktrees: Vec<WorktreeId> },
 }
 
-/// One observed path the ledger's present holders would call foreign.
-struct ForeignPathCandidate {
-    comparison:     HolderComparison,
-    holders:        Vec<ReservationId>,
-    reservation_id: ReservationId,
-    path:           ReservationScopePath,
-    write_origin:   ForeignPathWriteOrigin,
+/// One observed path that a holder of the first read, or its reconciled [`MergeExtent`], calls
+/// foreign.
+pub(super) struct ForeignPathCandidate {
+    comparison:                        HolderComparison,
+    pub(super) holders:                Vec<ReservationId>,
+    /// Holders whose [`MergeExtent`] reconciliation changed after the first read. Drift reads
+    /// their history, but `holder_standing` does not count them as
+    /// `HolderStanding::PresentAtFirstRead`.
+    pub(super) newly_recorded_holders: Vec<ReservationId>,
+    pub(super) reservation_id:         ReservationId,
+    pub(super) path:                   ReservationScopePath,
+    write_origin:                      ForeignPathWriteOrigin,
 }
 
 /// Which observation components establish a foreign write.
@@ -106,7 +116,7 @@ pub(super) fn foreign_held_files(
         .iter()
         .filter(|path| {
             matches!(
-                blocking_coverage(probe, None, path),
+                blocking_coverage(probe, path),
                 DriftBlockingCoverage::Foreign(_)
             )
         })
@@ -114,6 +124,101 @@ pub(super) fn foreign_held_files(
         .collect();
     ordering::normalize_paths(&mut held);
     held
+}
+
+/// `WritesToJudge` separates files by the effect of a failed holder check.
+#[derive(Default)]
+pub(super) struct WritesToJudge {
+    /// Working tree writes and committed files that the selected reservation can acquire.
+    pub(super) current:   Vec<ReservationScopePath>,
+    /// Committed files outside widening that no reservation put in `current`.
+    pub(super) committed: Vec<ReservationScopePath>,
+}
+
+/// `writes_to_judge` collects files from all reporting reservations for `judge_writes`.
+/// An unresolved file in `current` can cause `DriftFileJudgment::Withheld`.
+/// An unresolved file in `committed` can cause `DriftFileJudgment::Recheck`.
+pub(super) fn writes_to_judge(
+    reservations: &RetainedReservationSet,
+    subjects: &ResolvedDriftSubjects,
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
+    fast_forward: &FastForwardHolders,
+) -> WritesToJudge {
+    let mut writes = WritesToJudge::default();
+    for &id in subjects.reporting.as_slice() {
+        let Ok(subject) = reservations.reservation(id) else {
+            continue;
+        };
+        let admission = WideningAdmission::new(reservations, subject, changes, path_case);
+        let probe = subject_coverage_probe(reservations, subject, path_case);
+        changes.visit_paths(id, |path| {
+            let committed = changes.committed_only(id, path);
+            if reservation_covers_path(subject, path, path_case) {
+                if changes.carries_work(path) && !committed {
+                    writes.current.push(path.clone());
+                }
+                return;
+            }
+            // A working tree write needs a check even when another holder protects the file.
+            let coverage = if committed {
+                blocking_coverage(&probe, path)
+            } else {
+                DriftBlockingCoverage::Unclaimed
+            };
+            if matches!(&subjects.widening, DriftWideningSelection::Selected(selected) if *selected == id)
+                && let WideningPathAdmission::Admitted(file) =
+                    admission.admit(path, &coverage, fast_forward)
+            {
+                writes.current.push(file.into_path());
+            } else if committed {
+                writes.committed.push(path.clone());
+            }
+        });
+    }
+    // The selected reservation checks a file for widening even if a sibling only reports it.
+    if !writes.current.is_empty() && !writes.committed.is_empty() {
+        let current = writes.current.iter().collect::<HashSet<_>>();
+        writes.committed.retain(|path| !current.contains(path));
+    }
+    writes
+}
+
+/// Only a committed path that could widen a subject needs proof of a fast-forward.
+pub(super) fn widening_holders(
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
+) -> HashSet<ReservationId> {
+    let mut holders = HashSet::new();
+    let ObservedDriftChanges::Full(full) = changes else {
+        return holders;
+    };
+    if full.head_paths().is_empty() {
+        return holders;
+    }
+    for &id in reporting {
+        let Ok(subject) = reservations.reservation(id) else {
+            continue;
+        };
+        let probe = subject_coverage_probe(reservations, subject, path_case);
+        let admission = WideningAdmission::new(reservations, subject, changes, path_case);
+        for path in full.head_paths() {
+            if !changes.committed_only(id, path)
+                || reservation_covers_path(subject, path, path_case)
+                || !admission.can_widen_at_head()
+                || !matches!(
+                    blocking_coverage(&probe, path),
+                    DriftBlockingCoverage::Unclaimed
+                )
+            {
+                continue;
+            }
+            holders.extend(admission.other_worktree_holders(path));
+        }
+    }
+    holders
 }
 
 /// The first read identifies each foreign holder and supplies history for committed paths.
@@ -126,6 +231,7 @@ pub(super) struct PreLockForeignPathClassification {
 impl PreLockForeignPathClassification {
     pub(super) fn build(
         reservations: &RetainedReservationSet,
+        reconciled_reservations: &RetainedReservationSet,
         subject_ids: &[ReservationId],
         changes: &ObservedDriftChanges,
         path_case: PathCase,
@@ -134,21 +240,35 @@ impl PreLockForeignPathClassification {
         for reservation_id in subject_ids {
             let reservation = reservations.reservation(*reservation_id)?;
             let drift_coverage_probe = subject_coverage_probe(reservations, reservation, path_case);
-            let foreign_claims = match changes.reservation_phase_history(*reservation_id) {
-                ReservationPhaseHistory::Compared(paths) if !paths.is_empty() => reservations
-                    .iter()
-                    .filter(|holder| {
-                        holder.actor().worktree != reservation.actor().worktree
-                            && matches!(holder.lifecycle(), ReservationLifecycle::Active)
-                    })
-                    .collect::<Vec<_>>(),
-                _ => Vec::new(),
-            };
+            let mut foreign_claims = Vec::new();
+            let mut new_extents = Vec::new();
+            if let ReservationPhaseHistory::Compared(paths) =
+                changes.reservation_phase_history(*reservation_id)
+                && !paths.is_empty()
+            {
+                for holder in reservations.iter() {
+                    if holder.actor().worktree == reservation.actor().worktree
+                        || holder.is_terminal()
+                    {
+                        continue;
+                    }
+                    if matches!(holder.lifecycle(), ReservationLifecycle::Active) {
+                        foreign_claims.push(holder);
+                    }
+                    if let Ok(current) = reconciled_reservations.reservation(holder.id())
+                        && current.edit_blocking_status() == EditBlockingStatus::Blocking
+                        && let MergeExtent::Protected { scopes, .. } = current.merge_extent()
+                        && current.merge_extent() != holder.merge_extent()
+                    {
+                        new_extents.push((current, scopes));
+                    }
+                }
+            }
             changes.visit_paths(*reservation_id, |path| {
                 if reservation_covers_path(reservation, path, path_case) {
                     return;
                 }
-                let mut holders = match blocking_coverage(&drift_coverage_probe, None, path) {
+                let mut holders = match blocking_coverage(&drift_coverage_probe, path) {
                     DriftBlockingCoverage::NoForeignStanding => return,
                     DriftBlockingCoverage::Unclaimed => Vec::new(),
                     DriftBlockingCoverage::Foreign(conflicts) => conflicts
@@ -161,32 +281,51 @@ impl PreLockForeignPathClassification {
                     .iter()
                     .filter(|holder| reservation_covers_path(holder, path, path_case))
                     .peekable();
-                if holders.is_empty() && declared.peek().is_none() {
+                let mut newly_recorded = new_extents
+                    .iter()
+                    .filter(|(_, scopes)| {
+                        scopes.as_slice().iter().any(|scope| {
+                            scope.contains_file_path(path.as_str().as_bytes(), path_case)
+                        })
+                    })
+                    .map(|(holder, _)| holder.id())
+                    .peekable();
+                if holders.is_empty()
+                    && declared.peek().is_none()
+                    && newly_recorded.peek().is_none()
+                {
                     return;
                 }
                 let write_origin =
                     ForeignPathWriteOrigin::from_changes(changes, *reservation_id, path);
-                if !matches!(write_origin, ForeignPathWriteOrigin::WorkingTree) {
+                let committed = !matches!(write_origin, ForeignPathWriteOrigin::WorkingTree);
+                if committed {
                     for holder in declared {
                         if !holders.contains(&holder.id()) {
                             holders.push(holder.id());
                         }
                     }
                 }
-                if !holders.is_empty() {
-                    let comparison = match changes {
-                        ObservedDriftChanges::Cheap(_) => HolderComparison::Path,
-                        ObservedDriftChanges::Full(_) => HolderComparison::PathAndHolder {
-                            foreign_worktrees: record_foreign_contributors(
-                                reservations,
-                                reservation.actor().worktree,
-                                &mut holders,
-                            ),
-                        },
-                    };
+                let comparison = match changes {
+                    ObservedDriftChanges::Cheap(_) => HolderComparison::Path,
+                    ObservedDriftChanges::Full(_) => HolderComparison::PathAndHolder {
+                        foreign_worktrees: record_foreign_contributors(
+                            reservations,
+                            reservation.actor().worktree,
+                            &mut holders,
+                        ),
+                    },
+                };
+                let newly_recorded_holders = if committed {
+                    newly_recorded.filter(|id| !holders.contains(id)).collect()
+                } else {
+                    Vec::new()
+                };
+                if !holders.is_empty() || !newly_recorded_holders.is_empty() {
                     candidates.push(ForeignPathCandidate {
                         comparison,
                         holders,
+                        newly_recorded_holders,
                         reservation_id: *reservation_id,
                         path: path.clone(),
                         write_origin,
@@ -200,10 +339,20 @@ impl PreLockForeignPathClassification {
         })
     }
 
-    fn committed_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
+    pub(super) fn committed_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
         self.candidates.iter().filter(|candidate| {
             !matches!(candidate.write_origin, ForeignPathWriteOrigin::WorkingTree)
         })
+    }
+
+    pub(super) fn requires_history(&self) -> bool {
+        self.committed_candidates()
+            .any(|candidate| !candidate.holders.is_empty())
+    }
+
+    pub(super) fn new_holder_candidates(&self) -> impl Iterator<Item = &ForeignPathCandidate> {
+        self.committed_candidates()
+            .filter(|candidate| !candidate.newly_recorded_holders.is_empty())
     }
 
     /// The paths a phase committed into a present foreign holder's scope, by subject.
@@ -215,15 +364,24 @@ impl PreLockForeignPathClassification {
 
     pub(super) fn committed_holders(&self) -> impl Iterator<Item = ReservationId> + '_ {
         self.committed_candidates()
-            .flat_map(|candidate| candidate.holders.iter().copied())
+            .flat_map(|candidate| {
+                candidate
+                    .holders
+                    .iter()
+                    .chain(&candidate.newly_recorded_holders)
+            })
+            .copied()
     }
 
-    pub(super) fn committed_paths_for_holder(
+    fn committed_paths_for_holder(
         &self,
         holder: ReservationId,
     ) -> impl Iterator<Item = (ReservationId, &ReservationScopePath)> {
         self.committed_candidates()
-            .filter(move |candidate| candidate.holders.contains(&holder))
+            .filter(move |candidate| {
+                candidate.holders.contains(&holder)
+                    || candidate.newly_recorded_holders.contains(&holder)
+            })
             .map(|candidate| (candidate.reservation_id, &candidate.path))
     }
 
@@ -240,43 +398,66 @@ impl PreLockForeignPathClassification {
         &self.committed_history
     }
 
-    /// Which holders block the path, as of the moment the subject wrote it.
+    /// Skip the second read when the history excludes entry for every reporting phase.
+    pub(super) fn inherited_from(
+        &self,
+        reservations: &RetainedReservationSet,
+        holder: ReservationId,
+        path: &ReservationScopePath,
+    ) -> bool {
+        let mut candidates = self
+            .committed_paths_for_holder(holder)
+            .filter(|(_, candidate)| *candidate == path)
+            .peekable();
+        candidates.peek().is_some()
+            && candidates.all(|(id, _)| {
+                reservations.reservation(id).is_ok_and(|subject| {
+                    matches!(
+                        self.coverage_evidence(subject, path, reservations, holder),
+                        ForeignPathAuthorship::Inherited
+                            | ForeignPathAuthorship::CoveredIntegration
+                    )
+                })
+            })
+    }
+
+    /// Check claim times only for `ForeignPathWriteOrigin::CommittedOnly` with known history.
+    /// A working tree change has no commit time, so drift uses the current holders.
+    /// Drift also uses the current holders when history is missing.
     fn blocking_coverage(
         &self,
         drift_coverage_probe: &DriftCoverageProbe<'_>,
         subject: &Reservation,
         path: &ReservationScopePath,
     ) -> DriftBlockingCoverage {
-        blocking_coverage(drift_coverage_probe, self.written_at(subject, path), path)
-    }
-
-    /// When the subject last committed to a path it reached only through its phase range.
-    fn written_at(
-        &self,
-        subject: &Reservation,
-        path: &ReservationScopePath,
-    ) -> Option<CommitterTime> {
-        let CommittedForeignPathHistory::Read(batch) = &self.committed_history else {
-            return None;
+        let coverage = blocking_coverage(drift_coverage_probe, path);
+        let DriftBlockingCoverage::Foreign(mut conflicts) = coverage else {
+            return coverage;
         };
-        self.candidates
-            .iter()
-            .find(|candidate| {
-                matches!(
-                    candidate.write_origin,
-                    ForeignPathWriteOrigin::CommittedOnly
-                ) && candidate.reservation_id == subject.id()
+        if let CommittedForeignPathHistory::Read(batch) = &self.committed_history
+            && self.candidates.iter().any(|candidate| {
+                candidate.reservation_id == subject.id()
                     && candidate.path == *path
+                    && !candidate.holders.is_empty()
+                    && matches!(
+                        candidate.write_origin,
+                        ForeignPathWriteOrigin::CommittedOnly
+                    )
             })
-            .and_then(|candidate| {
-                provenance::latest_commit(
-                    batch,
-                    subject.id(),
-                    subject.phase_start_head().as_ref(),
-                    path,
-                    &candidate.holders,
-                )
-            })
+        {
+            provenance::retain_claims_at_write(
+                batch,
+                subject.id(),
+                subject.phase_start_head().as_ref(),
+                path,
+                &mut conflicts,
+            );
+        }
+        if conflicts.is_empty() {
+            DriftBlockingCoverage::NoForeignStanding
+        } else {
+            DriftBlockingCoverage::Foreign(conflicts)
+        }
     }
 
     /// Evidence for this write, or target-only history that must raise no incident.
@@ -303,6 +484,7 @@ impl PreLockForeignPathClassification {
         ) {
             match provenance::covered_path_contribution(
                 &self.committed_history,
+                subject.id(),
                 subject.phase_start_head().as_ref(),
                 path,
                 holder,
@@ -324,7 +506,7 @@ impl PreLockForeignPathClassification {
             subject.phase_start_head().as_ref(),
             path,
             reservations,
-            &[holder],
+            holder,
         ) {
             PathCommitAuthorship::NoEnteringCommits
                 if matches!(
@@ -370,6 +552,7 @@ impl PreLockForeignPathClassification {
         };
         provenance::covered_path_contribution(
             &self.committed_history,
+            subject.id(),
             subject.phase_start_head().as_ref(),
             path,
             holder,
@@ -520,6 +703,18 @@ fn group_blocked_paths_by_holders(
 }
 
 impl DriftEffectBuilder {
+    fn add_widening(
+        &mut self,
+        candidate: Option<UnheldWideningPath>,
+        observation: &FingerprintObservation,
+    ) {
+        if let Some(path) = candidate
+            && observation.protection.decide(path.borrow()) == FreePathDecision::Protect
+        {
+            self.widened_paths.push(path);
+        }
+    }
+
     /// Record a new collision or the evidence for entering an existing holder's path.
     fn observe_foreign_path(
         &mut self,
@@ -692,12 +887,13 @@ fn combine_entering_evidence(
 pub(super) fn classify_locked(
     reservations: &RetainedReservationSet,
     subjects: &ResolvedDriftSubjects,
-    changes: &ObservedDriftChanges,
+    observation: &FingerprintObservation,
     prior: &PreLockForeignPathClassification,
     path_case: PathCase,
-    comparison: DriftComparisonMode,
-    widening_authorization: DriftWideningAuthorization,
+    fast_forward_holders: &FastForwardHolders,
+    widening_authorization: &DriftWideningAuthorization,
 ) -> Result<DriftTransactionDecision, ReservationReplayError> {
+    let changes = &observation.changes;
     let mut operations = Vec::new();
     let mut results = Vec::new();
     let mut unheld_paths = UnheldPaths::default();
@@ -721,7 +917,8 @@ pub(super) fn classify_locked(
         let reservation = reservations.reservation(*reservation_id)?;
         let mut drift_effect_builder = DriftEffectBuilder::default();
         let drift_coverage_probe = subject_coverage_probe(reservations, reservation, path_case);
-        let widening_admission = WideningAdmission::new(reservations, reservation, changes);
+        let widening_admission =
+            WideningAdmission::new(reservations, reservation, changes, path_case);
         changes.visit_paths(*reservation_id, |path| {
             if reservation_covers_path(reservation, path, path_case) {
                 return;
@@ -732,13 +929,17 @@ pub(super) fn classify_locked(
                 DriftBlockingCoverage::NoForeignStanding => {},
                 DriftBlockingCoverage::Unclaimed => {
                     let widened_path = unheld_paths.record(
-                        widening_admission.admit(path, &drift_blocking_coverage),
+                        widening_admission.admit(
+                            path,
+                            &drift_blocking_coverage,
+                            fast_forward_holders,
+                        ),
                         path,
                         *reservation_id,
                         &subjects.widening,
                         widening_authorization,
                     );
-                    drift_effect_builder.widened_paths.extend(widened_path);
+                    drift_effect_builder.add_widening(widened_path, observation);
                 },
                 DriftBlockingCoverage::Foreign(conflicts) => {
                     let blockers = blocking_reservations(
@@ -787,10 +988,11 @@ pub(super) fn classify_locked(
     Ok(DriftTransactionDecision {
         operations,
         report: DriftReport {
-            comparison,
+            comparison: observation.comparison,
             path_attribution,
             results,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            file_judgment: DriftFileJudgment::Clear,
             unreserved_files,
         },
     })
@@ -801,7 +1003,7 @@ pub(super) fn classify_locked(
 struct UnheldPaths {
     /// Paths that several reservations could take.
     unattributed:     Vec<ReservationScopePath>,
-    /// Files that a commit before `HEAD` changed.
+    /// Files that a commit before `HEAD` changed and no open reservation declares.
     unreserved_files: Vec<ReservationScopePath>,
 }
 
@@ -813,7 +1015,7 @@ impl UnheldPaths {
         path: &ReservationScopePath,
         subject: ReservationId,
         widening: &DriftWideningSelection,
-        authorization: DriftWideningAuthorization,
+        authorization: &DriftWideningAuthorization,
     ) -> Option<UnheldWideningPath> {
         let admitted_path = match admission {
             WideningPathAdmission::Admitted(admitted_path) => admitted_path,
@@ -823,21 +1025,23 @@ impl UnheldPaths {
             },
             WideningPathAdmission::Excluded => return None,
         };
-        match (authorization, widening) {
-            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Selected(selected))
-                if *selected == subject =>
-            {
+        if matches!(authorization, DriftWideningAuthorization::Withheld) {
+            return None;
+        }
+        match widening {
+            DriftWideningSelection::Selected(selected) if *selected == subject => {
+                if let DriftWideningAuthorization::ExcludePendingRecheck(excluded) = authorization
+                    && excluded.contains(path)
+                {
+                    return None;
+                }
                 Some(admitted_path)
             },
-            (DriftWideningAuthorization::Permitted, DriftWideningSelection::Ambiguous(_)) => {
+            DriftWideningSelection::Ambiguous(_) => {
                 self.unattributed.push(path.clone());
                 None
             },
-            (
-                DriftWideningAuthorization::Permitted,
-                DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_),
-            )
-            | (DriftWideningAuthorization::WithheldFromRefusedRun, _) => None,
+            DriftWideningSelection::NotNeeded | DriftWideningSelection::Selected(_) => None,
         }
     }
 
@@ -938,32 +1142,21 @@ pub(super) fn attribute_refused_run_entry(
             path_case,
         )
         .into_iter()
-        .filter_map(|mut conflict| {
-            let entered_scopes = conflict
-                .overlapping_scopes
-                .as_slice()
-                .iter()
-                .filter(|held| {
-                    observed_paths.iter().any(|path| {
-                        let entered_scope = ReservationScope {
-                            path: path.clone(),
-                            kind: ScopeKind::File,
-                        };
-                        held.overlaps(&entered_scope, path_case)
-                            && !matches!(
-                                prior.refused_path_contribution(
-                                    reservations,
-                                    path,
-                                    conflict.reservation_id
-                                ),
-                                CoveredPathContribution::CoveredIntegration
-                            )
-                    })
+        .filter_map(|conflict| {
+            let reservation_id = conflict.reservation_id;
+            conflict.retain_overlap(|held| {
+                observed_paths.iter().any(|path| {
+                    let entered_scope = ReservationScope {
+                        path: path.clone(),
+                        kind: ScopeKind::File,
+                    };
+                    held.overlaps(&entered_scope, path_case)
+                        && !matches!(
+                            prior.refused_path_contribution(reservations, path, reservation_id),
+                            CoveredPathContribution::CoveredIntegration
+                        )
                 })
-                .cloned()
-                .collect::<Vec<_>>();
-            conflict.overlapping_scopes = ReservationScopeSet::try_from(entered_scopes).ok()?;
-            Some(conflict)
+            })
         })
         .collect::<Vec<_>>();
     let entered = observed_paths
@@ -1087,23 +1280,9 @@ pub(super) fn reservation_covers_path(
         .any(|scope| scope.contains(&candidate, path_case))
 }
 
-/// Which holders block one observed path, as of the moment the subject wrote it.
-///
-/// The ledger answers for the present. A path that reached the observation only through
-/// a commit was written when that commit was made — `written_at` — and a holder whose
-/// claim postdates that commit was not entered by it: the claim that "entered" it did not
-/// exist yet. Asking the present instead let any new claim over a long-lived shared file
-/// manufacture an incursion against every reservation that had ever committed to it, and
-/// stop the operator on an overlap that never happened. A path the working tree still
-/// holds open was written just now, so it arrives with no `written_at` and the present is
-/// the right moment.
-///
-/// A holder's `claimed_at` stands in for when it began covering the path. A scope widened
-/// onto later is dated by the claim, earlier than it should be, so such a holder is kept
-/// rather than dropped: the error is on the reporting side.
+/// Ask the ledger which holders currently block this path.
 fn blocking_coverage(
     drift_coverage_probe: &DriftCoverageProbe<'_>,
-    written_at: Option<CommitterTime>,
     path: &ReservationScopePath,
 ) -> DriftBlockingCoverage {
     let Ok(candidate) = ReservationScopeSet::try_from(vec![ReservationScope {
@@ -1112,22 +1291,7 @@ fn blocking_coverage(
     }]) else {
         return DriftBlockingCoverage::Unclaimed;
     };
-    let drift_blocking_coverage = drift_coverage_probe.coverage(&candidate);
-    let DriftBlockingCoverage::Foreign(conflicts) = drift_blocking_coverage else {
-        return drift_blocking_coverage;
-    };
-    let Some(committed_at) = written_at else {
-        return DriftBlockingCoverage::Foreign(conflicts);
-    };
-    let in_force_when_written = conflicts
-        .into_iter()
-        .filter(|conflict| !conflict.claimed_at().follows(committed_at))
-        .collect::<Vec<_>>();
-    if in_force_when_written.is_empty() {
-        DriftBlockingCoverage::NoForeignStanding
-    } else {
-        DriftBlockingCoverage::Foreign(in_force_when_written)
-    }
+    drift_coverage_probe.coverage(&candidate)
 }
 
 #[cfg(test)]

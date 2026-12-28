@@ -24,6 +24,7 @@ use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::admission::Reserved;
 use super::admission::StoreProgress;
+use super::admission::Withdrawn;
 use super::arming::PreparedWake;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::INDEX_FILE;
@@ -31,6 +32,7 @@ use super::constants::PENDING_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SETTLEMENT_TIME;
 use super::constants::TEMPORARY_FOLDER;
 use super::damaged;
 use super::damaged::ItemPlace;
@@ -43,6 +45,7 @@ use super::fixture::FlushMode;
 use super::fixture::STARTS;
 use super::index::Index;
 use super::pending;
+use super::record::RecordError;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::result::StoredResult;
@@ -50,9 +53,11 @@ use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::settlement::Terms;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
+use crate::budget::tests;
 use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -105,17 +110,17 @@ impl Scene {
     }
 
     fn admit(&self, request: &AdmitRequest, now: Timestamp) -> Result<Admitted, AdmitRefusal> {
-        self.admit_within(fixture::WAIT, request, now)
+        self.admit_within(Deadline::after(fixture::WAIT), request, now)
     }
 
     fn admit_within(
         &self,
-        time: Duration,
+        deadline: Deadline,
         request: &AdmitRequest,
         now: Timestamp,
     ) -> Result<Admitted, AdmitRefusal> {
         let budget = &mut Budget {
-            deadline: Deadline::after(time),
+            deadline,
             ..fixture::budget()
         };
         let settings = &self.fixture.settings;
@@ -361,19 +366,204 @@ fn a_machine_without_timers_needs_no_timer_program() {
 
 #[test]
 fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
-    let scene = Scene::with_systemd_run("exec sleep 5");
-    let refusal = scene
-        .admit_within(
-            Duration::from_millis(1_200),
-            &batched(fixture::message("body")),
-            start(),
-        )
-        .unwrap_err();
+    let scene = Scene::with_systemd_run(tests::STOP);
+    let time = Duration::from_millis(1_200);
+    let deadline = tests::controlled(time);
+    let refusal = tests::after_signal(scene.programs.path(), deadline, time / 2, || {
+        scene.admit_within(deadline, &batched(fixture::message("body")), start())
+    })
+    .unwrap_err();
     assert!(
         matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
         "{refusal}"
     );
     scene.assert_empty();
+}
+
+/// The point where the request uses the last of its settlement time.
+#[derive(Clone, Copy)]
+enum SettlementEnds {
+    AfterWithdrawal,
+    DuringWithdrawal,
+    DuringReservation,
+}
+
+fn slow_reservation(deadline: Deadline, end: SettlementEnds) -> (Scene, AdmitRequest) {
+    let scene = Scene::new();
+    let request = batched(fixture::message("body"));
+    let repeat = scene.mailbox.folder.join(REPEAT_FILE);
+    let time = tests::end(deadline).saturating_duration_since(deadline.clock.now());
+    let slow_write = move || {
+        deadline.clock.advance(time + SETTLEMENT_TIME / 2);
+        let pass_end = move || deadline.clock.advance(SETTLEMENT_TIME * 3 / 4);
+        match end {
+            SettlementEnds::AfterWithdrawal => {},
+            SettlementEnds::DuringWithdrawal => fixture::at_read_of(repeat, pass_end),
+            SettlementEnds::DuringReservation => pass_end(),
+        }
+    };
+    fixture::at_next_flush(slow_write);
+    let refusal = scene.admit_within(deadline, &request, start()).unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
+        "{refusal}"
+    );
+    (scene, request)
+}
+
+fn assert_no_copies(scene: &Scene) {
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    assert_eq!(record["entries"], json!([]));
+}
+
+fn assert_only_copy(scene: &Scene, id: MessageId) {
+    let record = fixture::stored(&scene.mailbox.folder, REPEAT_FILE);
+    let entries = &record["entries"];
+    assert_eq!(entries.as_array().map(Vec::len), Some(1));
+    assert_eq!(entries[0]["count"], 1);
+    assert_eq!(entries[0]["copies"], json!([{ "id": id, "at": start() }]));
+}
+
+fn assert_reservation(scene: &Scene, id: MessageId) {
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations.len(), 1);
+    assert_eq!(schedule.reservations[0].id, id);
+    assert_eq!(index.entries, []);
+    assert_eq!(scene.files(PENDING_FOLDER), [""; 0]);
+    assert_only_copy(scene, id);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryOrder {
+    RetryOnly,
+    PassThenRetry,
+    RetryThenPass,
+}
+
+fn assert_stored_once(scene: &Scene, id: MessageId) {
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations, []);
+    assert_eq!(index.entries.len(), 1);
+    assert_eq!(index.entries[0].id, id);
+    assert_eq!(scene.files(PENDING_FOLDER).len(), 1);
+    assert_only_copy(scene, id);
+}
+
+#[test]
+fn a_late_first_copy_leaves_no_repeat_record() {
+    let scene = Scene::new();
+    let request = request(fixture::message("body"));
+    let repeat = scene.mailbox.folder.join(REPEAT_FILE);
+    assert!(!repeat.try_exists().unwrap());
+    let limit = scene.fixture.settings.delivery.timeout;
+    let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
+    fixture::at_read_of(repeat.clone(), move || {
+        deadline.clock.advance(limit + SETTLEMENT_TIME * 2);
+    });
+
+    let refusal = scene.admit_within(deadline, &request, start()).unwrap_err();
+    assert!(
+        matches!(
+            refusal,
+            AdmitRefusal::Storage(MailboxError::Repeat(RecordError::Read(
+                ReadError::Deadline(_)
+            )))
+        ),
+        "{refusal}"
+    );
+    assert!(!repeat.try_exists().unwrap());
+    scene.assert_empty();
+
+    scene.admit(&request, start()).unwrap();
+    assert_stored_once(&scene, request.message.id);
+}
+
+/// Use the deadline of a real received request for each independent store.
+pub(crate) fn assert_received_withdrawals(request_deadline: impl Fn() -> Deadline) {
+    let (scene, _) = slow_reservation(request_deadline(), SettlementEnds::AfterWithdrawal);
+    scene.assert_empty();
+    assert_no_copies(&scene);
+
+    let (scene, request) = slow_reservation(request_deadline(), SettlementEnds::DuringWithdrawal);
+    assert_reservation(&scene, request.message.id);
+
+    for order in [
+        RecoveryOrder::RetryOnly,
+        RecoveryOrder::PassThenRetry,
+        RecoveryOrder::RetryThenPass,
+    ] {
+        let (scene, request) =
+            slow_reservation(request_deadline(), SettlementEnds::DuringReservation);
+        assert_reservation(&scene, request.message.id);
+        scene.change(|schedule| {
+            schedule.reservations[0].writer.start = delivery_tests::other_start();
+        });
+        let pass = || {
+            let terms = Terms {
+                settings: &scene.fixture.settings,
+                now:      start(),
+                quiet:    request.quiet.into(),
+            };
+            let step = recovery::recover(&scene.mailbox, terms, 1, &mut fixture::budget());
+            assert_eq!(step.unwrap(), RecoveryStep::Clean);
+        };
+        if order == RecoveryOrder::PassThenRetry {
+            pass();
+            let (schedule, index) = scene.state();
+            assert_eq!(schedule.reservations, []);
+            assert_eq!(index.entries, []);
+            assert_eq!(scene.files(PENDING_FOLDER), [""; 0]);
+            assert_no_copies(&scene);
+        }
+        let admitted = scene.admit(&request, start()).unwrap();
+        assert!(matches!(admitted, Admitted::Stored { .. }));
+        assert_stored_once(&scene, request.message.id);
+        if order == RecoveryOrder::RetryThenPass {
+            pass();
+            assert_stored_once(&scene, request.message.id);
+        }
+    }
+}
+
+#[test]
+fn a_withdrawal_gets_no_time_after_the_end_of_its_caller() {
+    let scene = Scene::new();
+    let request = batched(fixture::message("body"));
+    let settings = &scene.fixture.settings;
+    let reserve = || {
+        let budget = &mut fixture::budget();
+        match admission::reserve(
+            &scene.mailbox,
+            &request,
+            start(),
+            &scene.timers,
+            settings,
+            budget,
+        ) {
+            Ok(Reserved::Place(place)) => place,
+            Ok(Reserved::AlreadyStored(result)) => panic!("{result:?}"),
+            Err(refusal) => panic!("{refusal}"),
+        }
+    };
+    let withdraw =
+        |deadline| admission::withdraw(&scene.mailbox, &reserve(), &request, settings, deadline);
+    let over = Deadline::after(Duration::ZERO);
+    assert_eq!(withdraw(over).unwrap(), Withdrawn::Removed);
+    scene.assert_empty();
+
+    withdraw(over.settled_within(Duration::ZERO)).unwrap_err();
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations.len(), 1);
+    assert_eq!(index.entries, []);
+
+    // The reservation of a writer that ended keeps no room.
+    scene.change(|schedule| {
+        schedule.reservations[0].writer.start = delivery_tests::other_start();
+    });
+    scene.admit(&request, start()).unwrap();
+    let (schedule, index) = scene.state();
+    assert_eq!(schedule.reservations, []);
+    assert_eq!(index.entries.len(), 1);
 }
 
 #[test]
@@ -421,11 +611,42 @@ fn a_wake_whose_time_is_over_is_no_wake_for_a_new_notice() {
 }
 
 #[test]
+fn an_earlier_wake_does_not_let_a_late_message_start_its_write() {
+    let scene = Scene::new();
+    let first = batched(fixture::message("first"));
+    scene.admit(&first, start()).unwrap();
+    let calls = scene.calls();
+    let second = batched(fixture::message("second"));
+    let limit = scene.fixture.settings.delivery.timeout;
+    let deadline = tests::controlled(limit).settled_within(SETTLEMENT_TIME);
+    fixture::at_next_flush(move || {
+        // The folder flush ends the reservation.
+        fixture::at_next_flush(move || deadline.clock.advance(limit + SETTLEMENT_TIME * 2));
+    });
+    let (result, flushes) = fixture::with_flushes(FlushMode::Counted, || {
+        scene.admit_within(deadline, &second, start())
+    });
+    let refusal = result.unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::Storage(MailboxError::Deadline(_))),
+        "{refusal}"
+    );
+    // Only the reservation flushes its file and folder.
+    assert_eq!(flushes, 2);
+    assert_eq!(scene.calls(), calls);
+    assert_eq!(
+        scene.files(PENDING_FOLDER),
+        [format!("{}{RECORD_SUFFIX}", first.message.id)]
+    );
+    assert_eq!(scene.files(TEMPORARY_FOLDER), [""; 0]);
+}
+
+#[test]
 fn only_an_earlier_deadline_starts_another_timer() {
     let scene = Scene::new();
     let quiet = Duration::from_mins(15);
     // The calendar time is in the future for the service manager.
-    let start = Timestamp::now();
+    let start = fixture::time("2100-01-01T00:00:00Z");
     for (seconds, body) in [(0, "first"), (60, "second")] {
         let mut request = batched(fixture::message(body));
         request.message.sent_at = start;
@@ -762,6 +983,18 @@ fn a_repeat_record_that_cannot_be_stored_refuses_no_message() {
     assert!(matches!(result, Ok(Admitted::Stored { .. })), "{result:?}");
 }
 
+/// The retry replaces the reservation before the wake fails.
+fn assert_failed_retry_leaves_no_copy(leave: impl Fn(&Path)) {
+    let scene = Scene::with_systemd_run(FAILS);
+    let request = stop_a_counted_writer(&scene);
+    leave(&pending::path(&scene.mailbox.folder, request.message.id));
+    let refusal = scene.admit(&request, start()).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::WakeFailed(_)), "{refusal}");
+    assert_eq!(scene.state().0.reservations, []);
+    fixture::write_programs(scene.programs.path(), STARTS);
+    assert_next_is_first_copy(&scene);
+}
+
 #[test]
 fn a_message_with_no_wake_is_no_copy() {
     let scene = Scene::with_systemd_run(FAILS);
@@ -772,6 +1005,9 @@ fn a_message_with_no_wake_is_no_copy() {
     );
     fixture::write_programs(scene.programs.path(), STARTS);
     assert_next_is_first_copy(&scene);
+
+    assert_failed_retry_leaves_no_copy(|_| ());
+    assert_failed_retry_leaves_no_copy(|published| fs::write(published, "{}").unwrap());
 }
 
 #[test]
@@ -1232,14 +1468,14 @@ fn a_new_send_leaves_the_kept_item_of_its_id_and_ends_the_notice_about_the_other
 #[test]
 #[ignore = "it waits for the disk, which can be busy"]
 fn an_admission_with_real_flushes() {
-    let scene = Scene::of(Fixture::on_disk(), STARTS);
+    let scene = Scene::of(Fixture::new(), STARTS);
     let request = request(fixture::message("body"));
     let before = Instant::now();
     let (result, flushes) =
         fixture::with_flushes(FlushMode::Real, || scene.admit(&request, start()));
     println!("one admission: {:?}", before.elapsed());
     result.unwrap();
-    assert_eq!(flushes, 10);
+    assert_eq!(flushes, 8);
     let (schedule, _) = scene.state();
     assert!(schedule.counts.allocated_bytes > 0);
 }
@@ -1317,9 +1553,6 @@ fn a_stop_at_each_flush_leaves_a_known_state() {
     assert!(writer.success());
 
     let states = [
-        // The repeat record.
-        Left::Nothing,
-        Left::Nothing,
         // The schedule with the reservation.
         Left::Nothing,
         Left::Reservation,

@@ -7,10 +7,13 @@ use std::path::Path;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::object::tree::EntryMode;
 
 use super::constants::GIT_REV_LIST_COMMAND;
+use super::constants::REWRITE_OBJECT_CACHE_BYTES;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::merge_base::SharedHistory;
 use super::object::CommitObjectResolution;
 use super::reachability::FirstParentChain;
 use super::read;
@@ -136,6 +139,72 @@ pub(crate) fn merge_details(
     Ok((committed_at, message.summary().to_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TreeEntryVersion {
+    Absent,
+    Present(ObjectId, EntryMode),
+}
+
+fn tree_entry_version(
+    tree: &Tree<'_>,
+    path: &ReservationScopePath,
+) -> gix::Result<TreeEntryVersion> {
+    tree.lookup_entry_by_path(path.as_str()).map(|file| {
+        file.map_or(TreeEntryVersion::Absent, |file| {
+            TreeEntryVersion::Present(file.object_id(), file.mode())
+        })
+    })
+}
+
+/// `matching_holder_paths` uses the `ReservationId` and the tip as its key.
+/// Reservations at the same tip can have different phase starts and first-parent chains.
+pub(crate) struct HolderTipPaths<'a> {
+    pub(crate) chain: &'a FirstParentChain,
+    pub(crate) paths: HashSet<&'a ReservationScopePath>,
+}
+
+/// `HolderAuthorship::received_from` checks the commits first.
+/// Compare the entry at `head` with the entry at the unique merge base on `HolderTipPaths::chain`.
+pub(crate) fn matching_holder_paths<'a>(
+    root: &Path,
+    head: &GitObjectId,
+    paths_by_tip: HashMap<(ReservationId, &'a GitObjectId), HolderTipPaths<'a>>,
+) -> HashSet<(ReservationId, &'a GitObjectId, &'a ReservationScopePath)> {
+    let mut matching = HashSet::new();
+    if paths_by_tip.is_empty() {
+        return matching;
+    }
+    let reader = CommitRepositoryReader::new(root);
+    let Ok(RepositoryRead::InProcess(repository)) = history_repository(&reader) else {
+        return matching;
+    };
+    let Ok(head) = object_id(root, head) else {
+        return matching;
+    };
+    let tree = |id| repository.find_commit(id).and_then(|commit| commit.tree());
+    let Ok(head_tree) = tree(head) else {
+        return matching;
+    };
+    let mut shared_history = SharedHistory::default();
+    for ((holder, tip), HolderTipPaths { chain, paths }) in paths_by_tip {
+        if let Ok(id) = object_id(root, tip)
+            && let Ok(base) = shared_history.unique_merge_base(repository, head, id)
+            && let Ok(commit) = base.to_string().parse::<GitObjectId>()
+            && chain.contains(&commit)
+            && let Ok(base_tree) = tree(base)
+        {
+            for path in paths {
+                if let Ok(version) = tree_entry_version(&head_tree, path)
+                    && tree_entry_version(&base_tree, path).is_ok_and(|entry| entry == version)
+                {
+                    matching.insert((holder, tip, path));
+                }
+            }
+        }
+    }
+    matching
+}
+
 /// A missing entry agrees only with two other missing entries. A read error proves nothing.
 pub(crate) fn kept_holder_paths(
     root: &Path,
@@ -159,15 +228,11 @@ pub(crate) fn kept_holder_paths(
     let (Some(merge), Some(parent)) = (tree(head), tree(first)) else {
         return kept;
     };
-    let entry = |tree: &Tree<'_>, path: &ReservationScopePath| {
-        tree.lookup_entry_by_path(path.as_str())
-            .map(|file| file.map(|file| (file.object_id(), file.mode())))
-    };
     let unchanged = paths
         .iter()
         .filter_map(|path| {
-            let version = entry(&merge, path).ok()?;
-            (entry(&parent, path).ok()? == version).then_some((path, version))
+            let version = tree_entry_version(&merge, path).ok()?;
+            (tree_entry_version(&parent, path).ok()? == version).then_some((path, version))
         })
         .collect::<Vec<_>>();
     if unchanged.is_empty() {
@@ -178,7 +243,7 @@ pub(crate) fn kept_holder_paths(
             continue;
         };
         for &(path, version) in &unchanged {
-            if entry(&holder_tree, path).is_ok_and(|current| current == version) {
+            if tree_entry_version(&holder_tree, path).is_ok_and(|current| current == version) {
                 kept.entry(holder).or_default().insert(path.clone());
             }
         }
@@ -316,10 +381,11 @@ pub(super) fn rewrite_ranges(
     #[cfg(test)]
     test_work::record(Work::HistoryRead);
     let reader = CommitRepositoryReader::new(root);
-    let repository = match history_repository(&reader)? {
-        RepositoryRead::InProcess(repository) => repository,
+    let mut repository = match history_repository(&reader)? {
+        RepositoryRead::InProcess(repository) => repository.clone(),
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
+    repository.object_cache_size_if_unset(REWRITE_OBJECT_CACHE_BYTES);
     // gix takes ownership of each graph. Only reopen it if the repository has one.
     let mut graph = repository.commit_graph_if_enabled().ok().flatten();
     let has_graph = graph.is_some();

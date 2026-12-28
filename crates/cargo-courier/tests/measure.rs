@@ -2,6 +2,8 @@
 
 #[path = "support/folder.rs"]
 mod folder;
+#[path = "support/measurement.rs"]
+mod measurement;
 mod support;
 #[path = "support/tree.rs"]
 mod tree;
@@ -12,6 +14,10 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 
+use measurement::REPORT_JSON;
+use measurement::assert_complete;
+use measurement::assert_usage;
+use measurement::list;
 use serde_json::Value;
 use support::courier;
 use support::courier_with;
@@ -40,7 +46,6 @@ const LIMIT_CASES: [&str; 7] = [
     "receive-allowance",
     "restart",
 ];
-const REPORT_JSON: &str = "report.json";
 const REPORT_TABLE: &str = "report.md";
 
 /// The folders that the variables of the caller name, and the folder of its report.
@@ -52,8 +57,8 @@ struct Caller {
 impl Caller {
     fn new() -> io::Result<Self> {
         let caller = Self {
-            folder: folder::in_memory()?,
-            report: folder::in_memory()?,
+            folder: folder::temporary()?,
+            report: folder::temporary()?,
         };
         for (name, content) in CALLER_FILES {
             let path = caller.path(name);
@@ -88,22 +93,8 @@ impl Caller {
                 .each_ref()
                 .map(|(name, path)| (*name, path.as_path())),
         )?;
-        let report = fs::read(self.report.path().join(REPORT_JSON))
-            .map_err(|error| io::Error::other(format!("{error}: {output:?}")))?;
-        let report: Value = serde_json::from_slice(&report)?;
-        assert!(output.status.success(), "{output:?}: {report}");
-        assert_eq!(report["scenario"], scenario, "{report}");
-        Ok(report)
+        measurement::report(scenario, self.report.path(), &output)
     }
-}
-
-/// The values of the field `name`, which must not be empty.
-fn list<'value>(value: &'value Value, name: &str) -> io::Result<&'value [Value]> {
-    value[name]
-        .as_array()
-        .filter(|values| !values.is_empty())
-        .map(Vec::as_slice)
-        .ok_or_else(|| io::Error::other(format!("no list `{name}`: {value}")))
 }
 
 /// The field `name` of each entry of `list`.
@@ -119,35 +110,6 @@ fn names(folder: &Path) -> io::Result<Vec<String>> {
         .collect::<io::Result<Vec<_>>>()?;
     names.sort_unstable();
     Ok(names)
-}
-
-/// Requires each field of the usage of one process or of one run.
-fn assert_usage(usage: &Value) {
-    for field in ["user_cpu_microseconds", "system_cpu_microseconds"] {
-        assert!(usage[field].is_u64(), "{field}: {usage}");
-    }
-    assert_ne!(
-        usage["peak_resident_bytes"].as_u64().unwrap_or_default(),
-        0,
-        "{usage}"
-    );
-    for field in ["counted_read_bytes", "started_processes"] {
-        assert_complete(&usage[field]);
-    }
-    for field in ["read_bytes", "written_bytes"] {
-        let count = &usage[field];
-        if cfg!(target_os = "macos") {
-            assert_eq!(count["state"], "incomplete", "{field}: {usage}");
-            assert!(count["reason"].is_string(), "{field}: {usage}");
-        } else {
-            assert_complete(count);
-        }
-    }
-}
-
-fn assert_complete(count: &Value) {
-    assert_eq!(count["state"], "complete", "{count}");
-    assert!(count["value"].is_u64(), "{count}");
 }
 
 #[test]
@@ -254,8 +216,8 @@ fn restore_starts_no_timer_for_a_paused_recipient() -> io::Result<()> {
 #[test]
 fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
     const KNOWN: &str = "known";
-    let empty = folder::in_memory()?;
-    let used = folder::in_memory()?;
+    let empty = folder::temporary()?;
+    let used = folder::temporary()?;
     for name in ["other", "work"] {
         let folder = used.path().join(name);
         fs::create_dir(&folder)?;
@@ -274,6 +236,32 @@ fn an_unknown_scenario_or_a_used_folder_is_refused() -> io::Result<()> {
         );
         // The refusal keeps each file of the folder.
         assert_eq!(tree::below(out.path())?, before);
+    }
+    Ok(())
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_measurement_refuses_a_still_clock_before_it_writes_a_file() -> io::Result<()> {
+    let out = folder::temporary()?;
+    let folder = out.path().canonicalize()?;
+    let record = folder.join("record");
+    let path = folder.to_string_lossy();
+    let file = record.to_string_lossy();
+    let scenario = ["measure", "startup", "--out", &path];
+    let helper = ["measure", "child", &file, "--", "/bin/sh", "-c", "exit 0"];
+    for words in [scenario.as_slice(), helper.as_slice()] {
+        for clock in ["still", "still-no-flush"] {
+            let output = courier_with(words, b"", &[("COURIER_TEST_CLOCK", Path::new(clock))])?;
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stderr),
+                "cargo-courier measure: remove COURIER_TEST_CLOCK before you measure with the \
+                 machine clock\n",
+                "{output:?}"
+            );
+            assert_eq!(names(out.path())?, Vec::<String>::new());
+        }
     }
     Ok(())
 }

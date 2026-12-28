@@ -18,6 +18,7 @@ use notify::RecommendedWatcher;
 use notify::Watcher;
 use tui_pane::PERF_LOG_TARGET;
 
+use super::event_visibility_cache::GitEventVisibilityCache;
 use super::events;
 use super::events::WatcherBackgroundSinks;
 use super::probe;
@@ -44,7 +45,6 @@ use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::CheckoutGitDirectory;
 use crate::project::CommonGitDirectory;
-use crate::project::GitEventVisibilityCache;
 use crate::project::GitRefreshScope;
 #[cfg(test)]
 use crate::project::ProjectFields;
@@ -289,18 +289,18 @@ thread_local! {
 
 /// Per-project tracking state.
 pub struct ProjectEntry {
-    pub git_event_visibility: Mutex<GitEventVisibilityCache>,
-    pub git_refresh_demand:   GitRefreshDemand,
-    pub label:                String,
-    pub abs_path:             AbsolutePath,
-    pub repo_root:            Option<AbsolutePath>,
+    pub(super) git_event_visibility: Mutex<GitEventVisibilityCache>,
+    pub git_refresh_demand:          GitRefreshDemand,
+    pub label:                       String,
+    pub abs_path:                    AbsolutePath,
+    pub repo_root:                   Option<AbsolutePath>,
     /// The resolved on-disk git directory. For normal repos this is
     /// `repo_root/.git`; for worktrees it follows the `.git` file to the
     /// real directory (e.g. `<main-repo>/.git/worktrees/<name>`).
-    pub git_dir:              Option<AbsolutePath>,
+    pub git_dir:                     Option<AbsolutePath>,
     /// The shared git directory that holds branch refs. For linked worktrees
     /// this points at the primary repo's `.git` directory.
-    pub common_git_dir:       Option<AbsolutePath>,
+    pub common_git_dir:              Option<AbsolutePath>,
 }
 
 impl ProjectEntry {
@@ -725,7 +725,7 @@ fn apply_watch_request(
     state.discovered.insert(req.abs_path.clone());
     let entry = ProjectEntry {
         git_event_visibility: std::sync::Mutex::new(
-            crate::project::GitEventVisibilityCache::default(),
+            crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
         ),
         git_refresh_demand: GitRefreshDemand::default(),
         label: req.project_label,
@@ -808,6 +808,8 @@ mod tests {
     use crate::channel;
     use crate::channel::Receiver;
     use crate::config::LintIndicator;
+    use crate::constants::CARGO_CONFIG_TOML;
+    use crate::constants::DOT_CARGO_DIR;
     use crate::lint;
     use crate::project;
     use crate::project::GitStatus;
@@ -1311,7 +1313,7 @@ mod tests {
                 AbsolutePath::from(path.clone()),
                 ProjectEntry {
                     git_event_visibility: std::sync::Mutex::new(
-                        crate::project::GitEventVisibilityCache::default(),
+                        crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                     ),
                     git_refresh_demand:   GitRefreshDemand::default(),
                     label:                path.display().to_string(),
@@ -1469,16 +1471,37 @@ mod tests {
         assert!(!initializing);
     }
 
+    fn parent_with_cargo_config(temp: &TempDir) -> PathBuf {
+        let parent = temp.path().join("parent");
+        let cargo_dir = parent.join(DOT_CARGO_DIR);
+        std::fs::create_dir_all(&cargo_dir).expect("mkdir .cargo");
+        std::fs::write(cargo_dir.join(CARGO_CONFIG_TOML), "[build]\n").expect("write Cargo config");
+        parent
+    }
+
+    fn parent_cargo_watches(project: &AbsolutePath) -> Vec<(PathBuf, RecursiveMode)> {
+        project
+            .ancestors()
+            .skip(1)
+            .map(|parent| AbsolutePath::from(parent.join(DOT_CARGO_DIR)))
+            .filter(|dir| dir.is_dir())
+            .map(|dir| (dir.to_path_buf(), RecursiveMode::NonRecursive))
+            .collect()
+    }
+
     #[test]
     fn registering_uncovered_project_adds_filtered_folder_watches() {
         let (watch_tx, watch_rx) = channel::unbounded();
-        let project_dir = tempfile::tempdir().expect("tempdir");
-        test_support::init_git_repo(project_dir.path());
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = parent_with_cargo_config(&temp);
+        let project_dir = AbsolutePath::from(parent.join("project"));
+        std::fs::create_dir_all(&project_dir).expect("mkdir project");
+        test_support::init_git_repo(&project_dir);
         watch_tx
             .send(WatcherMsg::Register(WatchRequest {
-                project_label: project_dir.path().display().to_string(),
-                abs_path:      AbsolutePath::from(project_dir.path()),
-                repo_root:     Some(AbsolutePath::from(project_dir.path())),
+                project_label: project_dir.display().to_string(),
+                abs_path:      project_dir.clone(),
+                repo_root:     Some(project_dir.clone()),
             }))
             .expect("send register");
         let mut state = WatcherLoopState::new();
@@ -1492,43 +1515,36 @@ mod tests {
             .lock()
             .expect("recording watcher lock")
             .clone();
-        assert_eq!(
-            recorded,
-            roots::watch_directories(
-                &AbsolutePath::from(project_dir.path()),
-                &WatchSkipSet::default()
-            )
+        let mut expected = roots::watch_directories(&project_dir, &WatchSkipSet::default())
             .into_iter()
             .map(|path| (path.to_path_buf(), RecursiveMode::NonRecursive))
-            .collect::<Vec<_>>()
-        );
-        assert!(registered_roots.covers(project_dir.path()));
-        assert!(
-            state
-                .projects
-                .contains_key(&AbsolutePath::from(project_dir.path()))
-        );
+            .collect::<Vec<_>>();
+        expected.extend(parent_cargo_watches(&project_dir));
+        assert_eq!(recorded, expected);
+        assert!(registered_roots.covers(&project_dir));
+        assert!(state.projects.contains_key(&project_dir));
     }
 
     #[test]
     fn registering_covered_project_skips_extra_watch_root() {
         let (watch_tx, watch_rx) = channel::unbounded();
-        let root_dir = tempfile::tempdir().expect("tempdir");
-        let project_dir = root_dir.path().join("project");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let parent = parent_with_cargo_config(&temp);
+        let root_dir = AbsolutePath::from(parent.join("covered"));
+        let project_dir = AbsolutePath::from(root_dir.join("project"));
         std::fs::create_dir_all(&project_dir).expect("mkdir project");
         test_support::init_git_repo(&project_dir);
         watch_tx
             .send(WatcherMsg::Register(WatchRequest {
                 project_label: project_dir.display().to_string(),
-                abs_path:      AbsolutePath::from(project_dir.as_path()),
-                repo_root:     Some(AbsolutePath::from(project_dir.as_path())),
+                abs_path:      project_dir.clone(),
+                repo_root:     Some(project_dir.clone()),
             }))
             .expect("send register");
         let mut state = WatcherLoopState::new();
         let mut watcher = RecordingWatcher::new_for_test();
         let watched_handle = Arc::clone(&watcher.watched);
-        let mut registered_roots =
-            RegisteredRoots::from_dirs(vec![AbsolutePath::from(root_dir.path())]);
+        let mut registered_roots = RegisteredRoots::from_dirs(vec![root_dir]);
 
         let _ = drain_watch_messages(&watch_rx, &mut state, &mut watcher, &mut registered_roots);
 
@@ -1536,13 +1552,9 @@ mod tests {
             .lock()
             .expect("recording watcher lock")
             .clone();
-        assert_eq!(recorded, [] as [(PathBuf, RecursiveMode); 0]);
+        assert_eq!(recorded, parent_cargo_watches(&project_dir));
         assert!(registered_roots.covers(&project_dir));
-        assert!(
-            state
-                .projects
-                .contains_key(&AbsolutePath::from(project_dir.as_path()))
-        );
+        assert!(state.projects.contains_key(&project_dir));
     }
 
     #[test]
@@ -1870,7 +1882,7 @@ mod tests {
             AbsolutePath::from(abs_path),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                project_label.to_string(),
@@ -1919,7 +1931,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project".to_string(),
@@ -1933,7 +1945,7 @@ mod tests {
             AbsolutePath::from(member_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project/crates/member".to_string(),
@@ -2128,7 +2140,7 @@ mod tests {
             AbsolutePath::from(wt_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo_style_fix".to_string(),
@@ -2379,7 +2391,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/my_project".to_string(),
@@ -2792,7 +2804,7 @@ mod tests {
             AbsolutePath::from(main_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo".to_string(),
@@ -2806,7 +2818,7 @@ mod tests {
             AbsolutePath::from(wt_root.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                "~/main_repo_style_fix".to_string(),
@@ -3522,7 +3534,7 @@ mod tests {
             AbsolutePath::from(project_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                label.clone(),
@@ -3844,7 +3856,7 @@ mod tests {
             AbsolutePath::from(linked_dir.clone()),
             ProjectEntry {
                 git_event_visibility: std::sync::Mutex::new(
-                    crate::project::GitEventVisibilityCache::default(),
+                    crate::watcher::event_visibility_cache::GitEventVisibilityCache::default(),
                 ),
                 git_refresh_demand:   GitRefreshDemand::default(),
                 label:                label.clone(),

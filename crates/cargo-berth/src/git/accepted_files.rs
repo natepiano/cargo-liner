@@ -6,6 +6,7 @@ use std::path::Path;
 use super::patch;
 use super::patch::ProtectedChangeReplay;
 use super::patch::ScopedPatchComparison;
+use super::patch::ScopedReplayBase;
 use super::patch::ScopedReplayConflicts;
 use super::patch::ScopedReplayRenameDetection;
 use super::paths;
@@ -119,7 +120,7 @@ pub(crate) fn rewritten_accepted_files(
         }
         match patch::replay_protected_change(
             repository_root,
-            phase_start_head,
+            ScopedReplayBase::Commit(phase_start_head),
             protected_tip,
             new_tip,
             &ReservationScopeSet::from(file.clone()),
@@ -174,7 +175,7 @@ pub(crate) fn replayed_change(
 ) -> ReplayedChange {
     match patch::replay_protected_change(
         repository_root,
-        start,
+        ScopedReplayBase::Commit(start),
         tip,
         target,
         files,

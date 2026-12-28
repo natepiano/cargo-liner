@@ -35,6 +35,7 @@ use crate::mailbox;
 use crate::mailbox::AdmitRefusal;
 use crate::mailbox::Admitted;
 use crate::mailbox::ResultQuery;
+use crate::mailbox::SETTLEMENT_TIME;
 use crate::message::Timestamp;
 use crate::routing;
 use crate::stream;
@@ -144,6 +145,7 @@ fn sender_budget(remaining: RemainingBudget, used: &Budget, settings: &Settings)
     // The settings are in both budgets, so only the header moves to the new one.
     let header_bytes = used.reads.used().saturating_sub(settings.bytes_read);
     let mut budget = Budget::for_attempt(settings, remaining.within(limits));
+    budget.deadline = budget.deadline.settled_within(SETTLEMENT_TIME);
     budget.reads.debit(header_bytes);
     budget
 }
@@ -200,11 +202,44 @@ mod tests {
     use super::AdmitRefusal;
     use super::Answer;
     use super::Budget;
+    use super::Deadline;
     use super::RemainingBudget;
     use super::RequestError;
+    use super::SETTLEMENT_TIME;
     use super::Settings;
     use super::retry_answer;
     use super::sender_budget;
+    use crate::budget::tests;
+    use crate::mailbox;
+
+    fn request_deadline() -> Deadline {
+        let folder = TempDir::new().unwrap();
+        let settings = Settings::load(folder.path());
+        let limits = settings.new_attempt(settings.delivery.remote_timeout);
+        let used = Budget::for_attempt(&settings, limits);
+        let clock = tests::controlled(Duration::ZERO).clock;
+        let mut deadline = sender_budget(limits, &used, &settings).deadline;
+        deadline.clock = clock;
+        deadline
+    }
+
+    #[test]
+    fn a_late_settlement_keeps_the_end_of_the_request() {
+        let deadline = request_deadline();
+        let end = tests::end(deadline);
+        deadline
+            .clock
+            .advance(end.saturating_duration_since(deadline.clock.now()) + SETTLEMENT_TIME / 2);
+        assert_eq!(
+            tests::end(deadline.for_settlement(SETTLEMENT_TIME)),
+            end + SETTLEMENT_TIME
+        );
+    }
+
+    #[test]
+    fn a_slow_store_leaves_only_the_rest_of_the_settlement_time() {
+        mailbox::assert_received_withdrawals(request_deadline);
+    }
 
     #[test]
     fn a_repeated_request_keeps_the_answer_of_an_admission_that_did_not_end() {

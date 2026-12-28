@@ -1,5 +1,8 @@
 //! The recipient of an address.
 
+use std::path::Path;
+use std::path::PathBuf;
+
 use serde::Serialize;
 
 use super::command;
@@ -12,6 +15,7 @@ use super::sender::SenderName;
 use super::staff_index;
 use super::staff_index::IndexError;
 use super::staff_index::IndexKey;
+use super::staff_row::StaffMailbox;
 use super::staff_row::StaffRow;
 use crate::address::Address;
 use crate::bounded::ReadError;
@@ -30,6 +34,52 @@ use crate::message::QuietPeriod;
 use crate::message::RecipientRole;
 use crate::outcome::Outcome;
 use crate::transport::Destination;
+use crate::transport::RouteState;
+
+/// Whether a read of the recipient can build a staff index that is absent or stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexBuild {
+    /// The build can wait for the build of another process, so the caller holds no lock.
+    Allowed,
+    /// The read gives `RoutingError::NoIndex` or `RoutingError::StaleIndex`.
+    Forbidden,
+}
+
+impl IndexBuild {
+    /// Finds a local recipient with the build permission of the caller.
+    pub(crate) fn resolve_here(
+        self,
+        address: &Address,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Recipient, RoutingError> {
+        match self {
+            Self::Allowed => resolve_here(address, settings, budget),
+            Self::Forbidden => resolve_recipient(address, &Scope::Here, settings, budget),
+        }
+    }
+}
+
+/// Which service takes new messages for a recipient.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MailService {
+    Courier,
+    Old,
+    NotRecorded,
+}
+
+pub(crate) fn mail_service(
+    id: &MailboxId,
+    index_build: IndexBuild,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<MailService, RoutingError> {
+    match index_build.resolve_here(&Address::from(id), settings, budget) {
+        Ok(recipient) => Ok(recipient.mail_service),
+        Err(RoutingError::Unknown(_)) => Ok(MailService::NotRecorded),
+        Err(error) => Err(error),
+    }
+}
 
 /// Where the crate looks for a recipient.
 #[derive(Debug, PartialEq, Eq)]
@@ -76,6 +126,8 @@ pub(crate) enum CurrentDestination {
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Recipient {
     pub(crate) mailbox:      MailboxId,
+    #[serde(skip)]
+    pub(crate) mail_service: MailService,
     pub(crate) bound:        BoundRecipient,
     pub(crate) family:       Family,
     #[serde(flatten)]
@@ -188,6 +240,46 @@ pub(crate) fn current_member(
     Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
 }
 
+/// The account of the staff member who has this conversation now.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CurrentAccount {
+    Known {
+        staff_id: StaffId,
+        home:     PathBuf,
+    },
+    None,
+}
+
+/// Reads the member and the account from the same staff row.
+pub(crate) fn current_account(
+    native_id: &NativeId,
+    staff: &Path,
+    budget: &mut Budget,
+) -> Result<CurrentAccount, RoutingError> {
+    let rows = staff_index::lookup(staff, &IndexKey::from(native_id), budget)?;
+    let Some(row) = StaffRow::member(native_id, rows)? else {
+        return Ok(CurrentAccount::None);
+    };
+    let home = row.account_home()?;
+    Ok(CurrentAccount::Known {
+        staff_id: row.id,
+        home,
+    })
+}
+
+/// The configuration folder of the account of a staff member.
+pub(crate) fn account_home(
+    staff_id: &StaffId,
+    staff: &Path,
+    budget: &mut Budget,
+) -> Result<PathBuf, RoutingError> {
+    let address = Address::Staff(staff_id.clone());
+    let rows = staff_index::lookup(staff, &IndexKey::from(&address), budget)?;
+    StaffRow::only(&address.to_string(), rows)?
+        .ok_or_else(|| RoutingError::Unknown(address.to_string()))?
+        .account_home()
+}
+
 /// Finds the holder of the duty `name` on this machine as the recipient of a message. It compares
 /// no family with the duty and needs no `delivery_generation`. An index that does not fit the staff
 /// record is built again one time.
@@ -276,6 +368,10 @@ fn recipient(
             let current = CurrentConversation::from(row.native_id()?);
             Recipient {
                 mailbox: MailboxId::Staff(row.id.clone()),
+                mail_service: match row.mailbox {
+                    StaffMailbox::Courier => MailService::Courier,
+                    StaffMailbox::Old => MailService::Old,
+                },
                 bound: BoundRecipient::Staff {
                     staff_id: row.id.clone(),
                 },
@@ -312,6 +408,18 @@ fn conversation(
     let machines = &settings.machines;
     Ok(Recipient {
         mailbox:      MailboxId::Conversation(native_id.clone()),
+        mail_service: if row.is_none() {
+            MailService::NotRecorded
+        } else {
+            let route = match native_id.family() {
+                Family::Claude => settings.routes.claude,
+                Family::Codex => settings.routes.codex,
+            };
+            match route {
+                RouteState::On => MailService::Courier,
+                RouteState::Off => MailService::Old,
+            }
+        },
         bound:        BoundRecipient::Conversation {
             native_id: native_id.clone(),
         },
@@ -354,8 +462,10 @@ mod tests {
     use super::CurrentConversation;
     use super::CurrentDestination;
     use super::Destination;
+    use super::MailService;
     use super::Recipient;
     use super::RecipientMachine;
+    use super::RouteState;
     use super::RoutingError;
     use super::Scope;
     use super::recipient;
@@ -387,6 +497,47 @@ mod tests {
             fixture::staff_rows(rows),
             &fixture::settings(),
         )
+    }
+
+    #[test]
+    fn a_conversation_uses_its_route_and_a_staff_member_uses_its_mailbox() {
+        let mut settings = fixture::settings();
+        for (row, service) in [
+            (fixture::row(&json!({})), MailService::Old),
+            (
+                fixture::row(&json!({"mailbox": "cargo-courier"})),
+                MailService::Courier,
+            ),
+        ] {
+            let rows = [row];
+            assert_eq!(
+                resolve(STAFF_ADDRESS, &Scope::Here, &rows)
+                    .unwrap()
+                    .mail_service,
+                service
+            );
+            let address = Address::try_from(claude_address().as_str()).unwrap();
+            for (route, expected) in [
+                (RouteState::On, MailService::Courier),
+                (RouteState::Off, MailService::Old),
+            ] {
+                settings.routes.claude = route;
+                let found = recipient(
+                    &address,
+                    &Scope::Here,
+                    fixture::staff_rows(&rows),
+                    &settings,
+                )
+                .unwrap();
+                assert_eq!(found.mail_service, expected);
+            }
+        }
+        assert_eq!(
+            resolve(&claude_address(), &Scope::Here, &[])
+                .unwrap()
+                .mail_service,
+            MailService::NotRecorded
+        );
     }
 
     #[test]

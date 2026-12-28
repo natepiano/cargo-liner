@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn an_outer_root_waits_for_its_nested_sample_and_reports_a_nested_error() -> anyhow::Result<()>
     {
-        let folder = crate::fixture::tempdir()?;
+        let folder = tempfile::tempdir()?;
         let outer = folder.path().to_path_buf();
         let inner = outer.join("inner");
         fs::create_dir(&inner)?;
@@ -435,7 +435,7 @@ mod tests {
 
     #[test]
     fn a_due_measure_or_refresh_includes_a_queued_index_size() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir()?;
+        let directory = tempfile::tempdir()?;
         let path = directory.path().join(SIZES_FILE_NAME);
         let settle = Duration::from_secs(3);
         let allowance = Duration::from_secs(1);
@@ -604,7 +604,7 @@ mod tests {
 
     #[test]
     fn a_reader_sees_only_whole_files() {
-        let directory = crate::fixture::tempdir().expect("make the folder");
+        let directory = tempfile::tempdir().expect("make the folder");
         let writer = SizesWriter {
             directory: directory.path().to_path_buf(),
             host:      "natedev".to_owned(),
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn the_publisher_writes_a_change_then_refreshes_the_same_report() -> anyhow::Result<()> {
-        let directory = crate::fixture::tempdir().expect("make the folder");
+        let directory = tempfile::tempdir().expect("make the folder");
         let path = directory.path().join(SIZES_FILE_NAME);
         let refresh = Duration::from_millis(200);
         let mut publisher = Publisher {

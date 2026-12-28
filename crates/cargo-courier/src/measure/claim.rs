@@ -12,7 +12,9 @@ use super::peers::BUILDER;
 use super::peers::Machine;
 use super::step;
 use super::step::StepError;
+use crate::identity::DeliveryId;
 use crate::mailbox::DELIVERY_FOLDER;
+use crate::mailbox::RECORD_SUFFIX;
 
 /// The content of the claim file at one time.
 pub(super) struct ClaimFile {
@@ -23,9 +25,7 @@ pub(super) struct ClaimFile {
 impl ClaimFile {
     /// Reads the claim. An absent claim or a second one is an error.
     pub(super) fn read(machine: &Machine) -> Result<Self, StepError> {
-        let paths = fs::read_dir(machine.mailbox(BUILDER).join(DELIVERY_FOLDER))?
-            .map(|entry| Ok(entry?.path()))
-            .collect::<io::Result<Vec<_>>>()?;
+        let paths = claim_paths(machine, BUILDER)?;
         let [path] = paths.as_slice() else {
             return Err(StepError::Unexpected {
                 step:  "read the claim".to_owned(),
@@ -36,6 +36,36 @@ impl ClaimFile {
             path:  path.clone(),
             claim: serde_json::from_slice(&fs::read(path)?)?,
         })
+    }
+
+    /// Adds the claim to `mailbox` of `machine` with an ID of its own.
+    pub(super) fn add_copy(&self, machine: &Machine, mailbox: &str) -> Result<(), StepError> {
+        let delivery = DeliveryId::new().to_string();
+        let mut claim = self.claim.clone();
+        claim["delivery"] = delivery.as_str().into();
+        let folder = machine.mailbox(mailbox).join(DELIVERY_FOLDER);
+        let path = folder.join(format!("{delivery}{RECORD_SUFFIX}"));
+        fs::write(path, claim.to_string())?;
+        Ok(())
+    }
+
+    /// Requires that `mailbox` of `machine` has `count` claims, and that each of them is still an
+    /// unchanged copy of this one.
+    pub(super) fn require_copies(
+        &self,
+        machine: &Machine,
+        mailbox: &str,
+        count: usize,
+        step: &str,
+    ) -> Result<(), StepError> {
+        let paths = claim_paths(machine, mailbox)?;
+        step::require(paths.len() == count, step, paths.len())?;
+        for path in paths {
+            let mut copy: Value = serde_json::from_slice(&fs::read(path)?)?;
+            copy["delivery"] = self.claim["delivery"].clone();
+            step::require(copy == self.claim, step, &copy)?;
+        }
+        Ok(())
     }
 
     pub(super) fn state(&self) -> &Value { &self.claim["state"] }
@@ -84,4 +114,11 @@ impl ClaimFile {
     pub(super) fn require_checks(&self, step: &str, checks: u64) -> Result<(), StepError> {
         step::require(self.checks_done() == checks, step, &self.claim)
     }
+}
+
+/// The files of the claims of `mailbox`.
+fn claim_paths(machine: &Machine, mailbox: &str) -> io::Result<Vec<PathBuf>> {
+    fs::read_dir(machine.mailbox(mailbox).join(DELIVERY_FOLDER))?
+        .map(|entry| Ok(entry?.path()))
+        .collect()
 }

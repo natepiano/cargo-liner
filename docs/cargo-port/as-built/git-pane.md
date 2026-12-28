@@ -12,7 +12,7 @@ Paths below are relative to `crates/cargo-port/src/`.
 A partial or failed quota reply preserves each previously measured bucket.
 
 `DescriptionState` in `tui/panes/description.rs` separates pending text, known text, and known-empty text.
-`RepositoryProbe` in `project/entry.rs` supplies a completed no-repository result.
+`RepositoryProbe` in `project/git_repo.rs` supplies a completed no-repository result.
 Without that result, a known-empty description cannot resolve.
 
 `tui/panes/git/render.rs` owns `GitAboutLayout` and `git_lower_content_height`.
@@ -30,7 +30,7 @@ Results also update matching submodule entries.
 
 ## Remotes and Worktrees
 
-`SyncColLayout` in `git/render.rs` supplies shared Branch, Tracked, and Sync widths.
+`SyncColLayout` in `tui/panes/git/render.rs` supplies shared Branch, Tracked, and Sync widths.
 `remote_col_layout`, `sync_col_layout`, and `sync_value_widths` measure the rows.
 `SyncTableMode::{Compact, Full}` selects the leading columns.
 Reduced layouts remove columns before they cut a header.

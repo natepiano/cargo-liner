@@ -11,9 +11,11 @@ use std::io::Write;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use rustix::event;
 use rustix::event::PollFd;
@@ -30,6 +32,7 @@ use super::constants::ENDPOINT_FILES;
 use super::constants::LISTEN_OPTIONS;
 use super::constants::NEW_ENDPOINT_FILE;
 use super::constants::PROTOCOL_VERSION;
+use super::constants::REMOVAL_LIMIT;
 use super::constants::SESSION_OPTION;
 use super::constants::UNUSED_INPUT_BYTES;
 use super::constants::WAKE_LIMITS;
@@ -184,6 +187,19 @@ struct CourierListener {
     program:  Program,
 }
 
+fn take_folder(
+    root: &Path,
+    session: &NativeId,
+    limit: Duration,
+) -> Result<HeldFolder, ListenError> {
+    Ok(HeldFolder::take_within(
+        root,
+        &endpoint::folder(root, session),
+        &ENDPOINT_FILES,
+        limit,
+    )?)
+}
+
 impl CourierListener {
     fn start(session: NativeId) -> Result<Self, ListenError> {
         let input = rustix::fs::fstat(io::stdin()).map_err(Error::from)?;
@@ -196,11 +212,7 @@ impl CourierListener {
         let program = Program::current()?;
         let courier = courier_process(&session)?;
         let run_root = constants::run_root()?;
-        let folder = HeldFolder::take(
-            &run_root,
-            &endpoint::folder(&run_root, &session),
-            &ENDPOINT_FILES,
-        )?;
+        let folder = take_folder(&run_root, &session, REMOVAL_LIMIT)?;
         let wake_socket = folder.path().join(WAKE_SOCKET);
         let listener = Self {
             listener: stream::listen(&wake_socket)?,
@@ -369,15 +381,45 @@ fn wake_budget() -> Budget {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::fs;
+    use std::io::Error;
     use std::io::ErrorKind;
     use std::io::Read;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
+    use std::time::Duration;
 
+    use tempfile::TempDir;
+
+    use super::ENDPOINT_FILES;
     use super::WakeReader;
+    use super::take_folder;
     use crate::budget::tests;
+    use crate::identity::NativeId;
 
     const WAKE: &[u8] = b"wake";
+
+    #[test]
+    fn a_second_listener_leaves_the_files_of_the_first() -> Result<(), Error> {
+        let root = TempDir::new()?;
+        let session = NativeId::try_from("session:c-1").unwrap();
+        let first = take_folder(root.path(), &session, Duration::ZERO).unwrap();
+        for name in ENDPOINT_FILES {
+            fs::write(first.path().join(name), name)?;
+        }
+        let second = take_folder(root.path(), &session, Duration::ZERO);
+        let Err(error) = second else {
+            return Err(Error::other("the second listener took the folder"));
+        };
+        assert_eq!(
+            error.to_string(),
+            "another process listens for this conversation"
+        );
+        for name in ENDPOINT_FILES {
+            assert_eq!(fs::read_to_string(first.path().join(name))?, name);
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_end_of_the_input_ends_the_wait_for_a_silent_sender() {

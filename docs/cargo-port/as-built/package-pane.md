@@ -16,14 +16,14 @@ Cargo and GitHub producers contribute to that state.
 No description appears only after the relevant sources resolve empty.
 A pending or failed fetch does not manufacture known-empty text.
 
-`DiskMeasurement` in `project/info.rs` has `NotMeasured`, `TotalOnly(u64)`, and `Measured { total, target, other }`.
+`DiskMeasurement` in `project/status.rs` has `NotMeasured`, `TotalOnly(u64)`, and `Measured { total, target, other }`.
 Zero is a valid measurement.
 Unmeasured disk rows draw `…`.
 An incomplete Projects sum draws `Σ …`.
 
 ## Field layout
 
-`tui/panes/package/render.rs` owns `package_field_label_width`, `PackageStatisticRow`, and `fit_package_title`.
+`tui/panes/package/pane.rs` owns `package_field_label_width`, `PackageStatisticRow`, and `fit_package_title`.
 The fixed two-column threshold is `MIN_TWO_COLUMN_INNER_WIDTH`, which is 37 inner cells.
 Smaller panes stack sections and keep each label with its value across pages.
 
@@ -48,7 +48,7 @@ Structure labels identify kinds, so `binary` stays singular for every count.
 
 ## CI, lint, and titles
 
-`GithubRunCount::{Loading, Known, Unavailable}` lives in `project/info.rs`.
+`GithubRunCount::{Loading, Known, Unavailable}` is in `project/ci_history.rs`.
 The Package CI value shows `local N` and a second `gh` row when space permits.
 The GitHub row draws a known count, `…` while loading, or `?` when unavailable.
 A later failure preserves an already known count.

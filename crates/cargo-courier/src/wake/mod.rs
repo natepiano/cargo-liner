@@ -23,7 +23,7 @@ pub(crate) mod pass;
     reason = "tests should panic on unexpected values"
 )]
 mod pass_tests;
-mod program;
+pub(crate) mod program;
 pub(crate) mod repair;
 #[cfg(test)]
 #[allow(
@@ -40,7 +40,7 @@ mod restore_failure;
 )]
 mod restore_tests;
 pub(crate) mod slots;
-mod state_file;
+pub(crate) mod state_file;
 pub(crate) mod timer;
 #[cfg(test)]
 #[allow(
@@ -49,3 +49,8 @@ pub(crate) mod timer;
 )]
 mod timer_tests;
 mod wake_check;
+
+#[cfg(test)]
+pub(crate) use pass_tests::Machine;
+#[cfg(test)]
+pub(crate) use pass_tests::alerts;

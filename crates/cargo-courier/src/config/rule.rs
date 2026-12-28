@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::time::Duration;
 
+use super::constants::SLICE_RESERVE_MIB;
 use crate::mailbox::MAILBOX_MESSAGES;
 use crate::message::QuietPeriod;
 use crate::transport::RouteState;
@@ -53,6 +54,11 @@ pub(crate) enum SettingError {
 /// A rule between several settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RelatedRule {
+    #[error(
+        "the memory limit of all Codex servers must cover one server and a reserve of \
+         {SLICE_RESERVE_MIB} MiB"
+    )]
+    ServerFitsSlice,
     #[error("courier.batch.bytes is at most courier.mailbox.routine_bytes")]
     BatchFitsMailbox,
     #[error("courier.message.body_bytes is at most courier.batch.bytes")]
@@ -66,7 +72,7 @@ pub(crate) enum RelatedRule {
     ReceiptCheckFitsAttempt,
     #[error(
         "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and the last \
-         number of courier.receipt.check_offsets_seconds"
+         number of courier.receipt.check_age_seconds"
     )]
     ReceiptsOutlastRetries,
 }

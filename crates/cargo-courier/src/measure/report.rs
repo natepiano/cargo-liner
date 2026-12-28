@@ -1,5 +1,6 @@
 //! The report of a measurement as JSON and as a table.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -7,19 +8,25 @@ use std::fmt::Write;
 use std::fs::File;
 use std::io;
 use std::io::Write as _;
+use std::mem;
 use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
 
 use super::child::ChildRecord;
+use super::constants::FACT_TABLE_HEAD;
+use super::constants::GROUP_TABLE_HEAD;
 use super::constants::MEMORY_TABLE_HEAD;
 use super::constants::REPORT_JSON;
 use super::constants::REPORT_NOTES;
 use super::constants::REPORT_TABLE;
+use super::constants::STORAGE_TABLE_HEAD;
 use super::constants::TABLE_HEAD;
+use super::disk_use::DiskUse;
 use super::microseconds;
 use super::step::StepError;
+use super::usage::ByteCounts;
 use super::usage::Count;
 use super::usage::MissingReason;
 use super::usage::ResourceUsage;
@@ -31,6 +38,58 @@ pub(super) struct NamedChild {
     pub(super) name:   String,
     #[serde(flatten)]
     pub(super) record: ChildRecord,
+}
+
+/// The commands of a run that have the same name.
+#[derive(Debug, Serialize)]
+pub(super) struct CommandGroup {
+    pub(super) name:     String,
+    pub(super) commands: usize,
+    #[serde(rename = "longest_microseconds", with = "super::microseconds")]
+    longest:             Duration,
+    /// The largest processor time of one command.
+    #[serde(rename = "largest_cpu_microseconds", with = "super::microseconds")]
+    largest_cpu:         Duration,
+    /// The largest number of one command for each count.
+    largest:             ByteCounts,
+    sum:                 ResourceUsage,
+}
+
+impl CommandGroup {
+    /// The group `name` with no command.
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            commands: 0,
+            longest: Duration::ZERO,
+            largest_cpu: Duration::ZERO,
+            largest: ByteCounts::default(),
+            sum: ResourceUsage::default(),
+        }
+    }
+
+    fn add(&mut self, record: &ChildRecord) {
+        self.commands += 1;
+        self.longest = self.longest.max(record.elapsed());
+        self.largest_cpu = self.largest_cpu.max(record.usage.cpu());
+        self.largest = self.largest.largest(record.usage.bytes);
+        self.sum = mem::take(&mut self.sum).plus(&record.usage);
+    }
+}
+
+/// What one part of the state uses on the disk.
+#[derive(Debug, Serialize)]
+pub(super) struct StorageArea {
+    pub(super) name:     String,
+    #[serde(flatten)]
+    pub(super) disk_use: DiskUse,
+}
+
+/// A number that a scenario found.
+#[derive(Debug, Serialize)]
+pub(super) struct Fact {
+    pub(super) name:  &'static str,
+    pub(super) value: u64,
 }
 
 /// A command that a scenario could not measure.
@@ -143,13 +202,21 @@ pub(super) struct Case {
 /// One complete run of a scenario.
 #[derive(Debug, Serialize)]
 pub(super) struct Run {
+    /// The lines that the scenario adds to the settings of its machine. A scenario with several
+    /// machines gives none.
+    pub(super) settings:        Vec<String>,
     pub(super) children:        Vec<NamedChild>,
+    /// The commands of `group_commands`.
+    pub(super) groups:          Vec<CommandGroup>,
     sum:                        ResourceUsage,
     /// The time from the start of the first command to the end of the last one.
     #[serde(rename = "elapsed_microseconds", with = "super::microseconds")]
     elapsed:                    Duration,
     /// The bytes that the state of the machine uses on the disk at the end.
     pub(super) allocated_bytes: u64,
+    /// What the parts of a mailbox use on the disk at the end.
+    pub(super) storage:         Vec<StorageArea>,
+    pub(super) facts:           Vec<Fact>,
     /// The deliveries through a route.
     pub(super) routes:          Vec<RouteTimes>,
     /// The memory of a process that waits.
@@ -164,6 +231,8 @@ impl Run {
         let start = records().map(|record| record.started).min();
         let end = records().map(|record| record.ended).max();
         Self {
+            settings: Vec::new(),
+            groups: Vec::new(),
             sum: records().fold(ResourceUsage::default(), |sum, record| {
                 sum.plus(&record.usage)
             }),
@@ -172,6 +241,8 @@ impl Run {
                 .saturating_sub(start.unwrap_or_default()),
             children,
             allocated_bytes,
+            storage: Vec::new(),
+            facts: Vec::new(),
             routes: Vec::new(),
             memory: Vec::new(),
             missing: Vec::new(),
@@ -190,12 +261,43 @@ impl Run {
             })
     }
 
+    /// Moves the commands that share their name from `children` into one group for each name.
+    pub(super) fn group_commands(&mut self) {
+        let mut counts = BTreeMap::new();
+        for child in &self.children {
+            *counts.entry(child.name.clone()).or_insert(0_usize) += 1;
+        }
+        let (single, repeated) = self
+            .children
+            .drain(..)
+            .partition::<Vec<_>, _>(|child| counts.get(&child.name) == Some(&1));
+        self.children = single;
+        for NamedChild { name, record } in repeated {
+            if let Some(group) = self.groups.iter_mut().find(|group| group.name == name) {
+                group.add(&record);
+            } else {
+                let mut group = CommandGroup::new(name);
+                group.add(&record);
+                self.groups.push(group);
+            }
+        }
+    }
+
     fn write_table(&self, text: &mut String) {
+        if !self.settings.is_empty() {
+            let _ = write!(text, "Settings: `{}`\n\n", self.settings.join("`, `"));
+        }
         text.push_str(TABLE_HEAD);
         for NamedChild { name, record } in &self.children {
-            let elapsed = record.ended.saturating_sub(record.started);
             let floor = record.helper_peak_bytes;
-            write_usage(text, name, &record.status, elapsed, &record.usage, floor);
+            write_usage(
+                text,
+                name,
+                &record.status,
+                record.elapsed(),
+                &record.usage,
+                floor,
+            );
         }
         write_usage(text, "sum", "", self.elapsed, &self.sum, "");
         let _ = write!(
@@ -203,6 +305,26 @@ impl Run {
             "\nThe state uses {} bytes on the disk.\n",
             self.allocated_bytes
         );
+        self.write_groups(text);
+        if !self.storage.is_empty() {
+            let _ = write!(text, "\n{STORAGE_TABLE_HEAD}");
+        }
+        for StorageArea { name, disk_use } in &self.storage {
+            let _ = writeln!(
+                text,
+                "| {name} | {} | {} | {} | {} |",
+                disk_use.files,
+                disk_use.length_bytes,
+                disk_use.largest_file_bytes,
+                disk_use.allocated_bytes
+            );
+        }
+        if !self.facts.is_empty() {
+            let _ = write!(text, "\n{FACT_TABLE_HEAD}");
+        }
+        for Fact { name, value } in &self.facts {
+            let _ = writeln!(text, "| {name} | {value} |");
+        }
         for route in &self.routes {
             let _ = write!(text, "\n{route}\n");
         }
@@ -221,6 +343,28 @@ impl Run {
                 text,
                 "\n{}: incomplete: {}.\n",
                 missing.name, missing.reason
+            );
+        }
+    }
+
+    fn write_groups(&self, text: &mut String) {
+        if !self.groups.is_empty() {
+            let _ = write!(text, "\n{GROUP_TABLE_HEAD}");
+        }
+        for group in &self.groups {
+            let _ = writeln!(
+                text,
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                group.name,
+                group.commands,
+                microseconds::of(group.longest),
+                microseconds::of(group.largest_cpu),
+                group.largest.read,
+                group.largest.written,
+                group.sum.peak_resident_bytes,
+                microseconds::of(group.sum.cpu()),
+                group.sum.bytes.read,
+                group.sum.bytes.written
             );
         }
     }

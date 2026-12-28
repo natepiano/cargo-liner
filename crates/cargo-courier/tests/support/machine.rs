@@ -14,6 +14,9 @@ use std::process::Output;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
+#[cfg(all(debug_assertions, not(test)))]
+use super::testing;
+
 /// The mailbox of builder.
 pub(crate) const BUILDER: &str = "staff-s00000000001";
 /// The alias of the machine that starts the requests.
@@ -24,6 +27,8 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
+/// The word of the first start of a program. The program then does nothing.
+const FIRST_START: &str = "--first-start";
 /// The answer of the fixture `systemctl` to a question about a unit. It knows each unit, but no
 /// repair wake.
 const KNOWS_EACH_WAKE: &str = "\
@@ -36,8 +41,10 @@ esac; done
 exit 0;; esac
 ";
 
-/// The staff record that both machines have. Two members have the name twin, and courier delivers
-/// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
+/// Both machines use this staff record. Only planner, courier and reader have the
+/// new mailbox, because notices go to them.
+/// Two members have the name twin. Courier delivers Claude mail.
+/// Only builder, planner and sleeper have a quiet period. Sleeper is paused.
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder",
       "current_session": "00000000-0000-4000-8000-000000000001", "home": "/home/a/.claude",
@@ -49,16 +56,19 @@ const RECORD: &str = r#"{ "schema": 2, "rows": [
       "current_session": "00000000-0000-4000-8000-000000000003", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000004", "kind": "producer", "name": "planner",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000004", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000005", "kind": "worker", "name": "helper",
       "current_session": "00000000-0000-4000-8000-000000000005", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000006", "kind": "session", "name": "courier",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000006", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": ["claude-delivery"],
       "delivery_generation": 1 },
     { "id": "s00000000007", "kind": "session", "name": "reader",
+      "mailbox": "cargo-courier",
       "current_session": "00000000-0000-4000-8000-000000000007", "home": "/home/a/.claude",
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000008", "kind": "unit", "name": "sleeper",
@@ -83,6 +93,9 @@ pub(crate) struct Machine {
     program: PathBuf,
     folders: Folders,
 }
+
+#[cfg(any(test, not(debug_assertions)))]
+const fn testing() -> bool { cfg!(test) }
 
 impl Machine {
     /// The machine with the alias `alias`, which runs the executable `program`.
@@ -113,9 +126,15 @@ impl Machine {
                 hosts(THERE)
             ),
         )?;
+        // A test can wait for the disk after it writes the time of a request.
+        let skew = if testing() {
+            "courier.clock.skew_seconds=1000000\n"
+        } else {
+            ""
+        };
         fs::write(
             machine.settings().join("send.conf"),
-            format!("courier.timer.machine={alias}\n"),
+            format!("courier.timer.machine={alias}\n{skew}"),
         )?;
         fs::write(machine.staff_file(), RECORD)?;
         fs::create_dir(machine.programs())?;
@@ -128,8 +147,20 @@ impl Machine {
 
     pub(super) fn add_program(&self, name: &str, script: &str) -> io::Result<()> {
         let path = self.programs().join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}"))?;
-        fs::set_permissions(path, PermissionsExt::from_mode(0o700))
+        let script = format!("#!/bin/sh\nif [ \"$1\" = {FIRST_START} ]; then exit; fi\n{script}");
+        fs::write(&path, script)?;
+        fs::set_permissions(&path, PermissionsExt::from_mode(0o700))?;
+        if cfg!(target_os = "macos") {
+            // macOS checks a new program at its first start. With many tests, the check can take
+            // longer than the time that a command gives the program.
+            let status = Command::new(path).arg(FIRST_START).status()?;
+            if !status.success() {
+                return Err(io::Error::other(format!(
+                    "the first start of {name} failed: {status}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The folder with each file of the machine.
@@ -150,15 +181,21 @@ impl Machine {
 
     pub(crate) fn staff_file(&self) -> PathBuf { self.path("staff.json") }
 
-    pub(crate) fn variables(&self) -> [(&'static str, PathBuf); 6] {
-        [
+    pub(crate) fn variables(&self) -> Vec<(&'static str, PathBuf)> {
+        let mut variables = Vec::with_capacity(7);
+        #[cfg(debug_assertions)]
+        if testing() {
+            variables.push(("COURIER_TEST_CLOCK", PathBuf::from("still-no-flush")));
+        }
+        variables.extend([
             ("HOME", self.root().to_owned()),
             ("PATH", self.programs()),
             ("CONF_DIR", self.settings()),
             ("STAFF_FILE", self.staff_file()),
             ("XDG_RUNTIME_DIR", self.runtime().to_owned()),
             ("XDG_STATE_HOME", self.state()),
-        ]
+        ]);
+        variables
     }
 
     /// The program with `words` on this machine, before its start.
@@ -174,6 +211,10 @@ impl Machine {
             .current_dir(self.root())
             .env_clear()
             .envs(self.variables());
+        #[cfg(debug_assertions)]
+        if testing() && words.first() == Some(&"measure") {
+            command.env("COURIER_TEST_CLOCK", "measure");
+        }
         command
     }
 

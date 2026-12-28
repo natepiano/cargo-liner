@@ -28,6 +28,7 @@ use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EmptyReservationScopeSet;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
@@ -391,6 +392,10 @@ fn render_acquisition(
     ledger: &Ledger,
 ) -> OutputEnvelope {
     match acquisition {
+        // Only a post-write request can lose all its paths. A check always names a scope.
+        Ok(Enrollment::Enrolled(FirstTouchClaimExecution::NotNeeded)) => {
+            OutputEnvelope::invalid_input(CommandVerb::Check, &EmptyReservationScopeSet.to_string())
+        },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::Acquired {
             acquisition,
             scopes,
@@ -599,6 +604,7 @@ mod cost_tests {
     use crate::gate;
     use crate::gate::IssuingCheckout;
     use crate::gate::ReferenceTransactionPhase;
+    use crate::git::FailedGitRead;
     use crate::git::RepositorySnapshot;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
@@ -1241,9 +1247,10 @@ mod cost_tests {
                     .actor()
                     .worktree;
                 let target = report.repository_snapshot.recorded_target(holder).clone();
-                report
-                    .unread_holders
-                    .insert((worktree, target), "the HEAD changed".to_owned());
+                report.unread_holders.insert(
+                    (worktree, target),
+                    FailedGitRead::Diagnostic("the HEAD changed".to_owned()),
+                );
                 let reservations = report.journal_snapshot.reservations().checkpoint();
                 let refusal = |file: &str| -> Result<Option<String>, Box<dyn Error>> {
                     let requested = DeclaredReservationScopeSet::parse(

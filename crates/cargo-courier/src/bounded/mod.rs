@@ -20,6 +20,8 @@ pub(crate) mod json_shape;
 )]
 mod json_shape_tests;
 
+pub(crate) use self::capped_read::CountedReadError;
+pub(crate) use self::capped_read::CountedReader;
 pub(crate) use self::capped_read::ReadError;
 pub(crate) use self::capped_read::count_read;
 pub(crate) use self::capped_read::counted_reads;

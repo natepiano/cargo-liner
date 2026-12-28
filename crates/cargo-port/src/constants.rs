@@ -41,6 +41,7 @@ pub(crate) const GIT_LOCAL: &str = "📁";
 pub(crate) const GIT_CLONE: &str = "👯";
 pub(crate) const GIT_FORK: &str = "🔱";
 pub(crate) const WORKTREE: &str = "🌲";
+pub(crate) const WORKTREE_BADGE_SEPARATOR: &str = ":";
 pub(crate) const GIT_STATUS_CLEAN: &str = "✨";
 pub(crate) const GIT_STATUS_UNTRACKED: &str = "🆕";
 pub(crate) const GIT_STATUS_MODIFIED: &str = "🟠";

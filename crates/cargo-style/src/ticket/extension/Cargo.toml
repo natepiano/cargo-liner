@@ -14,6 +14,7 @@ path       = "extension.rs"
 
 [dependencies]
 gix-hash = { version = "=0.28.0", features = ["sha1"] }
+libc = "0.2"
 regex = "=1.13.1"
 rusqlite = { version = "=0.40.2", default-features = false, features = [
   "functions",
@@ -51,3 +52,8 @@ redundant_pub_crate     = "allow"
 [lints.rust]
 missing_docs = "deny"
 unsafe_code  = "deny" # FFI-only; opt back in per item with a reasoned allow
+
+# Tests write a smaller library. Backtraces keep file names and line numbers.
+# A debugger cannot show variables.
+[profile.dev]
+debug = "line-tables-only"

@@ -33,7 +33,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::live_process;
-use super::live_process::WAIT_LIMIT;
+use super::live_process::WaitLimit;
 
 /// The folder of the `listen` endpoints below the folder of the sockets.
 const ENDPOINTS: &str = "cargo-courier/claude";
@@ -240,10 +240,12 @@ impl<'a> ClaudePeers<'a> {
 
     /// The socket of the request that the next wake names.
     pub(super) fn next_socket(&self) -> io::Result<String> {
-        let wake = self
-            .wakes
-            .recv_timeout(WAIT_LIMIT)
-            .map_err(io::Error::other)?;
+        let wake = match WaitLimit::current() {
+            WaitLimit::Measurement(limit) => {
+                self.wakes.recv_timeout(limit).map_err(io::Error::other)?
+            },
+            WaitLimit::Runner => self.wakes.recv().map_err(io::Error::other)?,
+        };
         let wake: Value = serde_json::from_str(&wake)?;
         field(&wake, "request_socket").map(str::to_owned)
     }
@@ -288,7 +290,7 @@ impl<'a> ClaudePeers<'a> {
         })?;
         // A connection can have the mode of its listener.
         stream.set_nonblocking(false)?;
-        stream.set_read_timeout(Some(WAIT_LIMIT))?;
+        set_read_timeout(&stream)?;
         Ok(stream)
     }
 
@@ -370,9 +372,16 @@ pub(super) fn require(holds: bool, text: &str) -> io::Result<()> {
     holds.then_some(()).ok_or_else(|| io::Error::other(text))
 }
 
+fn set_read_timeout(stream: &UnixStream) -> io::Result<()> {
+    stream.set_read_timeout(match WaitLimit::current() {
+        WaitLimit::Runner => None,
+        WaitLimit::Measurement(limit) => Some(limit),
+    })
+}
+
 pub(super) fn connect(socket: &str) -> io::Result<UnixStream> {
     let stream = UnixStream::connect(socket)?;
-    stream.set_read_timeout(Some(WAIT_LIMIT))?;
+    set_read_timeout(&stream)?;
     Ok(stream)
 }
 

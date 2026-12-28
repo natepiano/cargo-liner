@@ -4,7 +4,7 @@ The Targets pane lists the selected project's binaries, examples, and benches.
 It launches one application-owned run and sends that run's output to Output.
 It does not inspect unrelated running Cargo processes.
 
-Paths below are relative to `crates/cargo-port/src/`.
+Paths below are relative to `crates/cargo-port/src/` unless they begin with `crates/`.
 
 ## Entries and availability
 
@@ -34,7 +34,7 @@ An empty or hidden pane supplies no active target actions or row hit areas.
 
 ## Table geometry
 
-`tui/panes/targets/render.rs` defines:
+`tui/panes/targets/pane.rs` defines:
 
 ```rust
 fn render_targets_pane_body(
@@ -66,11 +66,11 @@ At narrow widths, Targets can be hidden and leave the Tab order.
 
 ## Binary identity across features
 
-`project/cargo/rust_info.rs` stores sorted `binaries: Vec<String>` and `LibraryTargetKind` on `Cargo`.
+In `project/cargo/mod.rs`, `Cargo` stores sorted binary names in `binaries: Vec<String>` and the library kind in `library_target_kind: LibraryTargetKind`.
 `Cargo::types()` derives Binary from the names list.
 There is no separate boolean that can disagree with the list.
 
-`tui/finder/index.rs` adds one `FinderKind::Binary` result for each binary name.
+`tui/finder/index.rs` adds one `FinderTarget::Binary` result for each binary name.
 Selecting that result focuses Targets and selects that binary's row.
 `tui/panes/pane_data/package_data.rs` adds `cargo.binaries().len()` to `StructureCounts`.
 Structure and Targets therefore count the same binaries for package and workspace selections.

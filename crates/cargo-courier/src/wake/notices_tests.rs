@@ -29,7 +29,6 @@ use crate::mailbox;
 use crate::mailbox::AdmitRefusal;
 use crate::mailbox::AdmitRequest;
 use crate::mailbox::DELAY_MINUTES;
-use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery_tests;
@@ -53,6 +52,7 @@ use crate::message::SenderIdentity;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::routing::RoutingError;
 use crate::transport::ReceiptCheck;
 use crate::transport::StopReason;
@@ -195,7 +195,7 @@ impl Office {
     /// sends the notice.
     fn end_delivery(&self, transport: &ScriptedTransport<'_>) -> Timestamp {
         let mut now = delivery_tests::due();
-        for _ in 0..=self.scene.settings.receipts.check_offsets.len() {
+        for _ in 0..=self.scene.settings.receipts.check_ages.len() {
             self.pass(transport, now);
             now = self.next_pass(now);
             if !self.states().is_empty() {

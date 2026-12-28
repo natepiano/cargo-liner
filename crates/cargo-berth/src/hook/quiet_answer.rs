@@ -84,8 +84,8 @@ impl<'reader> ObservedState<'reader> {
     ///
     /// A change during the check is not certain to be in the answer. A change that the digest
     /// covers gives the next call another digest, so this note does not apply to that call. The
-    /// module text names what the digest leaves out. A check that discarded its baseline compared
-    /// no files, so it writes no note, unless it failed with a repeated mismatch.
+    /// module text names what the digest leaves out. The caller skips this note when a retry
+    /// needs the prior baseline.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
         publication::publish_record(
             &self.note_path(),

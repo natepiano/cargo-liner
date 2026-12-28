@@ -143,13 +143,22 @@ pub(super) fn read(
     Ok(message)
 }
 
+/// The messages `ids` in this order.
+pub(super) fn read_all(
+    folder: &Path,
+    ids: &[MessageId],
+    budget: &mut Budget,
+) -> Result<Vec<StoredMessage>, PendingError> {
+    ids.iter().map(|id| read(folder, *id, budget)).collect()
+}
+
 /// The size of the disk blocks of the file of message `id`.
 pub(super) fn allocated_bytes(folder: &Path, id: MessageId) -> Result<u64, PendingError> {
     Ok(durable::allocated_bytes(&path(folder, id))?)
 }
 
 /// Removes the files of the messages `ids`, and gives the size of their disk blocks. Before this
-/// call, each message has a durable receipt, or its sender got no result.
+/// call, each message has a durable receipt or a name in `moved/`, or its sender got no result.
 pub(super) fn remove(lock: &MailboxLock, ids: &[MessageId]) -> Result<u64, PendingError> {
     let files: Vec<_> = ids.iter().copied().map(file_name).collect();
     Ok(durable::remove(lock, &files)?)

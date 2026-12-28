@@ -6,14 +6,9 @@
 //! (per-project `BranchOnly` vs `All`).
 //!
 //! `package_display` returns a typed [`CiDisplay`] enum for the
-//! Ci row in the Package detail pane. The renderer at
-//! `panes/package.rs` matches on enum variants directly, so
-//! `PackageData.ci_display` carries `CiDisplay` rather than a
-//! pre-rendered string.
-//!
-//! Pattern: typed display values, not pre-rendered strings (see
-//! "Recurring patterns" in `docs/app-api.md`). Mirrors
-//! `LintDisplay`.
+//! Ci row in the Package detail pane. `PackageData.ci_display` keeps this typed value.
+//! The renderer in `tui/panes/package/pane.rs` matches the variants
+//! of `CiDisplay` and `LintDisplay` to produce the display text.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -287,30 +282,30 @@ impl Ci {
         }
     }
 
-    /// Build the [`CiDisplay`] for the Ci row in the Package
-    /// detail pane at the selected project (or worktree-group
-    /// row).
+    /// Build the [`CiDisplay`] for the CI row in the Package detail pane
+    /// for the selected project or worktree group.
     ///
-    /// Inputs are pre-resolved by the caller
-    /// (`panes/support.rs:build_pane_data_common`) so this
-    /// function stays pure over its parameters and does not
-    /// reach into the project tree itself:
+    /// In `panes/pane_data/detail_data.rs`, `build_pane_data_common` calls
+    /// `compute_package_displays` with the result of `compute_ci_status`.
+    /// `compute_package_displays` supplies the project data to `Ci::package_display`.
+    /// This method reads the display mode from `self` without querying the project tree.
     ///
-    /// - `repo_info` via `App::repo_info_for(path)` — workflow presence is repo-level, identical
-    ///   for every checkout in a worktree group.
-    /// - `git_info` via `App::git_info_for(path)` — primary checkout's branch / upstream, used for
-    ///   the unpublished-branch detection (parallel to `App::unpublished_ci_branch_name`).
-    /// - `ci_info` via `App::ci_info_for(path)` — primary checkout's local CI runs and
-    ///   `github_total`. Run counts are NOT aggregated across worktree-group checkouts (matches
-    ///   today's `resolve_ci_display` behavior, which reads `ci_data_for(abs_path)` for the primary
-    ///   only).
-    /// - `latest_ci_status` via `ProjectList::ci_status_for(path, ci)` for single-project rows /
-    ///   `RootItem::ci_status(resolver)` for worktree-group rollup rows. The aggregator walks all
-    ///   worktree paths and returns `Failed` if any-red, `Passed` if all-green, else `None`. The
-    ///   rollup is the only group-level distinction; everything else is primary-checkout data.
-    /// - `is_worktree_group` — kept for signature symmetry with `Lint::package_display`. Today's CI
-    ///   display logic doesn't branch on it (the caller's pre-resolution of `latest_conclusion`
-    ///   already handles the rollup); reserved in case future variants need group-aware text.
+    /// - `ProjectList::repo_info_for` supplies `repo_info`. All checkouts in a group share the
+    ///   repository's workflows and default branch.
+    /// - `ProjectList::git_info_for` supplies `git_info`. `CiApplicability::of` uses the primary
+    ///   checkout's branch, its upstream and the default branch to detect unpublished branches.
+    /// - `ProjectList::ci_info_for` supplies `ci_info` for the primary path.
+    ///   `Ci::filtered_run_count` counts local runs for the display mode. `ci_info` also supplies
+    ///   `github_total`. `Ci::package_display` does not add run counts across checkouts.
+    /// - `latest_conclusion` via `ProjectList::ci_status_using_lookup` for single-project rows and
+    ///   `ProjectList::ci_status_for_root_item_using_lookup` for worktree groups. The group lookup
+    ///   checks all worktree paths. Any failure gives `Failed`. It returns `Passed` if at least one
+    ///   path has a status and all available statuses are `Passed`. Otherwise, it returns `None`.
+    ///   Only `latest_conclusion` combines data from the group. The primary checkout supplies all
+    ///   other data.
+    /// - `Ci::package_display` accepts `is_worktree_group` to match `Lint::package_display` and
+    ///   support future text for groups. It ignores the flag because `latest_conclusion` already
+    ///   includes the group result.
     #[allow(
         clippy::too_many_arguments,
         reason = "wide CI dependency surface (Q6 in docs/app-api.md)"

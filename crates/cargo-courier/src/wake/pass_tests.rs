@@ -28,6 +28,7 @@ use crate::budget::Budget;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::identity::Checksum;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -35,7 +36,6 @@ use crate::identity::StaffId;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
 use crate::mailbox::delivery::Delivered;
-use crate::mailbox::delivery::IndexBuild;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
 use crate::mailbox::delivery_tests;
@@ -52,16 +52,20 @@ use crate::mailbox::delivery_tests::WriterState;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
+use crate::mailbox::fixture::FlushMode;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::SECOND_MAILBOX;
 use crate::mailbox::fixture::STARTS;
 use crate::mailbox::schedule::DeliveryNoticeState;
+use crate::mailbox::schedule::StoredSchedule;
 use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
 use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::routing::IndexBuild;
+use crate::routing::MailService;
 use crate::routing::RoutingError;
 use crate::send::constants::DIRECT_FAILURES_FOLDER;
 use crate::send::constants::MACHINE_FAILURES_FOLDER;
@@ -87,14 +91,14 @@ const HOLD_FILE: &str = "hold";
 const FEW_BYTES: u64 = 65_536;
 
 /// The state folder and the service manager of some mailboxes.
-pub(super) struct Machine {
-    pub(super) fixture:  Fixture,
-    pub(super) programs: TempDir,
+pub(crate) struct Machine {
+    pub(crate) fixture:  Fixture,
+    pub(crate) programs: TempDir,
     pub(super) timers:   Timers,
 }
 
 impl Machine {
-    pub(super) fn new() -> Self { Self::with_systemd_run(STARTS) }
+    pub(crate) fn new() -> Self { Self::with_systemd_run(STARTS) }
 
     /// A machine whose `systemd-run` ends with the lines `end`.
     fn with_systemd_run(end: &str) -> Self {
@@ -110,7 +114,7 @@ impl Machine {
 
     fn second_mailbox(&self) -> Scene { Scene::open_mailbox(self.fixture.root(), SECOND_MAILBOX) }
 
-    pub(super) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
+    pub(crate) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
         self.pass_on(scene, PassRoute::On(transport), now).unwrap();
     }
 
@@ -188,10 +192,11 @@ impl Machine {
 pub(super) fn owner() -> Receiver {
     let staff_id = StaffId::try_from(OWNER).unwrap();
     Receiver {
-        address: Address::Staff(staff_id.clone()),
-        bound:   BoundRecipient::Staff { staff_id },
-        quiet:   QuietPeriod::None,
-        hold:    Hold::Active,
+        address:      Address::Staff(staff_id.clone()),
+        mail_service: MailService::Courier,
+        bound:        BoundRecipient::Staff { staff_id },
+        quiet:        QuietPeriod::None,
+        hold:         Hold::Active,
     }
 }
 
@@ -214,7 +219,7 @@ pub(super) fn messages(machine: &Machine, name: &str) -> Vec<StoredMessage> {
 }
 
 /// The text of each alert in the mailbox of the owner.
-pub(super) fn alerts(machine: &Machine) -> Vec<String> {
+pub(crate) fn alerts(machine: &Machine) -> Vec<String> {
     messages(machine, &format!("{STAFF_MAILBOX_PREFIX}{OWNER}"))
         .into_iter()
         .map(|message| message.body)
@@ -365,6 +370,39 @@ fn a_prompt_moves_only_the_batch_of_its_mailbox() {
     machine.pass(&scene, &transport, prompt.plus(QUIET));
     let cleanup = cleanup_after(&scene, prompt.plus(QUIET));
     assert_eq!((transport.count(), wake(&scene)), (2, Some(cleanup)));
+}
+
+#[test]
+fn a_missing_recipient_keeps_the_hold_until_the_quiet_period_is_known() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    let at = delivery_tests::arrival().plus(Duration::from_mins(12));
+    scene
+        .mailbox
+        .hold_prompt(
+            "01900000-0000-7000-8000-000000000001",
+            "turn-1",
+            at,
+            &Checksum::of("Read the report."),
+            &mut tests::ample(),
+        )
+        .unwrap();
+    machine
+        .pass_for(
+            &scene,
+            PassRoute::OfClaims,
+            &|_, _| Ok(RecipientFacts::removed()),
+            None,
+            at,
+        )
+        .unwrap();
+    let stored = scene.mailbox.stored_schedule(&mut tests::ample()).unwrap();
+    let due = match stored {
+        StoredSchedule::Present(schedule) => schedule.delivery_due(QUIET),
+        StoredSchedule::Absent => None,
+    };
+    assert_eq!(due, Some(at.plus(QUIET)));
 }
 
 #[test]
@@ -527,14 +565,14 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             let first = admit("first", delivery_tests::arrival());
             let submitted_at = delivery_tests::arrival().plus(quiet);
             let transport = ScriptedTransport::with(&[WRITTEN], &[]);
-            let offsets = &scene.settings.receipts.check_offsets;
-            let checks_done = offsets.len() - checks_left;
+            let ages = &scene.settings.receipts.check_ages;
+            let checks_done = ages.len() - checks_left;
             let mut now = submitted_at;
-            for offset in &offsets[..checks_done] {
-                now = submitted_at.plus(*offset);
+            for age in &ages[..checks_done] {
+                now = submitted_at.plus(*age);
                 machine.pass(&scene, &transport, now);
             }
-            let next_check = submitted_at.plus(offsets[checks_done]);
+            let next_check = submitted_at.plus(ages[checks_done]);
             assert_eq!(scene.next_checks(), [(vec![first], next_check)]);
 
             let arrival = now.plus(Duration::from_secs(10));
@@ -547,7 +585,7 @@ fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
             assert_eq!(submitted.len(), 1, "{priority:?}");
             assert!(submitted[0].text.contains("second"));
             assert!(!submitted[0].text.contains("first"));
-            let second_check = due.plus(offsets[1]);
+            let second_check = due.plus(ages[1]);
             assert_eq!(
                 scene.next_checks(),
                 [(vec![second], second_check), (vec![first], next_check)]
@@ -608,7 +646,7 @@ fn a_pass_reads_more_claims_than_its_own_bytes_permit() {
     assert_eq!(scene.next_checks().len(), claims);
 
     scene.settings.delivery.read_bytes = scene.pad_claims() - 1;
-    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_offsets[1]);
+    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_ages[1]);
     // No work is due, so this pass only reads the claims and leaves the wake.
     machine.pass(&scene, &transport, delivery_tests::after(1));
     assert_eq!(wake(&scene), Some(first_check));
@@ -852,7 +890,7 @@ fn a_pass_stops_a_timer_that_has_no_use() {
     // The next receipt check comes before the routine mail.
     assert_eq!(
         wake(&scene),
-        Some(now.plus(scene.settings.receipts.check_offsets[1]))
+        Some(now.plus(scene.settings.receipts.check_ages[1]))
     );
     assert_eq!(machine.calls().last(), Some(&stop));
 }
@@ -1349,6 +1387,30 @@ fn an_alert_about_the_owner_gives_no_second_one_when_its_own_delivery_fails() {
         .after_delivery(ConditionChange::after_stored(&conversation, &refused))
         .unwrap();
     assert_eq!((owner.unclaimed(), marks(&machine)), (3, [2, 0]));
+}
+
+#[test]
+fn an_alert_has_only_the_flushes_that_keep_it() {
+    let machine = Machine::new();
+    let settings = machine.mailbox().settings;
+    let alerts = machine.failure_alerts(&settings, delivery_tests::arrival());
+    // The first alert also creates the mailbox of the owner, with five parents of its folders and
+    // the content and the name of two files.
+    let creation = 5 + 2 * 2;
+    // The content and the name of the schedule with the reservation, of the message, of the index
+    // and of the last schedule.
+    let store = 4 * 2;
+    for (recipient, expected) in [(MAILBOX, creation + store), (SECOND_MAILBOX, store)] {
+        let change = ConditionChange::Open {
+            recipient: MailboxId::try_from(recipient).unwrap(),
+            text:      "the reason".to_owned(),
+        };
+        let (stored, flushes) =
+            fixture::with_flushes(FlushMode::Counted, || alerts.after_delivery(change));
+        stored.unwrap();
+        assert_eq!(flushes, expected, "{recipient}");
+    }
+    assert_eq!(marks(&machine), [2, 0]);
 }
 
 #[test]

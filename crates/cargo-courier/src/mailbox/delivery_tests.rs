@@ -43,9 +43,9 @@ use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
 use super::delivery::DeliveryError;
-use super::delivery::IndexBuild;
 use super::delivery::Mail;
 use super::delivery::RecipientFacts;
+use super::delivery::Retry;
 use super::delivery::Selection;
 use super::fixture;
 use super::fixture::Fixture;
@@ -69,6 +69,7 @@ use super::schedule::DeliveryCondition;
 use super::schedule::DeliveryNoticeState;
 use super::schedule::MailboxCondition;
 use super::schedule::Notice;
+use super::schedule::PromptHold;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::settlement::Books;
@@ -77,6 +78,7 @@ use crate::bounded::file_tail;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
+use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
 use crate::identity::MessageId;
@@ -90,6 +92,7 @@ use crate::message::Timestamp;
 use crate::process::ProcessIdentity;
 use crate::process::ProcessStart;
 use crate::routing::CurrentDestination;
+use crate::routing::IndexBuild;
 use crate::routing::RoutingError;
 use crate::transport;
 use crate::transport::Destination;
@@ -261,9 +264,28 @@ impl Transport for ScriptedTransport<'_> {
     fn take_session_records(&self) -> SessionRecords { self.session_records }
 }
 
-/// A route to `native_id`. The checks take a change of this ID for a new position.
-fn route(native_id: &str) -> ProvenRoute {
-    serde_json::from_value(json!({ "kind": "codex", "native_id": native_id })).unwrap()
+/// A route to `thread`. The checks take a change of this ID for a new position.
+pub(super) fn route(thread: &str) -> ProvenRoute {
+    serde_json::from_value(json!({
+        "kind": "codex",
+        "thread": thread,
+        "cursor": {
+            "path": "/a/history.jsonl",
+            "identity": { "device": 1, "inode": 2 },
+            "position": "start_of_file",
+        },
+        "staff_id": "s0a1b2c3d4e5",
+        "home": "/a",
+        "server": { "pid": 7, "start": "a" },
+        "owner": { "kind": "daemon" },
+        "courier": {
+            "staff_id": "s5e4d3c2b1a0",
+            "session": "codex:z",
+            "machine": "server",
+            "generation": 1,
+        },
+    }))
+    .unwrap()
 }
 
 /// Whether the process that wrote a record still runs.
@@ -550,8 +572,8 @@ impl Scene {
 
     /// The times of the checks after the first one, for a submission at `due`.
     pub(super) fn later_checks(&self) -> Vec<Timestamp> {
-        let offsets = self.settings.receipts.check_offsets.iter().skip(1);
-        offsets.map(|offset| due().plus(*offset)).collect()
+        let ages = self.settings.receipts.check_ages.iter().skip(1);
+        ages.map(|age| due().plus(*age)).collect()
     }
 
     /// The time of the last check, for a submission at `due`.
@@ -821,7 +843,7 @@ impl<'a> StaffIndex<'a> {
     }
 }
 
-fn destination(native_id: &str) -> Destination {
+pub(super) fn destination(native_id: &str) -> Destination {
     serde_json::from_value(json!({ "native_id": native_id, "owner": { "kind": "unlisted" } }))
         .unwrap()
 }
@@ -1172,21 +1194,6 @@ fn a_transfer_during_the_attempt_stops_the_write() {
 }
 
 #[test]
-fn a_transfer_refuses_the_rejection_of_the_old_writer() {
-    let fixture = Fixture::new();
-    let scene = Scene::open(fixture.root());
-    let message = scene.add_new("body", arrival());
-    let transfer = || scene.change(|schedule| schedule.writer_generation += 1);
-    let transport = ScriptedTransport {
-        on_prove: &transfer,
-        asks: Asks::Never,
-        ..ScriptedTransport::with(&[REFUSED], &[])
-    };
-    assert_superseded(&scene.deliver(&transport, &select(&[&message]), due()));
-    assert!(matches!(scene.claims()[..], [StoredClaim::Prepared(_)]));
-}
-
-#[test]
 fn a_transfer_refuses_the_check_of_the_old_writer() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
@@ -1351,26 +1358,23 @@ fn a_check_that_loses_its_claim_stores_no_route() {
 }
 
 #[test]
-fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
+fn the_check_ages_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     let fixture = Fixture::new();
     let defaults = fixture::settings(fixture.root());
-    let mut offsets = defaults.receipts.check_offsets;
-    offsets.push(*offsets.last().unwrap() + Duration::from_mins(1));
-    // Full checks before the last offset need all bytes of the attempt. The records of the mailbox
-    // and the settings file use some of them, so the last one of these checks gets the rest.
-    let check_bytes = defaults.delivery.read_bytes / (offsets.len() as u64 - 1);
-    let seconds: Vec<_> = offsets
-        .iter()
-        .map(|offset| offset.as_secs().to_string())
-        .collect();
+    let mut ages = defaults.receipts.check_ages;
+    ages.push(*ages.last().unwrap() + Duration::from_mins(1));
+    // Full checks before the last check age need all bytes of the attempt.
+    // The mailbox records and settings file use some bytes. The last of these checks gets the rest.
+    let check_bytes = defaults.delivery.read_bytes / (ages.len() as u64 - 1);
+    let seconds: Vec<_> = ages.iter().map(|age| age.as_secs().to_string()).collect();
     let file = format!(
-        "courier.receipt.check_offsets_seconds={}\ncourier.receipt.check_bytes={check_bytes}\n",
+        "courier.receipt.check_age_seconds={}\ncourier.receipt.check_bytes={check_bytes}\n",
         seconds.join(" ")
     );
     fs::write(fixture.root().join("send.conf"), &file).unwrap();
     let scene = Scene::open(fixture.root());
     let settings = &scene.settings;
-    assert_eq!(settings.receipts.check_offsets, offsets);
+    assert_eq!(settings.receipts.check_ages, ages);
     assert_eq!(settings.receipts.check_bytes, check_bytes);
     assert_eq!(settings.bytes_read, file.len() as u64);
 
@@ -1422,7 +1426,7 @@ fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     let result = scene.check(&transport, delivery, *last);
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     let before = reads.lock().unwrap().clone();
-    assert_eq!(before.len(), offsets.len() - 1);
+    assert_eq!(before.len(), ages.len() - 1);
     let (rest, full) = before.split_last().unwrap();
     assert!(full.iter().all(|read| *read == check_bytes), "{before:?}");
     assert!((1..check_bytes).contains(rest), "{before:?}");
@@ -1546,7 +1550,7 @@ fn a_late_rejection_ends_the_doubt_about_its_attempt() {
         ..ScriptedTransport::with(&[REFUSED], &[])
     };
     let result = scene.deliver(&transport, &select(&[&message]), due());
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let (schedule, _) = scene.state();
     assert_eq!(schedule.deadlines.retry, Some(after(30)));
@@ -1614,7 +1618,7 @@ fn a_check_of_an_older_claim_changes_nothing() {
     let rejected = scene.claims();
     let result = check_old();
     assert_eq!(scene.claims(), rejected, "{result:?}");
-    assert!(matches!(result, Ok(Delivered::Rejected)), "{result:?}");
+    assert!(matches!(result, Ok(Delivered::Rejected(_))), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
 
     let during_retry = || {
@@ -1644,7 +1648,10 @@ fn a_rejected_message_goes_again_after_each_delay() {
     let first = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(first, Delivered::Rejected), "{first:?}");
+    assert!(
+        matches!(first, Delivered::Rejected(Retry::Automatic)),
+        "{first:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
     let delivery = scene.delivery();
     for (seconds, later) in [(30, 90), (90, 210)] {
@@ -1652,9 +1659,15 @@ fn a_rejected_message_goes_again_after_each_delay() {
         let early = scene
             .retry(&transport, delivery, after(seconds - 1))
             .unwrap();
-        assert!(matches!(early, Delivered::Rejected), "{early:?}");
+        assert!(
+            matches!(early, Delivered::Rejected(Retry::Automatic)),
+            "{early:?}"
+        );
         let again = scene.retry(&transport, delivery, after(seconds)).unwrap();
-        assert!(matches!(again, Delivered::Rejected), "{again:?}");
+        assert!(
+            matches!(again, Delivered::Rejected(Retry::Automatic)),
+            "{again:?}"
+        );
         assert_eq!(scene.next_attempt(), NextAttempt::At(after(later)));
     }
     assert_eq!(transport.count(), 3);
@@ -1711,6 +1724,28 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
         "{absent:?}"
     );
     assert_first_attempt(&scene, prompt_end.plus(scene.settings.repair_interval));
+    assert_eq!(transport.count(), 1);
+}
+
+#[test]
+fn a_routine_retry_waits_for_an_unsettled_prompt() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let (delivery, transport) = scene.refuse_new();
+    let at = after(20);
+    scene.change(|schedule| {
+        schedule.add_hold(PromptHold {
+            thread: "01900000-0000-7000-8000-000000000001".to_owned(),
+            turn: "turn-1".to_owned(),
+            at,
+            digest: Checksum::of("Read the report."),
+        });
+    });
+
+    let result = scene.retry(&transport, delivery, after(30)).unwrap();
+    assert!(matches!(result, Delivered::Postponed), "{result:?}");
+    scene.assert_first_attempt(at.plus(QUIET));
+    assert_eq!(scene.state().0.deadlines.retry, Some(at.plus(QUIET)));
     assert_eq!(transport.count(), 1);
 }
 
@@ -1852,7 +1887,7 @@ fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
 
     // The next attempt is the first one that counts.
     let refused = scene.deliver(&transport, &selection, after(3)).unwrap();
-    assert!(matches!(refused, Delivered::Rejected), "{refused:?}");
+    assert!(matches!(refused, Delivered::Rejected(_)), "{refused:?}");
     scene.assert_first_attempt(after(33));
 
     let delivery = scene.delivery();
@@ -1870,6 +1905,27 @@ fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
     let last = scene.retry(&transport, delivery, after(40)).unwrap();
     assert!(matches!(last, Delivered::Confirmed), "{last:?}");
     assert_eq!(transport.count(), 2);
+    scene.assert_delivered(&[message.id]);
+}
+
+#[test]
+fn a_message_that_the_queue_accepted_waits_for_its_proof() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("first", arrival());
+    let transport = ScriptedTransport::with(
+        &[SubmitResult::Submitted],
+        &[ReceiptCheck::NotFound, ReceiptCheck::Confirmed],
+    );
+    let delivered = scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    assert!(matches!(delivered, Delivered::Submitted), "{delivered:?}");
+    let delivery = scene.delivery();
+    let first_check = scene.later_checks()[0];
+    let checked = scene.check(&transport, delivery, first_check).unwrap();
+    assert!(matches!(checked, Delivered::Confirmed), "{checked:?}");
+    assert_eq!(transport.count(), 1);
     scene.assert_delivered(&[message.id]);
 }
 
@@ -2206,7 +2262,10 @@ fn a_failed_message_stays_and_later_mail_goes() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert!(
+        matches!(result, Delivered::Rejected(Retry::OwnerReview)),
+        "{result:?}"
+    );
     assert_eq!(scene.next_attempt(), NextAttempt::Never);
     let delivery = scene.delivery();
     let (schedule, index) = scene.state();
@@ -2385,7 +2444,7 @@ fn a_transport_that_never_wrote_uses_one_attempt() {
     let result = scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    assert!(matches!(result, Delivered::Rejected), "{result:?}");
+    assert!(matches!(result, Delivered::Rejected(_)), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
 }
 

@@ -37,6 +37,10 @@ pub(crate) const RECEIVE: &str = "receive";
 pub(crate) const USAGE_STATUS: u8 = 2;
 pub(crate) const VERSION_OPTION: &str = "--version";
 
+// http
+/// The end of the head of a request and of a reply.
+pub(crate) const HEAD_END: &[u8] = b"\r\n\r\n";
+
 // identity
 pub(crate) const CHECKSUM_LENGTH: usize = 64;
 pub(crate) const CHECKSUM_PREFIX: &str = "sha256:";
@@ -88,6 +92,11 @@ pub(crate) const SOCKET_PATH_BYTES: usize = if cfg!(target_os = "macos") {
 pub(crate) const SEND_ID: &str = "SEND_ID";
 /// The label of the line with the state of the delivery.
 pub(crate) const SEND_STATE: &str = "SEND_STATE";
+
+// socket
+/// The bytes of one write. A socket takes a write of this size in one step, so an error of the
+/// first write proves that no byte left.
+pub(crate) const WRITE_CHUNK_BYTES: usize = 4_096;
 
 // text
 /// Each character that a reader can take as a line break.

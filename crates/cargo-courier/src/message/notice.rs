@@ -44,6 +44,12 @@ pub(crate) fn grouped(messages: &[StoredMessage], delivery: DeliveryId, zone: &Z
     )
 }
 
+/// Reads the delivery ID from the final line of a single or grouped notice.
+pub(crate) fn delivery_id(text: &str) -> Option<&str> {
+    let (_, line) = text.rsplit_once("\n\n")?;
+    line.strip_prefix(DELIVERY_LABEL)?.strip_prefix(' ')
+}
+
 /// The bytes of the `grouped` text. Each delivery ID has the same length.
 pub(crate) fn grouped_bytes(messages: &[StoredMessage], zone: &Zone) -> u64 {
     grouped(messages, DeliveryId::new(), zone).len() as u64

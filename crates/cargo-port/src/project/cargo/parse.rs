@@ -100,7 +100,7 @@ pub(crate) fn from_cargo_toml(
     if table.get("workspace").is_some() {
         Ok(CargoParseResult::Workspace(Workspace::from_manifest(
             abs_path,
-            name,
+            name.into(),
             worktree_status,
             rust,
         )))
