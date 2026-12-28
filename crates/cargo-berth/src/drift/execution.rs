@@ -60,6 +60,7 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::CheckoutChanges;
 use crate::git::FailedGitRead;
@@ -452,6 +453,7 @@ pub(crate) fn execute(
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
     }
+    let _step = GateStep::DriftComparison.enter();
     let mut dirty_files = BashObservation::default();
     // Until selection finishes, a failed full comparison can hide a commit.
     let mut failure_fingerprint = FailureFingerprint::before_observation(request.comparison);

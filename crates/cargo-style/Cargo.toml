@@ -33,6 +33,5 @@ url         = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]
-cargo-berth-test-support = { workspace = true }
-nix                      = { workspace = true, features = ["signal"] }
-rusqlite                 = { workspace = true, features = ["hooks", "load_extension"] }
+nix      = { workspace = true, features = ["signal"] }
+rusqlite = { workspace = true, features = ["hooks", "load_extension"] }

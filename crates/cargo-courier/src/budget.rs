@@ -261,6 +261,11 @@ impl Deadline {
             .ok_or(DeadlineError::Passed)
     }
 
+    /// Leave half the available time for delivery. Both deadlines reserve the same headroom.
+    pub(crate) fn first_half(self) -> Result<Self, DeadlineError> {
+        Ok(self.within(self.remaining()? / 2 + SHUTDOWN_HEADROOM))
+    }
+
     /// A deadline after `limit` that is never later than this one.
     pub(crate) fn within(&self, limit: Duration) -> Self {
         Self {

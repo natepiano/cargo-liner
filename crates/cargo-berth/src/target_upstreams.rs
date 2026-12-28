@@ -17,6 +17,7 @@ use serde::Serialize;
 use crate::constants::NO_REMOTE_READ_ENVIRONMENT;
 use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
@@ -289,6 +290,7 @@ impl TargetUpstreams {
         if self.awaiting.is_empty() {
             return UpstreamReadOutcome::Unchanged;
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         let answers = thread::scope(|scope| {
             let mut reads = Vec::with_capacity(self.awaiting.len());
@@ -325,6 +327,7 @@ impl TargetUpstreams {
         if let Some(unread) = self.unread.iter().find(|unread| unread.target == *target) {
             return Err(unread.clone());
         }
+        let _step = GateStep::RemoteRead.enter();
         let deadline = self.deadline();
         self.read
             .insert(read_upstream(repository_root, target, deadline)?);

@@ -82,6 +82,9 @@ const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
+const SHORT_SEARCH: &str = "courier.recipient.search_seconds=0.005\n\
+                            courier.recipient.search_interval_milliseconds=5\n";
+const UNLISTED: &str = "session:00000000-0000-4000-8000-000000000099";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 const HAS_MESSAGE: Lines<'static> = (
     ["KEPT", "the mailbox has the message"],
@@ -581,6 +584,107 @@ fn an_address_with_no_mailbox_is_refused_and_stores_nothing() -> io::Result<()> 
         }
     }
     assert_nothing_stored(&machine)
+}
+
+fn empty_conversations(machine: &Machine) -> io::Result<()> {
+    fs::create_dir_all(machine.root().join(".claude/sessions"))?;
+    fs::create_dir_all(machine.root().join(".claude/projects"))
+}
+
+#[test]
+fn an_absent_conversation_leaves_no_state() -> io::Result<()> {
+    let machine = machine(SHORT_SEARCH)?;
+    let peers = peers(&machine)?;
+    let before = machine.tree()?;
+    let id = Uuid::now_v7().to_string();
+    let reason = format!(
+        "no session record or transcript on this machine has {UNLISTED}. The message is not stored. \
+         Use --machine to name another machine."
+    );
+    let direct = urgent_to(&machine, UNLISTED, "text").output()?;
+    for result in [
+        SendResult::read(&direct)?,
+        send(&machine, UNLISTED, "text", &[])?,
+        send(&machine, UNLISTED, "text", &["--id", &id])?,
+    ] {
+        result.assert((["REFUSED", &reason], [None; 3]));
+    }
+    peers.assert_no_arrival();
+    assert_eq!(machine.tree()?, before);
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn too_little_time_for_the_default_search_keeps_the_message_for_a_repeat() -> io::Result<()> {
+    let machine = machine("")?;
+    empty_conversations(&machine)?;
+    let id = Uuid::now_v7().to_string();
+    // Half the message time cannot cover the search. The timer still has time to start.
+    let first = send(&machine, UNLISTED, "text", &["--id", &id, "--timeout", "1"])?;
+    assert_eq!(first.outcome, "KEPT", "{first:?}");
+    let repeat = send(&machine, UNLISTED, "text", &["--id", &id])?;
+    repeat.assert(HAS_MESSAGE);
+    assert_eq!(repeat.id, first.id);
+    let words = [
+        "send", "--from", "other", "--to", UNLISTED, "--text", "text", "--id", &id,
+    ];
+    let reused = SendResult::read(&machine.run(&words, b"")?)?;
+    reused.assert((["REFUSED", "another message has this ID"], [None; 3]));
+    assert_eq!(reused.id, first.id);
+    assert_eq!(
+        only_message(&machine, &UNLISTED.replace(':', "-"))?["id"],
+        id
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unlisted_conversation_accepts_mail_with_either_record_or_transcript() -> io::Result<()> {
+    let session = UNLISTED.trim_start_matches("session:");
+    let record = json!({ "sessionId": session, "pid": 1, "procStart": "1" });
+    for (file, contents) in [
+        (
+            ".claude/sessions/recipient.json".to_owned(),
+            record.to_string(),
+        ),
+        (
+            format!(".claude/projects/project/{session}.jsonl"),
+            String::new(),
+        ),
+    ] {
+        let machine = machine(SHORT_SEARCH)?;
+        empty_conversations(&machine)?;
+        fs::create_dir(machine.root().join(".claude/projects/project"))?;
+        fs::write(machine.root().join(&file), contents)?;
+        let result = send(&machine, UNLISTED, "text", &[])?;
+        assert_eq!(result.outcome, "KEPT", "{file}: {result:?}");
+        let message = only_message(&machine, &UNLISTED.replace(':', "-"))?;
+        assert_eq!(message["id"].as_str(), result.id.as_deref());
+    }
+    Ok(())
+}
+
+#[test]
+fn other_routes_need_no_local_record_or_transcript() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    let here = &machines.here;
+    empty_conversations(here)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(here.settings().join("send.conf"))?
+        .write_all(SHORT_SEARCH.as_bytes())?;
+    for (address, options) in [
+        (UNLISTED, &["--machine", THERE][..]),
+        ("codex:00000000-0000-4000-8000-000000000099", &[]),
+    ] {
+        let result = send(here, address, "text", options)?;
+        assert_eq!(result.outcome, "KEPT", "{result:?}");
+    }
+    let local = machine(SHORT_SEARCH)?;
+    empty_conversations(&local)?;
+    let result = send(&local, &format!("session:{BUILDER_SESSION}"), "text", &[])?;
+    assert_eq!(result.outcome, "KEPT", "{result:?}");
+    Ok(())
 }
 
 #[test]

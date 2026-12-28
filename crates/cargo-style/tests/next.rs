@@ -6,7 +6,7 @@ mod ledger_revision;
 mod search;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
-#[path = "support/next_parity.rs"]
+#[path = "support/parity.rs"]
 mod support;
 
 use std::collections::BTreeMap;
@@ -17,9 +17,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
-use cargo_berth_test_support::FixtureCommand;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -31,9 +31,8 @@ use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::output_with_input;
-use support::process::start;
-use tempfile::TempDir;
+use support::test_process;
+use support::test_process::TestProcess;
 
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
@@ -283,37 +282,12 @@ enum Entry {
     Symlink(PathBuf),
 }
 
-// SQLite synchronizes each new cache and ledger. Keep those writes on tmpfs when
-// the fixture can also execute its Git and SSH scripts there.
-fn next_directory(prefix: &str) -> TempDir {
-    #[cfg(target_os = "linux")]
-    if env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").is_none()
-        && fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
-            mounts.lines().any(|line| {
-                let mut fields = line.split_whitespace().skip(1);
-                fields.next() == Some("/dev/shm")
-                    && fields.next() == Some("tmpfs")
-                    && fields
-                        .next()
-                        .is_some_and(|flags| !flags.split(',').any(|flag| flag == "noexec"))
-            })
-        })
-        && let Ok(directory) = tempfile::Builder::new()
-            .prefix(prefix)
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/dev/shm")
-    {
-        return directory;
-    }
-    cargo_berth_test_support::fixture_tempdir(prefix)
-}
-
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
 fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-timing-");
+    let fixture = test_process::private_directory("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
     fs::create_dir(&reports)?;
@@ -321,7 +295,7 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
     let empty = root.join("empty-state");
     let timed = root.join("timed-state");
     let fresh_stores = [unset.as_path(), empty.as_path(), timed.as_path()];
-    let mut refusal = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut refusal = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     refusal.current_dir(&reports).arg("next");
     check_stage_report(
         &mut refusal,
@@ -377,33 +351,31 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
 }
 
 fn check_stage_report(
-    command: &mut FixtureCommand,
+    command: &mut Command,
     reports: &Path,
     [unset, empty, timed_store]: [&Path; 3],
     exit_code: i32,
     active: &[&str],
 ) -> TestResult<(Vec<u8>, StageReport)> {
-    let baseline = start(
+    let baseline = test_process::output(
         command
             .env_remove(STAGE_TIMES_ENV)
             .env(STATE_DIRECTORY, unset),
-    )?
-    .wait_with_output()?;
+    )?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
-    let empty =
-        start(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?.wait_with_output()?;
+    let empty = test_process::output(command.env(STAGE_TIMES_ENV, "").env(STATE_DIRECTORY, empty))?;
     assert_eq!(fs::read_dir(reports)?.count(), 0);
     assert_eq!(baseline.status, empty.status);
     assert_eq!(baseline.stdout, empty.stdout);
     assert_eq!(baseline.stderr, empty.stderr);
 
-    let mut child = start(
+    let child = TestProcess::start(
         command
             .env(STAGE_TIMES_ENV, reports)
             .env(STATE_DIRECTORY, timed_store),
     )?;
-    let pid = child.child_mut().id();
-    let timed = child.wait_with_output()?;
+    let pid = child.id();
+    let timed = child.output_with_input(&[])?;
     assert_eq!(
         timed.status.code(),
         Some(exit_code),
@@ -488,7 +460,7 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 
 #[test]
 fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-board-");
+    let fixture = test_process::private_directory("cargo-style-board-");
     let root = fixture.path();
     let case = oracle_cases(root, "sync-second-board")?
         .pop()
@@ -670,7 +642,7 @@ fn next_waives_only_settled_decision_findings() -> TestResult<()> {
 
 #[test]
 fn next_never_waives_at_a_later_held_judgment() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "decision-waive-later-judgment")?
         .into_iter()
@@ -810,7 +782,7 @@ fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult
 
 #[test]
 fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-queued-rename-");
+    let fixture = test_process::private_directory("cargo-style-queued-rename-");
     let root = fixture.path();
     let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
         .try_into()
@@ -971,7 +943,7 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-stores-");
+    let fixture = test_process::private_directory("cargo-style-decision-stores-");
     let root = fixture.path();
     for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
@@ -1010,12 +982,11 @@ fn check_document_history_without_temp(
     )?;
     fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
 
-    let fallback = start(
+    let fallback = test_process::output(
         next_command(root, directory, unit, StaffSource::Local)?
             .env("TMPDIR", root.join("missing-temp"))
             .env(STATE_DIRECTORY, root.join("fallback-state")),
-    )?
-    .output_with_input(&[])?;
+    )?;
     assert_eq!(fallback.stderr, registered.stderr);
     assert_eq!(fallback.status, registered.status);
     assert_eq!(fallback.stdout, registered.stdout);
@@ -1054,7 +1025,7 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-decision-work-tree-");
+    let fixture = test_process::private_directory("cargo-style-decision-work-tree-");
     let root = fixture.path();
     for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
@@ -1078,7 +1049,7 @@ fn open_wal(directory: &Path) -> TestResult<Connection> {
 
 #[test]
 fn next_reads_wal_with_remote_staff() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-remote-wal-");
+    let fixture = test_process::private_directory("cargo-style-remote-wal-");
     let root = fixture.path();
     let case = oracle_cases(root, "remote-staff")?
         .into_iter()
@@ -1139,7 +1110,7 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 
 #[test]
 fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, "selected")?
         .into_iter()
@@ -1675,7 +1646,7 @@ exec git "$@"
         let path = env::var_os("PATH").ok_or("PATH is unset")?;
         let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(
+        Ok(test_process::output(
             command
                 .env(STATE_DIRECTORY, self.store)
                 .env("PATH", search_path)
@@ -1683,8 +1654,7 @@ exec git "$@"
                 .env("FIXTURE_DOC_REPO", self.root)
                 .env("FIXTURE_LOG_REF", next_tip)
                 .env("FIXTURE_LOG_RESTORE", restore),
-        )?
-        .output_with_input(&[])?)
+        )?)
     }
 }
 
@@ -1873,7 +1843,7 @@ fn with_next_fixture(
     group: &str,
     check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     let case = oracle_cases(root, group)?
         .into_iter()
@@ -1935,7 +1905,9 @@ impl NextFixture<'_> {
 
     fn next_under(&self, home: &Path, state: &Path) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
-        Ok(start(command.env("HOME", home).env(STATE_DIRECTORY, state))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env("HOME", home).env(STATE_DIRECTORY, state),
+        )?)
     }
 
     fn memo_tip(&self) -> TestResult<String> {
@@ -2054,7 +2026,9 @@ struct NextFixture<'a> {
 impl NextFixture<'_> {
     fn next(&self, unit: &str) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, unit, StaffSource::Local)?;
-        Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
+        Ok(test_process::output(
+            command.env(STATE_DIRECTORY, self.store),
+        )?)
     }
 
     fn next_without_store(&self) -> TestResult<Output> {
@@ -2105,18 +2079,15 @@ impl NextFixture<'_> {
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = output_with_input(
-        FixtureCommand::new("git")
+    let output = test_process::output(
+        test_process::git_command()
             .arg("-C")
             .arg(repository)
             .args(arguments)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_AUTHOR_NAME", "Next Test")
             .env("GIT_AUTHOR_EMAIL", "next@example.invalid")
             .env("GIT_COMMITTER_NAME", "Next Test")
             .env("GIT_COMMITTER_EMAIL", "next@example.invalid"),
-        &[],
     )?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
@@ -2129,7 +2100,7 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let fixture = next_directory("cargo-style-next-");
+    let fixture = test_process::private_directory("cargo-style-next-");
     let root = fixture.path();
     for case in oracle_cases(root, group)? {
         compare_case(root, case)?;
@@ -2367,9 +2338,11 @@ fn run_next(
     )
 }
 
-fn next_with_fresh_state(root: &Path, command: &mut FixtureCommand) -> TestResult<Output> {
+fn next_with_fresh_state(root: &Path, command: &mut Command) -> TestResult<Output> {
     let state = tempfile::tempdir_in(root)?;
-    Ok(start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(&[])?)
+    Ok(test_process::output(
+        command.env(STATE_DIRECTORY, state.path()),
+    )?)
 }
 
 fn next_command(
@@ -2377,7 +2350,7 @@ fn next_command(
     directory: &Path,
     unit: &str,
     staff_source: StaffSource,
-) -> TestResult<FixtureCommand> {
+) -> TestResult<Command> {
     next_command_with_state(
         root,
         directory,
@@ -2393,8 +2366,8 @@ fn next_command_with_state(
     unit: &str,
     staff_source: StaffSource,
     state: &Path,
-) -> TestResult<FixtureCommand> {
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+) -> TestResult<Command> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
         .env("PATH", search::path()?)
@@ -2417,7 +2390,7 @@ fn next_command_with_state(
 }
 
 fn configure_staff(
-    command: &mut FixtureCommand,
+    command: &mut Command,
     root: &Path,
     directory: &Path,
     source: StaffSource,

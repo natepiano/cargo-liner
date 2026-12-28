@@ -56,6 +56,7 @@ use crate::gate::rewrite_map::MappedPhaseInterval;
 use crate::gate::rewrite_map::PhaseRewriteMapping;
 use crate::gate::rewrite_map::RewriteMapPair;
 use crate::gate::rewrite_map::RewrittenCommit;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::CandidateHeadReachability;
 use crate::git::CheckpointEvidenceStep;
@@ -170,6 +171,7 @@ use crate::reservation::phase_boundary::RewrittenCheckpoint;
 use crate::reservation::phase_boundary::RewrittenRange;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::slow_call;
 use crate::target_upstreams;
 use crate::target_upstreams::MergeConfirmation;
 use crate::target_upstreams::TargetUpstreamReads;
@@ -1561,6 +1563,9 @@ enum PredecessorEvidenceStanding {
     },
     /// The predecessor never reached a checkpoint, so no successor evidence applies to it.
     NoProtectedTip,
+    /// The predecessor ended with no later Git check. The orders that wait for it are cancelled, so
+    /// no comparison of a successor has an effect, and the replay keeps none.
+    OrdersCancelled,
 }
 
 impl PredecessorEvidenceStanding {
@@ -1582,9 +1587,10 @@ impl PredecessorEvidenceStanding {
                     ReleaseRevalidationSubject::RewrittenIntegration(witness) => {
                         SuccessorIncorporationSubject::RewrittenIntegrationWitness(witness.clone())
                     },
-                    ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                    ReleaseRevalidationSubject::ProtectedTip => {
                         SuccessorIncorporationSubject::CheckpointTip(protected_tip.clone())
                     },
+                    ReleaseRevalidationSubject::None => return Self::OrdersCancelled,
                 };
                 (subject, integration_status)
             },
@@ -2258,6 +2264,7 @@ pub(crate) fn observe_edit_path(
     path_case: PathCase,
     position: ReplayPosition,
 ) -> Option<DisjointEditObservation> {
+    let _step = GateStep::EditPathObservation.enter();
     if (path_case == PathCase::Insensitive && !edit_scope.path.as_str().is_ascii())
         || reservations.foreign_protection_overlaps(edit_scope, acting_worktree, path_case)
         || !permit::pending_branch_rewrite_markers(repository.common_directory())
@@ -2679,6 +2686,7 @@ fn reconcile_with_open_ledger(
     request: ReconciliationRequest<'_>,
     report_reservations: ReportReservations<'_>,
 ) -> Result<ReconciliationReport, ReconcileError> {
+    let _step = GateStep::Reconciliation.enter();
     let mut report = reconcile_with_open_ledger_once(
         repository,
         ledger,
@@ -4642,6 +4650,7 @@ fn observe_holder_merge_extents(
          + Sync
      ),
 ) -> HolderMergeExtentObservations {
+    let _step = GateStep::HolderWorktrees.enter();
     let mut seen_holders = HashSet::new();
     let holders = reservations
         .iter()
@@ -5799,7 +5808,21 @@ fn group_reservations_by_target(
         .entry(repository_trunk.clone())
         .or_insert_with(HashSet::new);
     let mut recorded_targets = HashMap::new();
+    let mut holders = 0;
+    let mut reserved_files = 0;
     for reservation in reservations.iter() {
+        if !matches!(
+            reservation.lifecycle(),
+            ReservationLifecycle::Released { .. }
+        ) {
+            holders += 1;
+            reserved_files += reservation
+                .scopes()
+                .as_slice()
+                .iter()
+                .filter(|scope| matches!(scope.kind, ScopeKind::File))
+                .count();
+        }
         let target = reservation.target().or_trunk(repository_trunk).clone();
         groups
             .entry(target.clone())
@@ -5807,6 +5830,7 @@ fn group_reservations_by_target(
             .insert(reservation.id());
         recorded_targets.insert(reservation.id(), target);
     }
+    slow_call::remember_reservations(holders, reserved_files);
     TargetReservationGroups {
         groups,
         recorded_targets,
@@ -5870,6 +5894,7 @@ fn observe_repository_facts(
     let repository_root = worktree_context.repository_root();
     let repository = reconciliation_evidence_context.repository;
     let evidence_read = &reconciliation_evidence_context.evidence_read;
+    let _step = GateStep::MergeEvidence.enter();
     thread::scope(|scope| {
         let worktree_registry = scope.spawn(|| WorktreeRegistry::read(repository));
         let repository_trunk =
