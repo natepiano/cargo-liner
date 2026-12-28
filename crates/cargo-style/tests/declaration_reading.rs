@@ -29,8 +29,43 @@ struct ReadingCase {
     answer: Value,
 }
 
+#[derive(Clone, Copy)]
+enum FollowFormat {
+    Full,
+    Compact,
+}
+
 #[test]
-fn declaration_reading_matches_python() -> TestResult<()> {
+fn outside_declaration_reading_matches_python() -> TestResult<()> {
+    check_declaration_reading("outside", FollowFormat::Full)
+}
+
+#[test]
+fn outside_compact_follow_matches_finding() -> TestResult<()> {
+    check_declaration_reading("outside", FollowFormat::Compact)
+}
+
+#[test]
+fn relocation_declaration_reading_matches_python() -> TestResult<()> {
+    check_declaration_reading("relocation", FollowFormat::Full)
+}
+
+#[test]
+fn relocation_compact_follow_matches_finding() -> TestResult<()> {
+    check_declaration_reading("relocation", FollowFormat::Compact)
+}
+
+#[test]
+fn renames_declaration_reading_matches_python() -> TestResult<()> {
+    check_declaration_reading("renames", FollowFormat::Full)
+}
+
+#[test]
+fn renames_compact_follow_matches_finding() -> TestResult<()> {
+    check_declaration_reading("renames", FollowFormat::Compact)
+}
+
+fn check_declaration_reading(fixture: &str, format: FollowFormat) -> TestResult<()> {
     let temporary = private_directory("cargo-style-declaration-reading-");
     let root = temporary.path();
     let oracle = oracle_replies(root)?;
@@ -38,26 +73,37 @@ fn declaration_reading_matches_python() -> TestResult<()> {
         oracle.keys().map(String::as_str).collect::<Vec<_>>(),
         FIXTURES
     );
-    let mut mismatches = Vec::new();
-    for (fixture, cases) in &oracle {
-        let fixture_root = root.join(fixture);
-        let ledger = fixture_root.join("ledger.sqlite");
-        let saved = std::fs::read(&ledger)?;
-        let repository = repository_state(&fixture_root)?;
-        mismatches.extend(reading_mismatches(&fixture_root, cases)?);
-        assert_eq!(
-            std::fs::read(ledger)?,
-            saved,
-            "{fixture}: the ledger bytes changed"
-        );
-        assert_eq!(
-            repository_state(&fixture_root)?,
-            repository,
-            "{fixture}: the repository changed"
-        );
+    let cases = &oracle[fixture];
+    let fixture_root = root.join(fixture);
+    let ledger = fixture_root.join("ledger.sqlite");
+    let saved = std::fs::read(&ledger)?;
+    let repository = repository_state(&fixture_root)?;
+    let reply = check_replies(&fixture_root, cases, format)?;
+    let findings = reply["findings"]
+        .as_array()
+        .ok_or("missing finding replies")?;
+    assert_eq!(findings.len(), cases.len());
+    for (actual, expected) in findings.iter().zip(cases) {
+        assert_eq!(actual["id"], expected.id.as_str(), "{}", expected.name);
     }
-    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    approval_questions_without_file(&root.join("renames"), &oracle["renames"])
+    assert_eq!(
+        std::fs::read(ledger)?,
+        saved,
+        "{fixture}: the ledger bytes changed"
+    );
+    assert_eq!(
+        repository_state(&fixture_root)?,
+        repository,
+        "{fixture}: the repository changed"
+    );
+    if matches!(format, FollowFormat::Full) {
+        let mismatches = reading_mismatches(findings, cases);
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        if fixture == "renames" {
+            approval_questions_without_file(&fixture_root, cases)?;
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -300,7 +346,7 @@ fn finding_with(root: &Path, ids: &[&str], approvals: Approvals) -> TestResult<O
     output_with_input(command.args(ids), &[])
 }
 
-fn reading_mismatches(root: &Path, cases: &[ReadingCase]) -> TestResult<Vec<String>> {
+fn check_replies(root: &Path, cases: &[ReadingCase], format: FollowFormat) -> TestResult<Value> {
     let ids: Vec<_> = cases.iter().map(|case| case.id.as_str()).collect();
     let output = finding(root, &ids)?;
     assert!(
@@ -311,14 +357,13 @@ fn reading_mismatches(root: &Path, cases: &[ReadingCase]) -> TestResult<Vec<Stri
     assert_eq!(output.stderr.as_slice(), b"");
     let reply: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(reply["schema"], 7);
-    compare_follow(root, &ids, &reply)?;
-    let findings = reply["findings"]
-        .as_array()
-        .ok_or("missing finding replies")?;
-    assert_eq!(findings.len(), cases.len());
+    compare_follow(root, &ids, &reply, format)?;
+    Ok(reply)
+}
+
+fn reading_mismatches(findings: &[Value], cases: &[ReadingCase]) -> Vec<String> {
     let mut mismatches = Vec::new();
     for (actual, expected) in findings.iter().zip(cases) {
-        assert_eq!(actual["id"], expected.id.as_str(), "{}", expected.name);
         let reading: serde_json::Map<_, _> = READING_FIELDS
             .iter()
             .map(|field| ((*field).to_owned(), actual[*field].clone()))
@@ -331,57 +376,63 @@ fn reading_mismatches(root: &Path, cases: &[ReadingCase]) -> TestResult<Vec<Stri
             ));
         }
     }
-    Ok(mismatches)
+    mismatches
 }
 
-fn compare_follow(root: &Path, ids: &[&str], reply: &Value) -> TestResult<()> {
+fn compare_follow(
+    root: &Path,
+    ids: &[&str],
+    reply: &Value,
+    format: FollowFormat,
+) -> TestResult<()> {
     let ledger = root.join("ledger.sqlite");
     let tip = &reply["observed"]["synced_tip"];
     let mut request = serde_json::json!({"operation":"follow","tip":tip,"ids":ids,
         "rules":root.join("rules.json"),"approvals":root.join("approvals.json")});
-    for compact in [false, true] {
-        request["outcomes_only"] = Value::Bool(compact);
-        let output = ticket_proofs::read(root, &ledger, &request)?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let plan: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(plan["observed"], reply["observed"]);
-        let rows = plan["findings"]
-            .as_array()
-            .ok_or("missing follow outcomes")?;
-        assert_eq!(rows.len(), ids.len());
-        let mut removed = Vec::new();
-        let mut renamed = Vec::new();
-        let mut moved = Vec::new();
-        for (index, row) in rows.iter().enumerate() {
-            let expected = &reply["findings"][index];
-            for field in ["id", "status", "declaration", "site_evidence", "approvals"] {
-                assert_eq!(row[field], expected[field], "{} {field}", ids[index]);
-            }
-            if !compact && row.get("outside_rename").is_some() {
-                assert_eq!(row["outside_rename"], expected["outside_rename"]);
-            }
-            match expected["declaration"]["status"].as_str() {
-                Some("declaration_removed") => removed.push(ids[index]),
-                Some("declaration_renamed") => renamed.push(ids[index]),
-                Some("declaration_moved") => moved.push(ids[index]),
-                _ => {},
-            }
+    request["outcomes_only"] = Value::Bool(matches!(format, FollowFormat::Compact));
+    let output = ticket_proofs::read(root, &ledger, &request)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let plan: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(plan["observed"], reply["observed"]);
+    let rows = plan["findings"]
+        .as_array()
+        .ok_or("missing follow outcomes")?;
+    assert_eq!(rows.len(), ids.len());
+    let mut removed = Vec::new();
+    let mut renamed = Vec::new();
+    let mut moved = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let expected = &reply["findings"][index];
+        for field in ["id", "status", "declaration", "site_evidence", "approvals"] {
+            assert_eq!(row[field], expected[field], "{} {field}", ids[index]);
         }
-        assert_eq!(plan["removals"], serde_json::json!(removed));
-        assert_eq!(
-            plan["renames"].as_array().map(Vec::len),
-            Some(renamed.len())
-        );
-        for (i, id) in renamed.iter().enumerate() {
-            assert_eq!(plan["renames"][i]["identity"], *id);
+        if matches!(format, FollowFormat::Full) && row.get("outside_rename").is_some() {
+            assert_eq!(row["outside_rename"], expected["outside_rename"]);
         }
-        for (i, id) in moved.iter().enumerate() {
-            assert_eq!(plan["moves"][i]["identity"], *id);
+        match expected["declaration"]["status"].as_str() {
+            Some("declaration_removed") => removed.push(ids[index]),
+            Some("declaration_renamed") => renamed.push(ids[index]),
+            Some("declaration_moved") => moved.push(ids[index]),
+            _ => {},
         }
+    }
+    assert_eq!(plan["removals"], serde_json::json!(removed));
+    assert_eq!(
+        plan["renames"].as_array().map(Vec::len),
+        Some(renamed.len())
+    );
+    for (i, id) in renamed.iter().enumerate() {
+        assert_eq!(plan["renames"][i]["identity"], *id);
+    }
+    for (i, id) in moved.iter().enumerate() {
+        assert_eq!(plan["moves"][i]["identity"], *id);
+    }
+    if matches!(format, FollowFormat::Full) {
+        return Ok(());
     }
     request["ids"] = serde_json::json!(["unknown"]);
     let unknown = ticket_proofs::read(root, &ledger, &request)?;

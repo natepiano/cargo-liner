@@ -446,6 +446,7 @@ impl FindingProof {
                     declarations: DeclarationReader::new(approvals, built),
                 };
                 let tip = snapshot.synced_tip.clone();
+                source.plan_diffs(&tip, &snapshot.findings);
                 reply(FINDING_PROOF_REPLY_SCHEMA, ids, snapshot, |id, finding| {
                     let (anchor, site) = rules.prove(&finding, &tip, &mut source)?;
                     let rename = renames.prove(
