@@ -150,7 +150,7 @@
 **Goal:** The fixtures are test code of cargo-berth, no source link crosses a package boundary for them, and the package was deleted.
 
 **Spec:**
-- Move `crates/cargo-berth-test-support/src` to `crates/cargo-berth/tests/support/fixtures` with `git mv`, and its three `fixtures` files to `crates/cargo-berth/tests/fixtures`. `lib.rs` becomes `mod.rs`.
+- The fixtures moved from `crates/cargo-berth-test-support/src` to `crates/cargo-berth/tests/support/fixtures`. `lib.rs` became `mod.rs`. Its three `fixtures` files moved to `crates/cargo-berth/tests/fixtures`.
 - The unit tests use the crate's Git modules. Each integration root mounts `child.rs` and `spawn_lock.rs` through `tests/support/mod.rs`. The support module includes `constants/child.rs`. Each process has one spawn lock. Only the unit tests mount `src/git/child_tests.rs`.
 - Under `#[cfg(test)]`, `src/main.rs` mounts `tests/support/fixtures/shared/mod.rs` as `fixtures`. The 19 integration roots use `mod support;`. Their `fixtures/mod.rs` declares `mod shared;` and the integration modules. It exports the names that the roots use.
 - Each fixture module declaration permits `clippy::expect_used` only if its file or a child calls `.expect()`.
