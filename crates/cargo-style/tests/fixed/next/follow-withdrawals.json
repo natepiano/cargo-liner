@@ -1,19 +1,9 @@
 [
   {
     "after": {
-      "decision_commands": [
-        [
-          "close",
-          "@FIXTURE@/withdrawal-closes/proposals/decision.md",
-          "--reason",
-          "nothing left to build: withdrawn: 5439809667f674c8 (declaration gone at eafbae4)"
-        ],
-        [
-          "renumber"
-        ]
-      ],
+      "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/withdrawal-closes/proposals/decision.md": {
+        "@FIXTURE@/missing-file-keeps-decision-open/proposals/decision.md": {
           "shared": "decision-1"
         }
       },
@@ -21,7 +11,7 @@
         "5439809667f674c8": {
           "build_ticket": "",
           "built_at": "",
-          "declaration_gone_at": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed",
+          "declaration_gone_at": "",
           "finding_id": "5439809667f674c8",
           "followed_at": "",
           "followed_from": "",
@@ -30,8 +20,8 @@
           "line": 2,
           "path": "crates/alpha/src/lib.rs",
           "person_read_by": "",
-          "state": "withdrawn",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:55.671588+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         }
@@ -94,7 +84,7 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/withdrawal-closes/proposals/decision.md": {
+        "@FIXTURE@/missing-file-keeps-decision-open/proposals/decision.md": {
           "shared": "decision-1"
         }
       },
@@ -151,48 +141,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "5439809667f674c8"
-        ],
-        "kind": "follow_declarations",
-        "outcomes": [
-          {
-            "anchor": {
-              "commit": "26693fbb685d257b0f8a9ab91f67369803a4c5e1",
-              "line": 2,
-              "path": "crates/alpha/src/lib.rs",
-              "status": "anchored"
-            },
-            "approvals": [],
-            "declaration": {
-              "declaration": {
-                "keyword": "struct",
-                "name": "Parent",
-                "owner": {
-                  "kind": "module_item"
-                }
-              },
-              "evidence": "outside_rename_not_proven",
-              "status": "declaration_removed"
-            },
-            "finding_id": "5439809667f674c8",
-            "site_evidence": {
-              "reason": "no source site after proved declaration removal",
-              "status": "needs_judgment"
-            }
-          }
-        ],
-        "tip": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed"
-      },
-      {
-        "issue": "@FIXTURE@/withdrawal-closes/proposals/decision.md",
-        "kind": "close",
-        "reason": "nothing left to build: withdrawn: 5439809667f674c8 (declaration gone at eafbae4)"
-      },
-      {
-        "kind": "renumber"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 2
       },
@@ -229,7 +177,7 @@
       }
     ],
     "expectation": "parity",
-    "name": "withdrawal-closes",
+    "name": "missing-file-keeps-decision-open",
     "notes": [
       {
         "finding_id": "5439809667f674c8",
@@ -246,10 +194,10 @@
               }
             },
             "evidence": "outside_rename_not_proven",
-            "status": "declaration_removed"
+            "status": "declaration_gone_from_file"
           },
           "site_evidence": {
-            "reason": "no source site after proved declaration removal",
+            "reason": "existing declaration proof refused this transition",
             "status": "needs_judgment"
           }
         },
@@ -275,9 +223,11 @@
         "tip": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed"
       },
       {
-        "issue": "@FIXTURE@/withdrawal-closes/proposals/decision.md",
-        "kind": "decision_close",
-        "reason": "nothing left to build: withdrawn: 5439809667f674c8 (declaration gone at eafbae4)"
+        "count": 1,
+        "issue": "@FIXTURE@/missing-file-keeps-decision-open/proposals/decision.md",
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/lib.rs",
+        "reason": "crates/alpha/src/lib.rs is gone. Its code may have moved and needs a new reading."
       }
     ],
     "observed": {
@@ -344,19 +294,13 @@
     "after": {
       "decision_commands": [
         [
-          "refresh",
-          "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
-          "--parent",
-          "fixture parent"
-        ],
-        [
           "start",
-          "@FIXTURE@/withdrawal-refreshes/proposals/decision.md"
+          "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md"
         ]
       ],
       "decision_files": {
-        "@FIXTURE@/withdrawal-refreshes/proposals/decision.md": {
-          "shared": "decision-2"
+        "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md": {
+          "shared": "decision-1"
         }
       },
       "findings": {
@@ -373,14 +317,14 @@
           "path": "crates/alpha/src/other.rs",
           "person_read_by": "",
           "state": "filed",
-          "updated_at": "2100-01-01T00:00:00.000003+00:00",
+          "updated_at": "2100-01-01T00:00:00.000001+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         },
         "5439809667f674c8": {
           "build_ticket": "",
           "built_at": "",
-          "declaration_gone_at": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed",
+          "declaration_gone_at": "",
           "finding_id": "5439809667f674c8",
           "followed_at": "",
           "followed_from": "",
@@ -389,8 +333,8 @@
           "line": 2,
           "path": "crates/alpha/src/lib.rs",
           "person_read_by": "",
-          "state": "withdrawn",
-          "updated_at": "2100-01-01T00:00:00.000000+00:00",
+          "state": "filed",
+          "updated_at": "2026-12-23T04:44:55.922240+00:00",
           "waive_provenance": "unrecorded",
           "waived_by": ""
         }
@@ -439,7 +383,7 @@
           ],
           "id": "2",
           "kind": "proposal",
-          "proposal": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
+          "proposal": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
           "rule": "",
           "rule_blobs": {
             "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
@@ -456,7 +400,7 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/withdrawal-refreshes/proposals/decision.md": {
+        "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md": {
           "shared": "decision-1"
         }
       },
@@ -531,71 +475,6 @@
     "board_reads": 1,
     "effects": [
       {
-        "finding_ids": [
-          "5439809667f674c8",
-          "2fa0f17c1be2e13d"
-        ],
-        "kind": "follow_declarations",
-        "outcomes": [
-          {
-            "anchor": {
-              "commit": "26693fbb685d257b0f8a9ab91f67369803a4c5e1",
-              "line": 2,
-              "path": "crates/alpha/src/lib.rs",
-              "status": "anchored"
-            },
-            "approvals": [],
-            "declaration": {
-              "declaration": {
-                "keyword": "struct",
-                "name": "Parent",
-                "owner": {
-                  "kind": "module_item"
-                }
-              },
-              "evidence": "outside_rename_not_proven",
-              "status": "declaration_removed"
-            },
-            "finding_id": "5439809667f674c8",
-            "site_evidence": {
-              "reason": "no source site after proved declaration removal",
-              "status": "needs_judgment"
-            }
-          },
-          {
-            "anchor": {
-              "commit": "26693fbb685d257b0f8a9ab91f67369803a4c5e1",
-              "line": 2,
-              "path": "crates/alpha/src/other.rs",
-              "status": "anchored"
-            },
-            "approvals": [],
-            "declaration": {
-              "status": "declaration_in_place"
-            },
-            "finding_id": "2fa0f17c1be2e13d",
-            "site_evidence": {
-              "anchor": {
-                "commit": "26693fbb685d257b0f8a9ab91f67369803a4c5e1",
-                "line": 2,
-                "path": "crates/alpha/src/other.rs"
-              },
-              "site": {
-                "line": 2,
-                "path": "crates/alpha/src/other.rs"
-              },
-              "status": "unchanged"
-            }
-          }
-        ],
-        "tip": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed"
-      },
-      {
-        "issue": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
-        "kind": "refresh",
-        "parent": "fixture parent"
-      },
-      {
         "kind": "advance_ticket_counter",
         "value": 2
       },
@@ -613,9 +492,9 @@
           ],
           "id": "2",
           "kind": "proposal",
-          "proposal": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
+          "proposal": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
           "proposals": [
-            "@FIXTURE@/withdrawal-refreshes/proposals/decision.md"
+            "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md"
           ],
           "rule": "",
           "rule_blobs": {
@@ -634,7 +513,7 @@
         "ticket": "2"
       },
       {
-        "issue": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
+        "issue": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
         "kind": "start"
       },
       {
@@ -643,7 +522,7 @@
       }
     ],
     "expectation": "parity",
-    "name": "withdrawal-refreshes",
+    "name": "missing-file-allows-other-finding",
     "notes": [
       {
         "finding_id": "5439809667f674c8",
@@ -660,10 +539,10 @@
               }
             },
             "evidence": "outside_rename_not_proven",
-            "status": "declaration_removed"
+            "status": "declaration_gone_from_file"
           },
           "site_evidence": {
-            "reason": "no source site after proved declaration removal",
+            "reason": "existing declaration proof refused this transition",
             "status": "needs_judgment"
           }
         },
@@ -687,6 +566,13 @@
         "path": "crates/alpha/src/lib.rs",
         "rule": "local:docs/style/names.md",
         "tip": "eafbae44db1c1a3f8c5295c5b05fb95d4729c4ed"
+      },
+      {
+        "count": 1,
+        "issue": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
+        "kind": "finding_wait",
+        "path": "crates/alpha/src/lib.rs",
+        "reason": "crates/alpha/src/lib.rs is gone. Its code may have moved and needs a new reading."
       }
     ],
     "observed": {
@@ -732,7 +618,7 @@
               "kind": "type",
               "line": 2,
               "path": "crates/alpha/src/other.rs",
-              "proposal": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
+              "proposal": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
               "rename_block": null,
               "rule": "local:docs/style/names.md",
               "text": "old: u32,"
@@ -756,9 +642,9 @@
           "waived_findings": [],
           "widened": []
         },
-        "proposal": "@FIXTURE@/withdrawal-refreshes/proposals/decision.md",
+        "proposal": "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md",
         "proposals": [
-          "@FIXTURE@/withdrawal-refreshes/proposals/decision.md"
+          "@FIXTURE@/missing-file-allows-other-finding/proposals/decision.md"
         ],
         "rule": "",
         "rules": [

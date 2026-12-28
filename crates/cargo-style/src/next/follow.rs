@@ -273,7 +273,14 @@ impl FollowInputs<'_> {
                     self.built.push(connection, built)?;
                 }
             }
-            let observation = FollowObservation::from(&item);
+            let observation = match item.answer.declaration {
+                DeclarationOutcome::GoneFromFile { .. }
+                    if source.blob(tip, &row.path)?.is_none() =>
+                {
+                    FollowObservation::Left(missing_file_reason(&row.path))
+                },
+                _ => FollowObservation::from(&item),
+            };
             let _ = run.observations.insert(row.id.clone(), observation);
             if writes {
                 outcomes.push(FollowOutcome {
@@ -660,6 +667,10 @@ impl From<&FollowResult> for FollowObservation {
             _ => left_reason(item).map_or(Self::Read, Self::Left),
         }
     }
+}
+
+pub(super) fn missing_file_reason(path: &str) -> String {
+    format!("{path} is gone. Its code may have moved and needs a new reading.")
 }
 
 fn left_reason(item: &FollowResult) -> Option<String> {
