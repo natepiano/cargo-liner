@@ -1190,6 +1190,10 @@ mod cell_paint_tests {
             assert_brighten_revision(ground);
         }
         tests::assert_first_frame_painting_revisions();
+    }
+
+    #[test]
+    fn reading_revisions_keep_only_unchanged_cell_paintings() {
         for change in [
             DisplayRevision::Subsecond,
             DisplayRevision::Second,
@@ -1199,6 +1203,14 @@ mod cell_paint_tests {
             DisplayRevision::MemoryAcrossBoundary,
             DisplayRevision::HiddenCpuAcrossBoundary,
             DisplayRevision::HiddenCpuSameTotal,
+        ] {
+            assert_display_revision(change);
+        }
+    }
+
+    #[test]
+    fn layout_revisions_keep_only_unchanged_cell_paintings() {
+        for change in [
             DisplayRevision::ProgressOwnership,
             DisplayRevision::CpuShorterValue,
             DisplayRevision::MemoryWider,
