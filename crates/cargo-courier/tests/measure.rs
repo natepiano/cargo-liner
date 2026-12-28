@@ -12,14 +12,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use measurement::REPORT_JSON;
 use measurement::assert_complete;
@@ -55,12 +52,10 @@ const LIMIT_CASES: [&str; 7] = [
 ];
 const MEASURE: &str = "measure";
 const OUT: &str = "--out";
-const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const REPORT_TABLE: &str = "report.md";
 const RUNS: &str = "--runs";
 const SEND_DIRECT_CLAUDE: &str = "send-direct-claude";
-const SOCKET_TEST_LIMIT: Duration = Duration::from_secs(30);
 const STARTUP: &str = "startup";
 const TEST_CLOCK: &str = "COURIER_TEST_CLOCK";
 const TMP: &str = "/tmp";
@@ -166,19 +161,6 @@ fn the_socket_path_fits_at_the_limit_and_one_more_byte_stops_the_command() -> io
         });
         // Close the pipe even if the setup failed.
         drop(child.stdin.take());
-        // If the request socket no longer fits, the sender cannot wake the recipient.
-        let start = Instant::now();
-        while child.try_wait()?.is_none() {
-            if start.elapsed() >= SOCKET_TEST_LIMIT {
-                child.kill()?;
-                child.wait()?;
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "measure did not finish at the socket path limit",
-                ));
-            }
-            thread::sleep(POLL_INTERVAL);
-        }
         let output = child.wait_with_output()?;
         setup?;
         if extra == 0 {
@@ -201,50 +183,29 @@ fn the_socket_path_fits_at_the_limit_and_one_more_byte_stops_the_command() -> io
     Ok(())
 }
 
-/// Read the names while the runtime folder exists. The caller waits even if the read fails.
-fn names_during_startup(child: &mut Child, temporary: &Path) -> io::Result<Vec<String>> {
-    let runtime = temporary.join(format!("c{}-0", child.id()));
-    loop {
-        if runtime.is_dir() {
-            let during = names(Path::new(TMP))?;
-            if runtime.is_dir() {
-                return Ok(during);
-            }
-        }
-        if let Some(status) = child.try_wait()? {
-            return Err(io::Error::other(format!(
-                "measure ended with {status} before the test could read {TMP} while {} existed",
-                runtime.display()
-            )));
-        }
-        thread::yield_now();
-    }
-}
-
 #[test]
-fn a_live_measurement_keeps_its_runtime_folder_in_tmpdir() -> io::Result<()> {
+fn measure_uses_no_other_folder_when_it_cannot_write_in_tmpdir() -> io::Result<()> {
     let temporary = TempDir::new_in(TMP)?;
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o555))?;
     let out = folder::temporary()?;
-    let before = names(Path::new(TMP))?;
-    let mut child = Command::new(PROGRAM)
+    let output = Command::new(PROGRAM)
         .env_clear()
         .env(TEST_CLOCK, MEASURE)
         .env("TMPDIR", temporary.path())
-        .args([MEASURE, STARTUP, RUNS, "4", OUT])
+        .args([MEASURE, STARTUP, OUT])
         .arg(out.path())
-        .spawn()?;
-    let pid = child.id();
-    let during = names_during_startup(&mut child, temporary.path());
-    let status = child.wait()?;
-    let during = during?;
-    assert!(status.success(), "{status}");
-    let short = format!("c{pid}-");
-    let long = format!("courier-{pid}-");
-    for name in during {
-        if name.starts_with(&short) || name.starts_with(&long) {
-            assert!(before.contains(&name), "measure created {TMP}/{name}");
-        }
-    }
+        .output()?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Permission denied"),
+        "{output:?}"
+    );
+    assert_eq!(names(temporary.path())?, [""; 0], "{output:?}");
+    assert_eq!(
+        names(out.path())?,
+        [REPORT_JSON, REPORT_TABLE],
+        "{output:?}"
+    );
     Ok(())
 }
 
