@@ -248,17 +248,27 @@ In these cases the check counts scoped holder merges as unmatched work.
 Git still lists it if the only matching parent is an excluded commit outside the merge bases and named boundaries.
 The first position check counts each omitted merge as a copy.
 A phase merge has a parent after the first that the protected tip reaches and the phase start does not.
+A phase merge with manual edits also counts, and replay from the phase start protects each net change.
 Both steps below require coverage without a change or conflict.
 
 1. After `Separated`, exclude omitted merges that brought no known copy and compute the position again.
    This step needs a known patch copy or a phase merge.
    If a fast-forward now proves the position, keep that proof.
 2. After an initial or new `Unproven`, remove phase merges from the unmatched target commits and compute the position again.
-   This step requires no unmatched protected commit.
-   If counting the phase merges gives no proof, the check still examines separate files after a successful replay.
    For example, Git lists a clean phase merge as unmatched after main edits another line of the same file.
+   This step requires no unmatched protected commit.
+   If the position becomes `Contiguous`, cargo-berth also checks that main kept each restored file.
+   It replays the protected tip from each shared first-parent commit that changed a restored file.
+   If the check finds a missing restoration or an unresolved conflict, it returns `Separated` and skips the check of separate files.
+   If the check cannot compare the files, the comparison gives `Unavailable`.
+   If the position stays `Unproven`, the check still examines separate files after a successful replay.
 
 The copies must still follow each other. Replay from the phase start must still pass.
+
+Main can merge the first phase commit and include the text of the second phase commit in a commit with a different patch.
+If main has another unmatched commit in the same file, the check cannot identify the commit with that text.
+It then gives a false refusal (`Different`).
+
 If main merges the holder commit, reverts a line and restores it through a later merge, the result is `Equivalent`.
 Main reaches the holder commit and the target tip contains the line.
 If both merges bring patch copies, the result stays `Different`.

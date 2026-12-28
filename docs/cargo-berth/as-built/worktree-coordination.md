@@ -1088,7 +1088,14 @@ Seven limits remain.
   For example, main changes a line and the holder takes that commit by fast-forward.
   The holder restores the original line and edits another line.
   Main can keep its own text by hand in the merge and accept the other edit.
-  A later merge misses this loss only if main's history includes the holder commit that kept the line.
+  A later merge misses the lost line only if main's history includes the holder commit that kept the line.
+  Before the check counts an unmatched phase merge, it checks for a restored file.
+  A phase commit outside the first-parent line of main must change that file.
+  The file must match at the phase start and the protected tip.
+  Replay from a shared main commit can then detect a restoration that the merge discarded.
+  This check misses a lost line if the same file has a net change.
+  If the holder later merges main, the phase parts can still prove the work after the restoration check returns `Separated`.
+  The parts accept the holder commit because main reaches it, even if main lost the restored line.
 - A holder rename can make replay follow another file that main moved outside the reservation.
   Without an intervening main change, both checks can miss the holder's edit to that file.
   `resolve --integrated-as` then accepts the state.
@@ -1105,7 +1112,14 @@ Seven limits remain.
   Both checks accept the text, because main made the last decision.
   For example, main takes an edit by fast-forward and merges a holder commit that restores the original line and edits another line.
   Main then repeats the first edit in a direct commit.
-  Both this loss and the manual loss in limit 2 can occur with or without a later unrelated merge.
+  The check in limit 2 can also detect a lost restoration after the merge.
+  A direct edit or a manual merge can undo a restoration with or without a later unrelated merge.
+  The extra replays keep the lines of main in a text conflict.
+  They can miss a third text on the restored line or another line in the same conflict.
+  If the holder merges main during the phase, a repeated main edit can still cause a false refusal.
+  A remove/change conflict also blocks release.
+  For example, the holder removes a file that main added.
+  Main later adds a new file at the same path.
 - Main can copy work before the holder removes part of it in a later commit.
   If the copies on main follow each other, `resolve --integrated-as` and automatic release can both accept.
   One intervening commit can give the same result.
