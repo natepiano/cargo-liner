@@ -1161,6 +1161,36 @@ enum FollowMemoResult {
 }
 
 #[test]
+fn a_damaged_follow_memo_result_is_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET result = CAST('invalid' AS BLOB)")
+}
+
+#[test]
+fn damaged_follow_memo_reads_are_calculated_again() -> TestResult<()> {
+    check_damaged_follow_memo("UPDATE follow_memos SET reads = 'invalid'")
+}
+
+fn check_damaged_follow_memo(damage: &str) -> TestResult<()> {
+    with_next_fixture("followed-rename-new-build-time", |answers| {
+        let fresh = answers.next(answers.unit)?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let original = answers.memo_contents()?;
+        let changed = answers.database()?.execute(damage, [])?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(answers.memo_contents()?, original);
+        Ok(())
+    })
+}
+
+#[test]
 fn follow_memo_reuses_unaffected_synced_tip_reads() -> TestResult<()> {
     with_follow_memo(|answers| {
         let old_tip = answers.memo_tip()?;
@@ -1493,6 +1523,33 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
         assert_eq!(warm.status, fresh.status);
         assert_eq!(warm.stdout, fresh.stdout);
         assert_eq!(warm.stderr, fresh.stderr);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_damaged_document_history_is_calculated_again() -> TestResult<()> {
+    with_document_history(|answers| {
+        answers.record_former_store()?;
+        let fresh = answers.next_without_store()?;
+        assert!(
+            fresh.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fresh.stderr)
+        );
+        let changed = answers.database()?.execute(
+            "UPDATE document_histories SET folders = 'invalid' WHERE document = ?1",
+            [answers.root.join("production.md").to_string_lossy()],
+        )?;
+        assert_eq!(changed, 1);
+        let reply = answers.next(answers.unit)?;
+        assert_eq!(reply.status, fresh.status);
+        assert_eq!(reply.stdout, fresh.stdout);
+        assert_eq!(reply.stderr, fresh.stderr);
+        assert_eq!(
+            answers.document_history_paths()?,
+            BTreeSet::from(["~/historic".to_owned()])
+        );
         Ok(())
     })
 }
@@ -1917,6 +1974,14 @@ impl NextFixture<'_> {
     fn memo_path(&self) -> TestResult<String> {
         let ledger = Connection::open(self.directory.join("ledger.sqlite"))?;
         Ok(ledger.query_row("SELECT path FROM held_findings", [], |row| row.get(0))?)
+    }
+
+    fn memo_contents(&self) -> TestResult<(Vec<u8>, String)> {
+        Ok(self
+            .database()?
+            .query_row("SELECT result, reads FROM follow_memos", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?)
     }
 
     fn memo_reads(&self) -> TestResult<Value> {
