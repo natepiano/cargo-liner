@@ -3398,21 +3398,24 @@ enum UpstreamTarget {
 
 fn with_missing_upstream(
     verb: UpstreamOperation,
-    target: UpstreamTarget,
+    upstream_target: UpstreamTarget,
     exercise: impl FnOnce(&Path, &Path, &str) -> TestResult,
 ) -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     commit_fixture_file(root, "a.rs")?;
-    let branch = match target {
+    let branch = match upstream_target {
         UpstreamTarget::Main => "main",
         UpstreamTarget::Feature => "feature",
         UpstreamTarget::LocalFollower => "local-follower",
     };
-    if !matches!(target, UpstreamTarget::Main) {
-        run_git(root, &["branch", branch])?;
+    match upstream_target {
+        UpstreamTarget::Main => {},
+        UpstreamTarget::Feature | UpstreamTarget::LocalFollower => {
+            run_git(root, &["branch", branch])?;
+        },
     }
-    let (remote, upstream, tracking) = match target {
+    let (remote, upstream, tracking) = match upstream_target {
         UpstreamTarget::LocalFollower => (
             ".",
             "refs/heads/base".to_owned(),
@@ -3443,16 +3446,17 @@ fn with_missing_upstream(
     if matches!(verb, UpstreamOperation::Drift) {
         claim_path(root, "seed.rs", WIDENING_SESSION)?;
     }
-    let holder = if matches!(target, UpstreamTarget::Main) {
-        claim_path(&other, "a.rs", HOLDER_SESSION)?
-    } else {
-        let claim = run_berth_with_session(
-            &other,
-            &["claim", "file:a.rs", "--target", branch, "--json"],
-            HOLDER_SESSION,
-        )?;
-        require_success(&claim, "claim against feature")?;
-        claimed_reservation_id(&claim)?
+    let holder = match upstream_target {
+        UpstreamTarget::Main => claim_path(&other, "a.rs", HOLDER_SESSION)?,
+        UpstreamTarget::Feature | UpstreamTarget::LocalFollower => {
+            let claim = run_berth_with_session(
+                &other,
+                &["claim", "file:a.rs", "--target", branch, "--json"],
+                HOLDER_SESSION,
+            )?;
+            require_success(&claim, "claim against feature")?;
+            claimed_reservation_id(&claim)?
+        },
     };
     if !matches!(verb, UpstreamOperation::ClaimAfterRemoval) {
         observe_clean_holder(root)?;
@@ -3530,9 +3534,12 @@ fn assert_missing_upstream_overlap(root: &Path, holder: &str) -> TestResult {
     Ok(())
 }
 
-fn changed_holder_without_upstream(verb: UpstreamOperation, target: UpstreamTarget) -> TestResult {
+fn changed_holder_without_upstream(
+    verb: UpstreamOperation,
+    upstream_target: UpstreamTarget,
+) -> TestResult {
     for committed in [false, true] {
-        with_missing_upstream(verb, target, |root, other, holder| {
+        with_missing_upstream(verb, upstream_target, |root, other, holder| {
             dirty_source(other, "a.rs")?;
             if committed {
                 commit_actor_write(other, "a.rs")?;

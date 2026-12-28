@@ -273,7 +273,8 @@ exec "$@" 9>&1 >/dev/null"#,
             .env_remove("CARGO_TERM_PROGRESS_WHEN")
             .env_remove("CARGO_TERM_PROGRESS_WIDTH")
             .stdin(Stdio::null());
-        python_cache::cache_python_modules(&mut command);
+        python_cache::cache_python_modules(&mut command)
+            .expect("select the Python cache in the build folder");
         command
             .env(
                 "SHIM_TEST_LOG_OBSERVER",

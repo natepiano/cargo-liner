@@ -4287,24 +4287,13 @@ mod merge_extent {
         let id = claim(&fixture.holder, "file:tracked.rs", FIRST_RUN);
         commit(&fixture.holder, "tracked.rs", "predecessor work\n");
         let tip = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
-        let successor = berth(
+        claim_after(
             &fixture.outsider,
-            &[
-                "claim",
-                "file:tracked.rs",
-                "--run",
-                THIRD_RUN,
-                "--after",
-                &id,
-                "--overlap-why",
-                "successor edits the same source",
-                "--why",
-                "successor depends on predecessor",
-                "--json",
-            ],
+            "file:tracked.rs",
             THIRD_RUN,
+            &id,
+            "successor edits the same source",
         );
-        succeed(&successor);
         assert_allowed(&fixture.outsider, "file:tracked.rs", THIRD_RUN);
         fixtures::assert_reservation_open(&berth(
             &fixture.holder,
@@ -7395,23 +7384,41 @@ mod merge_extent {
 
     #[test]
     fn shared_history_parent_read_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation("*' rev-list --parents '*'^'*' ^'*");
+        let (fixture, id) =
+            assert_history_read_failure_keeps_reservation("*' rev-list --parents '*'^'*' ^'*");
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]
     fn shared_history_commit_list_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation("*' rev-list --full-history '*");
+        let (fixture, id) =
+            assert_history_read_failure_keeps_reservation("*' rev-list --full-history '*");
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[test]
     fn shared_history_real_merge_failure_keeps_the_reservation() {
-        assert_history_read_failure_keeps_reservation(
-            "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*",
+        let pattern = "*' merge-tree --write-tree -z -Xno-renames '[0-9a-f]*";
+        let (fixture, id) = assert_history_read_failure_keeps_reservation(pattern);
+        let trunk = fixture.trunk();
+        let release =
+            berth_with_git_fixture(trunk, &["release", &id, "--json"], pattern, "exit 128");
+        let answer = assert_release_answer(&release, RESERVATION_UNJUDGED_EXIT_CODE, "open");
+        let tip = GIT.stdout(trunk, ["rev-parse", "holder"]);
+        let current = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        assert_eq!(
+            answer["message"],
+            format!(
+                "Reservation {id} remains outstanding. Git could not compare the scoped patches for {} and {}. `git merge-tree` failed. If it fails again after a retry, run `cargo-berth release {id} --keep-work --why 'Keep the saved work'`. This ends the reservation and keeps the work on its branch. No Git object is known to be missing. Run `cargo-berth release {id}` again.",
+                tip.trim(),
+                current.trim()
+            )
         );
+        assert_board_stage(&fixture, &id, "released");
     }
 
     #[track_caller]
-    fn assert_history_read_failure_keeps_reservation(pattern: &str) {
+    fn assert_history_read_failure_keeps_reservation(pattern: &str) -> (Repository, String) {
         let (fixture, id) = shared_checkpoint(SharedHistory::MainAndSide);
         let trunk = fixture.trunk();
         let named = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
@@ -7428,7 +7435,7 @@ mod merge_extent {
             snapshot(&json(&observed), &id)["lifecycle"]["stage"],
             "outstanding"
         );
-        assert_board_stage(&fixture, &id, "released");
+        (fixture, id)
     }
 
     #[test]
@@ -12679,28 +12686,17 @@ mod merge_extent {
             FIRST_RUN,
         ));
         age_claims(trunk);
-        let successor = berth(
+        let successor = claim_after(
             &fixture.outsider,
-            &[
-                "claim",
-                "file:branch.rs",
-                "--run",
-                SECOND_RUN,
-                "--after",
-                &id,
-                "--overlap-why",
-                "the saved work lands first",
-                "--json",
-            ],
+            "file:branch.rs",
             SECOND_RUN,
+            &id,
+            "the saved work lands first",
         );
-        succeed(&successor);
-        let successor = json(&successor)["payload"]["data"]["reservation_id"].clone();
         GIT.run(trunk, ["branch", "--force", "integration", "holder"]);
         assert_board_stage(&fixture, &id, "released");
         // The board shows the successor only in a section for reservations that no order holds.
-        let successor = successor.as_str().expect("claim should return an id");
-        assert_board_stage(&fixture, successor, "active");
+        assert_board_stage(&fixture, &successor, "active");
 
         let journal = fixtures::read_journal(trunk);
         let release = journal
@@ -13443,25 +13439,13 @@ mod merge_extent {
         commit(&fixture.holder, "earlier.rs", "earlier work\n");
         let id = save_checkpoint(&fixture);
         let saved = head_of(&fixture.holder);
-        let dependent = berth(
+        let dependent = claim_after(
             &fixture.outsider,
-            &[
-                "claim",
-                "file:branch.rs",
-                "--run",
-                THIRD_RUN,
-                "--after",
-                &id,
-                "--overlap-why",
-                "the dependent continues the work",
-                "--why",
-                "the dependent needs the saved work",
-                "--json",
-            ],
+            "file:branch.rs",
             THIRD_RUN,
+            &id,
+            "the dependent continues the work",
         );
-        succeed(&dependent);
-        let dependent = json(&dependent)["payload"]["data"]["reservation_id"].clone();
         delete_claim_branch(&fixture.holder);
         succeed(&keep_work(&fixture, &id));
         restore_state_of_an_earlier_version(&fixture, &id);
@@ -13478,7 +13462,7 @@ mod merge_extent {
             &fixture.outsider,
             &[
                 "release",
-                dependent.as_str().expect("claim should return an id"),
+                &dependent,
                 "--abandon",
                 "--why",
                 "not needed",
@@ -14754,6 +14738,26 @@ mod merge_extent {
             .as_str()
             .expect("claim should return an id")
             .to_owned()
+    }
+
+    fn claim_after(root: &Path, scope: &str, run: &str, predecessor: &str, reason: &str) -> String {
+        let output = berth(
+            root,
+            &[
+                "claim",
+                scope,
+                "--run",
+                run,
+                "--after",
+                predecessor,
+                "--overlap-why",
+                reason,
+                "--json",
+            ],
+            run,
+        );
+        succeed(&output);
+        super::reservation_id(&output)
     }
 
     #[track_caller]

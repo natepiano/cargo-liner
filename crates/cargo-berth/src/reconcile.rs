@@ -1563,8 +1563,9 @@ enum PredecessorEvidenceStanding {
     },
     /// The predecessor never reached a checkpoint, so no successor evidence applies to it.
     NoProtectedTip,
-    /// The predecessor ended with no later Git check. The orders that wait for it are cancelled, so
-    /// no comparison of a successor has an effect, and the replay keeps none.
+    /// The predecessor is released with `ReleaseRevalidationSubject::None`. This cancels the
+    /// orders that wait for it, so no successor comparison has an effect. Replay ignores a saved
+    /// comparison only if its proof subject matches the current proof subject.
     OrdersCancelled,
 }
 
